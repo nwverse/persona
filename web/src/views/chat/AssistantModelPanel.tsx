@@ -31,8 +31,8 @@ import type { Machine, ModelPick, Session } from "../../lib/types";
 import { Button, cx, Dialog, Menu, toast, useMenu, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
-import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
-import { sessionWrite, setServiceTier } from "./SessionDialogs";
+import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, followConversationSwitch, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
+import { sessionWrite, setServiceTier } from "./session-mode-writes";
 import {
   channelLabel,
   executionProviderId,
@@ -220,7 +220,8 @@ export interface AssistantModelPanelProps {
   onPrepareSwitch?: (session: Session, pick: ModelPick, targetMachineId?: string) => Promise<ConversationSwitchRequest>;
   onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<void>;
   pendingSwitch?: PillSetup;
-  onSwitchRequested?: (target: PillSetup) => void;
+  /** What the chat was asked to switch to, or undefined once that switch was undone: it stays on its earlier connection. */
+  onSwitchRequested?: (target?: PillSetup) => void;
   onRefreshAssistant?: () => void | Promise<unknown>;
   /** Controlled known computers list skips `useStore(s => s.machines)`. */
   machines?: readonly Machine[];
@@ -232,6 +233,8 @@ export interface AssistantModelPanelProps {
   onNotice?: AssistantModelNotice;
   /** Controlled "Configure models" handler forwarded to `ModelPanel`. */
   onConfigure?: () => void;
+  /** Optional handler to open Claude Code installation guidance from the missing-CLI empty state. */
+  onInstallClaude?: () => void;
   /** Controlled execution catalog (`null`: none, the launcher panel only) skips GET /execution/catalog. */
   execution?: ExecutionCatalog | null;
   /** Disables the target-computer picker for spaces bound to one machine. */
@@ -462,6 +465,7 @@ function AssistantModelPanelView({
   onRefreshAssistant,
   onNotice,
   onConfigure,
+  onInstallClaude,
   execution,
   launchersInfo,
   machines,
@@ -818,14 +822,15 @@ function AssistantModelPanelView({
       if (availableDuringPrepare.current !== confirmedPick) return;
       switchRequest.current = request;
       submitted = true;
-      await (onSubmitSwitch ?? submitConversationSwitch)(session, switchRequest.current);
+      await (onSubmitSwitch ?? submitConversationSwitch)(session, request);
       setSwitchPick(null);
       setDestination(undefined);
       setTargetMachineId(currentMachine);
       switchRequest.current = null;
       if (needsAccount) onSwitchRequested?.({ engine: "agy", provider: confirmedPick.launcher ?? "", model: confirmedPick.model ?? "" });
       else if (destination) onSwitchRequested?.(destination);
-      notify(t("chat-modelpanel.switch_requested"));
+      notify(t("chat-modelpanel.switch_requested", { name: switchShortName }));
+      if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify).then((undone) => { if (undone) onSwitchRequested?.(); });
       try {
         void Promise.resolve((onRefreshAssistant ?? refreshAssistant)()).catch(() => {});
       } catch {
@@ -833,7 +838,9 @@ function AssistantModelPanelView({
       }
       onClose();
     } catch (error) {
-      const uncertain = submitted && !(error instanceof ApiError && error.body.delivered === "none");
+      const notDelivered = error instanceof ApiError && error.body.delivered === "none";
+      if (notDelivered) switchRequest.current = null;
+      const uncertain = submitted && !notDelivered;
       setSwitchUncertain(uncertain);
       setSwitchError(uncertain ? t("chat-modelpanel.switch_unconfirmed", { error: errorText(error) }) : errorText(error));
     }
@@ -1004,13 +1011,24 @@ function AssistantModelPanelView({
     if (!exec.catalog?.verdicts || !inspectedSpec) return null;
     return exec.catalog.verdicts.find((c) => sameSpec(c.spec, inspectedSpec)) ?? null;
   }, [exec.catalog, inspectedSpec]);
-  const shouldValidateLive = Boolean(exec.catalog && inspectedSpec && !catalogVerdict && inspected.view === "routes");
+  const inspectedSideProvider = providers.find((p) => p.id === inspectedProvider);
+  const inspectedMissingCli = inspectedSideProvider?.errorCode === "claude_missing";
+  const noCatalogChannels = Boolean(exec.catalog && (exec.catalog.channels?.length ?? 0) === 0);
+  const shouldValidateLive = Boolean(
+    exec.catalog &&
+    inspectedSpec &&
+    !catalogVerdict &&
+    inspected.view === "routes" &&
+    !inspectedMissingCli &&
+    !(noCatalogChannels && !inspectedSpec.channel),
+  );
   const { verdict: liveVerdict } = useVerdict(shouldValidateLive ? inspectedSpec : null, mid, catalogVerdict, "assistant");
   const activeVerdict = catalogVerdict ?? liveVerdict;
-  const inspectedSideProvider = providers.find((p) => p.id === inspectedProvider);
   const showVerdictNote = Boolean(
     activeVerdict &&
     activeVerdict.level !== "allowed" &&
+    !inspectedMissingCli &&
+    !(noCatalogChannels && !inspectedSpec?.channel) &&
     (!inspectedSideProvider?.unavailable || (activeVerdict.alternatives?.length ?? 0) > 0),
   );
   const handleAlternative = (alt: ExecutionSpec) => {
@@ -1020,7 +1038,7 @@ function AssistantModelPanelView({
     });
   };
   const routeNote = showVerdictNote && activeVerdict ? (
-    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} busy={switching || restoring} onReplace={handleAlternative} />
+    <VerdictNote verdict={activeVerdict} catalog={exec.catalog} machine={mid} busy={switching || restoring} onReplace={handleAlternative} />
   ) : undefined;
 
   const effectiveDef = chat.def === undefined ? info?.def : chat.def;
@@ -1078,6 +1096,7 @@ function AssistantModelPanelView({
     },
     onForget,
     onConfigure,
+    onInstallClaude,
     onInspect: handleInspect,
     routeChannelLabel: (channel) => channelLabel(exec.catalog, channel),
     header: (
@@ -1143,6 +1162,14 @@ function AssistantModelPanelView({
   }
 
   const activeQuotaTarget: QuotaTargets = [inspected.display, state.current];
+  /** What changes, without the thinking level, as far as a passing notice has room: the computer, then the connection and
+   *  model unless they stay. An account chosen on that computer comes before what was picked for this one. */
+  const switchShortName = [
+    ...(crossMachineSwitch ? [targetMachineName] : []),
+    ...(needsAccount ? [targetPick?.launcher || "Antigravity", targetPick?.model]
+      : destination ? [destination.launcherName, destination.model]
+      : crossMachineSwitch ? [] : [switchPick?.launcher, switchPick?.model]),
+  ].filter(Boolean).join(" · ");
   const switchDisplayName = needsAccount ? [targetPick?.launcher || "Antigravity", targetPick?.model].filter(Boolean).join(" · ")
     : destination ? switchSummary(destination) : named || switchPick?.launcher || "";
   // The sentence stays one entry, as i18n/rich keeps it, split around the name here: importing rich would add its chunk

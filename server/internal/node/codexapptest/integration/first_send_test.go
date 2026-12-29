@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node"
@@ -63,6 +64,7 @@ type catalogHarness struct {
 	cwd    string
 	mu     sync.Mutex
 	digest string
+	checks []bool // the catalog checks asked of the manager: true for one marked as before an idle send
 	states map[string]json.RawMessage
 }
 
@@ -134,7 +136,15 @@ func newCatalogHarness(t *testing.T, launch string, alternate bool) *catalogHarn
 		case "assistant.model":
 			return nil, fmt.Errorf("unknown method %s", method)
 		case "mcp.tools":
-			return map[string]any{"catalog_digest": harness.digest, "tools": []proto.Tool{}}, nil
+			var query assistantwire.MCPToolsQuery
+			if err := json.Unmarshal(params, &query); err != nil {
+				return nil, err
+			}
+			digest := harness.digest
+			if query.CatalogOnly {
+				harness.checks = append(harness.checks, query.IdleSendCheck)
+			}
+			return map[string]any{"catalog_digest": digest, "tools": []proto.Tool{}}, nil
 		default:
 			return map[string]any{}, nil
 		}
@@ -285,7 +295,12 @@ func TestCodexAssistantFirstTurnCatalogRefresh(t *testing.T) {
 			if harness.count("turn/start") != 1 {
 				t.Fatal("first message was not delivered exactly once")
 			}
-			wantResume := 1
+			// Before the first message a resumable thread takes the current list. Otherwise the model has seen the
+			// starting one, which then stays.
+			wantResume := 0
+			if testcase.persisted {
+				wantResume = 1
+			}
 			if !testcase.persisted {
 				if harness.count("thread/resume") != 0 || harness.count("thread/start") != 1 {
 					t.Fatal("replaced the only copy of the thread")
@@ -294,7 +309,7 @@ func TestCodexAssistantFirstTurnCatalogRefresh(t *testing.T) {
 				harness.send(id, "after the rollout")
 			}
 			if harness.count("thread/resume") != wantResume {
-				t.Fatal("resumable thread did not refresh its original catalog")
+				t.Fatal("wrong number of restarts for the starting catalog")
 			}
 			harness.send(id, "unchanged catalog")
 			if harness.count("thread/resume") != wantResume {
@@ -302,8 +317,8 @@ func TestCodexAssistantFirstTurnCatalogRefresh(t *testing.T) {
 			}
 			harness.setCatalog("changed schema")
 			harness.send(id, "new schema")
-			if harness.count("thread/resume") != wantResume+1 || harness.count("thread/start") != 1 {
-				t.Fatal("schema change did not resume the original thread")
+			if harness.count("thread/resume") != wantResume || harness.count("thread/start") != 1 {
+				t.Fatal("a schema change restarted an open conversation")
 			}
 			wantTurns := 3
 			if !testcase.persisted {

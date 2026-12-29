@@ -34,23 +34,23 @@ func TestHubUpgradeStatusInHTTPAndBroadcast(t *testing.T) {
 	h.upd = newUpdater(h)
 	h.build = update.Make("v1.0.0", update.Release, "202611260200", "https://github.com/nwverse/persona/releases/latest/download")
 	h.version = h.build.Version
-	h.upd.state = "available"
+	h.upd.State = "available"
 	app := wsApp(t, h)
 	before, _ := getUpdate(t, h.upd)
 	if before.Upgrade != nil || !before.CanUpdate {
 		t.Fatalf("ordinary update view: %+v", before)
 	}
-	h.upd.mu.Lock()
+	h.upd.Mu.Lock()
 	percent := 0
 	checks := wireFixtureChecks()
 	attempt := &proto.HubUpgradeAttempt{ID: fixtureAttempt, Phase: proto.HubUpgradePhaseBackingUp, Percent: &percent}
-	h.upd.setUpgradeStatusLocked(fixtureCandidate, checks, attempt)
-	h.upd.mu.Unlock()
+	h.upd.SetUpgradeStatusLocked(fixtureCandidate, checks, attempt)
+	h.upd.Mu.Unlock()
 	// Producers can reuse their inputs after a snapshot was admitted.
 	percent = 42
 	checks[0].Affected[0] = proto.HubUpgradeAffectedConfiguration
 	attempt.Phase = proto.HubUpgradePhaseSwitching
-	h.upd.broadcastStatus()
+	h.upd.BroadcastStatus()
 	live := testUpdateEvent(t, nextTyped(t, app, "hub_update"))
 	view, _ := getUpdate(t, h.upd)
 	if !view.CanUpdate || view.State != "downloading" || live.State != view.State || view.Upgrade == nil ||
@@ -63,8 +63,7 @@ func TestHubUpgradeStatusInHTTPAndBroadcast(t *testing.T) {
 	if !bytes.Equal(httpDetails, liveDetails) {
 		t.Fatalf("HTTP status %s differs from event %s", httpDetails, liveDetails)
 	}
-	api := http.NewServeMux()
-	h.upd.routes(api)
+	api := updateTestMux(h.upd)
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"source":"beta"}`)))
 	if w.Code != http.StatusOK {
@@ -313,8 +312,7 @@ func TestHubUpdateHideNoticePersistsAndBroadcasts(t *testing.T) {
 	h.version = h.build.Version
 	app := wsApp(t, h)
 
-	api := http.NewServeMux()
-	h.upd.routes(api)
+	api := updateTestMux(h.upd)
 	call := func(method, body string) (int, map[string]any) {
 		w := httptest.NewRecorder()
 		path := "/api/v1/hub/update"
@@ -355,10 +353,10 @@ func TestHubUpdateHideNoticePersistsAndBroadcasts(t *testing.T) {
 
 	// A fresh updater loading from storage sees the persisted setting.
 	reloaded := newUpdater(h)
-	if err := reloaded.load(context.Background()); err != nil {
+	if err := reloaded.Load(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if !reloaded.view().HideUpdateNotice {
+	if !reloaded.View().HideUpdateNotice {
 		t.Fatalf("reloaded updater lost hide_update_notice=true")
 	}
 
@@ -389,12 +387,12 @@ func TestHubUpdateHideNoticeAvailableAcrossChannels(t *testing.T) {
 			h.build = update.Make("v1.0.0", tc.channel, "202611260200", "https://example.com/dl")
 			h.version = h.build.Version
 			if tc.source != "" {
-				h.upd.settings.Source = tc.source
+				h.upd.Settings.Source = tc.source
 			}
-			h.upd.settings.HideUpdateNotice = true
-			h.upd.loaded = true
+			h.upd.Settings.HideUpdateNotice = true
+			h.upd.Loaded = true
 
-			v := h.upd.view()
+			v := h.upd.View()
 			if !v.HideUpdateNotice {
 				t.Fatalf("%s view dropped HideUpdateNotice", tc.name)
 			}
@@ -410,14 +408,13 @@ func TestHubUpdateHideNoticeFailedWriteRollsBack(t *testing.T) {
 	u, st, _ := updaterWithStoredSettings(t)
 	u.h.build = update.Make("v1-202611021500", update.Release, "202611021500", "https://example.com/dl")
 	st.writeErr = errors.New("database unavailable")
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	w := httptest.NewRecorder()
 	logRequests(u.h, mux).ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"hide_update_notice":true}`)))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("failed write: status = %d, body = %s", w.Code, w.Body.String())
 	}
-	if u.settings.HideUpdateNotice || u.view().HideUpdateNotice {
+	if u.Settings.HideUpdateNotice || u.View().HideUpdateNotice {
 		t.Fatalf("unsaved hide_update_notice leaked into memory/view")
 	}
 }

@@ -17,8 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeclient"
 )
 
-// HeaderLineMax bounds the first rollout line read to find the session_meta.
-const HeaderLineMax = 8 << 20
+// headerLineMax bounds the first rollout line read to find the session_meta.
+const headerLineMax = 8 << 20
 
 // RolloutOpener opens a (possibly zstd-compressed) rollout file for reading and
 // returns a close function. The node binds its usagezst opener; the leaf cannot
@@ -64,16 +64,33 @@ func NewestFirst(paths []string) []string {
 	return paths
 }
 
+// segmentFileID extracts the final physical segment UUID from a rollout path.
+func segmentFileID(path string) string {
+	name, ok := codexdesktop.StripRolloutExtension(filepath.Base(path))
+	if !ok || len(name) < 36 {
+		return ""
+	}
+	id := name[len(name)-36:]
+	if !nodeclient.ValidSessionID(id) {
+		return ""
+	}
+	return id
+}
+
 // Segments walks a paginated rollout's continuation chain from its session_meta
 // history_base markers, returning physical segments in oldest-to-newest order.
 func Segments(home string, t Thread, open RolloutOpener) ([]Segment, error) {
 	if !t.Paginated || t.RolloutPath == "" {
 		return []Segment{{ID: t.ID}}, nil
 	}
+	if open == nil {
+		open = defaultOpen
+	}
 	p := t.RolloutPath
 	var out []Segment
 	seen := map[string]bool{}
 	var end *int64
+	baseHome := opaqueLiteralGlobPath(home)
 	for {
 		name, ok := codexdesktop.StripRolloutExtension(filepath.Base(p))
 		if !ok || len(name) < 36 {
@@ -90,8 +107,9 @@ func Segments(home string, t Thread, open RolloutOpener) ([]Segment, error) {
 			f, err = os.Open(p + ".zst")
 		}
 		if err != nil {
-			// App-only histories may have already discarded the rollout.
-			if len(out) == 1 && os.IsNotExist(err) {
+			// App-only histories may have already discarded a plain rollout,
+			// but a missing continuation must fail closed so untruncated base turns never leak.
+			if len(out) == 1 && os.IsNotExist(err) && !codexdesktop.IsContinuationPath(p) {
 				return []Segment{{ID: t.ID}}, nil
 			}
 			return nil, err
@@ -101,7 +119,7 @@ func Segments(home string, t Thread, open RolloutOpener) ([]Segment, error) {
 			f.Close()
 			return nil, rerr
 		}
-		line, err := bufio.NewReader(io.LimitReader(reader, HeaderLineMax)).ReadBytes('\n')
+		line, err := bufio.NewReader(io.LimitReader(reader, headerLineMax)).ReadBytes('\n')
 		closeReader()
 		f.Close()
 		if err != nil && len(line) == 0 {
@@ -126,9 +144,14 @@ func Segments(home string, t Thread, open RolloutOpener) ([]Segment, error) {
 		if !nodeclient.ValidSessionID(base.Thread) || base.End < 0 {
 			return nil, fmt.Errorf("invalid Codex history base")
 		}
-		paths, _ := filepath.Glob(filepath.Join(home, "sessions", "*", "*", "*", "rollout-*"+base.Thread+".jsonl*"))
-		archived, _ := filepath.Glob(filepath.Join(home, "archived_sessions", "rollout-*"+base.Thread+".jsonl*"))
-		paths = slices.DeleteFunc(append(paths, archived...), func(candidate string) bool { return codexrewrite.RolloutID(candidate) == "" })
+		if seen[base.Thread] {
+			return nil, fmt.Errorf("invalid Codex history lineage")
+		}
+		paths, _ := filepath.Glob(filepath.Join(baseHome, "sessions", "*", "*", "*", "rollout-*"+base.Thread+".jsonl*"))
+		archived, _ := filepath.Glob(filepath.Join(baseHome, "archived_sessions", "rollout-*"+base.Thread+".jsonl*"))
+		paths = slices.DeleteFunc(append(paths, archived...), func(candidate string) bool {
+			return codexrewrite.RolloutID(candidate) == "" || segmentFileID(candidate) != base.Thread
+		})
 		paths = NewestFirst(paths)
 		if len(paths) == 0 {
 			// A removed base rollout has no further lineage to follow. Its indexed rows still supply the prefix.

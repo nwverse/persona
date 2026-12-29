@@ -3,12 +3,13 @@
 // says that much.
 import { t } from "../../i18n";
 import type { BriefCriterion } from "../../lib/brief";
+import type { PlanTask } from "../../lib/feed";
 import { waitSummary } from "../../lib/state-label-more";
 import { glanceProgress, glanceWho, taskGlance, todoGlance, type GlanceContext, type GlanceState, type TaskGlance, type TodoGlanceFacts } from "../../lib/task-glance";
 import { parseCoreTaskIdleReason, parseCoreTaskPhase } from "../../lib/task-core-wire";
 import { parseTaskWaitKind, type CoreTaskWait } from "../../lib/task-wait-wire";
 import type { TodoWait } from "../../lib/todo-wait-wire";
-import type { Todo } from "../../lib/todos";
+import { failedToStart, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { taskWaitWords } from "./status";
 import type { TaskDetailRow } from "./types";
@@ -17,6 +18,8 @@ export interface CoreGlanceFacts extends GlanceContext {
   lead?: Session;
   /** Why its Agent did not start, in plain words. */
   failure?: string;
+  /** The cached plan task, when available in feed state before an Agent works on it. */
+  planned?: PlanTask;
 }
 
 type CoreGlanceTask = Partial<Pick<TaskDetailRow, "phase" | "idle" | "working" | "needs" | "done_at" | "cancelled_at" | "start_error" | "agents" | "supervision" | "plan_id" | "planned_run">> & {
@@ -45,7 +48,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
       return { kind: "verify" };
     case "needs_you": {
       const ask = task.needs?.kind;
-      if (task.start_error && (!ask || ask === "retry")) return failed;
+      if (task.start_error && (!ask || ask === "retry") && failedToStart(task)) return failed;
       return ask === "verify" ? { kind: "verify" } : { kind: "needs_you", ask, since: task.needs?.since };
     }
     case "working":
@@ -65,7 +68,7 @@ export function coreGlanceState(task: CoreGlanceTask, facts: CoreGlanceFacts): G
       return { kind: "waiting", begun, what: task.wait ? waitWords(task.wait, facts.now) : t("tasks-core.phase_waiting") };
     }
   }
-  if (task.start_error) return failed;
+  if (task.start_error && failedToStart(task)) return failed;
   // a newer manager's phase: the words the task lists have for it, not a task nobody started
   if (task.phase && !phase) return { kind: "waiting", begun: true, what: t("tasks-core.phase_unknown") };
   switch (task.idle && known(parseCoreTaskIdleReason(task.idle.reason))) {
@@ -91,9 +94,13 @@ export function coreTaskGlance(task: CoreGlanceTask, criteria: readonly BriefCri
   const state = coreGlanceState(task, facts);
   const counted = criteria.filter((c) => c.state !== "dropped");
   const by = task.due_at ? Date.parse(task.due_at) : NaN;
+  const scheduled = task.wait ? Date.parse(task.wait.until ?? task.wait.wake_at ?? "") : NaN;
+  // Core waits omit wake_at for event-driven waits by contract, so an untimed waiting phase is still active.
+  const waitHeld = task.phase === "waiting" && (!Number.isFinite(scheduled) || scheduled > facts.now);
+  const heldUntil = waitHeld && Number.isFinite(scheduled) ? scheduled : undefined;
   return taskGlance(state, {
-    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, undefined, state, facts, task.planned_run),
-    met: counted.filter((c) => c.state === "met").length, total: counted.length, dueBy: Number.isFinite(by) ? by : undefined,
+    progress: glanceProgress(task.supervision ?? undefined, facts.lead), who: glanceWho(task.agents ?? [], facts.lead, facts.planned, state, facts, task.planned_run),
+    met: counted.filter((c) => c.state === "met").length, total: counted.length, dueBy: Number.isFinite(by) ? by : undefined, waitHeld, heldUntil,
   }, facts.now);
 }
 

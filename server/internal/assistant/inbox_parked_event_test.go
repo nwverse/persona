@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -82,9 +83,9 @@ func TestInboxNotificationOnlyCurrentSourceContentWakes(t *testing.T) {
 		name, source, context, bodyOf string
 		mail, want                    bool
 	}{
-		{name: "current bot notification", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + object, want: true},
-		{name: "background URL only", source: "larkcli", context: "Source context" + larkCurrentMessages + currentHeader + "Unrelated update" + larkBackground + oldHeader + object},
-		{name: "earlier current message only", source: "larkcli", context: "Source context" + larkCurrentMessages + oldHeader + object + "\n" + currentHeader + "Unrelated update"},
+		{name: "current bot notification", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + currentHeader + object, want: true},
+		{name: "background URL only", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + currentHeader + "Unrelated update" + inboxread.LarkBackground + oldHeader + object},
+		{name: "earlier current message only", source: "larkcli", context: "Source context" + inboxread.LarkCurrentMessages + oldHeader + object + "\n" + currentHeader + "Unrelated update"},
 		{name: "unframed bot context", source: "larkcli", context: object},
 		{name: "verified newest mail body", source: "mail", context: object, bodyOf: "event-current", mail: true, want: true},
 		{name: "old mail body", source: "mail", context: object, bodyOf: "previous-event", mail: true},
@@ -157,19 +158,19 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				it.VisibilityExcluded = true
 			case "background only":
 				it.Source, it.Preview = "larkcli", "Unrelated update"
-				it.Context = larkCurrentMessages + "[" + it.UpdatedAt.Format(time.RFC3339) + "] Release bot: Unrelated update" + larkBackground + object
+				it.Context = inboxread.LarkCurrentMessages + "[" + it.UpdatedAt.Format(time.RFC3339) + "] Release bot: Unrelated update" + inboxread.LarkBackground + object
 			}
-			s.inbox.mu.Lock()
-			s.inbox.items[it.ID] = it
-			s.inbox.fileMuted(it, at.Add(2*time.Second), "Release bot")
+			s.inbox.Hold()
+			s.inbox.look().Items()[it.ID] = it
+			s.inbox.FileMutedLocked(it, at.Add(2*time.Second), "Release bot")
 			if scenario == "manual done" {
-				it.done(at.Add(3*time.Second), "user")
+				it.Done(at.Add(3*time.Second), "user")
 			}
 			if scenario == "manual read" {
-				it.done(at.Add(3*time.Second), "read")
-				s.inbox.chainAdd(it, InboxChainEntry{Kind: ChainDone, At: at.Add(3 * time.Second), By: "user"})
+				it.Done(at.Add(3*time.Second), "read")
+				s.inbox.ChainAdd(it, InboxChainEntry{Kind: ChainDone, At: at.Add(3 * time.Second), By: "user"})
 			}
-			s.inbox.mu.Unlock()
+			s.inbox.Release()
 			before := len(sentToAgent(f))
 			s.forwardInboxToTodos(t.Context())
 			want := scenario == "exact" || scenario == "runtime wait"
@@ -177,7 +178,7 @@ func TestMutedInboxOnlyExactWaitWakesSupervisor(t *testing.T) {
 				if it.TodoForward == nil || it.TodoForward.Status != TodoForwardFallback || !hasFallbackDelivery(s, f, "conv1", it.ID) {
 					t.Fatalf("explicit muted wait did not reach supervisor: %+v", it.TodoForward)
 				}
-				if it.nowKey() != NowDoneMuted {
+				if it.NowKey() != NowDoneMuted {
 					t.Fatal("exception reopened an ordinary muted notification")
 				}
 				if scenario == "exact" && todoNow(s, task.ID).Supervision.parking() == nil {

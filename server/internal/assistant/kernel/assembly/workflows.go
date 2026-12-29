@@ -2,6 +2,7 @@ package assembly
 
 import (
 	"context"
+	"errors"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
@@ -25,13 +26,33 @@ type WorkoutsPorts = workoutsPorts
 type workoutsPorts struct {
 	HealthWorkoutReceived func(ctx context.Context, w assistantwire.StrengthWorkout) error
 	HealthWorkoutReport   func(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error)
+	HealthClaimed         func(ctx context.Context) bool
+	HealthWorkoutsBlocked func(ctx context.Context) bool
+	HealthExtensions      func() any // The upload route is registered before SetExtensions.
 	LockedSchedule        func(ctx context.Context) (*schedule.Schedule, error)
 	SaveLocked            func(sc *schedule.Schedule, tasks []schedule.Task) error
 }
 
-// NewWorkouts constructs workout uploads on the root's narrow ports.
+// NewWorkouts constructs workout uploads on the root's narrow ports. Required platform, schedule, and Health
+// authority ports are verified at construction time so none can be silently dropped.
 func NewWorkouts(base platform.Base, routes platform.Routes, p WorkoutsPorts) *workouts.Component {
-	return workouts.New(workoutsHost{Base: base, Routes: routes, workoutsPorts: p})
+	requireWorkoutsPorts(base, routes, p)
+	h := workoutsHost{Base: base, Routes: routes, workoutsPorts: p}
+	return workouts.New(h, workouts.WithAuthority(h))
+}
+
+func requireWorkoutsPorts(base platform.Base, routes platform.Routes, p WorkoutsPorts) {
+	requirePorts("NewWorkouts",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"HealthWorkoutReceived", p.HealthWorkoutReceived != nil},
+		portCheck{"HealthWorkoutReport", p.HealthWorkoutReport != nil},
+		portCheck{"HealthClaimed", p.HealthClaimed != nil},
+		portCheck{"HealthWorkoutsBlocked", p.HealthWorkoutsBlocked != nil},
+		portCheck{"HealthExtensions", p.HealthExtensions != nil},
+		portCheck{"LockedSchedule", p.LockedSchedule != nil},
+		portCheck{"SaveLocked", p.SaveLocked != nil},
+	)
 }
 
 type workoutsHost struct {
@@ -40,11 +61,40 @@ type workoutsHost struct {
 	workoutsPorts
 }
 
+var (
+	_ workouts.Host          = workoutsHost{}
+	_ workouts.AuthorityPort = workoutsHost{}
+)
+
 func (h workoutsHost) HealthWorkoutReceived(ctx context.Context, w assistantwire.StrengthWorkout) error {
 	return h.workoutsPorts.HealthWorkoutReceived(ctx, w)
 }
 func (h workoutsHost) HealthWorkoutReport(ctx context.Context, id, language string) (assistantwire.StrengthReportPrompt, bool, error) {
 	return h.workoutsPorts.HealthWorkoutReport(ctx, id, language)
+}
+func (h workoutsHost) HealthClaimed(ctx context.Context) bool {
+	return h.workoutsPorts.HealthClaimed != nil && h.workoutsPorts.HealthClaimed(ctx)
+}
+func (h workoutsHost) HealthWorkoutsBlocked(ctx context.Context) bool {
+	return h.workoutsPorts.HealthWorkoutsBlocked != nil && h.workoutsPorts.HealthWorkoutsBlocked(ctx)
+}
+func (h workoutsHost) ClaimedWorkoutReceipt(ctx context.Context, workoutID string) (bool, error) {
+	receipts, ok := h.workoutsPorts.HealthExtensions().(interface {
+		ClaimedWorkoutReceipt(context.Context, string) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("claimed Health workout receipts are unavailable")
+	}
+	return receipts.ClaimedWorkoutReceipt(ctx, workoutID)
+}
+func (h workoutsHost) CommitClaimedWorkout(ctx context.Context, report []byte, taskID string) (bool, error) {
+	commit, ok := h.workoutsPorts.HealthExtensions().(interface {
+		CommitClaimedWorkout(context.Context, []byte, string) (bool, error)
+	})
+	if !ok {
+		return false, errors.New("claimed Health workout receipt is unavailable")
+	}
+	return commit.CommitClaimedWorkout(ctx, report, taskID)
 }
 func (h workoutsHost) LockedSchedule(ctx context.Context) (*schedule.Schedule, error) {
 	return h.workoutsPorts.LockedSchedule(ctx)
@@ -66,6 +116,15 @@ type inboxTranslatePorts struct {
 
 // NewInboxTranslate constructs inbox translation on the root's narrow ports.
 func NewInboxTranslate(base platform.Base, routes platform.Routes, p InboxTranslatePorts) *inboxtranslate.Component {
+	requirePorts("NewInboxTranslate",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"MailBody", p.MailBody != nil},
+		portCheck{"MailGeneration", p.MailGeneration != nil},
+		portCheck{"ModelJSON", p.ModelJSON != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"StoredMailTranslation", p.StoredMailTranslation != nil},
+	)
 	return inboxtranslate.New(inboxTranslateHost{Base: base, Routes: routes, inboxTranslatePorts: p})
 }
 
@@ -115,9 +174,38 @@ type memoryDreamPorts struct {
 	ShadowedAssistant       func(ctx context.Context, machine, id string) bool
 }
 
-// NewMemoryDream constructs memory dreaming on the root's narrow ports.
+// NewMemoryDream constructs memory dreaming on the root's narrow ports. Required platform and collaborator ports are
+// verified at construction time so none can be silently dropped.
 func NewMemoryDream(base platform.Base, routes platform.Routes, p MemoryDreamPorts) *memorydream.Component {
+	requireMemoryDreamPorts(base, routes, p)
 	return memorydream.New(memoryDreamHost{Base: base, Routes: routes, memoryDreamPorts: p})
+}
+
+func requireMemoryDreamPorts(base platform.Base, routes platform.Routes, p MemoryDreamPorts) {
+	requirePorts("NewMemoryDream",
+		portCheck{"Base", base != nil},
+		portCheck{"Routes", routes != nil},
+		portCheck{"Binding", p.Binding != nil},
+		portCheck{"ConversationAvailable", p.ConversationAvailable != nil},
+		portCheck{"ConversationIDAvailable", p.ConversationIDAvailable != nil},
+		portCheck{"ConversationRowSpace", p.ConversationRowSpace != nil},
+		portCheck{"HasBotInboxItem", p.HasBotInboxItem != nil},
+		portCheck{"HistorySession", p.HistorySession != nil},
+		portCheck{"HoldDeletes", p.HoldDeletes != nil},
+		portCheck{"InboxConfigFresh", p.InboxConfigFresh != nil},
+		portCheck{"IsAssistantRow", p.IsAssistantRow != nil},
+		portCheck{"JustMeNow", p.JustMeNow != nil},
+		portCheck{"KBWriteAllowed", p.KBWriteAllowed != nil},
+		portCheck{"Knowledge", p.Knowledge != nil},
+		portCheck{"LogicalIndex", p.LogicalIndex != nil},
+		portCheck{"Models", p.Models != nil},
+		portCheck{"OriginBlocked", p.OriginBlocked != nil},
+		portCheck{"OwnerStyle", p.OwnerStyle != nil},
+		portCheck{"PhysicalLogicalIndex", p.PhysicalLogicalIndex != nil},
+		portCheck{"QueryInboxConfig", p.QueryInboxConfig != nil},
+		portCheck{"ReadNotedSpaces", p.ReadNotedSpaces != nil},
+		portCheck{"ShadowedAssistant", p.ShadowedAssistant != nil},
+	)
 }
 
 type memoryDreamHost struct {
@@ -125,6 +213,8 @@ type memoryDreamHost struct {
 	platform.Routes
 	memoryDreamPorts
 }
+
+var _ memorydream.Host = memoryDreamHost{}
 
 func (h memoryDreamHost) Binding(ctx context.Context) memorydream.Binding {
 	return h.memoryDreamPorts.Binding(ctx)

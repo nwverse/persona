@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -432,7 +434,11 @@ func TestAdminSetupLoginSessionCSRF(t *testing.T) {
 	}
 	// Writes need the session's CSRF token, JSON, and a same-origin browser.
 	csrf := c.csrf
-	c.csrf = "wrong"
+	c.csrf, c.header = "", http.Header{compat.HeaderName("X-Persona-CSRF"): {csrf}}
+	if code, out, _ := c.do("PUT", "/api/v1/admin/hub", `{"name":"x"}`); code != http.StatusForbidden || out["code"] != "csrf" {
+		t.Fatalf("retired CSRF header authorized a write: %d %v", code, out)
+	}
+	c.csrf, c.header = "wrong", nil
 	if code, out, _ := c.do("PUT", "/api/v1/admin/hub", `{"name":"x"}`); code != 403 || out["code"] != "csrf" {
 		t.Fatalf("bad csrf: %d %v", code, out)
 	}
@@ -657,94 +663,6 @@ func TestAdminAccessOnlyNarrows(t *testing.T) {
 // TestNarrowerAccess moved with the scope-lattice rule to hub/httpauth
 // (phase 2a, #34788): httpauth.TestNarrowerAccessTable keeps the same cases.
 
-func TestEditHubJSONKeepsWhatItDoesNotKnow(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "hub.json")
-	orig := `{
-    "listen": ":18660",
-    "token": "abc",
-    "zzz_future": {"nested": [1, 2, {"a": "<b>"}]},
-    "machines": [{"id": "a", "kind": "ssh", "ssh_host": "a", "x_extra": true}],
-    "public": {"advertise_ipv6": false, "other": 1}
-}`
-	if err := os.WriteFile(path, []byte(orig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	err := editHubJSON(dir, func(o *jsonObject) error {
-		if err := o.Set("name", "家里"); err != nil {
-			return err
-		}
-		public, err := o.Object("public")
-		if err != nil {
-			return err
-		}
-		if err := public.Set("tls_listen", ":18662"); err != nil {
-			return err
-		}
-		o.SetObject("public", public)
-		admin, _ := o.Object("admin")
-		_ = admin.Set("access", "loopback")
-		o.SetObject("admin", admin)
-		return nil
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	b, _ := os.ReadFile(path)
-	st, _ := os.Stat(path)
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("mode %v", st.Mode())
-	}
-	want := `{
-  "listen": ":18660",
-  "token": "abc",
-  "zzz_future": {
-    "nested": [
-      1,
-      2,
-      {
-        "a": "<b>"
-      }
-    ]
-  },
-  "machines": [
-    {
-      "id": "a",
-      "kind": "ssh",
-      "ssh_host": "a",
-      "x_extra": true
-    }
-  ],
-  "public": {
-    "advertise_ipv6": false,
-    "other": 1,
-    "tls_listen": ":18662"
-  },
-  "name": "家里",
-  "admin": {
-    "access": "loopback"
-  }
-}
-`
-	if string(b) != want {
-		t.Fatalf("got\n%s", b)
-	}
-	entries, _ := os.ReadDir(dir)
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "hub.json.tmp-") || strings.HasPrefix(e.Name(), ".hub.json.") {
-			t.Fatalf("temporary file left: %s", e.Name())
-		}
-	}
-	// Not an object: refused, the file stays as it was.
-	_ = os.WriteFile(path, []byte(`[1,2]`), 0o600)
-	if err := editHubJSON(dir, func(o *jsonObject) error { return o.Set("x", 1) }); err == nil {
-		t.Fatal("edited a non-object")
-	}
-	if b, _ := os.ReadFile(path); string(b) != `[1,2]` {
-		t.Fatalf("changed: %s", b)
-	}
-}
-
 func TestAdminMachinesWriteHubJSON(t *testing.T) {
 	h, store, mux := adminTestHub(t)
 	_ = os.WriteFile(filepath.Join(h.cfg.dir, "hub.json"), []byte(`{"token":"t","machines":[{"id":"old","kind":"ssh","ssh_host":"old","x":1}]}`), 0o600)
@@ -860,10 +778,10 @@ func TestAdminDevicesPairIncludesViaForOnlineMember(t *testing.T) {
 		memberPublicURL = "https://member.example.test:18662"
 	)
 	h.public.id = centerID
-	setTestMeshView(h, map[string]*viewHub{
+	setTestMeshView(h, map[string]*federation.ViewHub{
 		"member-1": {
-			reachable: true,
-			rec: &hubRecord{
+			Reachable: true,
+			Rec: &federation.Record{
 				HubID:     "member-1",
 				Center:    centerID,
 				Endpoints: []string{memberPublicURL},

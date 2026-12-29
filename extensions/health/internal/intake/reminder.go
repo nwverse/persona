@@ -20,6 +20,9 @@ var ErrReminderConflict = errors.New("health intake: reminder state changed conc
 const (
 	snoozeDuration     = 30 * time.Minute
 	deliveryRetryDelay = 5 * time.Minute
+	// gatePollInterval bounds how long the reminder loop waits while the host
+	// gate says sends are suppressed. The host state client caches for 10s.
+	gatePollInterval = 10 * time.Second
 )
 
 // Plan is the next water-reminder wakeup and, when no normal occurrence is due,
@@ -371,7 +374,8 @@ func (in *Intake) dueLocked(ctx context.Context, now time.Time) error {
 	}
 	expires := now.Add(2 * time.Hour)
 	if end, ok := waterClock(settings.Water.End); ok {
-		if dayEnd := waterAt(now, end); dayEnd.After(now) && dayEnd.Before(expires) {
+		localNow := now.In(locationOrUTC(in.location))
+		if dayEnd := waterAt(localNow, end); dayEnd.After(now) && dayEnd.Before(expires) {
 			expires = dayEnd
 		}
 	}
@@ -460,6 +464,15 @@ func (in *Intake) updatePending(ctx context.Context, occurrence string, mutate f
 	})
 }
 
+// ReminderActionLabels returns the existing localized titles for the three
+// authenticated notification shortcuts. The root notification adapter uses the
+// same copy as the reminder settings page so notification buttons do not grow a
+// second translation surface.
+func ReminderActionLabels(locale string) (drink, amount, snooze string) {
+	lang := normalizeLocale(locale)
+	return tr(lang, "action.drink"), tr(lang, "action.log"), tr(lang, "action.snooze")
+}
+
 func deliveryReason(result DeliveryResult) ReminderReason {
 	switch {
 	case result.Queued:
@@ -486,13 +499,48 @@ func deliveryReason(result DeliveryResult) ReminderReason {
 // occurrence or until a mutation signals a recomputation; there is no 30-second
 // ticker and no second scheduler. Calling Run again in the same process is a
 // no-op. Integration starts it once for the extension's resident lifetime.
-func (in *Intake) Run(ctx context.Context) {
+func (in *Intake) Run(ctx context.Context) { in.RunUntil(ctx, nil) }
+
+// RunUntil is Run with a generation stop signal. Stop asks the loop to finish
+// an operation already in progress and then return; unlike canceling ctx it
+// does not abort the durable reminder write. The sync.Once guard remains: a
+// returned instance cannot be run again, so reassembly must use
+// FreshRunInstance.
+func (in *Intake) RunUntil(ctx context.Context, stop <-chan struct{}) {
 	first := false
 	in.runOnce.Do(func() { first = true })
 	if !first {
 		return
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !stopRequested(stop) {
+		if in.sendAllowed != nil && !in.sendAllowed(ctx) {
+			// Host disabled reminders, standby is active or quiet push is on.
+			// Do not claim or expire the occurrence; poll so re-enablement
+			// resumes persisted pending work without a restart.
+			wait := in.gatePoll
+			if wait <= 0 {
+				wait = gatePollInterval
+			}
+			gateTimer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				gateTimer.Stop()
+				return
+			case <-stop:
+				gateTimer.Stop()
+				return
+			case <-in.wake:
+				if !gateTimer.Stop() {
+					select {
+					case <-gateTimer.C:
+					default:
+					}
+				}
+				continue
+			case <-gateTimer.C:
+			}
+			continue
+		}
 		now := in.clock.Now()
 		next, err := in.NextDue(ctx, now)
 		if err != nil {
@@ -501,6 +549,8 @@ func (in *Intake) Run(ctx context.Context) {
 		if next.IsZero() {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stop:
 				return
 			case <-in.wake:
 				continue
@@ -520,6 +570,14 @@ func (in *Intake) Run(ctx context.Context) {
 				}
 			}
 			return
+		case <-stop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
 		case <-in.wake:
 			if !timer.Stop() {
 				select {
@@ -528,7 +586,25 @@ func (in *Intake) Run(ctx context.Context) {
 				}
 			}
 		case <-timer.C:
+			if stopRequested(stop) || ctx.Err() != nil {
+				return
+			}
+			if in.sendAllowed != nil && !in.sendAllowed(ctx) {
+				continue
+			}
 			_ = in.Due(ctx, in.clock.Now())
 		}
+	}
+}
+
+func stopRequested(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
 	}
 }

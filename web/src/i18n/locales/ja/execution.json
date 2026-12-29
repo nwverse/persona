@@ -3,6 +3,8 @@
   "channel_shell": "コンピュータのランチャー {name}",
   "model_default": "既定のモデル",
   "blocked_generic": "この組み合わせはここでは実行できません。",
+  "runtime_missing": "{machine} には {runtime} が入っていません。",
+  "runtime_missing_model": "{machine} には {runtime} が入っていないため、{model} を実行できません。",
   "alternatives": "代わりに：",
   "bridged_experimental": "互換ブリッジ（実験的）",
   "automatic": "自動",

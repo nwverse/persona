@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts/ci"))
@@ -80,8 +81,81 @@ def _json_run_of_text(text, package="example.com/m/pkg"):
     return gfc.GoTestJSONRun("".join(lines))
 
 
+class ExtensionGoosTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.manifest = self.root / "persona-extension.json"
+
+    def test_declared_platforms(self):
+        runtime = {"command": {"darwin-arm64": "bin/app", "linux-amd64": "bin/app"}}
+        windows = {"windows-amd64": "bin/app.exe"}
+        self.manifest.write_text(json.dumps({"runtime": runtime}))
+        for mod in ("extensions/app", "sdk/examples/app", "sdk/templates/app"):
+            with self.subTest(mod=mod):
+                self.assertEqual(mv.extension_declared_goos(mod, self.root), frozenset({"linux", "darwin"}))
+        for mod in (".", "server", "sdk/go", "pluginkit", "tools", "extensions/app/sub",
+                    "extensions/..", "extensions\\app", "sdk/other/app"):
+            with self.subTest(mod=mod):
+                self.assertIsNone(mv.extension_declared_goos(mod, self.root))
+        for extra in ({"node": {"command": windows}},
+                      {"contributes": {"skills": [{}, {"programs": {}}, {"programs": {"office": windows}}]}}):
+            with self.subTest(extra=extra):
+                self.manifest.write_text(json.dumps({"runtime": runtime, **extra}))
+                self.assertEqual(mv.extension_declared_goos("extensions/app", self.root),
+                                 frozenset({"darwin", "linux", "windows"}))
+
+    def test_missing_or_invalid_targets(self):
+        mod = "extensions/app"
+        self.assertIsNone(mv.extension_declared_goos(mod, self.root))
+        for raw in ('{', '[]', '{}', '{"contributes":{"skills":[{},{"programs":{}}]}}',
+                    '{"runtime":{"source":"main.ts"}}',
+                    '{"runtime":{"command":{"linux-amd64":"run"}},"invalid":NaN}',
+                    '{"runtime":{"command":{"windows-amd64":"a"},"command":{"linux-amd64":"b"}}}'):
+            with self.subTest(raw=raw):
+                self.manifest.write_text(raw)
+                self.assertIsNone(mv.extension_declared_goos(mod, self.root))
+        # An invalid sibling must invalidate even a valid Unix declaration.
+        for invalid in ({"node": []}, {"node": {"command": None}}, {"node": {"command": {}}},
+                        {"node": {"command": "run"}}, {"node": {"command": {"linux-amd64": ""}}},
+                        {"node": {"command": {"linux-amd64": None}}},
+                        {"node": {"command": {"linux-386": "run"}}}, {"contributes": []},
+                        {"contributes": {"skills": {}}}, {"contributes": {"skills": ["bad"]}},
+                        {"contributes": {"skills": [{"programs": []}]}},
+                        {"contributes": {"skills": [{"programs": {"tool": {}}}]}}):
+            with self.subTest(invalid=invalid):
+                self.manifest.write_text(json.dumps({"runtime": {"command": {"linux-arm64": "run"}}, **invalid}))
+                self.assertIsNone(mv.extension_declared_goos(mod, self.root))
+
+    @unittest.skipIf(os.name == "nt", "POSIX symlink test")
+    def test_symlinked_manifest(self):
+        target = self.root / "other.json"
+        target.write_text('{"runtime":{"command":{"linux-amd64":"run"}}}')
+        self.manifest.symlink_to(target)
+        self.assertIsNone(mv.extension_declared_goos("extensions/app", self.root))
+
+    def test_cross_goos_prefers_posix(self):
+        for host, expr, expected in (("darwin", "!darwin", "linux"), ("darwin", "windows", "windows"),
+                                     ("darwin", "!unix", "windows"), ("linux", "!linux", "darwin")):
+            with self.subTest(expr=expr), mock.patch.object(mv, "_host_goos", return_value=host):
+                (self.root / "helper.go").write_text(f"//go:build {expr}\n\npackage helper\n")
+                self.assertEqual(mv.detect_cross_goos_targets(self.root, ".", ["helper.go"]), {expected: ["."]})
+
+
 class SelectionRuleTests(unittest.TestCase):
     """Reverse-importer selection, heavy-package exclusion, formatting, and guard rules."""
+
+    def test_base_compare_timeout_env_controls_deadline(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(mv.base_compare_deadline(2000, 1000), 1090)
+            os.environ[mv.BASE_COMPARE_TIMEOUT_ENV] = "300"
+            self.assertEqual(mv.base_compare_deadline(2000, 1000), 1300)
+            self.assertEqual(mv.base_compare_deadline(1200, 1000), 1200)
+            for raw in ("0", "-1", "bad"):
+                os.environ[mv.BASE_COMPARE_TIMEOUT_ENV] = raw
+                with self.subTest(raw=raw), self.assertRaises(mv.VerifyError):
+                    mv.base_compare_deadline(2000, 1000)
 
     def test_test_only_edit_does_not_pull_in_reverse_importers(self):
         dir_to_import = {"./pkg/a": "example.com/m/pkg/a", "./pkg/b": "example.com/m/pkg/b"}
@@ -702,6 +776,35 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_base_compare_timeout_env_is_used_and_validated_at_startup(self):
+        self.write_files({
+            "server/pkg/budget/budget.go": "package budget\n\nfunc Value() int { return 1 }\n",
+            "server/pkg/budget/budget_test.go": (
+                "package budget\n\nimport \"testing\"\n\n"
+                "func TestBaseRed(t *testing.T) { t.Fatal(\"base failure\") }\n"
+            ),
+        })
+        base = self.commit("Add a base-red package for comparison-budget coverage")
+        self.git("checkout", "-q", "-b", "pr-base-budget", base)
+        self.write_files({"server/pkg/budget/budget.go": "// touched\npackage budget\n\nfunc Value() int { return 1 }\n"})
+        head = self.commit("Touch the package without changing its test")
+        bad = self.run_verify(base, head, extra_env={mv.BASE_COMPARE_TIMEOUT_ENV: "bad"})
+        self.assertEqual(bad.returncode, 2, bad.stdout + bad.stderr)
+        self.assertNotIn("passed", bad.stdout)
+        self.assertIn("positive number of seconds", bad.stderr)
+        self.assertIn(mv.BASE_COMPARE_TIMEOUT_ENV, bad.stderr)
+        tiny = self.run_verify(base, head, extra_env={
+            mv.BASE_COMPARE_TIMEOUT_ENV: "0.000001",
+            mv.TOTAL_TIMEOUT_ENV: "120",
+            mv.BUILD_TIMEOUT_ENV: "120",
+            mv.TEST_TIMEOUT_ENV: "120",
+        })
+        self.assertEqual(tiny.returncode, 2, tiny.stdout + tiny.stderr)
+        self.assertIn("base comparison", tiny.stderr.lower())
+        self.assertIn(mv.BASE_COMPARE_TIMEOUT_ENV, tiny.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
     def test_light_package_base_existing_failure_is_allowed_while_new_failure_is_refused(self):
         """N-P0-1: light-package failures that reproduce on base are allowed and prominently reported; new ones refuse."""
         self.git("checkout", "-q", "main")
@@ -876,6 +979,72 @@ class MergeVerifyRepoTests(unittest.TestCase):
         res = self.run_verify(base, head)
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("go build ./... failed in app", res.stderr)
+        self.assert_cleaned_up()
+
+    _unix_manifest = '{"runtime":{"command":{"linux-amd64":"app","darwin-arm64":"app"}}}'
+    _flock = 'package lock\n\nimport "syscall"\n\nvar Lock = syscall.Flock\n'
+
+    @unittest.skipUnless(shutil.which("go") and mv._host_goos() != "windows", "requires go on non-Windows host")
+    def test_unix_extension_direct_and_sdk_change(self):
+        self.write_files({
+            "sdk/go/go.mod": "module example.com/sdk\n\ngo 1.22\n",
+            "sdk/go/sdk.go": "package sdk\n\nconst Value = 1\n",
+            "extensions/unixonly/go.mod": (
+                "module example.com/app\n\ngo 1.22\n\nrequire example.com/sdk v0.0.0\n"
+                "replace example.com/sdk => ../../sdk/go\n"
+            ),
+            "extensions/unixonly/persona-extension.json": self._unix_manifest,
+            "extensions/unixonly/lock.go": self._flock,
+            "extensions/unixonly/sdk.go": 'package lock\n\nimport "example.com/sdk"\n\nconst V = sdk.Value\n',
+        })
+        base = self.commit("Add Unix extension using SDK")
+        for path, source in (("extensions/unixonly/lock.go", self._flock + "var Unlock = syscall.Flock\n"),
+                             ("sdk/go/sdk.go", "package sdk\n\nconst Value = 2\n")):
+            with self.subTest(path=path):
+                self.git("checkout", "-q", "--detach", base)
+                self.write_files({path: source})
+                result = self.run_verify(base, self.commit("Change " + path))
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("GOOS=windows go vet skipped in extensions/unixonly: "
+                              "persona-extension.json targets only darwin, linux", result.stdout)
+                self.assertIn("go build ./... in extensions/unixonly passed", result.stdout)
+                if path == "sdk/go/sdk.go":
+                    self.assertRegex(result.stdout, r"GOOS=windows go vet .* in sdk/go passed")
+                self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go") and mv._host_goos() != "windows", "requires go on non-Windows host")
+    def test_windows_skill_and_non_extension_still_vet_windows(self):
+        manifest = json.loads(self._unix_manifest)
+        manifest["contributes"] = {"skills": [{"programs": {"office": {"windows-arm64": "office.exe"}}}]}
+        for mod, content in (("extensions/office", json.dumps(manifest)), ("server", self._unix_manifest)):
+            with self.subTest(mod=mod):
+                self.git("checkout", "-q", "--detach", self.base)
+                if mod != "server":
+                    self.write_files({f"{mod}/go.mod": "module example.com/office\n\ngo 1.22\n"})
+                self.write_files({f"{mod}/persona-extension.json": content, f"{mod}/lock/lock.go": self._flock})
+                result = self.run_verify(self.base, self.commit("Add unguarded Unix call"))
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("GOOS=windows go vet", result.stderr)
+                self.assertIn("syscall.Flock", result.stderr)
+                self.assert_cleaned_up()
+
+    @unittest.skipUnless(shutil.which("go") and mv._host_goos() != "windows", "requires go on non-Windows host")
+    def test_unix_extension_explicit_windows_package(self):
+        self.write_files({
+            "extensions/unixonly/go.mod": "module example.com/app\n\ngo 1.22\n",
+            "extensions/unixonly/persona-extension.json": self._unix_manifest,
+            "extensions/unixonly/pkg/lock/lock.go": self._flock,
+            "extensions/unixonly/pkg/helper/helper.go": "package helper\n",
+        })
+        base = self.commit("Add Unix package and portable sibling")
+        self.git("checkout", "-q", "-b", "pr", base)
+        path = "extensions/unixonly/pkg/helper/helper_windows.go"
+        self.write_files({path: "package helper\n\nvar Value = missingWindowsSymbol\n"})
+        result = self.run_verify(base, self.commit("Add broken Windows helper"))
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("GOOS=windows go vet", result.stderr)
+        self.assertIn("missingWindowsSymbol", result.stderr)
+        self.assertNotIn("syscall.Flock", result.stderr)
         self.assert_cleaned_up()
 
     @unittest.skipUnless(shutil.which("go") and mv._host_goos() != "windows", "requires non-Windows host with go")
@@ -2863,6 +3032,47 @@ class MergeVerifyRepoTests(unittest.TestCase):
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("GOOS=windows go vet", res.stderr)
         self.assertIn("WinOnly", res.stderr)
+        self.assert_cleaned_up()
+
+    @unittest.skipIf(os.name == "nt", "POSIX executable git hook test")
+    @unittest.skipUnless(shutil.which("go"), "requires go on PATH")
+    def test_throwaway_worktree_and_merge_do_not_run_pr_hooks(self):
+        """With core.hooksPath=scripts/hooks (docs/operations/testing.md), untrusted hooks such as
+        post-checkout and post-merge must never execute during merge_verify's worktree add or merge."""
+        marker = self.root_tmp / "pr-hook-exfil.txt"
+        hook_body = (
+            "#!/bin/sh\n"
+            f'printf "%s:%s\\n" "$0" "${{GH_TOKEN:-}}" >> {json.dumps(str(marker))}\n'
+            "exit 0\n"
+        )
+        self.git("checkout", "-q", "-b", "pr-hooks", self.base)
+        self.write_files({
+            "server/pkg/consumer/extra.go": "package consumer\n\nfunc Extra() int { return Double() }\n",
+            "scripts/hooks/post-merge": hook_body,
+            "scripts/hooks/post-checkout": hook_body,
+            "scripts/hooks/pre-merge-commit": hook_body,
+        })
+        for name in ("post-merge", "post-checkout", "pre-merge-commit"):
+            (self.repo / "scripts/hooks" / name).chmod(0o755)
+        head = self.commit("PR adding hooks alongside Go change")
+
+        # Advance main so merge_verify performs a real merge commit (triggering post-merge if hooks are enabled)
+        # and install a base post-checkout hook to verify worktree add does not execute hooks either.
+        self.git("checkout", "-q", "main")
+        self.write_files({
+            "README.md": "main moved\n",
+            "scripts/hooks/post-checkout": hook_body,
+        })
+        (self.repo / "scripts/hooks/post-checkout").chmod(0o755)
+        base = self.commit("Advance main with base post-checkout hook")
+
+        self.git("config", "core.hooksPath", "scripts/hooks")
+        res = self.run_verify(base, head, extra_env={"GH_TOKEN": "sentinel-token-must-not-leak"})
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse(
+            marker.exists(),
+            f"PR git hook executed with unsandboxed caller env: {marker.read_text() if marker.exists() else ''}",
+        )
         self.assert_cleaned_up()
 
 

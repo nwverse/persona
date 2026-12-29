@@ -1,6 +1,7 @@
 package textfmt
 
 import (
+	"math"
 	"strings"
 	"testing"
 	"time"
@@ -61,6 +62,66 @@ func TestCutBytes(t *testing.T) {
 	}
 }
 
+func TestClipMiddleAndClipRunesBounds(t *testing.T) {
+	for _, c := range []struct {
+		name, s string
+		n       int
+		want    string
+	}{
+		{"short unchanged", "abcd", 2, "abcd"},
+		{"clips middle", "abcdef", 2, "ab\n…\nef"},
+		{"cjk clips middle", "一二三四五六", 2, "一二\n…\n五六"},
+		{"zero budget", "abcdef", 0, ""},
+		{"zero budget empty", "", 0, ""},
+		{"negative budget", "abcdef", -1, ""},
+		{"negative budget empty", "", -5, ""},
+		{"overflow budget", "abcdef", math.MaxInt, "abcdef"},
+		{"half-max overflow budget", "abcdef", math.MaxInt/2 + 1, "abcdef"},
+	} {
+		if got := ClipMiddle(c.s, c.n); got != c.want {
+			t.Errorf("ClipMiddle %s: (%q, %d) = %q, want %q", c.name, c.s, c.n, got, c.want)
+		}
+	}
+
+	for _, c := range []struct {
+		name, s string
+		n       int
+		want    string
+	}{
+		{"short unchanged", "abc", 5, "abc"},
+		{"exact length", "一二三", 3, "一二三"},
+		{"clipped", "一二三四", 2, "一二"},
+		{"zero budget", "abc", 0, ""},
+		{"negative budget", "abc", -1, ""},
+		{"negative budget empty", "", -3, ""},
+	} {
+		if got := ClipRunes(c.s, c.n); got != c.want {
+			t.Errorf("ClipRunes %s: (%q, %d) = %q, want %q", c.name, c.s, c.n, got, c.want)
+		}
+	}
+}
+
+func TestClipBytes(t *testing.T) {
+	for _, c := range []struct {
+		name, s  string
+		maxBytes int
+		want     string
+	}{
+		{"fits", "hello", 5, "hello"},
+		{"budget 3", "hello", 3, ""},
+		{"negative budget", "hello", -1, ""},
+		{"ascii cut", "hello world", 8, "hello…"},
+		{"cjk boundary", "中文字", 7, "中…"},
+		{"cjk smaller than first rune", "中文字", 5, "…"},
+		{"invalid byte before cut keeps valid suffix", "ab\xff" + strings.Repeat("c", 20), 12, "ab\xffcccccc…"},
+	} {
+		got := ClipBytes(c.s, c.maxBytes)
+		if got != c.want || (c.maxBytes >= 0 && len(got) > c.maxBytes) {
+			t.Errorf("%s: ClipBytes(%q, %d) = %q (%d bytes), want %q", c.name, c.s, c.maxBytes, got, len(got), c.want)
+		}
+	}
+}
+
 func TestFormatting(t *testing.T) {
 	if got := OneLine("  a\n\tb   c \n"); got != "a b c" {
 		t.Errorf("OneLine = %q", got)
@@ -109,6 +170,7 @@ func TestAgentLabel(t *testing.T) {
 		{proto.Session{Cwd: "/code/app", SpaceName: "客户端"}, "客户端 › app"},
 		{proto.Session{Title: "修登录", SpaceName: "客户端", SlotName: "修登录"}, "客户端 › 修登录"},
 		{proto.Session{Title: "修登录", SpaceName: "客户端", SlotName: "左"}, "客户端 › 左「修登录」"},
+		{proto.Session{Title: "Research bot", SpaceName: "Research bot", Cwd: "/home/example/.orca/bots/research-bot"}, "Research bot"},
 	} {
 		if got := AgentLabel(tc.s); got != tc.want {
 			t.Errorf("AgentLabel(%+v) = %q, want %q", tc.s, got, tc.want)

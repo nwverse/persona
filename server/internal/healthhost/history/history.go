@@ -3,13 +3,16 @@ package history
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -19,17 +22,7 @@ const (
 	maxSampleTypes   = 200
 )
 
-type intakeStore interface {
-	HealthIntakeChanges(context.Context, int64, int) ([]assistantwire.HealthIntakeRow, error)
-}
-
-type strengthStore interface {
-	HealthStrengthHistory(context.Context, int64, int) ([]assistantwire.HealthStrengthHistoryRow, error)
-}
-
-type sampleStore interface {
-	HealthArchiveChanges(context.Context, assistantwire.HealthArchiveSeq, int, []assistantwire.HealthArchiveSampleType) (assistantwire.HealthArchiveChanges, error)
-}
+var errNoHistorySource = errors.New("health history store is unavailable")
 
 type feedQuery struct {
 	after int64
@@ -53,8 +46,8 @@ type pageBody[T any] struct {
 	HighWater string `json:"high_water,omitempty"`
 }
 
-// Routes mounts the host-owned history entry. store returns the manager's current store (nil without a database);
-// each dataset asserts only its own narrow read interface, so a missing store affects only that dataset.
+// Routes mounts the host-owned history entry. store returns the manager's current store; each request opens one
+// authority-fixed Source and reuses it for every page of a response or NDJSON export.
 func Routes(handle func(string, http.HandlerFunc), store func() any) {
 	h := &handler{store: store}
 	handle(assistantwire.RouteHealthHistoryIntake, h.intake(false))
@@ -69,11 +62,15 @@ type handler struct {
 	store func() any
 }
 
-func (h *handler) current() any {
+func (h *handler) source(ctx context.Context) (Source, error) {
 	if h.store == nil {
-		return nil
+		return nil, errNoHistorySource
 	}
-	return h.store()
+	opener, ok := h.store().(sourceOpener)
+	if !ok {
+		return nil, errNoHistorySource
+	}
+	return opener.OpenHealthRecordHistory(ctx)
 }
 
 func (h *handler) intake(export bool) http.HandlerFunc {
@@ -87,11 +84,12 @@ func (h *handler) intake(export bool) http.HandlerFunc {
 			invalidQuery(w, false)
 			return
 		}
-		st, ok := h.current().(intakeStore)
-		if !ok {
+		st, err := h.source(r.Context())
+		if err != nil {
 			unavailable(w, false)
 			return
 		}
+		defer func() { _ = st.Close() }()
 		fetch := func(ctx context.Context, after int64, limit int) (feedPage[assistantwire.HealthIntakeRow], error) {
 			rows, err := st.HealthIntakeChanges(ctx, after, limit+1)
 			if err != nil {
@@ -118,11 +116,12 @@ func (h *handler) strength(export bool) http.HandlerFunc {
 			invalidQuery(w, false)
 			return
 		}
-		st, ok := h.current().(strengthStore)
-		if !ok {
+		st, err := h.source(r.Context())
+		if err != nil {
 			unavailable(w, false)
 			return
 		}
+		defer func() { _ = st.Close() }()
 		fetch := func(ctx context.Context, after int64, limit int) (feedPage[assistantwire.HealthStrengthHistoryRow], error) {
 			rows, err := st.HealthStrengthHistory(ctx, after, limit+1)
 			if err != nil {
@@ -149,11 +148,12 @@ func (h *handler) samples(export bool) http.HandlerFunc {
 			invalidQuery(w, true)
 			return
 		}
-		st, ok := h.current().(sampleStore)
-		if !ok {
+		st, err := h.source(r.Context())
+		if err != nil {
 			unavailable(w, true)
 			return
 		}
+		defer func() { _ = st.Close() }()
 		fetch := func(ctx context.Context, after int64, limit int) (feedPage[assistantwire.HealthArchiveSample], error) {
 			page, err := st.HealthArchiveChanges(ctx, assistantwire.HealthArchiveSeq(after), limit, q.types)
 			if err != nil {
@@ -278,29 +278,56 @@ func parseQuery(r *http.Request, samples bool) (feedQuery, bool) {
 	return q, true
 }
 
-// ownerReader accepts only a full device credential (or an in-process request without a role). Answer-only,
-// read-only, scoped and extension credentials are refused even when they hold another Health scope.
-func ownerReader(r *http.Request) bool {
-	role, present, valid := assistantwire.SingleRoleHeader(r)
-	if !valid || r.Header.Get(assistantwire.ExtensionHeader) != "" {
-		return false
+// hasExtensionHeader reports whether any non-blank extension identity header is present.
+func hasExtensionHeader(r *http.Request) bool {
+	for _, value := range r.Header.Values(assistantwire.ExtensionHeader) {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
 	}
-	return !present || role == "full"
+	return false
 }
 
-// sampleReader mirrors the archive's reader boundary: a full credential, or a scoped device/extension whose hub
-// route authorization required health.archive.read. The manager never treats this as permission for intake or
-// strength because those handlers use ownerReader and are separate route patterns.
+// ownerReader accepts only a full device credential (or an in-process request without a role). Answer-only,
+// read-only, scoped and extension credentials are refused even when they hold another Health scope, and
+// hub-relayed requests without an authenticated role header never inherit in-process trust.
+func ownerReader(r *http.Request) bool {
+	role, present, valid := assistantwire.SingleRoleHeader(r)
+	if !valid || hasExtensionHeader(r) {
+		return false
+	}
+	if !present {
+		_, relayed := assistantwire.HTTPRelayPrincipalFromContext(r.Context())
+		return !relayed
+	}
+	return role == "full"
+}
+
+// sampleReader mirrors the archive's reader boundary: a full credential, or a hub-relayed scoped device/extension
+// whose route authorization holds health.archive.read. Direct un-relayed role headers cannot assert scoped/extension
+// grants, and hub-relayed requests without a role header never inherit in-process trust.
 func sampleReader(r *http.Request) bool {
 	role, present, valid := assistantwire.SingleRoleHeader(r)
 	if !valid {
 		return false
 	}
 	if !present {
-		return r.Header.Get(assistantwire.ExtensionHeader) == ""
+		_, relayed := assistantwire.HTTPRelayPrincipalFromContext(r.Context())
+		return !relayed && !hasExtensionHeader(r)
 	}
 	switch role {
-	case "full", "scoped", "extension":
+	case "full":
+		return !hasExtensionHeader(r)
+	case "scoped", "extension":
+		principal, relayed := assistantwire.HTTPRelayPrincipalFromContext(r.Context())
+		if !relayed {
+			return false
+		}
+		if principal.ScopesKnown {
+			return slices.Contains(principal.Scopes, extwire.ScopeHealthArchiveRead)
+		}
+		// Rolling upgrade from an older hub: it performed the same exact route-scope authorization before relay
+		// without forwarding the scope inventory.
 		return true
 	default:
 		return false

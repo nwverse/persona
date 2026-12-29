@@ -993,6 +993,14 @@
       "value": "Extension market"
     },
     {
+      "name": "connector_not_installed_hint",
+      "value": "This extension is not installed on this server yet."
+    },
+    {
+      "name": "install_from_extension_market",
+      "value": "Install from Extension Market"
+    },
+    {
       "name": "operation",
       "value": "Operation"
     },
@@ -1698,7 +1706,7 @@
     },
     {
       "name": "assistant_feed_permission_default",
-      "value": "Default permissions"
+      "value": "Ask per request"
     },
     {
       "name": "assistant_feed_permission_acceptEdits",
@@ -6762,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "Search Titles, Senders, and Content"
+      "value": "Search inbox"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -9097,6 +9105,10 @@
       "value": "First add Water tracking in Health inside Persona."
     },
     {
+      "name": "personal_todos_module_off",
+      "value": "Personal To-dos is turned off on this server."
+    },
+    {
       "name": "xiaoyi_recording_module_off",
       "value": "Meeting recording is off on this hub."
     },
@@ -9266,7 +9278,7 @@
     },
     {
       "name": "composer_queue_arrives_next",
-      "value": "Arrives with next message"
+      "value": "Held quietly for your next message"
     },
     {
       "name": "starred_messages",
@@ -14629,6 +14641,14 @@
       "value": "Start the task when the computer reconnects, or tap “{edit}” to choose another one."
     },
     {
+      "name": "perm_launch_failed",
+      "value": "Couldn’t verify this task’s launch settings on {name}."
+    },
+    {
+      "name": "perm_launch_failed_next",
+      "value": "Tap “{edit}” to adjust the computer, model, or launch settings, or tell Persona what to change."
+    },
+    {
       "name": "perm_target_unresolved",
       "value": "Persona couldn’t determine which computer, folder or app this task needs."
     },
@@ -14807,6 +14827,182 @@
     {
       "name": "conversation_layout_compact_restore",
       "value": "Restore all settings changed together, including any background activity preferences on other devices."
+    },
+    {
+      "name": "timeline_class_today_briefing",
+      "value": "Today briefing"
+    },
+    {
+      "name": "timeline_class_active_task_card",
+      "value": "Active task card"
+    },
+    {
+      "name": "timeline_class_answered_receipt",
+      "value": "Answered receipt"
+    },
+    {
+      "name": "timeline_class_draft_suggestion",
+      "value": "Draft suggestion"
+    },
+    {
+      "name": "timeline_class_dynamic_view_report",
+      "value": "Dynamic view report"
+    },
+    {
+      "name": "timeline_class_compaction_recap",
+      "value": "Compaction recap"
+    },
+    {
+      "name": "timeline_class_mode_change",
+      "value": "Mode change"
+    },
+    {
+      "name": "timeline_class_device_handoff",
+      "value": "Device handoff"
+    },
+    {
+      "name": "timeline_editor_position_inside",
+      "value": "Fold in timeline"
+    },
+    {
+      "name": "timeline_editor_position_outside",
+      "value": "Show separately"
+    },
+    {
+      "name": "timeline_editor_disclosure",
+      "value": "Default state"
+    },
+    {
+      "name": "timeline_editor_disclosure_collapsed",
+      "value": "Collapsed"
+    },
+    {
+      "name": "timeline_editor_disclosure_expanded",
+      "value": "Expanded"
+    },
+    {
+      "name": "timeline_editor_grouping",
+      "value": "Grouping"
+    },
+    {
+      "name": "timeline_editor_grouping_adjacent",
+      "value": "Adjacent"
+    },
+    {
+      "name": "timeline_editor_grouping_same_class",
+      "value": "Same category"
+    },
+    {
+      "name": "timeline_editor_grouping_single",
+      "value": "Separate"
+    },
+    {
+      "name": "timeline_editor_style",
+      "value": "Style"
+    },
+    {
+      "name": "timeline_editor_style_compact",
+      "value": "Compact"
+    },
+    {
+      "name": "timeline_editor_style_card",
+      "value": "Card"
+    },
+    {
+      "name": "timeline_takeover_title",
+      "value": "Enable shared timeline folding"
+    },
+    {
+      "name": "timeline_takeover_all_assistants_notice",
+      "value": "Applies to all assistants. After your first timeline edit, all assistants follow the same shared timeline folding rules."
+    },
+    {
+      "name": "timeline_takeover_inactive_heading",
+      "value": "Saved inactive timeline choices"
+    },
+    {
+      "name": "timeline_takeover_keep_inactive",
+      "value": "Keep saved inactive choices"
+    },
+    {
+      "name": "timeline_takeover_confirm",
+      "value": "Apply to all assistants"
+    },
+    {
+      "name": "timeline_scope_global",
+      "value": "All devices"
+    },
+    {
+      "name": "timeline_scope_compact",
+      "value": "All small screens"
+    },
+    {
+      "name": "timeline_scope_regular",
+      "value": "All large screens"
+    },
+    {
+      "name": "timeline_scope_harmony_compact",
+      "value": "HarmonyOS Phone"
+    },
+    {
+      "name": "timeline_scope_harmony_regular",
+      "value": "HarmonyOS Tablet"
+    },
+    {
+      "name": "timeline_scope_android_compact",
+      "value": "Android Phone"
+    },
+    {
+      "name": "timeline_scope_android_regular",
+      "value": "Android Tablet"
+    },
+    {
+      "name": "timeline_scope_ios_compact",
+      "value": "iPhone"
+    },
+    {
+      "name": "timeline_scope_ios_regular",
+      "value": "iPad"
+    },
+    {
+      "name": "timeline_scope_macos",
+      "value": "Mac"
+    },
+    {
+      "name": "timeline_scope_web_compact",
+      "value": "Web Phone"
+    },
+    {
+      "name": "timeline_scope_web_regular",
+      "value": "Web Desktop"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "The assistant is offline. Try again shortly."
+    },
+    {
+      "name": "shell_empty_assistant_hint",
+      "value": "Open a conversation from the sidebar to get started."
+    },
+    {
+      "name": "shell_empty_agents_hint",
+      "value": "Choose an agent session or project from the sidebar."
+    },
+    {
+      "name": "shell_empty_offline_hint",
+      "value": "Waiting to reconnect to your Hub."
+    },
+    {
+      "name": "chat_wide_width",
+      "value": "Wide Width"
+    },
+    {
+      "name": "chat_standard_width",
+      "value": "Standard Width"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "Email details are unavailable."
     }
   ]
 }

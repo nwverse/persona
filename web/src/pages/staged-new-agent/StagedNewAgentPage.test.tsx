@@ -60,13 +60,13 @@ vi.mock("../../lib/new-agent", async (original) => ({
 }));
 
 import { StagedNewAgentPage } from "./StagedNewAgentPage";
+import { storeFirstMessageDraft } from "./useFirstMessageDraft";
 import {
   AGENTS_LAUNCH_BAR_REGION,
   AGENTS_LAUNCH_COMPARE_RUNS,
   AGENTS_LAUNCH_EMPTY_START,
   AGENTS_LAUNCH_ENGINE_HOST,
   AGENTS_LAUNCH_MACHINE,
-  AGENTS_LAUNCH_PROJECT_DOCUMENT,
   AGENTS_LAUNCH_RECENT_SETUPS,
   AGENTS_LAUNCH_WORKSPACE,
   AGENTS_LAUNCH_WORKTREE,
@@ -106,7 +106,9 @@ function makeBucket(region: string, entries: [string, UIPlacementVisibility][], 
 
 let host: HTMLDivElement;
 let root: Root;
+/** What was created: asking which computer suits this start is a POST too, and creates nothing. */
 let posts: string[];
+const creates = (url: string, init?: RequestInit) => init?.method === "POST" && !url.includes("/assistant/placement/recommend");
 let launchers: { name: string; agent: string; prompt_optional?: boolean }[];
 const flush = () => act(async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); });
 const q = <T extends HTMLElement = HTMLElement>(sel: string) => document.body.querySelector<T>(sel);
@@ -134,7 +136,7 @@ beforeEach(() => {
   }));
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
-    if (init?.method === "POST") posts.push(url);
+    if (creates(url, init)) posts.push(url);
     if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
     if (url.includes("/launchers/") && url.includes("/models")) return json({ agent: launchers[0]?.agent ?? "claude", models: [] });
     if (url.includes("/launchers")) return json({ launchers });
@@ -199,7 +201,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
   });
 
   it("puts the message before configuration and sends the draft once", async () => {
-    localStorage.setItem("draft:new-agent", "Review the latest changes");
+    storeFirstMessageDraft("Review the latest changes");
     act(() => root.render(<StagedNewAgentPage open />));
     await flush();
     const input = q<HTMLTextAreaElement>("textarea[data-composer-input]")!;
@@ -270,12 +272,23 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     expect(q('[data-testid="new-agent-folder-trigger"]')?.textContent).not.toContain("Feature Worktree");
   });
 
-  it("renders recent setups on empty open, fills fields without auto-starting, and opens Options popover", async () => {
+  it("renders recent setups on empty open, fills fields without auto-starting, and opens Options popover when secondary controls are enabled", async () => {
     const recent: RecentSetup = {
       machine: "server", cwd: "/srv/code/app", launcher: "claude",
       model: "", agent_type: "claude", mode: "", effort: "", at: "2026-12-20T00:00:00Z",
     };
     localStorage.setItem(recentSetupsKey(), JSON.stringify([recent]));
+    state.placements = makeSnapshot([
+      makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+        [AGENTS_LAUNCH_MACHINE, "pinned"],
+        [AGENTS_LAUNCH_WORKSPACE, "pinned"],
+        [AGENTS_LAUNCH_EMPTY_START, "pinned"],
+        [AGENTS_LAUNCH_RECENT_SETUPS, "pinned"],
+        [AGENTS_LAUNCH_WORKTREE, "more"],
+        [AGENTS_LAUNCH_COMPARE_RUNS, "more"],
+        [AGENTS_LAUNCH_ENGINE_HOST, "more"],
+      ]),
+    ]);
 
     act(() => root.render(<StagedNewAgentPage open onClose={() => {}} />));
     await flush();
@@ -349,7 +362,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_EMPTY_START, "hidden"],
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
       ]),
     ]);
 
@@ -401,7 +413,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_WORKTREE, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
         [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
       ]),
     ]);
@@ -430,7 +441,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     // Launcher exposes effort options via the model catalog, and machine has a remembered non-default host.
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
+      if (creates(url, init)) posts.push(url);
       if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
       if (url.includes("/launchers/") && url.includes("/models")) {
         return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -450,7 +461,6 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
         [AGENTS_LAUNCH_RECENT_SETUPS, "hidden"],
         [AGENTS_LAUNCH_WORKTREE, "hidden"],
         [AGENTS_LAUNCH_COMPARE_RUNS, "hidden"],
-        [AGENTS_LAUNCH_PROJECT_DOCUMENT, "hidden"],
         [AGENTS_LAUNCH_ENGINE_HOST, "hidden"],
       ]),
     ]);
@@ -475,11 +485,22 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
   });
 
   it("renders frameless ghost config strip triggers and compact frameless MoreOptions rows", async () => {
+    state.placements = makeSnapshot([
+      makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+        [AGENTS_LAUNCH_MACHINE, "pinned"],
+        [AGENTS_LAUNCH_WORKSPACE, "pinned"],
+        [AGENTS_LAUNCH_EMPTY_START, "pinned"],
+        [AGENTS_LAUNCH_RECENT_SETUPS, "pinned"],
+        [AGENTS_LAUNCH_WORKTREE, "more"],
+        [AGENTS_LAUNCH_COMPARE_RUNS, "more"],
+        [AGENTS_LAUNCH_ENGINE_HOST, "more"],
+      ]),
+    ]);
     vi.useFakeTimers();
     try {
       vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = String(input);
-        if (init?.method === "POST") posts.push(url);
+        if (creates(url, init)) posts.push(url);
         if (url.includes("/model-config/purposes/")) return json({ error: "not found" }, 404);
         if (url.includes("/launchers/") && url.includes("/models")) {
           return json({ agent: "claude", models: [{ id: "claude-sonnet", efforts: ["low", "high"] }] });
@@ -526,26 +547,62 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
       act(() => wtSwitch.click());
       expect(wtSection.querySelector("[data-worktree-branch]")).not.toBeNull();
       expect(wtSection.querySelector("[data-worktree-path]")).not.toBeNull();
-
-      // Project document row in More renders in compact mode without outer mx-2 mt-2 offset.
-      const docContainer = popover.querySelector<HTMLElement>(`[data-ui-placement="${AGENTS_LAUNCH_PROJECT_DOCUMENT}"]`)!;
-      expect(docContainer).not.toBeNull();
-      expect(docContainer.innerHTML).not.toContain("mx-2 mt-2");
-      const docBtn = docContainer.querySelector<HTMLButtonElement>("button[aria-expanded]")!;
-      expect(docBtn.getAttribute("aria-expanded")).toBe("false");
-      act(() => docBtn.click());
-      expect(docBtn.getAttribute("aria-expanded")).toBe("true");
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps the computer of a start on its way when the hub's answer about Auto comes late (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_WORKTREE, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void, added!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/assistant/placement/recommend")) return new Promise<Response>((r) => { answer = r; });
+      if (url.endsWith("/worktree/add")) return new Promise<Response>((r) => { added = r; });
+      return reply(input, init);
+    }));
+    storeFirstMessageDraft("Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await act(async () => { await new Promise((r) => setTimeout(r, 450)); }); // the folder's repository is looked up
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-worktree-pill"]')!.click());
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    expect(q('[data-testid="new-agent-machine-trigger"]')?.textContent).toContain("MacBook");
+    added(json({ path: "/Users/me/code/wt" }));
+    await flush();
+    expect(launched).toMatchObject([{ machineId: "mac", cwd: "/Users/me/code/wt", text: "Start here" }]);
+  });
+
+  it("keeps where to open the Agent when it was chosen before the hub's answer about Auto (#41717)", async () => {
+    state.placements = makeSnapshot([makeBucket(AGENTS_LAUNCH_BAR_REGION, [
+      [AGENTS_LAUNCH_MACHINE, "pinned"], [AGENTS_LAUNCH_WORKSPACE, "pinned"], [AGENTS_LAUNCH_ENGINE_HOST, "pinned"],
+    ])]);
+    const reply = globalThis.fetch;
+    let answer!: (r: Response) => void;
+    vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL, init?: RequestInit) =>
+      String(input).includes("/assistant/placement/recommend") ? new Promise<Response>((r) => { answer = r; }) : reply(input, init)));
+    storeFirstMessageDraft("Start here");
+    await act(async () => root.render(<StagedNewAgentPage open onClose={() => {}} />));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-host-pill"]')!.click());
+    act(() => [...document.body.querySelectorAll<HTMLButtonElement>('[data-testid="start-host"] button')][1].click());
+    answer(json({ auto_machine_id: "server", recommendations: [{ machine_id: "server", name: "Build Server", eligible: true, summary: "" }] }));
+    await flush();
+    act(() => q<HTMLButtonElement>('[data-testid="new-agent-start"]')!.click());
+    expect(launched).toMatchObject([{ machineId: "mac", host: "orca" }]);
   });
 
   it("silences healthy machine recommendations, moves headroom into trigger tooltip, and shows frameless notices only for actionable/error states", async () => {
     let dispatchMode: "healthy" | "fallback" | "none" | "error" = "healthy";
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (init?.method === "POST") posts.push(url);
-      if (url.includes("/assistant/machine-resources?for_dispatch=1")) {
+      if (creates(url, init)) posts.push(url);
+      if (url.includes("/assistant/placement/recommend")) {
         if (dispatchMode === "healthy") {
           return json({
             complete: true,
@@ -565,7 +622,7 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
             excluded_count: 0,
             machines: [],
             auto_machine_id: "mac",
-            hub_fallback: true,
+            hub_fallback: false,
             recommendations: [
               { machine_id: "mac", name: "MacBook", eligible: true, rank: 1, is_hub: true, summary: "14 GiB free RAM" },
             ],
@@ -619,14 +676,12 @@ describe("Staged /agents/new page, quick empty start, and sidebar preset handoff
     await flush();
     expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
 
-    // 2. Hub fallback shows frameless warning text (without Pill badge).
+    // 2. Hub auto-selection stays silent like any other healthy computer (headroom on trigger tooltip).
     dispatchMode = "fallback";
     act(() => root.render(<StagedNewAgentPage open key="fallback" onClose={() => {}} />));
     await flush();
-    const fallbackNotice = q<HTMLElement>('[data-testid="new-agent-machine-recommendation"]')!;
-    expect(fallbackNotice).not.toBeNull();
-    expect(fallbackNotice.className).not.toContain("bg-inset");
-    expect(fallbackNotice.textContent).toContain("14 GiB free RAM");
+    expect(q('[data-testid="new-agent-machine-recommendation"]')).toBeNull();
+    expect(q<HTMLButtonElement>('[data-testid="new-agent-machine-trigger"]')?.title).toContain("14 GiB free RAM");
 
     // 3. No matching machine shows frameless warning text.
     dispatchMode = "none";

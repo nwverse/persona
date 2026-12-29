@@ -3,14 +3,16 @@
 // while Agents open in the side panel (lib/agent-open.ts, #5424); loaded with the first one (SidePanel).
 
 import { lazy, Suspense, useEffect, useId, useMemo, useState, useSyncExternalStore, type ReactNode } from "react";
-import { isCancelled, isClosedForHistory, isRemovable, isSupersededFailedStart, mostUrgentAgent, openAsk, TODO_STATUS_INFO, todoStatus, type Todo } from "../../lib/todos";
+import { isCancelled, isClosedForHistory, isSupersededFailedStart, mostUrgentAgent, openAsk, TODO_STATUS_INFO, todoStatus, type Todo } from "../../lib/todos";
+import { isRemovable } from "../../lib/todo-lines";
 import { openTask, taskChatAgents } from "../../lib/handoff";
 import { supersededSummary } from "../../lib/todo-details";
 import { supersededFailedStartTargets } from "../../lib/todo-triage";
 import { reviewReportLab, subscribeReviewReportLab, useSidebarDerivedNav } from "../../lib/labs";
 import { decisionLaterKey } from "../../lib/assistant-entries";
 import { TodoAskLine } from "../TodoAsk";
-import { decisionDismissed, reviewState } from "../../lib/supervision";
+import { openDecisionAsk } from "../../lib/decision-card";
+import { reviewState } from "../../lib/supervision";
 import { progressLine } from "../../lib/supervision-more";
 import { VerificationReport } from "./VerificationReport";
 import { getPanel, openPanel, useSidePanelHeader, type TaskPanelAgent } from "../../lib/panel";
@@ -35,13 +37,13 @@ import { href, navigate, type Route } from "../../lib/router";
 import { inDesktopApp, openInNewTabLabel } from "../../lib/open-in-tab";
 import { resolveTodoOriginConversation, sessionRelationRoute } from "../../lib/session-relations";
 import { t } from "../../i18n";
-import { startInFlight, useFeed } from "../../lib/feed";
+import { plannedTaskForTodo, useFeed } from "../../lib/feed";
 import { TaskWorkspaceLine } from "./TaskWorkspace";
 import { TaskGlanceBand, TaskGlanceCard } from "./TaskGlance";
 import type { TaskGlance } from "../../lib/task-glance";
 import { rowGlance } from "../../features/tasks/glance";
 import { startFailurePlain } from "../../lib/start-failure";
-import { startFailureCodeLine } from "../../lib/start-retry";
+import { beingStarted, startFailureCodeLine } from "../../lib/start-retry";
 import { todoWithDetail, useTodoDetail } from "../../features/tasks/todo-reads";
 import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ONE_PANE, useMedia } from "../../lib/viewport";
@@ -70,10 +72,11 @@ function openInWindow(to: Route): MenuItem {
 function TaskOverview({ todo, glance, action, hideOrigin, verification, children }: {
   todo: Todo; glance: TaskGlance; action?: ReactNode; hideOrigin?: boolean; verification?: boolean; children?: ReactNode;
 }) {
-  const top = <><TaskGlanceCard glance={glance} action={action} />{children}</>;
+  const current = <TaskGlanceCard glance={glance} action={action} />;
+  const top = <>{current}{children}</>;
   return (
     <Suspense fallback={<div className="min-w-0 space-y-3 p-4">{top}<Loading /></div>}>
-      <TaskPanelDetails todo={todo} hideOrigin={hideOrigin} verification={verification}>{top}</TaskPanelDetails>
+      <TaskPanelDetails todo={todo} glance={glance} current={current} decision={children} hideOrigin={hideOrigin} verification={verification} />
     </Suspense>
   );
 }
@@ -121,8 +124,8 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
   const agents = todo ? taskChatAgents(todo) : [];
   const defaultAgent = useStore((s) => todo ? mostUrgentAgent({ ...todo, agents }, taskSessionLookup(s))?.agent : undefined);
   const plans = useFeed((s) => s.plans);
-  const deferred = useFeed((s) => todo?.part_of ? s.later[decisionLaterKey(todo)] : undefined);
-  const planned = Object.values(plans).flatMap((p) => p.tasks).find((t) => t.todo_id === todoId);
+  const deferred = useFeed((s) => todo ? s.later[decisionLaterKey(todo)] : undefined);
+  const planned = plannedTaskForTodo(plans, todoId, todo?.plan_id);
   // The collaboration-role stage rail (Labs: collaboration_roles). Read before any early return: hooks run in order.
   const rolesOn = useStore((s) => s.assistant?.collaboration_roles === true);
   const pipelineRail = rolesOn && todo
@@ -218,12 +221,12 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     setLastAgent({ mid: chosen.machine_id, sid: chosen.session_id });
   }
   const target = awaitingLink ? agent : chosen && { mid: chosen.machine_id, sid: chosen.session_id };
-  const starting = st.status === "not_started" && (todo.view?.reason === "starting" || !todo.view && startInFlight(todo, plans));
+  const starting = st.status === "not_started" && beingStarted(todo, plans);
   // the header also stands for the agent shown: after ⌄ picks another, its machine and project, not the lead's
   const shown = target && (sessions[target.mid] ?? []).find((x) => x.session_id === target.sid);
   // The chat header prepends the usage-limit line of the agent it shows, so the status word is not said twice.
   const ask = openAsk(todo);
-  const hasStepAction = todo.part_of && todo.view?.section === "needs_you" && ask && !deferred && !decisionDismissed(todo);
+  const hasStepAction = !deferred && Boolean(openDecisionAsk(todo));
   const supersededTarget = todo.start_error ? supersededFailedStartTargets(todos, Date.now()).get(todo.id) : undefined;
   const supersededInfo = supersededSummary(todo, {
     superseded: Boolean(supersededTarget) || isSupersededFailedStart(todo),
@@ -257,7 +260,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
     return { key, label: s?.title || a.title || a.agent || a.session_id.slice(0, 8), state: s ? stateOf(s) : undefined, checked: chosen === a,
       onSelect: () => openPanel({ kind: "task", todo: todoId, ...(owner ? { manager: owner } : {}), agent: { mid: a.machine_id, sid: a.session_id } }, { replace: true }) };
   });
-  // Steps opened from Needs you use the same complete, round-bound action as the tray.
+  // Decisions opened in the task panel use the same complete, round-bound action as the tray (without tray-only deferral).
   const stepAction = hasStepAction ? (
     <div className="p-2.5">
       <NeedsYouBody item={{ kind: "task", key: todo.id, todo, status: st.status, asks: [], countsOpen: true }} nested />
@@ -359,7 +362,6 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
           {supersededInfo && (
             <div data-testid="task-panel-superseded">
               {supersededInfo.todoId && (
-                // opens the covering to-do that superseded this failed start
                 <Button size="sm" tone="secondary" testId="task-panel-superseded-open" onClick={() => openTask(supersededInfo.todoId!)}>
                   {t("todos.open_covering_todo")}
                 </Button>
@@ -379,7 +381,7 @@ export function TaskPanel({ todoId, manager, agent, onClose }: { todoId: string;
                     {t("assistant-task-actions.use_launcher_instead", { launcher: instead })}
                   </Button>
                 )}
-                {/* removes the failed task */}
+                {/* Asks for confirmation before removing the failed task. */}
                 <Button size="sm" icon="trash" onClick={() => removeTaskNow(todo)}>
                   {t("assistant-taskpanel.remove")}
                 </Button>
@@ -508,7 +510,6 @@ export function SubtaskPanelRow({ child, onOpen }: { child: Todo; onOpen?: (chil
   const rowKey = agentRowKey({ live: false, status, lead: task?.lead, todo: true, starting: false });
   const subline = progressLine(child.supervision) || task?.lead?.plan?.current || place(child, task?.lead) || child.done_reason?.trim();
   return (
-    // opens a subtask inside the task side panel
     <button
       type="button"
       data-task-panel-subtask={child.id}
@@ -535,7 +536,6 @@ function AgentSwitch({ agents }: { agents: MenuItem[] }) {
   const pick = useMenu();
   return (
     <>
-      {/* switches between Agents linked to this task */}
       <IconButton icon="chevron" label={t("assistant-taskpanel.switch_agent")} onClick={pick.open} active={Boolean(pick.anchor)} className="-ml-1.5 shrink-0" />
       {pick.anchor &&
         // lists Agents linked to this task

@@ -5,9 +5,10 @@
 // The page body lives under web/src/pages/ (docs/architecture/core-ui-governance.md, "Directory-level roots"): its
 // filters, rows and header links are this page's own controls. Its file name avoids the protected shell words, so the
 // directory root covers it.
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { isNeedsYouTaskPhase, isTerminalTaskPhase } from "../../features/tasks/cache";
 import { t } from "../../i18n";
+import { credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { conversationTitle } from "../../lib/conversations";
 import { useFeed } from "../../lib/feed";
 import { ago } from "../../lib/format";
@@ -15,6 +16,7 @@ import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { useStore } from "../../lib/store";
 import { reportText } from "../../lib/supervision-more";
+import { taskInConversation } from "../../lib/task-cards";
 import type { TaskSummary } from "../../lib/task-core-wire";
 import { isClosedForHistory, mostUrgentAgent, todoRank, type Todo, type TodoStatus } from "../../lib/todos";
 import { TODO_LIST_SECTIONS } from "../../lib/todo-view-wire";
@@ -65,12 +67,18 @@ function corePhase(todo: Todo): string | undefined {
 
 /** What a live copy built from a Core summary may change on the related read's row, field by field: true takes the
  *  summary's value whenever the summary carries the field. A Record over every summary field, so a new one has to be
- *  decided here. The rich fields a summary does not carry (view, agents, supervision, origin) always keep the read's. */
+ *  decided here. The rich fields a summary does not carry (view, agents, supervision) always keep the read's. */
 const FROM_SUMMARY: Record<Exclude<keyof TaskSummary, "id" | "manager">, boolean> = {
   title: true, phase: true, updated_at: true, created_at: true, done_at: true, cancelled_at: true, due_at: true,
+  done_by: true, done_reason: true, cancelled_reason: true, reopened_at: true,
   priority: true, quiet: true, project: true, effective_direction_id: true, effective_direction_name: true,
-  ask_pending: true, idle: true, working: true, needs: true, role_pipeline: true, failed_start_superseded: true,
-  seen_at: true, part_of: true,
+  direction_id: true, state_revision: true, owner_requested: true, kind: true, inbox_item: true,
+  split_from: true, merged_into: true,
+  origin: true, supervisor: true,
+  ask_pending: true, idle: true, working: true, needs: true, freshness: false, freshness_reason: false, freshness_checked_at: false,
+  role_pipeline: true, failed_start_superseded: true,
+  story_progress: false, // An omitted claim after reopening must clear the previous one too.
+  seen_at: true, part_of: true, close_guard: true,
   // the summary's wait is the narrower Core wait (no waiting_on, no wake condition): handled in withLive
   wait: false,
 };
@@ -84,9 +92,27 @@ const FROM_SUMMARY: Record<Exclude<keyof TaskSummary, "id" | "manager">, boolean
 export function withLive(read: Todo, live: Todo): Todo {
   const phase = corePhase(live);
   if (phase === undefined) return live;
-  const next: Record<string, unknown> = { ...read };
+  const next: Record<string, unknown> = {
+    ...read, story_progress: live.story_progress, freshness: live.freshness,
+    freshness_reason: live.freshness_reason, freshness_checked_at: live.freshness_checked_at,
+  };
   const from = live as unknown as Record<string, unknown>;
   for (const [key, take] of Object.entries(FROM_SUMMARY)) if (take && key in from) next[key] = from[key];
+  if (phase !== "done" && phase !== "cancelled") {
+    if (!("done_by" in from)) next.done_by = undefined;
+    if (!("done_reason" in from)) next.done_reason = undefined;
+    if (!("cancelled_reason" in from)) next.cancelled_reason = undefined;
+  } else if (phase === "done") {
+    if (!("cancelled_reason" in from)) next.cancelled_reason = undefined;
+    if (!("done_by" in from) && read.done_by === "cancelled") next.done_by = undefined;
+  } else if (phase === "cancelled" && !read.cancelled_at) {
+    if (!("done_reason" in from)) next.done_reason = undefined;
+    if (!("done_by" in from)) next.done_by = undefined;
+  }
+  if (live.close_guard_known) {
+    next.close_guard = live.close_guard;
+    next.close_guard_known = true;
+  }
   if (live.wait != null) next.wait = read.wait ?? live.wait;
   else if (phase !== "waiting") next.wait = undefined;
   return next as unknown as Todo;
@@ -111,28 +137,44 @@ export const REREAD_RETRY_MS = 5_000;
  *  is tried once more REREAD_RETRY_MS later, and after a second failure in a row the page waits for the store's next
  *  change or for showing again. `readFrom` is the store's list when the read that opened the page began: a change
  *  while that read was out is read again as soon as the page mounts. */
-function useFreshRead(read: readonly Todo[], reread: ((signal: AbortSignal) => Promise<Todo[]>) | undefined,
-  readFrom: readonly Todo[] | undefined): readonly Todo[] {
+function useFreshRead(
+  read: readonly Todo[],
+  reread: ((signal: AbortSignal) => Promise<Todo[]>) | undefined,
+  readFrom: readonly Todo[] | undefined,
+  owner: string,
+): readonly Todo[] {
   const todos = useStore((s) => s.todos);
-  // the store's list the read that opened the page already reflects
-  const opened = useRef(readFrom ?? todos);
+  // the store's list the read that opened the page already reflects, refreshed on every read/owner transition
+  const openedRef = useRef<{ owner: string; read: readonly Todo[]; reread: typeof reread; baseline: readonly Todo[] }>({
+    owner,
+    read,
+    reread,
+    baseline: readFrom ?? todos,
+  });
+  if (openedRef.current.owner !== owner || openedRef.current.read !== read || openedRef.current.reread !== reread) {
+    openedRef.current = { owner, read, reread, baseline: readFrom ?? todos };
+  }
+  const baseline = openedRef.current.baseline;
   // how a store change reaches the reader of the current list; unset while there is no reader
   const changed = useRef<() => void>(undefined);
-  const [fresh, setFresh] = useState<{ base: readonly Todo[]; rows: readonly Todo[] }>();
+  const [fresh, setFresh] = useState<{ owner: string; base: readonly Todo[]; rows: readonly Todo[] }>();
   useEffect(() => {
     if (!reread) return;
     const controller = new AbortController();
+    const requestOwner = owner;
     let still: ReturnType<typeof setTimeout> | undefined;
     let latest: ReturnType<typeof setTimeout> | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     let out = false;
     let again = false;
     let failures = 0;
+    const isCurrent = () => !controller.signal.aborted && credentialOwner() === requestOwner;
     const start = () => {
       clearTimeout(still);
       clearTimeout(latest);
       clearTimeout(retry);
       still = latest = retry = undefined;
+      if (!isCurrent()) return;
       if (document.visibilityState === "hidden") {
         document.addEventListener("visibilitychange", onShow);
         return;
@@ -147,17 +189,17 @@ function useFreshRead(read: readonly Todo[], reread: ((signal: AbortSignal) => P
       reread(controller.signal)
         .then((rows) => {
           failures = 0;
-          if (!controller.signal.aborted) setFresh({ base: read, rows });
+          if (isCurrent()) setFresh({ owner: requestOwner, base: read, rows });
         }, () => {
           // the rows shown stay; once more a little later, then wait for a change or the page showing again
-          if (controller.signal.aborted) return;
+          if (!isCurrent()) return;
           failures += 1;
           if (failures === 1) retry = setTimeout(start, REREAD_RETRY_MS);
           else document.addEventListener("visibilitychange", onShow);
         })
         .finally(() => {
           out = false;
-          if (controller.signal.aborted || !again) return;
+          if (!isCurrent() || !again) return;
           again = false;
           schedule();
         });
@@ -173,6 +215,7 @@ function useFreshRead(read: readonly Todo[], reread: ((signal: AbortSignal) => P
       start();
     };
     changed.current = () => {
+      if (!isCurrent()) return;
       failures = 0; // a new change gets its own retry
       if (out) again = true;
       else schedule();
@@ -185,11 +228,11 @@ function useFreshRead(read: readonly Todo[], reread: ((signal: AbortSignal) => P
       controller.abort();
       document.removeEventListener("visibilitychange", onShow);
     };
-  }, [read, reread]);
+  }, [read, reread, owner]);
   useEffect(() => {
-    if (todos !== opened.current) changed.current?.();
-  }, [todos]);
-  return fresh && fresh.base === read ? fresh.rows : read;
+    if (todos !== baseline) changed.current?.();
+  }, [todos, baseline, read, reread, owner]);
+  return fresh && fresh.owner === owner && fresh.base === read ? fresh.rows : read;
 }
 
 /** The read rows, each brought up to date by the store's live copy when it has one (withLive), plus the To-dos rows the
@@ -216,7 +259,7 @@ function useLiveRows(read: readonly Todo[], conversation: string, direction: str
       if (corePhase(todo) !== undefined) continue;
       if (direction && (todo.effective_direction_id || todo.direction_id) !== direction) continue;
       // the same ties TodoLinkList keeps for a hub without the related read
-      if (todo.origin === conversation || todo.conversation_id === conversation || todo.supervision?.supervisor === conversation) rows.push(todo);
+      if (taskInConversation(todo, conversation) || todo.conversation_id === conversation) rows.push(todo);
     }
     return rows;
   }, [read, todos, gone, conversation, direction, manager]);
@@ -235,16 +278,23 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
   readFrom?: readonly Todo[];
   onToggleSidebar?: () => void;
 }) {
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const { conversation, direction } = route;
   // A Manager without Core Tasks keeps the old To-dos address, its rows and its list read only.
   const legacy = route.name === "todos";
   const name = useConversationName(conversation, manager);
-  const read = useFreshRead(opened, reread, readFrom);
+  const read = useFreshRead(opened, reread, readFrom, owner);
   const todos = useLiveRows(read, conversation, direction, manager);
   const lookup = useTaskLookup();
   const plans = useFeed((s) => s.plans);
   const rpgIcons = useRpgRoleIcons();
-  const [chosen, setChosen] = useState<Filter>();
+  const pageScope = JSON.stringify([owner, manager, route.name, conversation, direction ?? ""]);
+  const [chosenState, setChosenState] = useState<{ scope: string; filter: Filter }>();
+  const chosen = chosenState?.scope === pageScope ? chosenState.filter : undefined;
+  const setChosen = (next: Filter) => setChosenState({ scope: pageScope, filter: next });
+  useEffect(() => {
+    setChosenState((prev) => (prev?.scope === pageScope ? prev : undefined));
+  }, [pageScope]);
 
   const rows = useMemo<Row[]>(() => todos.map((todo) => {
     const status = statusOf(todo, lookup, plans);
@@ -350,7 +400,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
                 const session = mostUrgentAgent(todo, lookup)?.session;
                 const doing = todo.wait != null ? todo.wait.reason : reportText(todo.supervision, false) || progressOf(session)?.text || todo.start_error;
                 const summary = kind === "done" ? ago(todo.done_at ?? todo.updated_at) : doing;
-                const look = taskStateLook(todo, status, lookup);
+                const look = taskStateLook(todo, status, lookup, plans);
                 const link: Route = { ...route, id: todo.id, manager };
                 return (
                   <li key={todo.id}>
@@ -360,7 +410,7 @@ export function RelatedTasksPage({ route, manager, rows: opened, reread, readFro
                       markAttrs={{ "data-task-mark": status }}
                       mark={rpgIcons && (session || todo.agents?.length)
                         ? <rpgIcons.RpgRoleIcon role={rpgIcons.taskRpgRole(session, todo.agents, todos.some((child) => child.part_of === todo.id))} size={20} />
-                        : <TaskMark status={status} />}
+                        : <TaskMark status={status} starting={look.starting} />}
                       title={todo.title}
                       titleTooltip={todo.title}
                       line={summary ? <TaskRowLine title={summary}>{summary}</TaskRowLine> : undefined}

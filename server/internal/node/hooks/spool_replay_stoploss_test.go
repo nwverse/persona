@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -14,6 +15,39 @@ import (
 	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+func TestRetryWaitDuringReplayCleanup(t *testing.T) {
+	tail := []time.Duration{2 * time.Millisecond}
+	restore := OverrideReplayRetryAfterForTest(time.Millisecond, tail...)
+	tail[0] = time.Hour
+	if RetryWait(0) != time.Millisecond || RetryWait(10) != 2*time.Millisecond {
+		restore()
+		t.Fatal("the override must own its waits and repeat the last one")
+	}
+
+	// Model a connection still reading the schedule while another test restores it.
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 1000 {
+			if got := RetryWait(10); got != 2*time.Millisecond && got != 3*time.Millisecond {
+				t.Errorf("unexpected retry wait %v", got)
+				return
+			}
+		}
+	})
+	for range 100 {
+		reset := OverrideReplayRetryAfterForTest(3 * time.Millisecond)
+		reset()
+	}
+	wg.Wait()
+	if got := RetryWait(10); got != 2*time.Millisecond {
+		t.Errorf("restored wait = %v", got)
+	}
+	restore()
+	if RetryWait(0) != 30*time.Second || RetryWait(10) != 4*time.Minute {
+		t.Fatal("default backoff was not restored")
+	}
+}
 
 func TestSpoolReplayControlBarrierBlocksEvenAfterStateMissedAndFiltersCancelled(t *testing.T) {
 	sp := OpenSpool(filepath.Join(t.TempDir(), SpoolFile))
@@ -53,7 +87,8 @@ func TestSpoolReplayControlBarrierBlocksEvenAfterStateMissedAndFiltersCancelled(
 			return nil
 		},
 		logf: func(string, ...any) {},
-	}).WithControlBarrier(controlReady, func(kind string, req nodeclient.Request) bool {
+	}).withControlBarrier(controlReady, func(e spoolEntry) bool {
+		kind, req := e.Kind, e.Request
 		if kind != "hook" {
 			return true
 		}
@@ -131,7 +166,8 @@ func TestSpoolReplayRetryNotificationsFiltersBlockedEntries(t *testing.T) {
 			return nodeclient.NotifyReply{}, nil
 		},
 		logf: func(string, ...any) {},
-	}).WithControlBarrier(nil, func(_ string, req nodeclient.Request) bool {
+	}).withControlBarrier(nil, func(e spoolEntry) bool {
+		req := e.Request
 		var in hookwire.Input
 		return json.Unmarshal(req.Input, &in) != nil || string(in.SessionID) != "sess-blocked"
 	})
@@ -182,11 +218,18 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 		t.Fatal(err)
 	}
 
+	for _, which := range []string{"drop", "keep"} { // as `personad notify` asks: standby knows only its pane
+		req := nodeclient.Request{Kind: "notify", Input: json.RawMessage(`{"title":"Build done"}`), Pane: which}
+		if _, err := sp.Add(NewEntry("pane-"+which, now, "notify", req)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
 	var sentHooks, sentNotifies []string
 	r := (&Replay{
 		ahead:     &ReplayAhead{},
 		questions: &Questions{},
-		ownPane:   func(s string) string { return s },
+		ownPane:   func(pane string) string { return "own-" + pane },
 		observe:   func(nodeclient.Request, hookwire.Input, time.Time) (string, bool) { return "", true },
 		send: func(e event) error {
 			sentHooks = append(sentHooks, e.SpoolID)
@@ -197,9 +240,7 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 			return nodeclient.NotifyReply{}, nil
 		},
 		logf: func(string, ...any) {},
-	}).WithControlBarrier(ns.ControlReady(), func(kind string, req nodeclient.Request) bool {
-		return ns.AllowSpoolInput(kind, req.Input, lookup)
-	})
+	}).WithStopLoss(&ns, lookup, func(pane string) string { return map[string]string{"own-drop": "s-drop", "own-keep": "s-keep"}[pane] }, func(string) string { return "" })
 
 	stateReady := make(chan struct{})
 	close(stateReady)
@@ -210,8 +251,8 @@ func TestSpoolReplayWiredDirectlyWithStopLossNodeStateFiltersHookAndNotify(t *te
 	if len(sentHooks) != 1 || sentHooks[0] != "hk-keep" {
 		t.Fatalf("sentHooks = %v, want [hk-keep]", sentHooks)
 	}
-	if len(sentNotifies) != 1 || sentNotifies[0] != "nt-keep" {
-		t.Fatalf("sentNotifies = %v, want [nt-keep]", sentNotifies)
+	if !slices.Equal(sentNotifies, []string{"nt-keep", "pane-keep"}) {
+		t.Fatalf("sentNotifies = %v, want [nt-keep pane-keep]", sentNotifies)
 	}
 	if left := sp.Load(); len(left) != 0 {
 		t.Fatalf("spool left = %d, want 0", len(left))

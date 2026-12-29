@@ -203,7 +203,7 @@ func TestRapidKeepCandidateSequence(t *testing.T) {
 		for i := 2; i < 2+n; i++ {
 			taken[KeepMoveCandidate("f", ".txt", i)] = true
 		}
-		got, ok := NextKeepCandidate("f.txt", false, func(c string) bool { return taken[c] }, 2, 1000)
+		got, ok := nextKeepCandidate("f.txt", false, func(c string) bool { return taken[c] }, 2, 1000)
 		if !ok {
 			rt.Fatal("expected a free candidate under the bound")
 		}

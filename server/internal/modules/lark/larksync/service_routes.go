@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
@@ -77,7 +78,7 @@ type bindingView struct {
 	Running       bool      `json:"running"`
 	// UnreadableChats are the chats the sync passes over because the platform never hands out their messages (a group
 	// in restricted mode); they do not change Health.
-	UnreadableChats []unreadableChat `json:"unreadable_chats,omitempty"`
+	UnreadableChats []syncrun.UnreadableChat `json:"unreadable_chats,omitempty"`
 }
 
 // bindingMissingScopes returns the canonical preferred scopes required by tier that b is known to lack:
@@ -97,8 +98,8 @@ func bindingMissingScopes(tier string, b syncBinding, health string) []string {
 			missingSet[s] = true
 		}
 	}
-	if health == larksyncwire.HealthScopeMissing && b.LastError != "" {
-		for _, s := range larksyncwire.MissingScopesFromError(tier, b.LastError, b.GrantedScopes) {
+	if health == larksyncwire.HealthScopeMissing {
+		for _, s := range larksyncwire.MissingScopesFromError(tier, b.LastError.Detail, b.GrantedScopes) {
 			missingSet[s] = true
 		}
 	}
@@ -164,7 +165,7 @@ func (s *Service) view(ctx context.Context) (syncView, error) {
 			health = larksyncwire.HealthAwaiting
 		}
 		bv := bindingView{Key: b.Key, BotID: b.BotID, AccountID: b.AccountID, Label: label, Tier: st.effectiveTier(b),
-			Enabled: b.Enabled, Health: health, Error: b.LastError, GrantedScopes: b.GrantedScopes, AuthorizedAt: b.AuthorizedAt,
+			Enabled: b.Enabled, Health: health, Error: b.LastError.Detail, GrantedScopes: b.GrantedScopes, AuthorizedAt: b.AuthorizedAt,
 			LastRunAt: b.LastRunAt, NextRunAt: b.NextRunAt, LastMessages: b.LastMessages, LastDocs: b.LastDocs,
 			Running: s.runtime(b.Key).running.Load(), UnreadableChats: b.UnreadableChats}
 		bv.MissingScopes = bindingMissingScopes(bv.Tier, b, health)
@@ -209,9 +210,13 @@ func (s *Service) checkWriter(w http.ResponseWriter, r *http.Request) bool {
 // writeSyncErr answers err with its status.
 func writeSyncErr(w http.ResponseWriter, _ *http.Request, err error) {
 	code, slug := http.StatusBadGateway, "failed"
+	var le *larksyncwire.Error
 	switch {
 	case errors.Is(err, errUnavailable):
 		code, slug = http.StatusServiceUnavailable, "unavailable"
+	case errors.As(err, &le) && le.Kind == larksyncwire.ErrKindTransient && le.Op == "configure":
+		apierr.WriteCode(w, http.StatusServiceUnavailable, "unavailable", errConfigureRetry)
+		return
 	case errors.Is(err, errUnread), errors.Is(err, errSettingsSave):
 		code, slug = http.StatusServiceUnavailable, "settings_unavailable"
 	case errors.Is(err, errNoBot), errors.Is(err, errNoBinding):
@@ -304,7 +309,7 @@ func (s *Service) Routes(api *http.ServeMux) {
 					st.prefs.ScheduleHour = &v
 					for i := range st.bindings {
 						if b := &st.bindings[i]; b.authorized() && b.Failures == 0 && b.NextRunAt.After(now) {
-							b.NextRunAt = nextSlot(now, v, b.Key)
+							b.NextRunAt = syncrun.NextSlot(now, v, b.Key)
 						}
 					}
 				}
@@ -480,7 +485,7 @@ func (s *Service) Routes(api *http.ServeMux) {
 			}
 			if in.Enabled != nil {
 				if *in.Enabled && !b.Enabled && b.NextRunAt.Before(now) {
-					b.NextRunAt = nextSlot(now, st.scheduleHour(), key)
+					b.NextRunAt = syncrun.NextSlot(now, st.scheduleHour(), key)
 				}
 				b.Enabled = *in.Enabled
 			}

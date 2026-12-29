@@ -60,6 +60,9 @@ func (ps *extensions) extensionDeviceRelayCall(ctx context.Context, id, method s
 	if ps.h == nil {
 		return nil, &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()}
 	}
+	if !ps.h.moduleCallAllowed(ctx, snapshot, true) {
+		return nil, deviceRelayScopeError(method, scope)
+	}
 
 	var deviceID wireids.DeviceID
 	var bindingRequested bool

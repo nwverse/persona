@@ -2,6 +2,7 @@ package modelswitch
 
 import (
 	"encoding/json"
+	"maps"
 	"net/http"
 	"os"
 	"slices"
@@ -52,6 +53,14 @@ func SourceSession(source modelhttp.Source, id string) modelhttp.Source {
 		source.Session = id
 	}
 	return source.Safe()
+}
+
+// ProcessSource is the part of a model source that changes how a process behaves: the role, and the routine whose tool
+// scope it runs under. The to-do, the purpose and the session only attribute spend, and the manager re-derives the
+// to-do from its links on every send, so letting them into a process or turn key made a same-model, same-effort
+// send fail the live switch and restart the process for nothing.
+func ProcessSource(source modelhttp.Source) modelhttp.Source {
+	return modelhttp.Source{Role: source.Role, Routine: source.Routine}
 }
 
 // ResolveAssistantModelSource returns explicit.Safe() when Role is set, or falls back to AssistantModelSource.
@@ -107,20 +116,20 @@ func CodexModelSource(argv, env []string, cwd, home string) ([]string, []string)
 		return argv, env
 	}
 	bindings := map[string]string{}
-	for name, variable := range provider.EnvHTTPHeaders {
+	for _, name := range slices.Sorted(maps.Keys(provider.EnvHTTPHeaders)) {
 		if !modelhttp.SourceHeader(name) {
-			bindings[http.CanonicalHeaderKey(name)] = variable
+			bindings[http.CanonicalHeaderKey(name)] = provider.EnvHTTPHeaders[name]
 		}
 	}
 	values := map[string]string{}
-	for name, text := range provider.HTTPHeaders {
+	for _, name := range slices.Sorted(maps.Keys(provider.HTTPHeaders)) {
 		if modelhttp.SourceHeader(name) {
 			continue
 		}
 		if variable := bindings[http.CanonicalHeaderKey(name)]; variable != "" && envValue(env, variable) != "" {
 			continue
 		}
-		values[http.CanonicalHeaderKey(name)] = text
+		values[http.CanonicalHeaderKey(name)] = provider.HTTPHeaders[name]
 	}
 	source = source.Safe()
 	values[modelhttp.RoleHeader] = source.Role
@@ -141,11 +150,22 @@ func CodexModelSource(argv, env []string, cwd, home string) ([]string, []string)
 		names = append(names, name)
 	}
 	sort.Strings(names)
+	reserved := make(map[string]bool, len(env)+len(bindings)+len(names))
+	for _, existing := range envNames(env) {
+		reserved[existing] = true
+	}
+	for _, bound := range bindings {
+		if bound != "" {
+			reserved[bound] = true
+		}
+	}
+	env = slices.Clone(env)
 	for i, name := range names {
 		variable := "PERSONA_SOURCE_HEADER_" + strconv.Itoa(i)
-		for slices.Contains(envNames(env), variable) {
+		for reserved[variable] {
 			variable += "_"
 		}
+		reserved[variable] = true
 		env = append(env, variable+"="+values[name])
 		bindings[http.CanonicalHeaderKey(name)] = variable
 	}
@@ -186,6 +206,3 @@ func CodexBareKey(key string) bool {
 
 func envValue(env []string, k string) string { return modelhttp.CodexEnvValue(env, k) }
 func envNames(env []string) []string         { return modelhttp.CodexEnvNames(env) }
-
-// TomlString JSON-quotes a string for TOML inline tables.
-func TomlString(s string) string { return modelhttp.CodexTomlString(s) }

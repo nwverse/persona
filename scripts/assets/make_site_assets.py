@@ -7,9 +7,9 @@
 - img/paper.webp: the mascot alone, cut from Apple Vision Pro's front icon layer (the drawing without its paper).
 - img/recording.webp: the Chinese README's demo-mode recording (docs/assets/readme/hero-dark.zh-CN.webp), copied as is.
 - img/recording-en.webp: the English README's demo-mode recording (docs/assets/readme/hero-dark.webp), copied as is.
-- fonts/persona-serif.woff: Noto Serif CJK SC Bold, subset to the characters the pages set in it (h1, h2 and .hello
+- fonts/persona-serif.woff2: Noto Serif CJK SC Bold, subset to the characters the pages set in it (h1, h2 and .hello
   of the home page, the extensions page and the releases page),
-  so the headlines look the same on every system for about 20 KB. The source font is not in the repository: pass it
+  encoded as WOFF2 with fontTools and Brotli. The source font is not in the repository: pass it
   with --serif-font (an .otf, or a .ttc with --font-number), or let the script find a system copy.
 """
 import argparse
@@ -98,8 +98,8 @@ def serif(font, number):
             grab.feed(f.read())
     chars = set("".join(grab.text)) | set(" 。，、？！：；「」…·")
     text = "".join(sorted(c for c in chars if c == " " or not c.isspace()))
-    out = os.path.join(SITE, "fonts", "persona-serif.woff")
-    subset.main([font, f"--font-number={number}", f"--text={text}", "--flavor=woff", "--no-hinting",
+    out = os.path.join(SITE, "fonts", "persona-serif.woff2")
+    subset.main([font, f"--font-number={number}", f"--text={text}", "--flavor=woff2", "--no-hinting",
                  "--layout-features=kern,palt,vpal,liga", f"--output-file={out}"])
     print(f"serif: {len(text)} characters -> {out} ({os.path.getsize(out)} bytes)")
 

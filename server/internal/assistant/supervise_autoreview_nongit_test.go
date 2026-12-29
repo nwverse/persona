@@ -104,8 +104,10 @@ func nonGitAutoReviewTask(t *testing.T, store Store, dir, mode string, repos []B
 		task.WorkspaceResolved = res
 	})
 	if mode == workspaceExisting {
-		s.releaseWorkspaceClaimsOnly(todo.ID)
-		failSupervisionIf(t, !s.preclaimWorkspace(t.Context(), "box", dir, todo.ID), "could not claim existing non-git workspace %q", dir)
+		s.tasks.workspaces.Release(todo.ID)
+		if id, _, _ := s.tasks.workspaces.Reserve(t.Context(), s, "box", dir, todo.ID, false); id != "" {
+			t.Fatalf("could not claim existing non-git workspace %q", dir)
+		}
 	}
 	setReviewWorkMode(t, s, todo, assistantwire.WorkModeExecute)
 	reviewConfigured(f)
@@ -192,7 +194,7 @@ func TestAutoReviewNonGitOwnershipGuards(t *testing.T) {
 					task.WorkspaceInferred = false
 					task.WorkspaceResolved = &TaskWorkspaceResolved{Machine: "box", Path: nonGitWorkspace}
 				})
-				s.releaseWorkspaceClaimsOnly(todo.ID)
+				s.tasks.workspaces.Release(todo.ID)
 			},
 		},
 	} {
@@ -891,8 +893,8 @@ func TestAutoReviewNonGitParentAllDiscoveredClean(t *testing.T) {
 
 	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictDone, Reason: "Checked repos"}, nil)
 	waitFor(t, "pending review after zero changes", func() bool { return todoNow(s, todo.ID).Supervision.State == reviewPending })
-	if a := autoReviewOf(s, todo.ID); a.State != autoFailed || a.Error != whyNoChange {
-		t.Fatalf("expected whyNoChange, got %+v", a)
+	if a := autoReviewOf(s, todo.ID); a.State != autoSkipped || a.Error != whyNoChange {
+		t.Fatalf("expected whyNoChange skip, got %+v", a)
 	}
 	if len(n.snapshots) != 0 || len(startsOf(f)) != 1 {
 		t.Fatalf("unexpected snapshot/start for clean repos: snapshots=%v starts=%d", n.snapshots, len(startsOf(f)))

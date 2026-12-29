@@ -2,6 +2,7 @@ package projection
 
 import (
 	"cmp"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -53,7 +54,7 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
 	p := read(f, now).place()
-	if f.Canonical == nil && p.Reason != assistantwire.TodoReasonQueued {
+	if (f.Canonical == nil || f.hasCanonicalFollowUpStartFailure()) && p.Reason != assistantwire.TodoReasonQueued {
 		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
 	if until := f.DecisionLaterUntil; until.After(now) {
@@ -62,8 +63,30 @@ func place(f *Facts, now time.Time) placement {
 	return p
 }
 
+func (f *Facts) hasCanonicalFollowUpStartFailure() bool {
+	return f.Canonical != nil && f.Canonical.Lifecycle == "open" && f.Canonical.ExecutionState == "start_failed" &&
+		f.HasPriorAgentRound() && !f.Superseded && !f.cancelledStart()
+}
+
+func boardSectionForLegacy(p placement) string {
+	switch p.Section {
+	case assistantwire.TodoListSectionJustFinished:
+		return string(assistantwire.TodoBoardSectionKeyPendingReview)
+	case assistantwire.TodoListSectionCanWait:
+		return "needs_you"
+	default:
+		return string(p.Section)
+	}
+}
+
 // place is used when rendering a related row without its next change.
 func (r *reading) place() placement {
+	p := r.placeRow()
+	p.CloseGuard = closeGuard(r.f)
+	return p
+}
+
+func (r *reading) placeRow() placement {
 	if wait := r.f.StartWait; wait != nil && !r.f.closed() {
 		p := r.at(assistantwire.TodoPhaseWaiting, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked)
 		p.wait, p.Since, p.boardSection = copyWait(*wait), wait.Since, "waiting"
@@ -77,6 +100,18 @@ func (r *reading) place() placement {
 			facts := *r.f
 			facts.Canonical = nil
 			return read(&facts, r.now).legacyPlace()
+		}
+		// A follow-up or retry start failure on a task that already ran a prior agent round must not
+		// overwrite the task's headline status to start_failed: project from the prior round's completed/live
+		// state while keeping start_error/start_failure available as a follow-up retry error (#39513).
+		if r.f.hasCanonicalFollowUpStartFailure() {
+			facts := *r.f
+			facts.Canonical = nil
+			p := read(&facts, r.now).legacyPlace()
+			if p.boardSection == "" {
+				p.boardSection = boardSectionForLegacy(p)
+			}
+			return p
 		}
 		return r.canonicalPlace()
 	}
@@ -139,7 +174,7 @@ func (r *reading) legacyOwn() placement {
 	if p, ok := r.closedWork(); ok { // rows 6, 7
 		return p
 	}
-	if r.f.StartError != "" { // row 1, then 12 to 14
+	if r.f.StartError != "" && !r.f.HasPriorAgentRound() { // row 1, then 12 to 14
 		return r.failedStart()
 	}
 	for _, row := range []func() (placement, bool){
@@ -265,20 +300,43 @@ func (r *reading) outcome() (assistantwire.TodoReason, *assistantwire.TodoLine) 
 	return assistantwire.TodoReasonCompleted, line(assistantwire.TodoLineKeyCompleted, "by", f.DoneBy)
 }
 
-// cancelNote is why the to-do was cancelled: the first line of the cancelling review's note, else its
-// cancelled_reason. Never its done_reason, which leads with the hub's own word for a cancellation.
+// ReviewCancelApplies reports whether a cancelled supervision review at reviewAt belongs to the current
+// cancellation round rather than an earlier round superseded by a reopen.
+// Ordinary supervised cancellations stamp DoneAt slightly after review.At, so reviewAt < doneAt is expected.
+func ReviewCancelApplies(reviewAt time.Time, reopenedAt *time.Time) bool {
+	if reviewAt.IsZero() {
+		return true
+	}
+	return reopenedAt == nil || !reviewAt.Before(*reopenedAt)
+}
+
+// DirectCancelOverride reports whether a stored cancellation's done_reason came from a non-review cancellation
+// (such as direct HTTP cancel or merge) rather than task_review, which stores an empty reason or a prefixed one.
+func DirectCancelOverride(doneBy, doneReason string) bool {
+	return doneBy == doneByCancelled && doneReason != "" && !strings.HasPrefix(doneReason, "取消：") // i18n-ignore: matches task_review's stored done_reason prefix
+}
+
+// cancelNote is why the to-do was cancelled: for explicit direct cancellations its own cancelled_reason, else the first
+// line of the current cancelling review's note, falling back to cancelled_reason.
 func cancelNote(f *Facts) string {
+	if f.DirectCancel || DirectCancelOverride(f.DoneBy, f.CancelledReason) {
+		return firstLine(f.CancelledReason)
+	}
 	if v := f.Supervision; v != nil {
 		for i := len(v.Reviews) - 1; i >= 0; i-- {
-			if v.Reviews[i].Verdict == reviewCancelled {
-				if n := firstLine(v.Reviews[i].Note); n != "" {
+			r := v.Reviews[i]
+			if r.Verdict == reviewCancelled {
+				if !ReviewCancelApplies(r.At, f.ReopenedAt) {
+					break
+				}
+				if n := firstLine(r.Note); n != "" {
 					return n
 				}
 				break
 			}
 		}
 	}
-	return f.CancelledReason
+	return firstLine(f.CancelledReason)
 }
 
 // ---- row 1: a failed start ----
@@ -416,8 +474,8 @@ func (r *reading) stoppedUnfinished() (placement, bool) {
 // runAsk is run rn's ask, at home in its session, its id following the moment the session came to wait: what its
 // pending card asks (cardKind), with the card's id to answer it by, safe to answer in place only when a notification
 // may answer it too (proto.Interaction.OneTapQuestion: one question with options, no fields, not a Just me turn's or a
-// health conversation's, and its asker did not say going ahead cannot be undone); a question, open, while the hub
-// holds no card for it (the session list says that it waits, not on what).
+// health conversation's, and its asker did not say going ahead cannot be undone). A run that
+// waits in its terminal (waitsInTerminal) says so: nothing here can answer it. Any other run with no card is a question.
 func runAsk(rn run) assistantwire.OwnerAsk {
 	text := rn.s.Asks
 	if text == "" {
@@ -430,6 +488,9 @@ func runAsk(rn run) assistantwire.OwnerAsk {
 	}
 	a.Run.Title = rn.title()
 	risk := assistantwire.OwnerAskRiskOpen
+	if rn.waitsInTerminal() {
+		a.Kind = assistantwire.OwnerAskKindTerminal
+	}
 	if c := rn.card; c != nil {
 		a.Kind, a.Interaction = cardKind(c), wireids.InteractionID(c.ID)
 		if _, ok := c.OneTapQuestion(); ok {
@@ -526,11 +587,56 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 	round := listed(a.AskedAt)
 	out := assistantwire.OwnerAsk{ID: DecisionAskID(a.AskedAt), Kind: assistantwire.OwnerAskKindDecision,
 		Home: assistantwire.OwnerAskHomeTodo, Round: round, Text: a.Question, Recommend: a.Recommend,
-		Options: a.Options, CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
+		Options: a.Options, Link: validOwnerAskURL(a.Link), Links: validOwnerAskLinks(a.Links),
+		CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
 	if a.Default == defaultTaken && a.Deadline != nil {
 		out.DefaultAt = utc(*a.Deadline)
 	}
 	return withRisk(out, a.Risk), a
+}
+
+// validOwnerAskURL keeps only valid http(s) URLs without whitespace, control characters, or embedded credentials.
+func validOwnerAskURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	for _, r := range u {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return ""
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+		return u
+	default:
+		return ""
+	}
+}
+
+// validOwnerAskLinks keeps only valid http(s) links, deduplicated by URL.
+func validOwnerAskLinks(links []proto.TodoCardLink) []assistantwire.OwnerAskLink {
+	if len(links) == 0 {
+		return nil
+	}
+	out := make([]assistantwire.OwnerAskLink, 0, len(links))
+	seen := make(map[string]bool, len(links))
+	for _, lk := range links {
+		u := validOwnerAskURL(lk.URL)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		out = append(out, assistantwire.OwnerAskLink{Label: lk.Label, URL: u, Kind: string(lk.Kind)})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // canWaitDecision: a decision that can wait for the briefing.
@@ -603,8 +709,9 @@ func (r *reading) ownerDecides() (placement, bool) {
 
 // ---- row 4: it can wait ----
 
-// canWait keeps deferred owner decisions visible and counted, with their urgency marker intact.
-// A run awaiting a plain-text reply stays in the uncounted fold.
+// canWait keeps deferred owner decisions visible at the foot of Needs you, with their urgency marker intact,
+// while the count leaves them out until the briefing hold ends or its SLA elapses. A run awaiting a plain-text
+// reply stays in the uncounted fold.
 func (r *reading) canWait() (placement, bool) {
 	if r.liveWork() {
 		return placement{}, false
@@ -695,6 +802,11 @@ func (r *reading) working() (placement, bool) {
 			p.Line, p.Since = line(k.key, "run", rn.title()), utc(rn.since())
 			return p, true
 		}
+	}
+	if r.f.StartInFlight {
+		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonStarting)
+		p.Line, p.Since = line(assistantwire.TodoLineKeyStarting), utc(cmp.Or(r.f.StartQueuedAt, r.f.UpdatedAt))
+		return p, true
 	}
 	if r.pendingReviewWaiting() {
 		p := r.at(assistantwire.TodoPhaseWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking)
@@ -925,7 +1037,7 @@ func (r *reading) rest() placement {
 
 func (r *reading) markInactive(p *placement) {
 	f := r.f
-	failed := f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed"
+	failed := !f.HasPriorAgentRound() && (f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed")
 	linked := slices.ContainsFunc(f.Agents, func(a Agent) bool { return a.DismissedAt == nil })
 	if f.Unreached || !failed && (f.Kind == kindConcern || !linked && f.Origin == "") {
 		return
@@ -1163,6 +1275,7 @@ func moments(f *Facts, now time.Time) []time.Time {
 		add(u.Add(inactiveAfter))
 	}
 	add(f.DecisionLaterUntil)
+	add(DecisionFreshnessNextChange(f, now))
 	if sv := f.Supervision; sv != nil && sv.Parked != nil {
 		add(sv.Parked.FollowUpAt)
 	}

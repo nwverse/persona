@@ -142,6 +142,42 @@ func TestLinkOrcaBotRuns(t *testing.T) {
 	if unlisted[0].ParentAgentID() != "" {
 		t.Fatal("folded under a Home Chat that is not listed")
 	}
+
+	// Unannotated Claude transcripts in a bot's home folder inherit the bot mark (home=false) and clear guessed Asks,
+	// while sessions outside the folder stay unmarked.
+	withID := &BotHomes{
+		homes: []orcaBotHome{{folder: orcaisotest.BotFolder, session: "home", botID: orcaisotest.BotID, botName: "Helper"}},
+		keep:  map[string]bool{"home": true},
+	}
+	disk := []proto.Session{
+		{SessionID: "home", Cwd: orcaisotest.BotFolder},
+		{SessionID: "transcript-run", Cwd: orcaisotest.BotFolder, Asks: "Proceed?"},
+		{SessionID: "other-project", Cwd: "/home/example/project", Asks: "Proceed?"},
+	}
+	disk[0].SetBot(&proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: true})
+	LinkBotRuns(disk, withID)
+	if b := disk[0].Bot(); b == nil || !b.Home {
+		t.Fatalf("home chat bot mark changed: %+v", b)
+	}
+	if b := disk[1].Bot(); b == nil || *b != (proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: false}) || disk[1].Asks != "" || !disk[1].AsksRead {
+		t.Fatalf("disk transcript under bot folder: bot=%+v asks=%q read=%v", b, disk[1].Asks, disk[1].AsksRead)
+	}
+	if disk[2].IsBot() || disk[2].Asks != "Proceed?" {
+		t.Fatalf("non-bot session modified: bot=%+v asks=%q", disk[2].Bot(), disk[2].Asks)
+	}
+
+	// While Orca is away (homes == nil), a closed Home Chat from the book still lets disk-only Claude transcripts in
+	// that bot's home folder keep their bot mark (without folding under a closed Home Chat).
+	away := []proto.Session{
+		{SessionID: "home", Host: proto.EngineOrca, Status: proto.StatusOffline, Cwd: orcaisotest.BotFolder},
+		{SessionID: "claude-away", Cwd: orcaisotest.BotFolder + "/work", Asks: "Should I continue?"},
+	}
+	away[0].SetBot(&proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: true})
+	LinkBotRuns(away, nil)
+	if b := away[1].Bot(); b == nil || *b != (proto.BotRef{ID: orcaisotest.BotID, Name: "Helper", Home: false}) ||
+		away[1].Asks != "" || !away[1].AsksRead || away[1].ParentAgentID() != "" {
+		t.Fatalf("away disk transcript: bot=%+v asks=%q read=%v parent=%q", b, away[1].Asks, away[1].AsksRead, away[1].ParentAgentID())
+	}
 }
 
 func TestResolveChatTitle(t *testing.T) {
@@ -211,6 +247,7 @@ func TestBotMetaNoteRename(t *testing.T) {
 		names:  map[string]string{"side": "mybot"},
 		titles: map[string]string{"side": "Fix login bug"},
 		botIDs: map[string]proto.OrcaRef{"side": "bot-1"},
+		homes:  map[string]bool{"home": true},
 	}
 	st := &orcaBotsState{at: time.Now(), meta: orig}
 	st.noteRename("side", "  Renamed task  ")
@@ -225,6 +262,9 @@ func TestBotMetaNoteRename(t *testing.T) {
 	}
 	if got := st.botMeta().botIDs["side"]; got != "bot-1" {
 		t.Fatalf("botID lost after noteRename: %q", got)
+	}
+	if meta := st.botMeta(); !meta.isHome("home") || meta.isHome("side") {
+		t.Fatalf("the Home Chat after noteRename: %v", meta.homes)
 	}
 }
 
@@ -266,5 +306,8 @@ func TestReadBotsPreservesMetaOnBotChatsError(t *testing.T) {
 	}
 	if got := b.bots.botMeta().titleFor(orcaisotest.BotHome); got != "Home" {
 		t.Fatalf("home title lost after bots.chats error = %q, want Home", got)
+	}
+	if meta := b.bots.botMeta(); !meta.isHome(orcaisotest.BotHome) || meta.isHome("orca_side_s1") {
+		t.Fatalf("the Home Chat after a bots.chats error: %v", meta.homes)
 	}
 }

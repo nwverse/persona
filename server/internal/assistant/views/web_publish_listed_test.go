@@ -17,12 +17,20 @@ import (
 
 type webPublishViewsHost struct {
 	onStore
-	assistantID string
-	guest       bool
-	guestErr    error
-	outward     bool
-	pageRoutine bool
-	routineErr  error
+	assistantID     string
+	guest           bool
+	guestErr        error
+	outward         bool
+	pageRoutine     bool
+	routineErr      error
+	startingOutward bool
+	startingRoutine bool
+	starting        bool
+}
+
+type webPublishPageRoutines struct {
+	PageRoutines
+	h webPublishViewsHost
 }
 
 func (h webPublishViewsHost) AssistantID() string { return h.assistantID }
@@ -35,16 +43,22 @@ func (h webPublishViewsHost) GuestOf(context.Context, string, string) ([]string,
 func (h webPublishViewsHost) OutwardReader(context.Context, string, string) bool {
 	return h.outward
 }
-func (h webPublishViewsHost) PageRoutineOf(context.Context, string, string) (string, string, bool, error) {
-	if h.routineErr != nil {
-		return "", "", false, h.routineErr
+func (h webPublishViewsHost) StartingPageScope(context.Context, string, string) (outward, routine, starting bool) {
+	return h.startingOutward, h.startingRoutine, h.starting
+}
+func (h webPublishViewsHost) PageRoutines() PageRoutines {
+	return webPublishPageRoutines{h: h}
+}
+func (r webPublishPageRoutines) Of(context.Context, string, string) (string, string, bool, error) {
+	if r.h.routineErr != nil {
+		return "", "", false, r.h.routineErr
 	}
-	if h.pageRoutine {
+	if r.h.pageRoutine {
 		return "rt_dash", "pg_dash", true, nil
 	}
 	return "", "", false, nil
 }
-func (h webPublishViewsHost) PageRoutineGrant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
+func (r webPublishPageRoutines) Grant(context.Context, string, string, string, string, string, string, bool) (*db.AssistantPageRow, string, string, string, error) {
 	return nil, "", "", "", errors.New("denied")
 }
 func (h webPublishViewsHost) SameMachine(a, b string) bool { return a == b }

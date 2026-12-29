@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -197,6 +198,9 @@ type Change struct {
 	Kind string // installed | upgraded | rolled_back | removed | enabled | disabled | config | secret | attached | detached
 	// Old is the plugin before the change (removed, upgraded, rolled back).
 	Old *Extension
+	// Actor is the audited operator for the plan-driven install/upgrade change ("admin UI", an automatic
+	// upgrade actor, …); empty for changes not started by a plan.
+	Actor string
 }
 
 // Registry is every plugin the hub knows: built-in, from hub.json and installed.
@@ -220,6 +224,10 @@ type Registry struct {
 	OnChange func(Change)
 	// Logf is the hub's log (what Load did about an interrupted uninstall); nil: nothing is logged.
 	Logf func(format string, args ...any)
+	// LegacyReusedTools keeps reused host-tool links under tools/<slot>/machine-<name>-<hash>/bin
+	// (deferring migration on Load and writing legacy-compatible paths on Install/Upgrade) while an
+	// unconfirmed upgrade or an N-1 supervisor may still roll back to a pre-v11 binary.
+	LegacyReusedTools func() bool
 	// RemoteManifest asks a remote plugin for its manifest (the hub's host; initialize, or GET /manifest).
 	RemoteManifest func(ctx context.Context, r Remote) (*Manifest, error)
 	// CanEnable says why a plugin (its record and manifest) may not be on now, nil when it may: asked before it is
@@ -229,6 +237,13 @@ type Registry struct {
 	// PlanCandidates gives the main preview the joint upgrade graph; PlanGuard keeps market trust unchanged while committing.
 	PlanCandidates func(context.Context, *Manifest, string) []*Manifest
 	PlanGuard      func(context.Context, []*Preview) (func(), error)
+	// HeldInstall says why package m may not be previewed for a new install while its module is switched off
+	// (HoldModule), nil when it may; the host then turns the module on before it commits. official: the official market
+	// signed the package. Nil refuses every one with ErrIdentity.
+	HeldInstall func(ctx context.Context, m *Manifest, official bool) error
+	// InitialInstallEnabled decides a genuinely new install record's Enabled
+	// value; nil keeps the default on. An error fails the install before write.
+	InitialInstallEnabled func(ctx context.Context, id string) (bool, error)
 	// BoundSecrets names the secrets of p that hold only for its configuration old, so changing it to next deletes
 	// them (a direct usage source's key goes with its HTTPS address, docs/extensions/extensions.md "Usage extensions").
 	// Both are the configurations with the schema's defaults. SetConfig deletes them before it saves next, in the same
@@ -250,11 +265,22 @@ type Registry struct {
 	// shape alone never prove its source. The composition root owns the product-specific shape; nil keeps the
 	// generic gate for every package.
 	TriageRulesExempt func(m *Manifest, source Source, verifiedOfficial bool) bool
+	// HostClaim reports whether package m (with its install source and the market's
+	// verifiedOfficial signature) may declare contribution id under point even though
+	// the hub reserves that id, because the composition has a host-managed offer or a
+	// verified successor for the slot. The composition owns the product-specific rule;
+	// the manifest id alone never proves the source. Nil keeps the strict hub-ownership
+	// rule for every point.
+	HostClaim func(m *Manifest, source Source, verifiedOfficial bool, point, id string) bool
+	// MayRemove says why the installed extension of rec may not leave now, nil when it may: asked before it is uninstalled,
+	// whether its data stays or not, and before an upgrade or a rollback gives its slot another id. Nil: any may.
+	MayRemove func(ctx context.Context, rec Record) error
 
 	operationMu sync.Mutex // serializes package/record changes, including plan recovery and cleanup
 	planProblem error      // while a commit confirmation or package recovery is unresolved, no new writes; wait for a reload
-	mu          sync.Mutex
+	mu          registryMu // Unlock advances the write generation that MCPToolOffers' cache is keyed by
 	extensions  map[string]*Extension
+	mcpOffers   atomic.Pointer[mcpToolOffers]
 	// settingsEpoch is odd while a mutation is active and even after its last overlapping mutation finishes.
 	settingsEpoch  map[string]uint64
 	settingsActive map[string]int
@@ -289,12 +315,25 @@ type keptOff struct {
 	row bool // the row's switch; the default AddBuiltin was given while there is no row
 }
 
+// RegistryOption sets a host-owned hook on a new registry.
+type RegistryOption func(*Registry)
+
+// WithInitialInstallEnabled supplies InitialInstallEnabled for a host that
+// decides a fresh alias install's initial state from its saved module switch.
+func WithInitialInstallEnabled(enabled func(ctx context.Context, id string) (bool, error)) RegistryOption {
+	return func(r *Registry) { r.InitialInstallEnabled = enabled }
+}
+
 // NewRegistry is a registry for the hub of build, keeping packages under dir.
-func NewRegistry(dir string, store Store, seal Sealer, build int64) *Registry {
-	return &Registry{dir: dir, store: store, seal: seal, build: build, platform: runtime.GOOS + "-" + runtime.GOARCH,
+func NewRegistry(dir string, store Store, seal Sealer, build int64, options ...RegistryOption) *Registry {
+	r := &Registry{dir: dir, store: store, seal: seal, build: build, platform: runtime.GOOS + "-" + runtime.GOARCH,
 		extensions: map[string]*Extension{}, reserved: map[string]map[string]string{}, previews: map[string]*Preview{}, now: time.Now,
 		handoffs: map[string]bool{}, autoHandoffs: map[string]bool{}, yields: map[string]bool{}, yielded: map[string]*Extension{},
 		moduleHolds: map[string]moduleHold{}, dormant: map[string]Record{}}
+	for _, option := range options {
+		option(r)
+	}
+	return r
 }
 
 // Yields marks the built-in plugin id as one an installed plugin of the same id takes the place of, while it moves out
@@ -362,7 +401,7 @@ func (r *Registry) AddStandardBuiltin(m *Manifest, enabled bool, translations Tr
 	if _, err := CheckEngines(m, r.build); err != nil {
 		return err
 	}
-	if err := r.checkTriageRules(m, Source{Kind: SourceBuiltin}, false); err != nil {
+	if err := r.checkAdmission(m, Source{Kind: SourceBuiltin}, false); err != nil {
 		return err
 	}
 	return r.addBuiltin(m, "", enabled, translations, true)
@@ -383,7 +422,7 @@ func (r *Registry) addBuiltin(m *Manifest, dir string, enabled bool, translation
 	}
 	var disabled []string
 	if standard {
-		if err := r.conflicts(m); err != nil {
+		if err := r.conflictsBuiltin(m); err != nil {
 			return err
 		}
 		disabled = m.StartsOff(nil, nil)
@@ -430,17 +469,28 @@ func (r *Registry) Load(ctx context.Context) error {
 	}
 	defer unlock()
 	r.bootstrapBuiltins(ctx)
+	defer r.isolateConflicts()
 	if r.store == nil {
 		return nil
+	}
+	// Before reading rows, restore the row a removed default-on built-in would
+	// have had on a server that really ran it; Load then sets it aside as the
+	// orphan the existing takeover adopts (#45504).
+	if backfill, ok := r.store.(RetiredBuiltinBackfillStore); ok {
+		r.backfillRetiredBuiltins(ctx, backfill)
 	}
 	rows, err := r.store.Extensions(ctx)
 	if err != nil {
 		return err
 	}
 	r.recoverUninstalls(ctx, rows) // before the rows are read: a package put back is found where its row says
+	if !r.useLegacyReusedTools() {
+		r.migrateReusedTools() // move any legacy tools/<id>/machine-<name> links into machine-tools/<id>/<name>
+	}
 	r.mu.Lock()
 	r.dropStalePreviews()
 	clear(r.dormant)
+	clear(r.refSchemes)
 	persisted := make(map[string]bool, len(rows))
 	for _, row := range rows {
 		persisted[row.ID] = true
@@ -482,7 +532,33 @@ func (r *Registry) Load(ctx context.Context) error {
 		}
 	}
 	r.mu.Unlock()
-	return r.prepareStandardBuiltins(ctx, rows)
+	err = r.prepareStandardBuiltins(ctx, rows)
+	r.refreshAllReferences(ctx)
+	return err
+}
+
+// Older hubs preferred a slot registered on this boot, then the lowest ID.
+// A past handoff alone does not give an installed package that priority.
+// Turning off the incumbent and restarting releases the other enabled row.
+func (r *Registry) isolateConflicts() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	ids := sortedKeys(r.extensions)
+	admitted := make(map[string]*Extension)
+	for _, compiled := range []bool{true, false} {
+		for _, id := range ids {
+			p := r.extensions[id]
+			inSlot := p.Record.Source == SourceBuiltin || r.yielded[id] != nil
+			if !p.Record.Enabled || p.Problem != "" || inSlot != compiled {
+				continue
+			}
+			if err := exclusiveConflict(admitted, p.Manifest); err != nil {
+				p.Problem, p.problemErr = err.Error(), err
+			} else {
+				admitted[id] = p
+			}
+		}
+	}
 }
 
 // markMemoryOnlyLocked gives a rowless compiled standard built-in its stable runtime generation. Called with
@@ -630,11 +706,17 @@ func (r *Registry) fromRow(row Record) *Extension {
 	row.ExpectedRetention = time.Time{}
 	row.ExpectedConfig, row.DeleteSecrets = nil, nil
 	p := &Extension{Record: row}
-	m, err := parseManifest(row.Manifest, restorePackage)
+	// An attached program is not the signed package (Attach refuses one that holds a reserved host).
+	official := row.Remote == nil && row.hasOfficialMarketKey()
+	m, err := ParseStored(row.Manifest)
+	if err == nil {
+		err = checkReservedRepositoryHosts(m, official)
+	}
 	if err != nil {
 		var loose Manifest
 		_ = json.Unmarshal(row.Manifest, &loose)
 		loose.ID = row.ID
+		dropReservedRepositoryItems(&loose, official)
 		p.Manifest, p.Full = &loose, &loose
 		p.problemErr = i18n.Err("extension-status.manifest_unreadable", i18n.Args{"err": err.Error()})
 		p.Problem = p.problemErr.Error()
@@ -670,7 +752,7 @@ func (r *Registry) fromRow(row Record) *Extension {
 // List is every plugin, by id.
 func (r *Registry) List() []*Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	out := make([]*Extension, 0, len(r.extensions))
 	for _, p := range r.extensions {
 		out = append(out, p)
@@ -679,11 +761,11 @@ func (r *Registry) List() []*Extension {
 	return out
 }
 
-// Snapshots is every plugin, by id, as stable snapshots. Manifests and schemas are immutable and shared;
-// mutable records and their slices are copied under the registry lock.
+// Snapshots is every plugin, by id, as stable snapshots. Manifests (raw and parsed) and schemas are immutable and
+// shared; mutable records and their other slices are copied under the registry lock.
 func (r *Registry) Snapshots() []*Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return r.snapshotsLocked()
 }
 
@@ -692,7 +774,7 @@ func (r *Registry) Snapshots() []*Extension {
 // pair an installation with its replacement's settings.
 func (r *Registry) CatalogSnapshots() ([]*Extension, []Record, map[string]uint64) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	var dormant []Record
 	for _, row := range r.dormant {
 		if row.Source == SourceInstalled && r.extensions[row.ID] == nil {
@@ -714,7 +796,7 @@ func (r *Registry) snapshotsLocked() []*Extension {
 // Get is the plugin with id, nil when there is none.
 func (r *Registry) Get(id string) *Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return r.extensions[r.canonicalID(id)]
 }
 
@@ -722,7 +804,7 @@ func (r *Registry) Get(id string) *Extension {
 // configuration are immutable and shared; the mutable record and its slices are copied under the registry lock.
 func (r *Registry) Snapshot(id string) *Extension {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	return snapshotExtension(r.extensions[r.canonicalID(id)])
 }
 
@@ -731,7 +813,8 @@ func snapshotExtension(p *Extension) *Extension {
 		return nil
 	}
 	out := *p
-	out.Record.Manifest = slices.Clone(p.Record.Manifest)
+	// The raw manifest is shared, not copied: the registry only ever replaces Record.Manifest with new bytes (load,
+	// upgrade, rollback) and never writes into them, so a snapshot cannot see a later manifest change (#40134).
 	out.Record.Config = slices.Clone(p.Record.Config)
 	out.Record.ExpectedConfig = slices.Clone(p.Record.ExpectedConfig)
 	if p.Record.ExpectedOrigin != nil {
@@ -772,7 +855,7 @@ func snapshotExtension(p *Extension) *Extension {
 // grant covers every scope but the ones only granted by name (InEveryScope).
 func (r *Registry) HubScopeAllowed(id, scope string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	p := r.extensions[id]
 	return p != nil && p.Record.Enabled && p.Problem == "" &&
 		((p.Record.Granted.FullHub() && InEveryScope(scope)) || slices.Contains(p.Record.Granted.Hub, scope))
@@ -782,7 +865,7 @@ func (r *Registry) HubScopeAllowed(id, scope string) bool {
 // did not exist under that grant (models: a purpose of its own in Settings › Models).
 func (r *Registry) HubScopeGranted(id, scope string) bool {
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	defer r.mu.readUnlock()
 	p := r.extensions[id]
 	return p != nil && p.Record.Enabled && p.Problem == "" && slices.Contains(p.Record.Granted.Hub, scope)
 }

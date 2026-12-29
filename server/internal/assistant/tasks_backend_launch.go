@@ -225,7 +225,7 @@ func (s *Service) admitBackendTask(ctx context.Context, t *PlanTask) error {
 
 func (s *Service) admitPreparedTaskWorkspace(ctx context.Context, t *PlanTask, op string) error {
 	workspace := s.managedWorkspace()
-	r, err := workspace.PrepareForAdmission(ctx, t.TodoID, op, t.Machine, t.Cwd, t.containerWorkspace())
+	r, err := workspace.PrepareForAdmission(managedworkspace.WithPlanCorrelation(ctx, t.planID, t.planIndex), t.TodoID, op, t.Machine, t.Cwd, t.containerWorkspace())
 	if err != nil {
 		return err
 	}
@@ -241,8 +241,8 @@ func (s *Service) admitPreparedTaskWorkspace(ctx context.Context, t *PlanTask, o
 	// Every retry of this plan slot presents the same use. A different plan must first retire the old session.
 	use := "launch_" + taskworkspace.Hash([]string{t.planID, strconv.Itoa(t.planIndex), r.OperationID})[:32]
 	if t.nodeDispatchedWorkspace() {
-		if owner, ownerPath := s.preclaimWorkspaceWithOwner(ctx, t.Machine, t.Cwd, t.TodoID, true); owner != nil {
-			reason := managedworkspace.WorktreeInUseReason(s.lang(ctx), owner.ID, owner.Title, s.machineName(t.Machine), t.Cwd, ownerPath)
+		if id, title, ownerPath := s.tasks.workspaces.Reserve(ctx, s, t.Machine, t.Cwd, t.TodoID, true); id != "" {
+			reason := managedworkspace.WorktreeInUseReason(s.lang(ctx), id, title, s.machineName(t.Machine), t.Cwd, ownerPath, s.taskDirKey(ctx, t.Machine))
 			return taskworkspace.FailureReason("worktree_in_use", "admission", op, "", t.Cwd, errors.New(reason))
 		}
 		t.WorkspaceResolved.Created = true

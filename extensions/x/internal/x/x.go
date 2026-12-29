@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/x/internal/connector"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // ID is the connector's (persona-extension.json).
@@ -129,6 +130,10 @@ type Options struct {
 	// Grok runs grok (ExecGrok when nil); FindGrok finds it for grok_path (LookupGrok when nil).
 	Grok     GrokRunner
 	FindGrok func(configured string) string
+	// HTTPClient is the caller's client for API and token requests. It is
+	// copied before the no-redirect policy is installed, so the caller's
+	// client is never modified. nil builds the connector's own client.
+	HTTPClient *http.Client
 }
 
 // Connector is X.
@@ -149,12 +154,14 @@ type Connector struct {
 	// that took its snapshot before the sign-out cannot put the files back after the wipe. Taken before mu.
 	disk sync.Mutex
 
-	mu      sync.Mutex
-	secrets connector.Secrets
-	notify  func()
-	loaded  bool // the secret and the files were read
-	keys    Keys
-	me      Account // id, username, name of the signed-in user
+	mu         sync.Mutex
+	secrets    connector.Secrets
+	notify     func()
+	loaded     bool  // the secret and the files were read
+	loadErr    error // last non-canceled secrets.Load failure while !loaded
+	loadErrGen int   // gen when loadErr was recorded
+	keys       Keys
+	me         Account // id, username, name of the signed-in user
 	// status is the last sync's outcome (Status adds the account); rateUntil: when a 429's window ends.
 	status    connector.Status
 	rateUntil time.Time
@@ -208,7 +215,7 @@ func New(cfg Settings, o Options) *Connector {
 	conn := &Connector{
 		locale: o.Locale, grokRun: run, findGrok: find, grokPoke: make(chan bool, 1),
 		cfg: cfg, tx: texts(o.Locale), loc: loc, now: now, store: store{dir: o.DataDir},
-		api:   &client{base: base, http: httpClient(cfg), now: now, limits: map[string]limit{}},
+		api:   &client{base: base, http: httpClient(cfg, o.HTTPClient), now: now, limits: map[string]limit{}},
 		posts: map[string]Post{}, mentions: map[string]Post{}, poke: make(chan struct{}, 1),
 		status: connector.Status{State: connector.StateNotSignedIn},
 	}
@@ -221,13 +228,19 @@ type refuse struct{ err error }
 
 func (r refuse) RoundTrip(*http.Request) (*http.Response, error) { return nil, r.err }
 
-func httpClient(cfg Settings) *http.Client {
+func httpClient(cfg Settings, injected *http.Client) *http.Client {
+	// A caller-supplied client is only copied, never mutated: the copy gets the
+	// no-redirect policy. Proxy settings apply to the connector's own client.
+	if injected != nil {
+		return guardedHTTPClient(injected)
+	}
 	const timeout = 30 * time.Second
 	cl, err := connector.Egress{Proxy: cfg.Proxy}.HTTPClient(timeout)
 	if err != nil {
-		return &http.Client{Timeout: timeout, Transport: refuse{fmt.Errorf("proxy setting: %w", err)}}
+		// guardedHTTPClient copies the safe client and keeps the connector's own redirect policy.
+		return guardedHTTPClient(ext.NewSafeHTTPClient(timeout, ext.WithTransport(refuse{fmt.Errorf("proxy setting: %w", err)})))
 	}
-	return cl
+	return guardedHTTPClient(cl)
 }
 
 // WithRules sets the user's triage rules, carried on every inbox thing.
@@ -271,6 +284,9 @@ func (c *Connector) Status(context.Context) connector.Status {
 
 func (c *Connector) statusLocked() connector.Status {
 	if !c.keys.complete() {
+		if !c.loaded && c.loadErr != nil && c.loadErrGen == c.gen && c.cfg.dataSource() != SourceGrok {
+			return connector.Status{State: connector.StateError, Error: scrub(c.loadErr.Error(), Keys{})}
+		}
 		if c.cfg.dataSource() != SourceXAPI {
 			return c.grokStatusLocked()
 		}
@@ -318,17 +334,38 @@ var (
 	syncBudget = 3 * time.Minute
 )
 
+// isLoaded says whether saved credentials and local state have been read (or superseded by sign-in).
+func (c *Connector) isLoaded() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.loaded
+}
+
 // Run reads the keys and what was kept, then syncs every syncEvery until ctx ends (sooner when poked: signed in,
 // refresh asked for).
 func (c *Connector) Run(ctx context.Context) {
-	c.load(ctx)
+	loadErr := c.load(ctx)
 	done := make(chan struct{})
 	go func() { defer close(done); c.runGrok(ctx) }()
 	defer func() { <-done }()
 	retry := retryFirst
 	for ctx.Err() == nil {
 		wait := syncEvery
-		if c.signedIn() {
+		if !c.isLoaded() {
+			if loadErr == nil {
+				loadErr = c.load(ctx)
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if loadErr != nil {
+				wait, retry = retry, min(retry*2, retryLast)
+				loadErr = nil
+			} else {
+				retry = retryFirst
+			}
+		}
+		if c.isLoaded() && c.signedIn() {
 			sctx, cancel := context.WithTimeout(ctx, syncBudget)
 			err := c.Sync(sctx)
 			cancel()
@@ -375,23 +412,44 @@ type signIn struct {
 }
 
 // Load reads the sign-in and what was kept, and looks for grok (Run starts with it; tests call it).
-func (c *Connector) Load(ctx context.Context) { c.load(ctx); c.lookGrok() }
+func (c *Connector) Load(ctx context.Context) { _ = c.load(ctx); c.lookGrok() }
 
 // load reads the secret and the files once. A sign-in or sign-out while it reads wins: what it read is dropped.
-func (c *Connector) load(ctx context.Context) {
+// A transient secrets.Load failure leaves c.loaded false so a later Load or Run iteration can retry and recover.
+func (c *Connector) load(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	c.mu.Lock()
 	if c.loaded {
 		c.mu.Unlock()
-		return
+		return nil
 	}
 	s, gen := c.secrets, c.gen
 	c.mu.Unlock()
 	var in signIn
 	if s != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		lctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		raw, err := s.Load(lctx)
 		cancel()
-		if err == nil && len(raw) > 0 {
+		if err != nil {
+			c.loadGrok()
+			c.lookGrok()
+			if !errors.Is(err, context.Canceled) {
+				log.Printf("x: loading saved credentials failed, will retry: %s", scrub(err.Error(), Keys{}))
+				c.mu.Lock()
+				if !c.loaded && c.gen == gen {
+					c.loadErr = err
+					c.loadErrGen = gen
+				}
+				c.mu.Unlock()
+			}
+			return err
+		}
+		if len(raw) > 0 {
 			_ = json.Unmarshal(raw, &in)
 		}
 	}
@@ -413,9 +471,10 @@ func (c *Connector) load(ctx context.Context) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.loaded || c.gen != gen {
-		return // signed in or out meanwhile: that is what holds now
+		return nil // signed in or out meanwhile: that is what holds now
 	}
 	c.loaded = true
+	c.loadErr = nil
 	if in.complete() && (in.AuthMode == "bearer" || in.UserID != "") && !c.keys.complete() {
 		c.keys, c.me = in.Keys, Account{ID: in.UserID, Username: in.Username, Name: in.Name}
 	}
@@ -426,6 +485,7 @@ func (c *Connector) load(ctx context.Context) {
 	for _, p := range mentions {
 		c.mentions[p.ID] = p
 	}
+	return nil
 }
 
 // save writes the files, if the sign-in is still gen. The snapshot and the writes happen under c.disk, so a wipe

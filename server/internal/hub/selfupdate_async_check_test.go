@@ -65,15 +65,15 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 	p := newCheckPublisher(t, "[]")
 	h, _, _, _ := updatingHub(t, p, update.Release)
 	u := h.upd
-	u.settings.Auto = new(false)
+	u.Settings.Auto = new(false)
 
 	var manifests, downloads atomic.Int32
 	releaseDownload := make(chan struct{})
 	var releaseOnce sync.Once
 	unblock := func() { releaseOnce.Do(func() { close(releaseDownload) }) }
 	t.Cleanup(unblock)
-	transport := u.client.Transport
-	u.client.Transport = updateCheckTransport(func(r *http.Request) (*http.Response, error) {
+	transport := u.Client.Transport
+	u.Client.Transport = updateCheckTransport(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case r.URL.Path == testFeedPath():
 			manifests.Add(1)
@@ -88,8 +88,7 @@ func TestAsyncUpdateCheckSlowCandidateAndLegacyJoin(t *testing.T) {
 		return transport.RoundTrip(r)
 	})
 
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	ctx, cancel := context.WithCancel(t.Context())
 	first := decodeCheckReply[checkProgressFixture](t, serveUpdateCheck(ctx, mux, "POST", "?async=1", "{}"), 202)
 	cancel() // Disconnecting the initiating client must leave the shared download running.
@@ -150,9 +149,8 @@ func TestAsyncUpdateCheckReturnsCandidateBlock(t *testing.T) {
 	p := newCheckPublisher(t, `[{"category":"config","severity":"blocking","code":"check_required","next_step":"review_update"}]`)
 	h, _, _, _ := updatingHub(t, p, update.Release)
 	u := h.upd
-	u.settings.Auto = new(false)
-	mux := http.NewServeMux()
-	u.routes(mux)
+	u.Settings.Auto = new(false)
+	mux := updateTestMux(u)
 	w := serveUpdateCheck(t.Context(), mux, "POST", "?async=1", `{"preview":true}`)
 	if w.Code == http.StatusAccepted {
 		pending := decodeCheckReply[checkProgressFixture](t, w, 202)
@@ -166,7 +164,7 @@ func TestAsyncUpdateCheckReturnsCandidateBlock(t *testing.T) {
 		t.Fatalf("missing candidate block or reason: %+v", status)
 	}
 	if status.Upgrade == nil || status.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || len(status.Upgrade.Checks) != 1 ||
-		status.Upgrade.Checks[0].Code != proto.HubUpgradeCodeCheckRequired || u.wantsAuto() {
+		status.Upgrade.Checks[0].Code != proto.HubUpgradeCodeCheckRequired || u.WantsAuto() {
 		t.Fatalf("candidate finding = %+v", status.Upgrade)
 	}
 }
@@ -176,7 +174,7 @@ func TestAsyncUpdateCheckReadsOriginalPublisherFailure(t *testing.T) {
 	h, _, _, _ := updatingHub(t, p, update.Release)
 	u := h.upd
 	unblock := make(chan struct{})
-	u.client.Transport = updateCheckTransport(func(r *http.Request) (*http.Response, error) {
+	u.Client.Transport = updateCheckTransport(func(r *http.Request) (*http.Response, error) {
 		select {
 		case <-unblock:
 			return nil, errors.New("fixture publisher unavailable")
@@ -184,8 +182,7 @@ func TestAsyncUpdateCheckReadsOriginalPublisherFailure(t *testing.T) {
 			return nil, r.Context().Err()
 		}
 	})
-	mux := http.NewServeMux()
-	u.routes(mux)
+	mux := updateTestMux(u)
 	w := serveUpdateCheck(t.Context(), mux, "POST", "?async=1", "{}")
 	close(unblock)
 	job := decodeCheckReply[checkProgressFixture](t, w, 202)

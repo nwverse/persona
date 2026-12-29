@@ -1,6 +1,7 @@
 import { mcpToolNames } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { join, resolve } from 'node:path'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { answerOf, createDshRuntime, launchersOfDshModels, parseDshModels, resolveDshModel } from '../lib/dsh.js'
 
@@ -1312,25 +1313,28 @@ test('a preset setter failure admits no assistant Plan prompt under the previous
 
 test('the assistant\'s approvals go to the phone even with the Web GUI open; its memory writes are not asked', async (t) => {
   const { n, ctl, ev, rt } = await setup(t, { assistant: true, liveClient: true })
-  ctl.add('session-asst', { cwd: '/home/u/.persona/assistant' })
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memRoot = resolve('/m')
+  const memoryDir = join(memRoot, 'memory')
+  ctl.add('session-asst', { cwd: asstCwd })
   ctl.add('session-web', { cwd: '/w/app' })
   rt.start()
   await n.ready
   await until('listed', () => n.last('runtime.sessions')?.sessions.length === 2)
-  await n.peer.call('session.send', { session_id: 'session-asst', text: 'x', assistant: true, memory_dir: '/m/memory', mode: 'default' })
+  await n.peer.call('session.send', { session_id: 'session-asst', text: 'x', assistant: true, memory_dir: memoryDir, mode: 'default' })
   n.resolve = () => ({ allow: true })
   const ask = (sid, callId) => ev.waterfall('approval/request', { agent: { session: { id: sid } }, toolName: 'bash', callId }, () => 'web-gui')
   assert.equal(await ask('session-web', 'c0'), 'web-gui', 'a browser is open: the Web GUI asks for its own sessions')
   assert.equal(await ask('session-asst', 'c1'), 'allowed-once')
   assert.equal(n.asked.length, 1)
   ev.emit('session/event', { id: 'session-asst' }, { type: 'assistant/message', seq: 5, data: { message: { content: [
-    { type: 'tool-call', id: 'w1', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/tea.md', content: 'x' }) },
-    { type: 'tool-call', id: 'w2', name: 'write', arguments: JSON.stringify({ file_path: '/m/other.md', content: 'x' }) },
+    { type: 'tool-call', id: 'w1', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'tea.md'), content: 'x' }) },
+    { type: 'tool-call', id: 'w2', name: 'write', arguments: JSON.stringify({ file_path: join(memRoot, 'other.md'), content: 'x' }) },
     { type: 'tool-call', id: 'w3', name: 'write', arguments: JSON.stringify({ file_path: 'SOUL.md', content: 'x' }) },
     { type: 'tool-call', id: 'w4', name: 'edit', arguments: JSON.stringify({ file_path: 'sub/evil.sh', old_string: 'a', new_string: 'b' }) },
-    { type: 'tool-call', id: 'w5', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/..notes.md', content: 'x' }) },
-    { type: 'tool-call', id: 'w6', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory', content: 'x' }) },
-    { type: 'tool-call', id: 'w7', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/bad\0.md', content: 'x' }) },
+    { type: 'tool-call', id: 'w5', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, '..notes.md'), content: 'x' }) },
+    { type: 'tool-call', id: 'w6', name: 'write', arguments: JSON.stringify({ file_path: memoryDir, content: 'x' }) },
+    { type: 'tool-call', id: 'w7', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'bad\0.md'), content: 'x' }) },
   ] } } })
   assert.equal(await ask('session-asst', 'w1'), 'allowed-once')
   assert.equal(n.asked.length, 1, 'a memory write is not asked')
@@ -2637,11 +2641,13 @@ test('assistant session.start applies permission_mode preset, context, and memor
   await n.ready
 
   // Turn 1 with plan permission_mode + context + client_msg_id must apply read-only before prompt admission.
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memoryDir = resolve('/m/memory')
   const first = await n.peer.call('session.start', {
-    cwd: '/home/u/.persona/assistant',
+    cwd: asstCwd,
     assistant: true,
     permission_mode: 'plan',
-    memory_dir: '/m/memory',
+    memory_dir: memoryDir,
     context: '<persona-context>\nnow\n</persona-context>',
     prompt: 'inspect only',
     client_msg_id: 'asst-start-plan',
@@ -2659,7 +2665,7 @@ test('assistant session.start applies permission_mode preset, context, and memor
   // Promptless assistant start with permission_mode: 'plan' preserves mode for the subsequent send.
   activePreset = 'danger-full-access'
   const second = await n.peer.call('session.start', {
-    cwd: '/home/u/.persona/assistant',
+    cwd: asstCwd,
     assistant: true,
     permission_mode: 'plan',
   })
@@ -2675,10 +2681,10 @@ test('assistant session.start applies permission_mode preset, context, and memor
 
   // Assistant start in default mode with memory_dir auto-approves memory writes on turn 1.
   const third = await n.peer.call('session.start', {
-    cwd: '/home/u/.persona/assistant',
+    cwd: asstCwd,
     assistant: true,
     permission_mode: 'default',
-    memory_dir: '/m/memory',
+    memory_dir: memoryDir,
     prompt: 'record note',
   })
   ev.emit('session/event', { id: third.session.session_id }, {
@@ -2686,7 +2692,7 @@ test('assistant session.start applies permission_mode preset, context, and memor
     seq: 1,
     data: {
       message: {
-        content: [{ type: 'tool-call', id: 'mem-w1', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/note.md' }) }],
+        content: [{ type: 'tool-call', id: 'mem-w1', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'note.md') }) }],
       },
     },
   })
@@ -2711,7 +2717,9 @@ test('send validates content and serializes assistant mode, memory_dir, and runn
     },
   }
   const { n, ctl, ev, rt } = await setup(t, { assistant: true, liveClient: true, agents, permissionPresets })
-  ctl.add(id, { cwd: '/home/u/.persona/assistant' })
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memoryDir = resolve('/m/memory')
+  ctl.add(id, { cwd: asstCwd })
   let holdFirstPrompt = false
   let enteredFirstPrompt
   const firstEntered = new Promise((resolve) => { enteredFirstPrompt = resolve })
@@ -2745,13 +2753,13 @@ test('send validates content and serializes assistant mode, memory_dir, and runn
 
   // 1. Establish plan mode, then verify a rejected empty send cannot overwrite mode to default.
   await n.peer.call('session.send', {
-    session_id: id, assistant: true, mode: 'plan', memory_dir: '/m/memory', text: 'stay in plan',
+    session_id: id, assistant: true, mode: 'plan', memory_dir: memoryDir, text: 'stay in plan',
   })
   await assert.rejects(
     n.peer.call('session.send', { session_id: id, assistant: true, mode: 'default', text: '   ' }),
     { code: 'bad_request' },
   )
-  emitWriteCall(1, 'w-empty-reject', '/m/memory/after-empty.md')
+  emitWriteCall(1, 'w-empty-reject', join(memoryDir, 'after-empty.md'))
   assert.equal(await askWrite('w-empty-reject'), 'allowed-once')
   assert.equal(n.asked.length, 1, 'rejected empty send must not overwrite plan mode to default')
 
@@ -2761,25 +2769,25 @@ test('send validates content and serializes assistant mode, memory_dir, and runn
     n.peer.call('session.send', { session_id: id, assistant: true, mode: 'default', text: 'try default' }),
     /preset switch failed/,
   )
-  emitWriteCall(2, 'w-preset-fail', '/m/memory/after-preset-fail.md')
+  emitWriteCall(2, 'w-preset-fail', join(memoryDir, 'after-preset-fail.md'))
   assert.equal(await askWrite('w-preset-fail'), 'allowed-once')
   assert.equal(n.asked.length, 2, 'failed applyPreset must keep plan mode intact')
 
   // 3. A queued default send behind an in-flight plan admission must neither bypass plan mode early nor use stale running=false.
   holdFirstPrompt = true
   const firstSend = n.peer.call('session.send', {
-    session_id: id, assistant: true, mode: 'plan', memory_dir: '/m/memory', text: 'plan turn', client_msg_id: 'plan-first',
+    session_id: id, assistant: true, mode: 'plan', memory_dir: memoryDir, text: 'plan turn', client_msg_id: 'plan-first',
   })
   await firstEntered
   const secondSend = n.peer.call('session.send', {
-    session_id: id, assistant: true, mode: 'default', memory_dir: '/m/memory', text: 'default turn', client_msg_id: 'default-second',
+    session_id: id, assistant: true, mode: 'default', memory_dir: memoryDir, text: 'default turn', client_msg_id: 'default-second',
   })
   // Give the RPC handler a tick to enter send() and enqueue behind firstSend while running is still false.
   await new Promise((resolve) => setTimeout(resolve, 20))
 
   // While plan-first is still active and turn/start fires, memory writes must still require approval.
   ev.emit('session/event', { id }, { type: 'turn/start', seq: 3, data: { turn: 1 } })
-  emitWriteCall(4, 'w-during-plan', '/m/memory/during-plan.md')
+  emitWriteCall(4, 'w-during-plan', join(memoryDir, 'during-plan.md'))
   assert.equal(await askWrite('w-during-plan'), 'allowed-once')
   assert.equal(n.asked.length, 3, 'queued default send must not unlock memoryWrite while earlier plan send is still admitting')
 
@@ -2790,7 +2798,227 @@ test('send validates content and serializes assistant mode, memory_dir, and runn
   assert.equal(secondPrompt?.mode, 'steer', 'queued send must re-check running state when its turn in promptQueues executes')
 
   // Once default-second is admitted, memory writes inside memory_dir are auto-approved.
-  emitWriteCall(5, 'w-after-default', '/m/memory/after-default.md')
+  emitWriteCall(5, 'w-after-default', join(memoryDir, 'after-default.md'))
   assert.equal(await askWrite('w-after-default'), 'allowed-once')
   assert.equal(n.asked.length, 3, 'admitted default send should now allow memoryWrite without asking')
+})
+
+test('dsh start() is idempotent without duplicating bus listeners and stop() fences late readDshModels()', async (t) => {
+  const n = await startFakeNode(t, { tools: [] })
+  const ctl = controller()
+  const ev = bus()
+  const activeListeners = new Map()
+  const countedOn = (name, fn, opts) => {
+    const off = ev.on(name, fn, opts)
+    activeListeners.set(name, (activeListeners.get(name) ?? 0) + 1)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      activeListeners.set(name, (activeListeners.get(name) ?? 1) - 1)
+      off()
+    }
+  }
+
+  let modelsCalls = 0
+  const firstModelsGate = deferred()
+  const rt = createDshRuntime({
+    controller: ctl,
+    on: countedOn,
+    models: {
+      async list() {
+        modelsCalls++
+        if (modelsCalls === 1) {
+          await firstModelsGate.promise
+          return [{ id: 'stale-model', name: 'Stale Model', default: true }]
+        }
+        return [{ id: 'fresh-model', name: 'Fresh Model', default: true }]
+      },
+    },
+  }, { socketPath: n.path, pushDelayMs: 5, retryMs: 20, assistant: true })
+  t.after(() => {
+    firstModelsGate.resolve()
+    rt.stop()
+  })
+
+  rt.start()
+  const listenersAfterFirst = activeListeners.get('approval/request')
+  assert.equal(listenersAfterFirst, 1)
+
+  // Calling start() a second time while already started must not duplicate listeners.
+  rt.start()
+  assert.equal(activeListeners.get('approval/request'), 1, 'repeated start() must not register duplicate bus listeners')
+  assert.equal(activeListeners.get('tools/pre-execute'), 1, 'repeated start() must not register duplicate pre-execute listeners')
+
+  // Stop while the initial readDshModels() is still in flight; then restart so a fresh model list loads.
+  await n.ready
+  rt.stop()
+  assert.equal(activeListeners.get('approval/request'), 0, 'stop() must dispose all bus listeners')
+
+  const hellosBefore = n.hellos
+  rt.start()
+  await until('restarted hello', () => n.hellos > hellosBefore && n.peer && !n.peer.closed)
+  const latestLauncherModel = () => n.last('runtime.launchers')?.launchers?.[0]?.model ?? n.hello?.launchers?.[0]?.model
+  await until('fresh launcher published', () => latestLauncherModel() === 'Fresh Model')
+
+  // Resolve the stale pre-stop readDshModels() call: it must not overwrite the fresh launcher catalog.
+  firstModelsGate.resolve()
+  await new Promise((r) => setTimeout(r, 30))
+  assert.equal(
+    latestLauncherModel(),
+    'Fresh Model',
+    'stale pre-stop readDshModels() must not overwrite restarted launchers',
+  )
+})
+
+test('dsh failed session.start rolls back assistant memoryDir and session.close clears assistant state', async (t) => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const realMem = mkdtempSync(join(tmpdir(), 'dsh-mem-close-'))
+  t.after(() => rmSync(realMem, { recursive: true, force: true }))
+
+  const archived = new Set()
+  let failPrompt = false
+  let nextId = 1
+  const { n, ctl, ev, rt } = await setup(t, {
+    assistant: true,
+    interactions: 'phone',
+    workspace: {
+      get archivedSessionIds() { return [...archived] },
+      async archiveSession(id) { archived.add(id) },
+    },
+  })
+  ctl.create = async ({ cwd }) => {
+    const id = `asst-sess-${nextId++}`
+    ctl.add(id, { cwd, blank: true })
+    return { sessionId: id }
+  }
+  const origPrompt = ctl.prompt.bind(ctl)
+  ctl.prompt = async (req) => {
+    if (failPrompt) throw new Error('prompt delivery failed')
+    return origPrompt(req)
+  }
+  rt.start()
+  await n.ready
+  n.resolve = () => ({ allow: false })
+
+  const emitWrite = (id, seq, callId) => {
+    ev.emit('session/event', { id }, {
+      type: 'assistant/message',
+      seq,
+      data: { message: { content: [{ type: 'tool-call', id: callId, name: 'write', arguments: JSON.stringify({ file_path: join(realMem, 'note.md') }) }] } },
+    })
+  }
+  const askWrite = (id, callId) =>
+    ev.waterfall('approval/request', { agent: { session: { id } }, toolName: 'write', callId }, () => 'web-gui')
+
+  // 1. Failed session.start (prompt rejects) must roll back assistants entry so memoryWrite does NOT auto-approve.
+  failPrompt = true
+  await assert.rejects(
+    n.peer.call('session.start', { cwd: '/tmp/work', assistant: true, mode: 'default', memory_dir: realMem, prompt: 'boom' }),
+    /prompt delivery failed/,
+  )
+  emitWrite('asst-sess-1', 1, 'call-failed-start')
+  assert.notEqual(
+    await askWrite('asst-sess-1', 'call-failed-start'),
+    'allowed-once',
+    'failed session.start must roll back assistant memoryDir so memoryWrite does not auto-approve',
+  )
+
+  // 2. Successful assistant start auto-approves memoryWrite while active, then session.close revokes it.
+  failPrompt = false
+  const started = await n.peer.call('session.start', { cwd: '/tmp/work', assistant: true, mode: 'default', memory_dir: realMem, prompt: 'ok' })
+  const sid = started.session.session_id
+  emitWrite(sid, 1, 'call-active')
+  assert.equal(await askWrite(sid, 'call-active'), 'allowed-once', 'active assistant session auto-approves memory write')
+
+  await n.peer.call('session.close', { session_id: sid })
+  emitWrite(sid, 2, 'call-after-close')
+  assert.notEqual(
+    await askWrite(sid, 'call-after-close'),
+    'allowed-once',
+    'closed/archived assistant session must not retain memoryDir auto-approval',
+  )
+})
+
+test('seeded interleaving: start()/stop() cycles and delayed readDshModels() preserve exact listener counts and launcher freshness', async (t) => {
+  const n = await startFakeNode(t, { tools: [] })
+  const ctl = controller()
+  const ev = bus()
+  const activeListeners = new Map()
+  const countedOn = (name, fn, opts) => {
+    const off = ev.on(name, fn, opts)
+    activeListeners.set(name, (activeListeners.get(name) ?? 0) + 1)
+    let disposed = false
+    return () => {
+      if (disposed) return
+      disposed = true
+      activeListeners.set(name, (activeListeners.get(name) ?? 1) - 1)
+      off()
+    }
+  }
+
+  const pendingModelReads = []
+  let callSeq = 0
+  const rt = createDshRuntime({
+    controller: ctl,
+    on: countedOn,
+    models: {
+      async list() {
+        const idx = ++callSeq
+        const gate = deferred()
+        pendingModelReads.push({ idx, gate })
+        await gate.promise
+        return [{ id: `model-${idx}`, name: `Model ${idx}`, default: true }]
+      },
+    },
+  }, { socketPath: n.path, pushDelayMs: 5, retryMs: 20, assistant: true })
+  t.after(() => {
+    for (const r of pendingModelReads) r.gate.resolve()
+    rt.stop()
+  })
+
+  // Deterministic PRNG (mulberry32).
+  let seed = 0xc2b2ae35
+  const nextRand = () => {
+    seed = (seed + 0x6d2b79f5) | 0
+    let z = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+    z ^= z + Math.imul(z ^ (z >>> 7), 61 | z)
+    return ((z ^ (z >>> 14)) >>> 0) / 4294967296
+  }
+
+  let running = false
+  for (let round = 0; round < 16; round++) {
+    const op = Math.floor(nextRand() * 3)
+    if (op === 0) {
+      rt.start()
+      running = true
+    } else if (op === 1) {
+      rt.start()
+      rt.start()
+      running = true
+    } else {
+      rt.stop()
+      running = false
+    }
+    assert.equal(
+      activeListeners.get('approval/request') ?? 0,
+      running ? 1 : 0,
+      `round ${round}: listener count mismatch`,
+    )
+    assert.equal(
+      activeListeners.get('tools/pre-execute') ?? 0,
+      running ? 1 : 0,
+      `round ${round}: pre-execute listener count mismatch`,
+    )
+    if (pendingModelReads.length && nextRand() < 0.5) {
+      const oldest = pendingModelReads.shift()
+      oldest.gate.resolve()
+      await Promise.resolve()
+    }
+  }
+  for (const r of pendingModelReads.splice(0)) r.gate.resolve()
+  rt.stop()
+  assert.equal(activeListeners.get('approval/request') ?? 0, 0)
+  assert.equal(activeListeners.get('tools/pre-execute') ?? 0, 0)
 })

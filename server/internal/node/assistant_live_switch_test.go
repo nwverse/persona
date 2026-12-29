@@ -5,12 +5,16 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
+	"pgregory.net/rapid"
 )
 
 // liveSwitchStart is a conversation idle on fakeCLI, started on model m1 at process fingerprint proc.
@@ -67,12 +71,10 @@ func conversationControls(t *testing.T, f *cliFixture, id string, p *assistantPr
 			p.mu.Unlock()
 		},
 		PendingApproval: func(pending bool) {
-			n.agyIdleMu.Lock()
-			defer n.agyIdleMu.Unlock()
 			if pending {
-				n.pendingIxSessions = map[string]bool{id: true}
+				n.setPendingInteractionSessions([]string{id})
 			} else {
-				delete(n.pendingIxSessions, id)
+				n.setPendingInteractionSessions(nil)
 			}
 		},
 		PendingFailed: func() bool {
@@ -222,67 +224,45 @@ func TestModelStartKeyKeepsConfiguredSmallModelRouteAndLiveSwitches(t *testing.T
 	}
 }
 
-// Switching from a standard-effort model (medium) to a folded-suffix model (gemini-4-neon-high -> gemini-4-neon-xhigh)
-// must update displayed effort (modesOf / sessionInfo) without sending redundant apply_flag_settings to Claude Code.
-func TestFoldedSuffixEffortUpdatesDisplayedEffortWithoutWireControl(t *testing.T) {
+func foldedEffortFixture(t *testing.T, models []string) testkit.FoldedEffortHarness {
 	f := cliTestBash(t)
 	modelProbeCache.Lock()
-	for _, m := range []string{"claude-sonnet-5-5", "gemini-4-neon-high", "gemini-4-neon-xhigh"} {
+	for _, m := range models {
 		modelProbeCache.results[f.n.home+"\x00claude\x00"+m] = modelProbeResult{at: time.Now(), agent: "claude"}
 	}
 	modelProbeCache.Unlock()
-	cwd := t.TempDir()
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "turn 1", nil, "default", "medium",
-		modelExecution{Model: "claude-sonnet-5-5", Effort: "medium", UseEffort: true, Fingerprint: "fp-1", ProcFingerprint: "proc"})
-	if err != nil {
-		t.Fatal(err)
+	cwd, id := t.TempDir(), ""
+	var first *assistantProc
+	return testkit.FoldedEffortHarness{
+		Send: func(text, mode, effort, model, specEffort, fp string) error {
+			exec := modelExecution{Model: model, Effort: effort, UseEffort: true, Fingerprint: fp, ProcFingerprint: "proc"}
+			if specEffort != "" {
+				exec = exec.withExec(&proto.ExecTurn{Spec: proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: specEffort}, WireModel: model})
+			}
+			gotID, err := f.n.assistantSend(context.Background(), id, cwd, "claude", text, nil, mode, effort, exec)
+			if err != nil {
+				return err
+			}
+			id = gotID
+			f.idle(t, id)
+			if first == nil {
+				first = f.proc(id)
+			}
+			return nil
+		},
+		Effort:     func() string { _, eff := f.n.modesOf(id); return eff },
+		ProcEffort: func() string { p := f.proc(id); p.mu.Lock(); defer p.mu.Unlock(); return p.effort },
+		LiveSwitch: func(model, effort, fp string) bool {
+			return f.n.liveSwitch(context.Background(), first, "claude", modelExecution{Model: model, Effort: effort, UseEffort: true, Fingerprint: fp, ProcFingerprint: "proc"})
+		},
+		SameProcess: func() bool { return f.proc(id) == first },
+		Starts:      f.starts,
+		Stdin:       func() string { return f.file("stdin.jsonl") },
 	}
-	f.idle(t, id)
-	if _, eff := f.n.modesOf(id); eff != "medium" {
-		t.Fatalf("initial effort = %q, want medium", eff)
-	}
-	p := f.proc(id)
+}
 
-	// Switch to folded gemini-4-neon-high: wire effort is "" (omitted), Exec.Spec.Effort is "high".
-	beforeFlagCount := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`)
-	highExec := &proto.ExecTurn{
-		Spec:      proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: "high"},
-		WireModel: "gemini-4-neon-high",
-	}
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 2", nil, "", "",
-		(modelExecution{Model: "gemini-4-neon-high", Effort: "", UseEffort: true, Fingerprint: "fp-2", ProcFingerprint: "proc"}).withExec(highExec)); err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	if f.proc(id) != p || f.starts() != 1 {
-		t.Fatalf("folded switch restarted process (%d starts)", f.starts())
-	}
-	if _, eff := f.n.modesOf(id); eff != "high" {
-		t.Fatalf("effort after folded high = %q, want high (stale effort must not linger)", eff)
-	}
-	if got := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`); got != beforeFlagCount {
-		t.Fatalf("folded model sent extra apply_flag_settings (%d -> %d)", beforeFlagCount, got)
-	}
-
-	// Switch to folded gemini-4-neon-xhigh: displayed effort moves to xhigh, still zero apply_flag_settings and zero restart.
-	xhighExec := &proto.ExecTurn{
-		Spec:      proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: "xhigh"},
-		WireModel: "gemini-4-neon-xhigh",
-	}
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 3", nil, "", "",
-		(modelExecution{Model: "gemini-4-neon-xhigh", Effort: "", UseEffort: true, Fingerprint: "fp-3", ProcFingerprint: "proc"}).withExec(xhighExec)); err != nil {
-		t.Fatal(err)
-	}
-	f.idle(t, id)
-	if f.proc(id) != p || f.starts() != 1 {
-		t.Fatalf("folded high -> xhigh restarted process (%d starts)", f.starts())
-	}
-	if _, eff := f.n.modesOf(id); eff != "xhigh" {
-		t.Fatalf("effort after folded xhigh = %q, want xhigh", eff)
-	}
-	if got := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`); got != beforeFlagCount {
-		t.Fatalf("folded xhigh sent extra apply_flag_settings (%d -> %d)", beforeFlagCount, got)
-	}
+func TestFoldedSuffixEffortUpdatesDisplayedEffortWithoutWireControl(t *testing.T) {
+	testkit.CheckFoldedSuffixEffortUpdatesDisplayedEffortWithoutWireControl(t, foldedEffortFixture(t, []string{"claude-sonnet-5-5", "gemini-4-neon-high", "gemini-4-neon-xhigh"}))
 }
 
 // liveSwitch does not switch a process live (the caller falls back to --resume) for another process's key, a working
@@ -313,106 +293,7 @@ func TestLiveSwitchFallsBackWhereItCannotSwitchLive(t *testing.T) {
 }
 
 func TestLiveSwitchClearsEffortBackToAuto(t *testing.T) {
-	t.Run("explicit effort to default sends effortLevel null and stays idle on repeat", func(t *testing.T) {
-		f := cliTestBash(t)
-		modelProbeCache.Lock()
-		for _, m := range []string{"m1", "m2"} {
-			modelProbeCache.results[f.n.home+"\x00claude\x00"+m] = modelProbeResult{at: time.Now(), agent: "claude"}
-		}
-		modelProbeCache.Unlock()
-		cwd := t.TempDir()
-		highExec := modelExecution{Model: "m1", Effort: "high", UseEffort: true, Fingerprint: "fp-high", ProcFingerprint: "proc"}
-		id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "turn 1", nil, "default", "high", highExec)
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		p := f.proc(id)
-
-		defExec := modelExecution{Model: "m2", Effort: "", UseEffort: true, Fingerprint: "fp-default", ProcFingerprint: "proc"}
-		if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 2", nil, "", "", defExec); err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		if f.proc(id) != p || f.starts() != 1 {
-			t.Fatalf("clearing effort restarted process (%d starts)", f.starts())
-		}
-		stdin := f.file("stdin.jsonl")
-		if !strings.Contains(stdin, `"effortLevel":null`) {
-			t.Fatalf("expected apply_flag_settings effortLevel:null, got:\n%s", stdin)
-		}
-		p.mu.Lock()
-		gotProcEffort := p.effort
-		p.mu.Unlock()
-		if gotProcEffort != effortAuto {
-			t.Fatalf("p.effort = %q, want %q", gotProcEffort, effortAuto)
-		}
-		if _, eff := f.n.modesOf(id); eff != effortAuto {
-			t.Fatalf("modesOf effort = %q, want %q", eff, effortAuto)
-		}
-
-		// Repeating the same default-effort execution must neither re-trigger liveSwitch nor send another control request.
-		if f.n.liveSwitch(context.Background(), p, "claude", defExec) {
-			t.Fatal("repeated default-effort execution redundantly triggered liveSwitch")
-		}
-		beforeFlags := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`)
-		if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 3", nil, "", "", defExec); err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		if f.proc(id) != p || f.starts() != 1 {
-			t.Fatalf("repeated default-effort turn restarted process (%d starts)", f.starts())
-		}
-		if got := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`); got != beforeFlags {
-			t.Fatalf("repeated default-effort turn sent extra apply_flag_settings (%d -> %d)", beforeFlags, got)
-		}
-	})
-
-	t.Run("folded suffix back to non-folded default clears prior wire effort", func(t *testing.T) {
-		f := cliTestBash(t)
-		modelProbeCache.Lock()
-		for _, m := range []string{"claude-sonnet-5-5", "gemini-4-neon-high"} {
-			modelProbeCache.results[f.n.home+"\x00claude\x00"+m] = modelProbeResult{at: time.Now(), agent: "claude"}
-		}
-		modelProbeCache.Unlock()
-		cwd := t.TempDir()
-		id, err := f.n.assistantSend(context.Background(), "", cwd, "claude", "turn 1", nil, "default", "medium",
-			modelExecution{Model: "claude-sonnet-5-5", Effort: "medium", UseEffort: true, Fingerprint: "fp-1", ProcFingerprint: "proc"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		p := f.proc(id)
-
-		beforeFlags := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`)
-		folded := &proto.ExecTurn{
-			Spec:      proto.ExecutionSpec{Runtime: "claude", Channel: "gw", Model: "gemini-4-neon", Effort: "high"},
-			WireModel: "gemini-4-neon-high",
-		}
-		if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 2", nil, "", "",
-			(modelExecution{Model: "gemini-4-neon-high", Effort: "", UseEffort: true, Fingerprint: "fp-2", ProcFingerprint: "proc"}).withExec(folded)); err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		if got := strings.Count(f.file("stdin.jsonl"), `"subtype":"apply_flag_settings"`); got != beforeFlags {
-			t.Fatalf("folded switch sent unexpected apply_flag_settings (%d -> %d)", beforeFlags, got)
-		}
-
-		if _, err := f.n.assistantSend(context.Background(), id, cwd, "claude", "turn 3", nil, "", "",
-			modelExecution{Model: "claude-sonnet-5-5", Effort: "", UseEffort: true, Fingerprint: "fp-3", ProcFingerprint: "proc"}); err != nil {
-			t.Fatal(err)
-		}
-		f.idle(t, id)
-		if f.proc(id) != p || f.starts() != 1 {
-			t.Fatalf("switching back from folded restarted process (%d starts)", f.starts())
-		}
-		if !strings.Contains(f.file("stdin.jsonl"), `"effortLevel":null`) {
-			t.Fatalf("expected effortLevel:null when leaving folded model for non-folded default:\n%s", f.file("stdin.jsonl"))
-		}
-		if _, eff := f.n.modesOf(id); eff != effortAuto {
-			t.Fatalf("modesOf effort = %q, want %q", eff, effortAuto)
-		}
-	})
+	testkit.CheckLiveSwitchClearsEffortBackToAuto(t, foldedEffortFixture)
 }
 
 func TestConversationModesRespectPendingApproval(t *testing.T) {
@@ -428,16 +309,24 @@ func TestConversationModesRespectPendingApproval(t *testing.T) {
 	testkit.CheckConversationModesRespectPendingApproval(t, conversationControls(t, f, id, p))
 }
 
-func TestConversationModesCodexActiveTurn(t *testing.T) {
+// codexModesFixture is a Codex conversation whose turn "active" runs. No settle timer looks at it.
+func codexModesFixture(t *testing.T) (*Node, *assistantProc, *codexConn, *fakeAppServer) {
+	t.Helper()
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	p, c, f := newFakeCodex(t, n, t.TempDir())
 	p.id, c.threadID, c.turnID = testThread, testThread, "active"
-	c.asks["waiting"] = func() { t.Error("answered approval") }
+	p.born, p.settleArmed = time.Now().Add(-time.Hour), true
 	p.model = modelExecution{Model: "selected", UseEffort: true, Effort: "low"}
 	c.models = map[string]codexModelEfforts{"selected": {levels: []string{"low", "high"}}}
 	n.state.put(testThread, sessionState{Launcher: "codex", Cwd: p.cwd, OriginKnown: true, AppMode: proto.ModeDefault})
 	n.processes.Register(testThread, "", p)
+	return n, p, c, f
+}
+
+func TestConversationModesCodexActiveTurn(t *testing.T) {
+	n, p, c, f := codexModesFixture(t)
+	c.asks["waiting"] = func() { t.Error("answered approval") }
 	queueConversationEdit(t, n, testThread, proto.ModeBypass, "")
 	queueConversationEdit(t, n, testThread, "", "high")
 	if got := n.codexPermissionMode(testThread); got != proto.ModeDefault || len(f.sent("thread/settings/update")) != 0 {
@@ -461,6 +350,182 @@ func TestConversationModesCodexActiveTurn(t *testing.T) {
 	}
 	if len(turns) != 1 || json.Unmarshal(turns[0].Params, &turn) != nil || turn.ThreadID != testThread || turn.ApprovalPolicy != "never" || turn.SandboxPolicy.Type != "dangerFullAccess" || turn.Model != "selected" || turn.Effort != "high" {
 		t.Fatalf("turn: %+v", turn)
+	}
+}
+
+// codexTerminalFixture is codexModesFixture with native thread settings and one background terminal that never ends.
+func codexTerminalFixture(t *testing.T) (*Node, *assistantProc, *codexConn, *fakeAppServer) {
+	t.Helper()
+	n, p, c, f := codexModesFixture(t)
+	sandbox := codexSandboxPolicy("auto", t.TempDir())
+	sandbox["excludeSlashTmp"], sandbox["excludeTmpdirEnvVar"] = true, true
+	f.results["thread/resume"] = map[string]any{"thread": map[string]any{"id": testThread}, "model": "selected", "approvalPolicy": "on-request", "approvalsReviewer": "user", "sandbox": sandbox}
+	f.results["thread/backgroundTerminals/list"] = map[string]any{"data": []any{map[string]any{"command": "find /tmp/stalled"}}}
+	assistantPermissionUpdates(t, f, map[string]any{"approvalPolicy": "on-request", "sandboxPolicy": sandbox})
+	if err := c.start(t.Context(), testThread, p.cwd, true); err != nil || !c.permissions.Supported() || !c.syncTasks(t.Context()) || len(p.tasks) != 1 {
+		t.Fatalf("no native settings or terminal: %v, tasks %q", err, p.tasks)
+	}
+	t.Cleanup(func() { // ends the settle look's timers
+		p.mu.Lock()
+		p.tasks = nil
+		p.mu.Unlock()
+	})
+	return n, p, c, f
+}
+
+// A background terminal that never ends does not keep an edit pending once the turn is over (#39558), and neither the
+// edit nor the next message ends the terminal.
+func TestConversationModesCodexOnlyTerminalLeft(t *testing.T) {
+	for name, edit := range map[string]struct{ mode, effort, approval, wantEffort string }{"permission": {proto.ModeBypass, "", "never", "low"}, "effort": {"", "high", "untrusted", "high"}} {
+		t.Run(name, func(t *testing.T) {
+			n, p, c, f := codexTerminalFixture(t)
+			queueConversationEdit(t, n, testThread, edit.mode, edit.effort)
+			probes := len(f.sent("thread/settings/update"))
+			c.notification("turn/completed", json.RawMessage(`{"threadId":"`+testThread+`","turn":{"id":"active","status":"completed"}}`))
+			c.syncTasks(t.Context()) // the one the end of the turn asks for
+			p.lastOut.Store(0)       // quiet since the fixture's birth
+			n.roundSettled(p)
+			if mode, effort, failed := n.assistantExec().PendingModes(testThread); mode+effort != "" || failed || len(f.sent("thread/settings/update")) != probes+1 {
+				t.Fatalf("still pending after the turn settled: %q %q failed=%t", mode, effort, failed)
+			}
+			if _, err := n.assistantSend(t.Context(), testThread, p.cwd, "codex", "next", nil, "", "", p.model); err != nil {
+				t.Fatal(err)
+			}
+			var turn struct{ ApprovalPolicy, Effort string }
+			if turns := f.sent("turn/start"); len(turns) != 1 || json.Unmarshal(turns[0].Params, &turn) != nil || turn.ApprovalPolicy != edit.approval || turn.Effort != edit.wantEffort {
+				t.Fatalf("next turn: %d %+v", len(turns), turn)
+			}
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if len(p.tasks) != 1 || !p.alive() || p.stopped.Load() || n.processes.Session(testThread) != p || len(f.sent("thread/backgroundTerminals/clean")) != 0 {
+				t.Fatalf("lost the terminal or its process: tasks %q", p.tasks)
+			}
+		})
+	}
+}
+
+// conversationHolds turns on and off what codexapptest.EditWaits names, as often as asked.
+func conversationHolds(n *Node, p *assistantProc) map[string]func(on bool) {
+	live, exited, model := p.exited, make(chan struct{}), p.model
+	close(exited)
+	holds := map[string]func(bool){
+		"terminal":     func(on bool) { p.tasks = map[bool][]string{true: {"find /tmp/stalled"}}[on] },
+		"dead":         func(on bool) { p.exited = map[bool]chan struct{}{true: exited, false: live}[on] },
+		"replaced":     func(on bool) { n.processes.Register(testThread, "", map[bool]*assistantProc{true: {}, false: p}[on]) },
+		"busy":         func(on bool) { p.busy = on },
+		"compaction":   func(on bool) { p.compacting = on },
+		"manual":       func(on bool) { p.manual = on },
+		"release":      func(on bool) { p.releaseCompaction = on },
+		"held message": func(on bool) { p.written = map[bool][]assistantInput{true: {{queued: true}}}[on] },
+		"control":      func(on bool) { p.controls = map[bool]map[string]chan assistantControlResponse{true: {"c": nil}}[on] },
+		"card": func(on bool) {
+			if on {
+				n.setPendingInteractionSessions([]string{testThread})
+			} else {
+				n.setPendingInteractionSessions(nil)
+			}
+		},
+		"recovery": func(on bool) {
+			n.recoveryReg().Replace(map[bool]map[string]*assistantTurnRecovery{true: {testThread: {}}}[on])
+		},
+		"hook": codexapptest.Lasting(func() func() { return n.hookFlights.enter(testThread) }),
+		"live question": codexapptest.Lasting(func() func() {
+			_, leave := n.activeAskTable().Enter(context.Background(), proto.Interaction{SessionID: testThread})
+			return func() { leave() }
+		}),
+	}
+	if p.cx != nil {
+		holds["turn"] = func(on bool) { p.cx.turnID = map[bool]string{true: "active"}[on] }
+		holds["question"] = func(on bool) {
+			p.cx.asks = map[bool]map[string]context.CancelFunc{true: {"q": func() {}}, false: {}}[on]
+		}
+		holds["new process"] = func(on bool) { // started with a routine's read-only tools
+			p.codexRoutine, p.model = map[bool]string{true: "job"}[on], model
+			if on {
+				p.model.Strict, p.model.Source.Role, p.model.Source.Routine = true, "routine", "job"
+			}
+		}
+	}
+	return holds
+}
+
+// Whatever else holds the conversation still defers the edit while the terminal is listed.
+func TestConversationModesCodexTerminalAndWork(t *testing.T) {
+	for _, name := range append(codexapptest.EditHolds(), "new process") {
+		t.Run(name, func(t *testing.T) {
+			n, p, c, f := codexTerminalFixture(t)
+			holds := conversationHolds(n, p)
+			hold := func(name string, on bool) {
+				for _, mu := range []*sync.Mutex{&n.mu, &p.mu, &c.mu} {
+					mu.Lock()
+					defer mu.Unlock()
+				}
+				holds[name](on)
+			}
+			hold("turn", false)
+			hold(name, true)
+			probes := len(f.sent("thread/settings/update"))
+			queueConversationEdit(t, n, testThread, proto.ModeBypass, "high")
+			n.settleConversationEdit(p)
+			if mode, effort, _ := n.assistantExec().PendingModes(testThread); mode != proto.ModeBypass || effort != "high" || len(f.sent("thread/settings/update")) != probes {
+				t.Fatalf("applied under a hold: pending %q %q", mode, effort)
+			}
+			if name == "new process" {
+				hold("terminal", false) // which the new process would have ended
+			} else {
+				hold(name, false)
+			}
+			n.roundSettled(p)
+			if mode, effort, failed := n.assistantExec().PendingModes(testThread); mode+effort != "" || failed || len(f.sent("thread/settings/update")) != probes+1 {
+				t.Fatalf("still pending once released: %q %q failed=%t", mode, effort, failed)
+			}
+		})
+	}
+}
+
+// checkEditWaits has a conversation take steps and compares it with the model after each.
+func checkEditWaits(t rapid.TB, w codexapptest.EditWaits, steps []string) {
+	n := &Node{}
+	p := &assistantProc{agent: "claude", born: time.Now(), exited: make(chan struct{})}
+	if w.Codex {
+		p.agent, p.cx = "codex", &codexConn{n: n, p: p}
+	}
+	holds := conversationHolds(n, p)
+	for i, step := range append([]string{"mode:"}, steps...) {
+		w.Step(step)
+		for name, hold := range holds {
+			hold(w.On(name))
+		}
+		got := [3]bool{conversationRuntime{updateDeps{n}, p, w.Mode}.EditBlocked(testThread), n.conversationEditBlocked(testThread, p), n.conversationEditBlocked(testThread, nil)}
+		if want := [3]bool{w.Deferred(), w.Working(true), w.Working(false)}; got != want {
+			t.Fatalf("after %q: edit deferred, working, working without its process = %v, want %v", steps[:i], got, want)
+		}
+	}
+}
+
+// In any order of work, terminals, exits and modes, an edit waits exactly when the rule says so (#39558).
+func TestConversationEditWaitsProperty(t *testing.T) {
+	for name, w := range map[string]codexapptest.EditWaits{"codex": {Codex: true}, "claude": {}} {
+		t.Run(name, func(t *testing.T) {
+			for _, steps := range w.Examples() {
+				checkEditWaits(t, w, steps)
+			}
+			steps := rapid.SliceOfN(rapid.SliceOf(rapid.SampledFrom(w.Steps())), 20, 40) // some 150 steps, in parts that shrink away
+			rapid.Check(t, func(t *rapid.T) { checkEditWaits(t, w, slices.Concat(steps.Draw(t, "steps")...)) })
+		})
+	}
+}
+
+// Claude Code's background tasks do wake it, and an edit may replace its process: they still defer the edit.
+func TestConversationModesClaudeBackgroundTask(t *testing.T) {
+	f, id, p := liveSwitchStart(t)
+	p.mu.Lock()
+	p.tasks = []string{"a background command"}
+	p.mu.Unlock()
+	queueConversationEdit(t, f.n, id, proto.ModeBypass, "high")
+	f.n.settleConversationEdit(p)
+	if mode, effort, _ := f.n.assistantExec().PendingModes(id); mode != proto.ModeBypass || effort != "high" || f.proc(id) != p || !p.alive() || f.starts() != 1 {
+		t.Fatalf("applied over a background task: pending %q %q, starts %d", mode, effort, f.starts())
 	}
 }
 

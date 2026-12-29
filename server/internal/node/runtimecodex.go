@@ -1,9 +1,9 @@
 package node
 
 import (
-	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -21,10 +21,6 @@ import (
 // namesCodexThread: a row of session id names Codex thread t as its conversation.
 func namesCodexThread(id, t string) bool {
 	return rolloutUUID(t) && runtimeIDRe.MatchString(id)
-}
-
-func runtimeCodexThreads(params json.RawMessage) map[string]string {
-	return runtimereg.ParseCodexThreads(params, namesCodexThread)
 }
 
 // setCodexThreads replaces the Codex threads this runtime's sessions are (nil: none).
@@ -48,7 +44,8 @@ func (n *Node) runtimeCodexChecklist(row *proto.Session, sourceID string, src co
 	var rolloutAt time.Time
 	if path != "" {
 		if stat, err := pass.stat(path); err == nil {
-			meta := n.meta(path, stat)
+			meta := n.metaOfRow(path, stat, row)
+			meta.putQuietEnd(row)
 			rolloutAt = meta.codexPlanAt
 			if !rolloutAt.IsZero() && (row.Plan == nil || !row.Plan.At.After(rolloutAt)) {
 				row.Plan = meta.plan
@@ -86,7 +83,7 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 					out, used = map[string]codexClaim{}, map[string]time.Time{}
 				}
 				c := codexClaim{session: s.SessionID, live: s.Status != proto.StatusOffline}
-				if p, ok := out[t]; !ok || runsThreadBefore(c, s.UpdatedAt, p, used[t]) {
+				if p, ok := out[t]; !ok || runtimereg.SelectCodexThread(c.session, c.live, s.UpdatedAt, p.session, p.live, used[t]) {
 					out[t], used[t] = c, s.UpdatedAt
 				}
 			}
@@ -96,13 +93,26 @@ func (b *runtimeRegistry) codexThreads() map[string]codexClaim {
 	return out
 }
 
-// runsThreadBefore: of two sessions naming one Codex thread, a (last used at) is the one the thread is listed as.
-func runsThreadBefore(a codexClaim, at time.Time, b codexClaim, bt time.Time) bool {
-	if a.live != b.live {
-		return a.live
+// t3codeCodexThreadOf resolves raw Codex thread to its unique non-assistant T3 Code bridge session when line descends
+// from the running T3 server's Codex app-server (directly or through t3 __process-launcher). inT3 is true whenever
+// line belongs to T3 Code's Codex app-server, so callers never fall back to a raw Codex session id on ambiguity or mismatch.
+func (n *Node) t3codeCodexThreadOf(thread string, line []int, parent func(int) (int, error)) (session string, inT3 bool) {
+	st, ok := t3codeServerOf(t3codeHome())
+	if !ok || !st.LaunchedCodex(line, parent, processArgv, processExecutable, codexdiscovery.IsAppServerProcess) {
+		return "", false
 	}
-	if !at.Equal(bt) {
-		return at.After(bt)
+	row, _ := n.t3codeCodexRowOf(thread)
+	return row, true
+}
+
+// t3codeCodexRowOf returns the unique non-assistant local T3 Code bridge row claiming raw Codex thread ("" when none or ambiguous).
+func (n *Node) t3codeCodexRowOf(thread string) (row string, claimed bool) {
+	if !validID(thread) {
+		return "", false
 	}
-	return a.session < b.session
+	row, claimed = n.t3codeRowMatching(func(h *runtimeConn, id string) bool { return h.codexThreads[id] == thread })
+	if row != "" && (n.isAssistantSession(row) || n.runtimeAssistant(row)) {
+		return "", true
+	}
+	return row, claimed
 }

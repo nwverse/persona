@@ -1,15 +1,19 @@
 package closeoutgate
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
+	"pgregory.net/rapid"
 )
 
 func TestAggregateReturnsEveryGapWithCopyableFix(t *testing.T) {
 	f1 := ForFinding(NewFacts("f1", "First issue", "do action one").Build())
 	f2 := ForFinding(NewFacts("f2", "Second issue", "do action two").
-		FollowUp("todo_x", true, false, true, false, false, false).Build())
+		FollowUp("todo_x", true, FollowUp{supervised: true, doneAt: new(time.Time)}, false).Build())
 	f3 := ForFinding(NewFacts("f3", "Third issue", "do action three").
 		Done("observed").Build())
 	accept := []AcceptanceGap{NewAcceptanceGap("unmet criterion", "criterion A", "mark it met with evidence")}
@@ -43,7 +47,7 @@ func TestForFindingCollectsMultipleProblemsAtOnce(t *testing.T) {
 	// distinct defect in one pass.
 	// Open, supervised but not bound to the exact next action: one unbound gap.
 	got := ForFinding(NewFacts("f9", "Multi", "next nine").
-		FollowUp("todo_9", true, true, true, true, false, false).Build())
+		FollowUp("todo_9", true, FollowUp{supervised: true}, false).Build())
 	kinds := map[string]bool{}
 	for _, g := range got {
 		kinds[g.Kind()] = true
@@ -56,7 +60,7 @@ func TestForFindingCollectsMultipleProblemsAtOnce(t *testing.T) {
 	}
 	// A known closed-but-unverified target reports the supervision gap.
 	closed := ForFinding(NewFacts("f10", "Closed", "next ten").
-		FollowUp("todo_10", true, false, true, true, false, false).Build())
+		FollowUp("todo_10", true, FollowUp{supervised: true, doneAt: new(time.Time)}, false).Build())
 	if len(closed) != 1 || closed[0].Kind() != KindFollowUpUnsupervised {
 		t.Fatalf("closed unverified target should be one unsupervised gap, got %+v", closed)
 	}
@@ -92,9 +96,218 @@ func TestForFindingDoneFindingScopedPasses(t *testing.T) {
 	}
 }
 
+func TestForFindingOwnerAbandonment(t *testing.T) {
+	closed := FollowUp{id: "child", supervised: true, doneAt: new(time.Time), cancelled: true}
+	open := FollowUp{id: "child", supervised: true, title: "Check logs"}
+	for _, test := range []struct {
+		name                     string
+		target                   FollowUp
+		known, verified, allowed bool
+	}{
+		{"cancelled", closed, true, true, true},
+		{"unknown", closed, false, true, false},
+		{"unverified", closed, true, false, false},
+		{"pending", open, true, true, false},
+		{"reopened_open", open, true, false, true},
+		{"not_cancelled", FollowUp{supervised: true, doneAt: new(time.Time)}, true, true, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			facts := NewFacts("issue", "Missing logs", "Check logs").
+				FollowUp("child", test.known, test.target, test.verified).Build()
+			if gaps := ForFinding(facts); (len(gaps) == 0) != test.allowed || facts.followUps[0].completedMet {
+				t.Fatalf("unexpected coverage: %+v, gaps: %+v", facts.followUps, gaps)
+			}
+		})
+	}
+}
+
+func TestForFindingDeletedAbandonedFollowUp(t *testing.T) {
+	// An explicitly archived deleted owner-abandoned follow-up satisfies the finding
+	// without being mistaken for completed work, while a plain unknown follow-up
+	// stays fail-closed even if ownerAbandoned is true.
+	facts := NewFacts("issue", "Missing logs", "Check logs").DeletedAbandonedFollowUp("child").Build()
+	if gaps := ForFinding(facts); len(gaps) != 0 || facts.followUps[0].completedMet || !facts.followUps[0].ownerAbandoned {
+		t.Fatalf("archived deleted owner-abandoned follow-up failed: %+v, gaps: %+v", facts.followUps, gaps)
+	}
+	// Combined with an unresolved sibling follow-up, closeout still refuses on the sibling.
+	mixed := NewFacts("issue", "Missing logs", "Check logs").
+		DeletedAbandonedFollowUp("child-1").
+		FollowUp("child-2", true, FollowUp{id: "child-2", parentID: "parent", supervised: true}, false).Build()
+	if gaps := ForFinding(mixed); len(gaps) != 1 || gaps[0].Kind() != KindFollowUpUnbound {
+		t.Fatalf("expected unbound gap on live sibling, got %+v", gaps)
+	}
+	// Unknown follow-up without explicit DeletedAbandonedFollowUp still fails closed.
+	unknown := NewFacts("issue", "Missing logs", "Check logs").
+		FollowUp("missing", false, FollowUp{}, true).Build()
+	if gaps := ForFinding(unknown); len(gaps) != 1 || gaps[0].Kind() != KindFollowUpUnbound {
+		t.Fatalf("unknown follow-up must remain fail-closed, got %+v", gaps)
+	}
+}
+
+func TestRapidForFindingDeletedAndSiblingFollowUps(t *testing.T) {
+	const (
+		parentID = "parent"
+		nextAct  = "Check logs"
+	)
+	closedAt := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+
+	type siblingKind int
+	const (
+		sibDeletedAbandoned siblingKind = iota
+		sibMissingUnarchived
+		sibLiveCancelledAbandoned
+		sibLiveOpenAbandoned
+		sibLiveCompletedMet
+		sibLiveOpenHealthyBound
+		sibLiveOpenUnbound
+		sibLiveUnsupervised
+		sibLiveCancelledUnverified
+		sibLiveClosedUnmet
+		sibLiveClosedNotCancelledAbandonedFlag
+	)
+
+	rapid.Check(t, func(t *rapid.T) {
+		n := rapid.IntRange(1, 8).Draw(t, "siblings")
+		b := NewFacts("issue", "Missing logs", nextAct)
+
+		var wantGapKinds []string
+		var wantGapIDs []string
+		var kinds []siblingKind
+
+		for i := range n {
+			id := fmt.Sprintf("child-%d", i)
+			k := siblingKind(rapid.IntRange(int(sibDeletedAbandoned), int(sibLiveClosedNotCancelledAbandonedFlag)).Draw(t, fmt.Sprintf("kind-%d", i)))
+			kinds = append(kinds, k)
+
+			switch k {
+			case sibDeletedAbandoned:
+				b.DeletedAbandonedFollowUp(id)
+			case sibMissingUnarchived:
+				ownerAb := rapid.Bool().Draw(t, fmt.Sprintf("missing-abandoned-%d", i))
+				var doneAt *time.Time
+				if rapid.Bool().Draw(t, fmt.Sprintf("missing-closed-%d", i)) {
+					doneAt = &closedAt
+				}
+				b.FollowUp(id, false, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					supervised: rapid.Bool().Draw(t, fmt.Sprintf("missing-sup-%d", i)),
+					doneAt:     doneAt,
+					cancelled:  rapid.Bool().Draw(t, fmt.Sprintf("missing-cancel-%d", i)),
+				}, ownerAb)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnbound)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveCancelledAbandoned:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID,
+					supervised: rapid.Bool().Draw(t, fmt.Sprintf("cancel-ab-sup-%d", i)),
+					doneAt:     &closedAt, cancelled: true,
+				}, true)
+			case sibLiveOpenAbandoned:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					title: nextAct, supervised: true,
+				}, true)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnbound)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveCompletedMet:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					supervised: true, doneAt: &closedAt,
+					doneWhen: []string{nextAct},
+					criteria: []db.TodoCriterion{{Criterion: nextAct, State: "met", Evidence: "verified", By: "supervisor:owner"}},
+				}, false)
+			case sibLiveOpenHealthyBound:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					title: nextAct, supervised: true,
+				}, false)
+			case sibLiveOpenUnbound:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, supervised: true,
+				}, false)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnbound)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveUnsupervised:
+				var doneAt *time.Time
+				if rapid.Bool().Draw(t, fmt.Sprintf("unsup-closed-%d", i)) {
+					doneAt = &closedAt
+				}
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					title: nextAct, supervised: false, doneAt: doneAt,
+				}, false)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnsupervised)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveCancelledUnverified:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, supervised: true,
+					doneAt: &closedAt, cancelled: true,
+				}, false)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnsupervised)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveClosedUnmet:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					supervised: true, doneAt: &closedAt,
+					doneWhen: []string{nextAct},
+				}, false)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnsupervised)
+				wantGapIDs = append(wantGapIDs, id)
+			case sibLiveClosedNotCancelledAbandonedFlag:
+				b.FollowUp(id, true, FollowUp{
+					id: id, parentID: parentID, partOf: parentID,
+					supervised: true, doneAt: &closedAt,
+					doneWhen: []string{nextAct},
+				}, true)
+				wantGapKinds = append(wantGapKinds, KindFollowUpUnsupervised)
+				wantGapIDs = append(wantGapIDs, id)
+			}
+		}
+
+		facts := b.Build()
+		gaps := ForFinding(facts)
+
+		// Invariant 1: completedMet and ownerAbandoned are strictly separated for every sibling.
+		for i, fu := range facts.followUps {
+			if fu.completedMet && fu.ownerAbandoned {
+				t.Fatalf("sibling %d (%v) marked both completedMet and ownerAbandoned: %+v", i, kinds[i], fu)
+			}
+			switch kinds[i] {
+			case sibDeletedAbandoned, sibLiveCancelledAbandoned:
+				if !fu.ownerAbandoned || fu.completedMet || fu.open {
+					t.Fatalf("abandoned terminal sibling %d (%v) wrong flags: %+v", i, kinds[i], fu)
+				}
+			case sibLiveCompletedMet:
+				if !fu.completedMet || fu.ownerAbandoned {
+					t.Fatalf("completed sibling %d wrong flags: %+v", i, fu)
+				}
+			case sibLiveOpenAbandoned, sibLiveClosedNotCancelledAbandonedFlag:
+				if fu.ownerAbandoned || fu.completedMet {
+					t.Fatalf("non-cancelled sibling %d (%v) must not be marked abandoned or completed: %+v", i, kinds[i], fu)
+				}
+			}
+		}
+
+		// Invariant 2: exact gap list matches every unresolved, missing, or open-abandoned sibling,
+		// and zero gaps occur iff every sibling is covered by completion, healthy open binding,
+		// live cancelled owner abandonment, or archived DeletedAbandonedFollowUp.
+		if len(gaps) != len(wantGapKinds) {
+			t.Fatalf("kinds=%v: got %d gaps (%+v), want %d (%v)", kinds, len(gaps), gaps, len(wantGapKinds), wantGapKinds)
+		}
+		for i, g := range gaps {
+			if g.Kind() != wantGapKinds[i] {
+				t.Fatalf("kinds=%v gap[%d]: got kind %q, want %q (fix=%q)", kinds, i, g.Kind(), wantGapKinds[i], g.Fix())
+			}
+			if !strings.Contains(g.Fix(), wantGapIDs[i]) {
+				t.Fatalf("kinds=%v gap[%d]: fix %q does not identify sibling %q", kinds, i, g.Fix(), wantGapIDs[i])
+			}
+		}
+	})
+}
+
 func TestForFindingHealthyFollowUpHasNoGap(t *testing.T) {
 	got := ForFinding(NewFacts("fok", "OK", "next ok").
-		FollowUp("todo_ok", true, true, true, true, true, false).Build())
+		FollowUp("todo_ok", true, FollowUp{id: "todo_ok", supervised: true, partOf: "parent", parentID: "parent"}, false).Build())
 	if len(got) != 0 {
 		t.Fatalf("healthy bound open supervised follow-up should pass, got %+v", got)
 	}
@@ -234,32 +447,34 @@ func TestClosedParentDoneScopeAndRefusalCopyNeverSuggestTaskScope(t *testing.T) 
 func TestUnreportedInvestigation(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	cases := []struct {
-		name          string
-		version       uint64
-		confirmed     uint64
-		round         int
-		stale         bool
-		required      bool
-		reportedAt    time.Time
-		workerMachine string
-		workerSession string
-		itemCount     int
-		want          bool
+		name             string
+		version          uint64
+		confirmed        uint64
+		round            int
+		stale            bool
+		required         bool
+		itemsInitialized bool
+		reportedAt       time.Time
+		workerMachine    string
+		workerSession    string
+		itemCount        int
+		want             bool
 	}{
-		{"all_zero", 0, 0, 0, false, false, time.Time{}, "", "", 0, true},
-		{"version_nonzero", 1, 0, 0, false, false, time.Time{}, "", "", 0, false},
-		{"confirmed_nonzero", 0, 1, 0, false, false, time.Time{}, "", "", 0, false},
-		{"round_nonzero", 0, 0, 1, false, false, time.Time{}, "", "", 0, false},
-		{"stale_true", 0, 0, 0, true, false, time.Time{}, "", "", 0, false},
-		{"required_true", 0, 0, 0, false, true, time.Time{}, "", "", 0, false},
-		{"reported_at_nonzero", 0, 0, 0, false, false, now, "", "", 0, false},
-		{"worker_machine_set", 0, 0, 0, false, false, time.Time{}, "box", "", 0, false},
-		{"worker_session_set", 0, 0, 0, false, false, time.Time{}, "", "s1", 0, false},
-		{"items_present", 0, 0, 0, false, false, time.Time{}, "", "", 1, false},
+		{"all_zero", 0, 0, 0, false, false, false, time.Time{}, "", "", 0, true},
+		{"version_nonzero", 1, 0, 0, false, false, false, time.Time{}, "", "", 0, false},
+		{"confirmed_nonzero", 0, 1, 0, false, false, false, time.Time{}, "", "", 0, false},
+		{"round_nonzero", 0, 0, 1, false, false, false, time.Time{}, "", "", 0, false},
+		{"stale_true", 0, 0, 0, true, false, false, time.Time{}, "", "", 0, false},
+		{"required_true", 0, 0, 0, false, true, false, time.Time{}, "", "", 0, false},
+		{"items_initialized", 0, 0, 0, false, false, true, time.Time{}, "", "", 0, false},
+		{"reported_at_nonzero", 0, 0, 0, false, false, false, now, "", "", 0, false},
+		{"worker_machine_set", 0, 0, 0, false, false, false, time.Time{}, "box", "", 0, false},
+		{"worker_session_set", 0, 0, 0, false, false, false, time.Time{}, "", "s1", 0, false},
+		{"items_present", 0, 0, 0, false, false, true, time.Time{}, "", "", 1, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := UnreportedInvestigation(tc.version, tc.confirmed, tc.round, tc.stale, tc.required, tc.reportedAt, tc.workerMachine, tc.workerSession, tc.itemCount)
+			got := UnreportedInvestigation(tc.version, tc.confirmed, tc.round, tc.stale, tc.required, tc.itemsInitialized, tc.reportedAt, tc.workerMachine, tc.workerSession, tc.itemCount)
 			if got != tc.want {
 				t.Fatalf("UnreportedInvestigation(%s) = %t, want %t", tc.name, got, tc.want)
 			}

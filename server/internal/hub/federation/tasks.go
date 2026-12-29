@@ -4,6 +4,7 @@
 package federation
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"slices"
 	"sync"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -39,12 +41,14 @@ func collect(ctx context.Context, readers []Reader) []answer {
 
 func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskPage, readers []Reader) {
 	answers := collect(request.Context(), readers)
-	result := assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}
+	result := assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}}
 	more := false
+	singleSnap := ""
 	// Every manager must prove it honored include=owner_rows; an older peer that
 	// ignores the parameter returns the default-pure set without the marker, in
 	// which case the merged answer stays unmarked so the reader falls back.
-	ownerRowsHonored := page.OwnerRows()
+	ownerRowsHonored := page.OwnerRows() && len(answers) > 0
+	closeGuardHonored := len(answers) > 0
 	for _, reply := range answers {
 		if reply.Status >= http.StatusMultipleChoices && reply.Status != http.StatusNotModified {
 			maps.Copy(w.Header(), reply.Header)
@@ -55,20 +59,37 @@ func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskP
 		if page.OwnerRows() && http.Header(reply.Header).Get(assistantwire.TaskOwnerRowsHeader) != "1" {
 			ownerRowsHonored = false
 		}
-		var list assistantwire.TaskList
+		if http.Header(reply.Header).Get(assistantwire.TaskCloseGuardHeader) != "1" {
+			closeGuardHonored = false
+		}
+		var list assistantwire.WaitingCardList
 		if reply.Status != http.StatusOK || json.Unmarshal(reply.Body, &list) != nil || list.Tasks == nil {
 			apierr.Write(w, http.StatusBadGateway, errors.New("the manager returned an invalid task page"))
 			return
 		}
 		result.Tasks = appendTasks(result.Tasks, reply.manager, list.Tasks)
+		for _, card := range list.Cards { // an older manager sends none: its tasks' details are read one by one
+			card.Manager = reply.manager
+			result.Cards = append(result.Cards, card)
+		}
 		result.Counts.Open += list.Counts.Open
 		result.Counts.Closed += list.Counts.Closed
 		result.Counts.NeedsYou += list.Counts.NeedsYou
+		if len(answers) == 1 && list.NextCursor != "" {
+			singleSnap = assistantwire.CursorSnapshotToken(list.NextCursor)
+		}
 		more = more || list.NextCursor != ""
 	}
+	if singleSnap != "" {
+		page = page.WithSnapshot(singleSnap)
+	}
 	result.Tasks, result.NextCursor = page.SliceFiltered(result.Tasks, more)
+	result.Cards = assistantwire.CardsOf(result.Tasks, result.Cards)
 	if ownerRowsHonored {
 		w.Header().Set(assistantwire.TaskOwnerRowsHeader, "1")
+	}
+	if closeGuardHonored {
+		w.Header().Set(assistantwire.TaskCloseGuardHeader, "1")
 	}
 	raw, err := json.Marshal(result)
 	if err != nil {
@@ -95,15 +116,29 @@ func appendTasks(rows []assistantwire.TaskSummary, manager assistantwire.TaskMan
 }
 
 func mergedRevision(answers []answer) string {
-	digest := sha256.New()
+	if len(answers) == 0 {
+		return ""
+	}
+	type entry struct {
+		manager string
+		tag     string
+	}
+	entries := make([]entry, 0, len(answers))
 	for _, reply := range answers {
 		tag := http.Header(reply.Header).Get(assistantwire.TaskRevisionHeader)
 		if reply.Status != http.StatusOK || tag == "" {
 			return ""
 		}
-		digest.Write([]byte(reply.manager))
+		entries = append(entries, entry{manager: reply.manager.String(), tag: tag})
+	}
+	slices.SortFunc(entries, func(a, b entry) int {
+		return cmp.Or(cmp.Compare(a.manager, b.manager), cmp.Compare(a.tag, b.tag))
+	})
+	digest := sha256.New()
+	for _, e := range entries {
+		digest.Write([]byte(e.manager))
 		digest.Write([]byte{0})
-		digest.Write([]byte(tag))
+		digest.Write([]byte(e.tag))
 		digest.Write([]byte{0})
 	}
 	return `W/"tr-task-v1-hub-` + hex.EncodeToString(digest.Sum(nil)[:16]) + `"`

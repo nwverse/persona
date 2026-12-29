@@ -6,7 +6,7 @@
 // puts it in a script-less sandboxed frame anyway. Pure: the XML parser is passed in (DOMParser in the browser).
 import type { DocumentParts } from "./document-archive";
 import { DOCUMENT_BYTES, DocumentPreviewLimit } from "./document-preview-limits";
-import { t } from "../i18n";
+import { formatNumber, t } from "../i18n";
 
 export const EMU_PER_PX = 9525;
 
@@ -151,6 +151,7 @@ const hex6 = (v: string | null) => (v && /^[0-9a-fA-F]{6}$/.test(v) ? `#${v.toLo
 
 function adjust(color: string, el: Element): string {
   let [r, g, b] = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16) / 255);
+  const clamp01 = (x: number) => Math.max(0, Math.min(1, x));
   for (const m of kids(el)) {
     const v = (num(m, "val") ?? 100000) / 100000;
     if (m.localName === "lumMod" || m.localName === "lumOff") {
@@ -162,17 +163,17 @@ function adjust(color: string, el: Element): string {
       const s = d === 0 ? 0 : d / (1 - Math.abs(2 * l - 1));
       let h = 0;
       if (d) h = max === r ? ((g - b) / d) % 6 : max === g ? (b - r) / d + 2 : (r - g) / d + 4;
-      l = m.localName === "lumMod" ? l * v : Math.min(1, l + v);
+      l = clamp01(m.localName === "lumMod" ? l * v : l + v);
       const c = (1 - Math.abs(2 * l - 1)) * s;
       const x = c * (1 - Math.abs(((h % 6) + 6) % 2 - 1));
       const k = l - c / 2;
       const hh = ((h % 6) + 6) % 6;
       [r, g, b] = hh < 1 ? [c, x, 0] : hh < 2 ? [x, c, 0] : hh < 3 ? [0, c, x] : hh < 4 ? [0, x, c] : hh < 5 ? [x, 0, c] : [c, 0, x];
-      [r, g, b] = [r + k, g + k, b + k];
-    } else if (m.localName === "tint") [r, g, b] = [r, g, b].map((c) => c + (1 - c) * (1 - v));
-    else if (m.localName === "shade") [r, g, b] = [r, g, b].map((c) => c * v);
+      [r, g, b] = [clamp01(r + k), clamp01(g + k), clamp01(b + k)];
+    } else if (m.localName === "tint") [r, g, b] = [r, g, b].map((c) => clamp01(c + (1 - c) * (1 - v)));
+    else if (m.localName === "shade") [r, g, b] = [r, g, b].map((c) => clamp01(c * v));
   }
-  return "#" + [r, g, b].map((c) => Math.round(Math.max(0, Math.min(1, c)) * 255).toString(16).padStart(2, "0")).join("");
+  return "#" + [r, g, b].map((c) => Math.round(clamp01(c) * 255).toString(16).padStart(2, "0")).join("");
 }
 
 /** The color a fill-like element names (srgbClr, schemeClr, sysClr, prstClr), with its tints and shades. */
@@ -290,7 +291,10 @@ export async function readPptx(zip: DocumentParts, parse: ParseXML, { images = t
   const width = Math.round((num(size, "cx") ?? 9144000) / EMU_PER_PX);
   const height = Math.round((num(size, "cy") ?? 6858000) / EMU_PER_PX);
   const masters = new Map<string, Part | null>();
+  const masterSchemes = new Map<string, Scheme>();
   const layouts = new Map<string, Part | null>();
+  const fallbackScheme = readScheme(null);
+  let defaultScheme: Scheme | undefined;
   const slides: Slide[] = [];
   const slideIds = kids(kid(pres.doc.documentElement, "sldIdLst"), "sldId");
   if (slideIds.length > 300) {
@@ -312,9 +316,16 @@ export async function readPptx(zip: DocumentParts, parse: ParseXML, { images = t
       const master = await rd.part(mrel.target);
       masters.set(mrel.target, master);
       const trel = master ? relOfType(master, "theme") : undefined;
-      if (trel && !Object.keys(rd.scheme).length) rd.scheme = readScheme(await rd.xml(trel.target));
+      if (trel) {
+        const themeDoc = await rd.xml(trel.target);
+        if (themeDoc) {
+          const scheme = readScheme(themeDoc);
+          masterSchemes.set(mrel.target, scheme);
+          defaultScheme ??= scheme;
+        }
+      }
     }
-    if (!Object.keys(rd.scheme).length) rd.scheme = readScheme(null);
+    rd.scheme = (mrel ? masterSchemes.get(mrel.target) : undefined) ?? defaultScheme ?? fallbackScheme;
     const master = mrel ? (masters.get(mrel.target) ?? null) : null;
     slides.push(await readSlide(rd, { slide, layout, master }));
   }
@@ -674,13 +685,14 @@ export function readChart(doc: Document, scheme: Scheme): Chart | null {
   });
   const n = Math.max(cats.length, ...series.map((x) => x.values.length));
   while (cats.length < n) cats.push(String(cats.length + 1));
-  const rich = path(chartEl, "title", "tx", "rich");
+  const titleTx = path(chartEl, "title", "tx");
+  const rich = kid(titleTx, "rich");
   let title = rich
     ? kids(rich, "p")
         .map((q) => textOf(q))
         .join(" ")
         .trim()
-    : undefined;
+    : (points(titleTx).filter(Boolean).join(" ").trim() || kid(titleTx, "v")?.textContent?.trim() || undefined);
   if (!title && kid(chartEl, "title") && series.length === 1 && attr(kid(chartEl, "autoTitleDeleted"), "val") !== "1") title = series[0].name;
   const grouping = attr(kid(chartType, "grouping"), "val") ?? "";
   return { kind, title: title || undefined, cats, series, stacked: grouping === "stacked" || grouping === "percentStacked" || undefined };
@@ -761,7 +773,7 @@ function shapeHTML(s: Shape): string {
   return `<div class="s" style="${box}${look ? ";" + look : ""}">${text}</div>`;
 }
 
-const fmtNum = (v: number) => (Math.abs(v) >= 10000 ? new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 }).format(v) : String(Math.round(v * 100) / 100));
+const fmtNum = (v: number) => (Math.abs(v) >= 10000 ? formatNumber(v, { notation: "compact", maximumFractionDigits: 1 }) : String(Math.round(v * 100) / 100));
 
 /** A tick step near range / 4 that is 1, 2 or 5 times a power of ten. */
 function niceStep(range: number): number {
@@ -826,18 +838,25 @@ export function chartSVG(c: Chart, w: number, h: number): string {
     return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" xmlns="http://www.w3.org/2000/svg">${out.join("")}</svg>`;
   }
   const n = c.cats.length;
-  const sums = c.cats.map((_, i) => c.series.reduce((a, x) => a + Math.max(0, x.values[i] ?? 0), 0));
-  const all = c.stacked ? sums : c.series.flatMap((x) => x.values.filter((v): v is number => v !== null));
+  const posSums = c.cats.map((_, i) => c.series.reduce((a, x) => a + Math.max(0, x.values[i] ?? 0), 0));
+  const negSums = c.cats.map((_, i) => c.series.reduce((a, x) => a + Math.min(0, x.values[i] ?? 0), 0));
+  const isBarOrCol = c.kind === "col" || c.kind === "bar";
+  const all = c.stacked
+    ? (isBarOrCol ? [...posSums, ...negSums] : posSums)
+    : c.series.flatMap((x) => x.values.filter((v): v is number => v !== null));
   const lo = Math.min(0, ...all);
   const step = niceStep(Math.max(...all, 0) - lo);
   const min = Math.floor(lo / step) * step;
   const max = Math.max(min + step, Math.ceil(Math.max(...all, 0) / step) * step);
   const horizontal = c.kind === "bar";
-  const left = horizontal ? Math.min(w * 0.3, (12 + Math.max(0, ...c.cats.map((x) => x.length)) * 11) * k) : (14 + Math.max(...[min, max].map((v) => fmtNum(v).length)) * 7) * k;
+  const ticks: number[] = [];
+  for (let v = min; v <= max + step / 2; v += step) ticks.push(v);
+  // room for the widest value label: a tick between the ends can be the longest ("500M" under "1B", "5000万" under "1亿")
+  const left = horizontal ? Math.min(w * 0.3, (12 + Math.max(0, ...c.cats.map((x) => x.length)) * 11) * k) : (14 + Math.max(...ticks.map((v) => fmtNum(v).length)) * 7) * k;
   const plot = { x: left, y: top, w: Math.max(10, w - left - 14), h: Math.max(10, bottom - top - 20 * k) };
   const scale = (v: number) => (v - min) / (max - min);
   // grid and value labels
-  for (let v = min; v <= max + step / 2; v += step) {
+  for (const v of ticks) {
     if (horizontal) {
       const x = plot.x + scale(v) * plot.w;
       out.push(`<line x1="${x.toFixed(1)}" y1="${plot.y}" x2="${x.toFixed(1)}" y2="${plot.y + plot.h}" stroke="#d9d9d9"/>`, label(x, plot.y + plot.h + 15 * k, fmtNum(v), { size: 11 }));
@@ -858,13 +877,27 @@ export function chartSVG(c: Chart, w: number, h: number): string {
     const groupW = band * 0.72;
     const barW = c.stacked ? groupW : groupW / c.series.length;
     c.cats.forEach((_, i) => {
-      let acc = 0;
+      let posAcc = 0;
+      let negAcc = 0;
       c.series.forEach((x, k) => {
         const v = x.values[i];
         if (v === null || v === undefined) return;
-        const from = c.stacked ? scale(acc) : zero;
-        const to = c.stacked ? scale(acc + Math.max(0, v)) : scale(v);
-        if (c.stacked) acc += Math.max(0, v);
+        let from: number;
+        let to: number;
+        if (c.stacked) {
+          if (v >= 0) {
+            from = scale(posAcc);
+            posAcc += v;
+            to = scale(posAcc);
+          } else {
+            from = scale(negAcc);
+            negAcc += v;
+            to = scale(negAcc);
+          }
+        } else {
+          from = zero;
+          to = scale(v);
+        }
         const start = band * i + (band - groupW) / 2 + (c.stacked ? 0 : k * barW);
         if (horizontal) {
           const x0 = plot.x + Math.min(from, to) * plot.w;

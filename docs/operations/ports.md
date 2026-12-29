@@ -30,7 +30,7 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
   process table with the same parent, terminal and name, the last answer is used again, less any other process in it that exited or whose pid now names a different process (a reused pid could belong to another pane). A shell first (the Agent not started yet) is asked for on every scan,
   so claude starting under it is not taken for one of the pane's servers. Before this, every scan made one herdr call per pane (about 10 calls/s with 40 Agents at work).
 - **How it scans**: on Linux it reads `/proc` directly (`/proc/*/stat` for the process tree; LISTEN sockets in `/proc/net/tcp{,6}` are matched to process fds by inode),
-  with no child processes. On macOS it reads the process table in-process (#19101, `ports_sysctl_darwin.go`): pid, parent, terminal and start time from one
+  with no child processes. On macOS it reads the process table in-process (#19101, `server/internal/node/machineops/local/portscan/sysctl_darwin.go`): pid, parent, terminal and start time from one
   `kern.proc.all` sysctl, and each process's name as `ps -o comm` prints it, the base name of `argv[0]` from `kern.procargs2`. The name is read once per
   process (pid + start time + kernel name) and again on each scan while the process is under 30 s old, the time a program has to rename itself; a
   process whose arguments cannot be read (another user's) keeps the kernel's 16-byte name, and an unreaped one is `<defunct>`; terminal names come
@@ -40,7 +40,7 @@ WKWebView ─ http://localhost:5173 ─▶ local 127.0.0.1:5173 (App listens)
   On a Mac with about 1,700 processes the process table takes about 2 ms (`ps` took about 0.19 s of CPU, mostly reading every process's arguments in the kernel,
   and ran every 4 s while agents were working) and `lsof` about 0.08 s.
   Windows (#2098) also spawns no child processes: the process tree comes from a Toolhelp snapshot (`CreateToolhelp32Snapshot`), listening sockets and their owning processes come from iphlpapi's
-  `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_LISTENER`, one table each for IPv4 and IPv6), in `server/internal/node/ports_windows.go`.
+  `GetExtendedTcpTable` (`TCP_TABLE_OWNER_PID_LISTENER`, one table each for IPv4 and IPv6), in `server/internal/node/machineops/local/portscan/windows.go`.
   Windows has no controlling terminal, so ownership is by process tree only. After a parent exits, Windows still reports its pid, and pids get reused, so when the parent started later than the child
   (or its start time can't be read) the parent-child link is ignored, so a new process doesn't "adopt" someone else's children.
   Git Bash breaks that tree (#9815): MSYS2 emulates `fork`, and for `cd x && cmd` the forked copy that runs `cmd` as a new Windows process exits, so `cmd`'s parent pid names a process that is gone. The scan reads every listener anyway, so a listener no pane's tree owns has its process's engine pane variables read (`ORCA_PANE_KEY`, `HERDR_PANE_ID`…, which MSYS passes on; cached per process) and counts for the pane they name when that pane is being scanned. The pane's agent itself stays out, as from the tree (`paneListeners`). On a machine with about 650 processes and 65 listening sockets a scan took 15 ms without that and 18 ms with it.

@@ -24,7 +24,7 @@ func (e *Engine) rankedFilesContext(ctx context.Context, kind string, messages b
 		return o
 	}
 	defer c.walkMu.Unlock()
-	c.walkGen++
+	c.beginWalkLocked()
 	workers := min(8, runtime.GOMAXPROCS(0))
 	dirs := []*dirEnt{{}}
 	for depth := 0; len(dirs) > 0; depth++ {
@@ -74,11 +74,8 @@ func (e *Engine) rankedFilesContext(ctx context.Context, kind string, messages b
 	// A mixed walk with messages visits all searchable directories. A
 	// scoped walk must not evict the unrelated kinds it did not visit.
 	if kind == "" && messages {
-		for dir, l := range c.dirs {
-			if l.gen != c.walkGen {
-				delete(c.dirs, dir)
-				c.walked = false
-			}
+		if c.pruneDirsLocked(c.walkGen) {
+			c.walked = false
 		}
 	}
 	slices.SortFunc(o.days, func(a, b *dirEnt) int {
@@ -112,7 +109,8 @@ func searchSubdir(d *dirEnt, depth int, kind string, messages bool) bool {
 			return d.name == "posts"
 		}
 	case 2:
-		return messages && root == KindChat && d.name == "messages"
+		return (messages && root == KindChat && d.name == "messages") ||
+			(root == KindProject && d.name == projectLogArchiveDir)
 	}
 	return false
 }

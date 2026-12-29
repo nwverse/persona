@@ -3,7 +3,6 @@ import { inferAgentView } from "./legacy-agent-view";
 import type { AgentState, StatusMarkState, Interaction, Session, SessionCapabilities } from "./types";
 import { formatDate, formatRelative, t } from "../i18n";
 import { agentId, markId, normalizeTraeCliName, sessionAgent, sessionAgentName } from "./agent-kind";
-import { lookupActiveDescriptor } from "./driver-store";
 import { usageLimitLabel } from "./usage-limit";
 import { workLine } from "./work";
 import { closeoutLine, closeoutSuffix, shownCloseout } from "./closeout";
@@ -53,46 +52,6 @@ export function isStoppedAgent(s: Session | undefined): boolean {
 
 export function needsAnswer(ix: Pick<Interaction, "answer_delivery" | "question_source_unavailable">): boolean {
   return !ix.question_source_unavailable && ix.answer_delivery !== "queued" && ix.answer_delivery !== "unconfirmed";
-}
-
-type AnswerTarget = Pick<Interaction, "session_id"> & Partial<Pick<Interaction,
-  "machine_id" | "kind" | "agent" | "tool_name" | "questions" | "terminal_only" | "question_source_unavailable">>;
-
-/** Whether an interaction is a driver's native async question (`request_user_input_async`), resolved via capability ->
- *  driver descriptor -> legacy Codex predicate. */
-export function isNativeAsyncQuestion(
-  ix: Partial<Pick<Interaction, "kind" | "agent" | "tool_name">>,
-  session?: Pick<Session, "machine_id" | "agent" | "launcher" | "source_kind" | "driver" | "capabilities">,
-): boolean {
-  if (ix.kind !== "question" || ix.tool_name !== "request_user_input_async") return false;
-  if (typeof session?.capabilities?.native_async_question === "boolean") return session.capabilities.native_async_question;
-  const live = lookupActiveDescriptor(session ? { ...session, agent: ix.agent || session.agent } : ix.agent);
-  if (live) {
-    const kinds = live.behaviors?.transcript_kinds;
-    return live.protocol === "app-server" || Boolean(kinds?.includes("codex-rollout") || kinds?.includes("codex-sqlite"));
-  }
-  return ix.agent === "codex";
-}
-
-/** Desktop Codex (and compatible drivers advertising native async questions) can receive an async answer through its
- *  message route even when it has no approval channel. */
-export function interactionCanAnswer(ix: AnswerTarget, session: Session | undefined): boolean {
-  if (ix.terminal_only || ix.question_source_unavailable) return false;
-  const native = isNativeAsyncQuestion(ix, session);
-  if (native && (session?.is_subagent || session?.parent_thread_id || session?.source_kind === "identity_conflict")) return false;
-  if (ix.session_id === "" || sessionCan(session, "approve")) return true;
-  return Boolean(session?.capabilities?.answer_questions && sessionCan(session, "send")
-    && ix.machine_id === session.machine_id && ix.session_id === session.session_id
-    && native && ix.questions?.length);
-}
-
-/** Why this page can't answer a card (#7497), as iOS (#6868) and Android (`approvalBlockedReason`) say it: null when it
- *  can; "attach" when linking the session live would let it (a Codex thread Persona hasn't joined yet); else "computer",
- *  an unknown session included. */
-export function answerBlock(ix: AnswerTarget, session: Session | undefined): "attach" | "computer" | null {
-  if (interactionCanAnswer(ix, session)) return null;
-  if (ix.terminal_only || ix.question_source_unavailable) return "computer";
-  return sessionCan(session, "attach") ? "attach" : "computer";
 }
 
 // The node writes some reasons with their own "View only: " in Chinese, which the subtitle adds already (#7803;
@@ -168,7 +127,7 @@ export function sessionMenuActions(s: Session): string[] {
 const DELETABLE_STATUSES = new Set(["offline", "done", "idle", "unknown", "interrupted"]);
 
 export function sessionDeletable(s: Session): boolean {
-  return !s.assistant && DELETABLE_STATUSES.has(s.status) && !s.starting;
+  return !s.assistant && !s.unlisted && DELETABLE_STATUSES.has(s.status) && !s.starting;
 }
 
 /** A rolling upgrade can mix rows from old and new managers in one response. */
@@ -290,7 +249,7 @@ export function externalLink(s?: Pick<Session, "external_url">): string | undefi
   return safeWebURL(s?.external_url, true);
 }
 
-type SessionNameFields = Pick<Session, "title" | "cwd" | "assistant" | "slot_name" | "slot_id" | "tab_id" | "space_kind" | "host">;
+type SessionNameFields = Pick<Session, "title" | "cwd" | "assistant" | "slot_name" | "slot_id" | "tab_id" | "space_kind" | "host"> & Partial<Pick<Session, "pane_index">>;
 
 export function herdrTabName(s: SessionNameFields): string {
   const kind = s.space_kind || s.host;
@@ -306,7 +265,11 @@ export function sessionDisplayTab(s: SessionNameFields, preferTab = false): stri
   return preferTab || !title || SHELL_PROMPT_TITLE.test(title) ? herdrTabName(s) : "";
 }
 
+/** With the tab's name as the session name, an Agent outside its tab's first pane adds its own title: the Agents of one
+ *  tab would all read the same (#42321). */
 export function sessionTitle(s: SessionNameFields, preferTab = false): string {
+  const own = preferTab && (s.pane_index ?? 0) > 0 ? sessionTitleDetail(s, true) : "";
+  if (own && !SHELL_PROMPT_TITLE.test(own)) return `${herdrTabName(s)} · ${own}`;
   return sessionDisplayTab(s, preferTab) || s.title?.trim() || baseName(s.cwd) || t("lib-format.untitled_session");
 }
 
@@ -371,24 +334,6 @@ function calendarDays(from: number, to: number): number {
     return d.getTime();
   };
   return Math.round((midnight(to) - midnight(from)) / 86400_000);
-}
-
-export function duration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return t("lib-format.seconds", { s });
-  const m = Math.floor(s / 60);
-  if (m < 60) return s % 60 ? t("lib-format.minutes_seconds", { m, s: s % 60 }) : t("lib-format.minutes", { m });
-  const h = Math.floor(m / 60);
-  return m % 60 ? t("lib-format.hours_minutes", { h, m: m % 60 }) : t("lib-format.hours", { h });
-}
-
-// For a running timer in a list: minutes are enough once past one.
-export function shortDuration(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return t("lib-format.seconds", { s });
-  const m = Math.floor(s / 60);
-  if (m < 60) return t("lib-format.minutes", { m });
-  return m % 60 ? t("lib-format.hours_minutes", { h: Math.floor(m / 60), m: m % 60 }) : t("lib-format.hours", { h: m / 60 });
 }
 
 export function clock(iso?: string): string {
@@ -497,12 +442,4 @@ export function uuid(): string {
 /** Whether s is a UUID as the hub checks op ids. */
 export function isUUID(s: string): boolean {
   return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
-}
-
-/**
- * Drops template spaces between adjacent Chinese characters. Spaces around Latin product names remain;
- * other scripts are left alone.
- */
-export function tightCJK(text: string): string {
-  return text.replace(/(?<=\p{Script=Han}) (?=\p{Script=Han})/gu, "");
 }

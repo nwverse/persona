@@ -13,6 +13,13 @@
               "title": "Review the draft",
               "phase": "waiting",
               "updated_at": "2026-01-12T08:00:00Z",
+              "origin": "conv-main",
+              "supervisor": "dir-growth",
+              "story_progress": {
+                "at": "2026-01-12T07:50:00Z",
+                "criterion": "Draft prepared",
+                "verification": "reported"
+              },
               "wait": {
                 "kind": "dependency",
                 "reason": "Waiting for the draft"
@@ -231,6 +238,18 @@
       }
     },
     {
+      "name": "wait start with scheduled wake",
+      "schema": "task-wait",
+      "expected": {
+        "definition": "CoreTaskWait",
+        "value": {
+          "kind": "usage_limit",
+          "wake_at": "2026-01-12T09:00:00Z",
+          "since": "2026-01-12T08:15:00Z"
+        }
+      }
+    },
+    {
       "name": "external run addressed within its source",
       "schema": "task-external-run",
       "expected": {
@@ -259,6 +278,16 @@
       }
     },
     {
+      "name": "an outstanding outside decision blocks completion",
+      "schema": "todo-view",
+      "expected": {
+        "definition": "TodoCloseGuard",
+        "value": {
+          "code": "outside_decision_pending"
+        }
+      }
+    },
+    {
       "name": "every kind the Agent still runs, in order, with its scheduled wake (#25811)",
       "schema": "todo-view",
       "expected": {
@@ -269,6 +298,39 @@
           "agent": "Fix the export button",
           "kinds": ["loop", "background", "monitor", "wake"],
           "wake_at": "2026-01-12T09:30:00Z"
+        }
+      }
+    },
+    {
+      "name": "provenance and revision fields, and a concern note (#34278)",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskList",
+        "value": {
+          "tasks": [
+            {
+              "manager": "assistant",
+              "id": "task-provenance",
+              "title": "Draft the release notes",
+              "phase": "idle",
+              "updated_at": "2026-01-12T10:00:00Z",
+              "direction_id": "conversation-1",
+              "state_revision": 7,
+              "owner_requested": true,
+              "inbox_item": "inbox-1",
+              "split_from": "task-source",
+              "merged_into": "task-target"
+            },
+            {
+              "manager": "assistant",
+              "id": "task-concern",
+              "title": "Keep an eye on the release",
+              "phase": "idle",
+              "updated_at": "2026-01-12T09:00:00Z",
+              "kind": "concern"
+            }
+          ],
+          "counts": {"open": 2, "closed": 0, "needs_you": 0}
         }
       }
     },
@@ -333,6 +395,20 @@
       }
     },
     {
+      "name": "a planned run carrying resolved preset and effort",
+      "schema": "task-core",
+      "expected": {
+        "definition": "TaskPlannedRun",
+        "value": {
+          "machine_id": "example-computer",
+          "runtime": "codex",
+          "model": "example-model",
+          "preset": "dev",
+          "effort": "medium"
+        }
+      }
+    },
+    {
       "name": "a planned run whose launch names no model",
       "schema": "task-core",
       "expected": {
@@ -362,7 +438,103 @@
           "due_at": "2026-02-01T00:00:00Z",
           "project": "proj-x",
           "priority": "high",
-          "quiet": true
+          "quiet": true,
+          "state_revision": 4
+        }
+      }
+    },
+    {
+      "name": "collaboration pipeline blocked",
+      "schema": "task-core",
+      "expected": {
+        "definition": "RolePipelineSummary",
+        "value": {
+          "state": "needs_user",
+          "effective_state": "blocked",
+          "revision": 4,
+          "current": 0,
+          "total": 2,
+          "rework_rounds": 0,
+          "max_rework_rounds": 2,
+          "stages": [
+            {
+              "id": "implement",
+              "kind": "implement",
+              "role": "@dev",
+              "current": true
+            },
+            {
+              "id": "review",
+              "kind": "review",
+              "role": "@review"
+            }
+          ],
+          "updated_at": "2026-01-12T08:00:00Z",
+          "visible_in_dock": true,
+          "attention_state": "owner_action_required",
+          "owner_action_required": true,
+          "handler": {
+            "kind": "owner"
+          },
+          "human_reason": "Stage 1 (@dev) is blocked and needs your decision before the pipeline can continue.",
+          "suggested_actions": [
+            "retry_stage",
+            "unblock",
+            "handoff_supervisor",
+            "archive"
+          ],
+          "technical_detail": "state=needs_user stage=1/2 effective=blocked; last_receipt=blocked: the stage cannot run /usr/local/bin/check",
+          "last_finding": "Stage 1 (@dev) is blocked and needs your decision before the pipeline can continue."
+        }
+      }
+    },
+    {
+      "name": "collaboration pipeline receipt_missing",
+      "schema": "task-core",
+      "expected": {
+        "definition": "RolePipelineSummary",
+        "value": {
+          "state": "running",
+          "effective_state": "receipt_missing",
+          "revision": 4,
+          "current": 0,
+          "total": 2,
+          "rework_rounds": 0,
+          "max_rework_rounds": 2,
+          "stages": [
+            {
+              "id": "implement",
+              "kind": "implement",
+              "role": "@dev",
+              "current": true
+            },
+            {
+              "id": "review",
+              "kind": "review",
+              "role": "@review"
+            }
+          ],
+          "updated_at": "2026-01-12T08:00:00Z",
+          "visible_in_dock": true,
+          "attention_state": "auto_processing",
+          "owner_action_required": false,
+          "handler": {
+            "kind": "stage_agent",
+            "role": "@dev",
+            "machine_id": "box-1",
+            "session_id": "sess-1",
+            "retry_count": 1,
+            "max_retries": 2,
+            "next_attempt_at": "2026-01-12T08:02:00Z"
+          },
+          "human_reason": "Stage 1 (@dev) stopped without sending its result. Persona is asking it to report again (1 of 2).",
+          "suggested_actions": [
+            "nudge_receipt",
+            "retry_stage",
+            "handoff_supervisor",
+            "archive"
+          ],
+          "technical_detail": "state=running stage=1/2 effective=receipt_missing; receipt_nudge=1/2 attempts=1 escalated=false"
         }
       }
     }

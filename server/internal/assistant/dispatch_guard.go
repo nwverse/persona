@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/pageroutine"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -154,6 +155,53 @@ type guardDecisionCapture struct {
 }
 
 type guardDecisionKey struct{}
+
+// pageRoutineOf caches one identity capture so the visible list and its revision use the same evidence.
+func (s *Service) pageRoutineOf(ctx context.Context, machine, session string) (id, pageID string, ok bool, err error) {
+	if capture, captured := ctx.Value(guardDecisionKey{}).(*guardDecisionCapture); captured {
+		if !capture.pageIdentitySampled {
+			capture.pageRoutine, capture.pageRoutinePage, capture.pageRoutineOK, capture.pageIdentityErr = s.pageRoutine().Of(ctx, machine, session)
+			capture.pageIdentitySampled = true
+		}
+		return capture.pageRoutine, capture.pageRoutinePage, capture.pageRoutineOK, capture.pageIdentityErr
+	}
+	return s.pageRoutine().Of(ctx, machine, session)
+}
+
+// pageRoutineGrant carries the exact current-run identity into page acceptance evidence.
+func (s *Service) pageRoutineGrant(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
+	if listing && action == "" && pageID == "" {
+		if capture, captured := ctx.Value(guardDecisionKey{}).(*guardDecisionCapture); captured {
+			if !capture.pageGrantSampled {
+				page, _, _, _, err := s.pageRoutine().Grant(ctx, machine, session, id, routinePage, action, pageID, listing)
+				// Listing still checks ownership. Keep only that evidence in this
+				// discovery capture. Calls must obtain their own current grant.
+				if err == nil && page != nil {
+					capture.pageGrantOwner = &db.AssistantPageRow{OwnerKind: page.OwnerKind, OwnerMachine: page.OwnerMachine, OwnerRef: page.OwnerRef}
+				}
+				capture.pageGrantErr = err
+				capture.pageGrantSampled = true
+			}
+			return capture.pageGrantOwner, "", "", "", capture.pageGrantErr
+		}
+	}
+	return s.pageRoutine().Grant(ctx, machine, session, id, routinePage, action, pageID, listing)
+}
+
+// guardedPageRoutines exposes pageroutine.Component to views while preserving request-scoped discovery identity
+// caching through pageRoutineOf and pageRoutineGrant.
+type guardedPageRoutines struct {
+	*pageroutine.Component
+	s *Service
+}
+
+func (g guardedPageRoutines) Of(ctx context.Context, machine, session string) (string, string, bool, error) {
+	return g.s.pageRoutineOf(ctx, machine, session)
+}
+
+func (g guardedPageRoutines) Grant(ctx context.Context, machine, session, id, routinePage, action, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
+	return g.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
+}
 
 func (s *Service) guardDeniedForDiscovery(ctx context.Context, machine, session string) map[string]bool {
 	if capture, ok := ctx.Value(guardDecisionKey{}).(*guardDecisionCapture); ok {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -17,9 +18,15 @@ import (
 )
 
 // The program on a computer (the manifest's node section): while it runs, the hook's entry is in each configured
-// CLI config directory and its heartbeat is fresh; when it stops (switched off for this computer, extension
-// disabled, upgraded, uninstalled, the hub gone past its lease) it takes the entries out again. If it is killed
-// before it can, the heartbeat goes stale and the hook allows nothing (hook.go).
+// CLI config directory and its heartbeat is fresh. Claude and AGY entries are removed when the process stops.
+// Codex and TRAE entries are intentionally left in place on an ordinary process exit: the SDK gives the node no
+// stop reason, so a routine restart or upgrade cannot be told apart from an explicit disable or uninstall, and
+// removing and reinstalling the group on every handoff rewrites hooks.json twice and invalidates Codex's
+// file-watching state. The heartbeat is removed on exit, so the retained Codex/TRAE hooks fail closed until a
+// healthy process reconciles them. They are therefore not removed by disable or uninstall either (a failed hook
+// probe still removes them through disableHook); to clear them fully, delete this extension's tagged
+// PermissionRequest group from hooks.json. If the process is killed, the heartbeat goes stale and the hook allows
+// nothing (hook.go).
 
 // config is the extension's settings, as the hub sends them.
 type config struct {
@@ -66,14 +73,21 @@ type node struct {
 	agyConfigured   []string
 	codexConfigured []string
 	traexConfigured []string
-	profiles        string // Persona's assistant channel profiles, beside node-plugins
-	hookProblem     string
-	probeTimeout    time.Duration
+	// codexStates is the latest reconciliation's Codex/TRAE states that had a concrete cleanup path.
+	// Rebuilding n.dirs drops every state, so a directory removed from the configuration would otherwise leave
+	// its group behind forever; the next pass diffs this snapshot against the current configuration. The hub
+	// restarts the node program when configuration changes (the initialize payload is part of its start hash),
+	// so the snapshot is persisted in the data directory and loaded by the new process before its first reconcile.
+	codexStates  []dirState
+	profiles     string // Persona's assistant channel profiles, beside node-plugins
+	hookProblem  string
+	probeTimeout time.Duration
 
 	// beatWG is the heartbeat ticker goroutine. cleanup joins it before it removes the heartbeat, so a beat
 	// already due cannot land during cleanup and recreate the file (a fresh heartbeat with the entry still in
 	// would keep answering allow after this program exited).
-	beatWG sync.WaitGroup
+	beatCancel context.CancelFunc
+	beatWG     sync.WaitGroup
 }
 
 // dirState is one config directory: its folded display settings path, whether the entry is in, and any controlled error summary.
@@ -131,68 +145,102 @@ func (n *node) program(id, version string) ext.Program {
 	}
 }
 
+func (n *node) stopHeartbeat() {
+	n.mu.Lock()
+	cancel := n.beatCancel
+	n.beatCancel = nil
+	n.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (n *node) init(ctx context.Context, in *ext.Init, _ *ext.Hub) (map[string]any, error) {
+	n.stopHeartbeat()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	var c config
 	if err := in.Config(&c); err != nil {
 		return nil, errors.New("invalid configuration")
 	}
-	n.data = in.Info().DataDir
-	if n.data == "" {
-		n.data = ext.Env().Data
+	data := in.Info().DataDir
+	if data == "" {
+		data = ext.Env().Data
 	}
-	if n.data == "" {
+	if data == "" {
 		return nil, errors.New("no data directory")
 	}
-	n.configured = c.dirs()
-	n.agyConfigured = append([]string(nil), c.AgyDirs...)
-	n.codexConfigured = append([]string(nil), c.codexDirs()...)
-	n.traexConfigured = append([]string(nil), c.traexDirs()...)
+	profiles := ""
 	// <persona home>/node-plugins/<storage>/data identifies the same Persona
 	// home whose profiles/<launcher> directories the assistant selects. Do not
 	// infer it from HOME: PERSONA_HOME may point somewhere else.
-	if plugins := filepath.Dir(filepath.Dir(n.data)); filepath.Base(n.data) == "data" && filepath.Base(plugins) == "node-plugins" {
-		n.profiles = filepath.Join(filepath.Dir(plugins), "profiles")
+	if plugins := filepath.Dir(filepath.Dir(data)); filepath.Base(data) == "data" && filepath.Base(plugins) == "node-plugins" {
+		profiles = filepath.Join(filepath.Dir(plugins), "profiles")
 	}
-	if err := os.MkdirAll(n.data, 0o700); err != nil {
+	if err := os.MkdirAll(data, 0o700); err != nil {
 		return nil, sanitizeInitError("data directory unavailable", err)
 	}
-	if err := os.Chmod(n.data, 0o700); err != nil {
+	if err := os.Chmod(data, 0o700); err != nil {
 		return nil, sanitizeInitError("data directory unavailable", err)
 	}
-	if n.bin == "" {
-		bin, err := os.Executable()
-		if err != nil {
-			return nil, sanitizeInitError("extension binary unavailable", err)
-		}
-		if real, err := filepath.EvalSymlinks(bin); err == nil {
-			bin = real
-		}
-		n.bin = bin
-	}
-	n.matcher = matcherFor(c.AssistantWrites)
-	n.agyMatcher = agyMatcherFor(c.AssistantWrites)
 	opts, err := json.Marshal(options{AllowDestructive: c.AllowDestructive, AssistantWrites: c.AssistantWrites, AssistantWriteDirs: c.AssistantDirs})
 	if err != nil {
 		return nil, errors.New("cannot encode options")
 	}
-	if err := writeFileAtomic(filepath.Join(n.data, optionsFile), opts); err != nil {
+	if err := writeFileAtomic(filepath.Join(data, optionsFile), opts); err != nil {
 		return nil, sanitizeInitError("cannot save options", err) // the hook must not read an old setting
 	}
-	n.refresh(ctx)
+
+	n.mu.Lock()
+	bin := n.bin
+	if bin == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			n.mu.Unlock()
+			return nil, sanitizeInitError("extension binary unavailable", err)
+		}
+		if real, err := filepath.EvalSymlinks(exe); err == nil {
+			exe = real
+		}
+		bin = exe
+	}
+	n.data = data
+	n.configured = append([]string(nil), c.dirs()...)
+	n.agyConfigured = append([]string(nil), c.AgyDirs...)
+	n.codexConfigured = append([]string(nil), c.codexDirs()...)
+	n.traexConfigured = append([]string(nil), c.traexDirs()...)
+	n.profiles = profiles
+	n.bin = bin
+	n.matcher = matcherFor(c.AssistantWrites)
+	n.agyMatcher = agyMatcherFor(c.AssistantWrites)
+	n.loadCodexStates()
+	n.checkHookExecutable(ctx)
 	if err := ctx.Err(); err != nil {
+		n.mu.Unlock()
 		return nil, err
 	}
+	n.reconcileHooks()
+	beatCtx, beatCancel := context.WithCancel(ctx)
+	prevCancel := n.beatCancel
+	n.beatCancel = beatCancel
 	n.beatWG.Add(1)
+	n.mu.Unlock()
+
+	if prevCancel != nil {
+		prevCancel()
+	}
 	go func() {
 		defer n.beatWG.Done()
+		defer beatCancel()
 		t := time.NewTicker(heartbeatEvery)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-beatCtx.Done():
 				return
 			case <-t.C:
-				n.refresh(ctx)
+				n.refresh(beatCtx)
 			}
 		}
 	}()
@@ -226,14 +274,15 @@ func (n *node) reconcileHooks() {
 	claimedCodexHooks := map[string]string{}
 	n.installCodex(n.codexConfigured, "codex", claimedCodexHooks)
 	n.installCodex(n.traexConfigured, "traex", claimedCodexHooks)
+	n.saveCodexStates()
 	if n.hookProblem == "" {
 		n.beat()
 	}
 }
 
-// checkHookExecutable 返回是否从探测失败中恢复。
-// 调用方持有 n.mu。hook 入口收到空标准输入时会静默退出。
-func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
+// checkHookExecutable probes the real binary with empty input under n.mu.
+// A recovered probe or a missing or stale link needs reconciliation even on a status request.
+func (n *node) checkHookExecutable(ctx context.Context) (needsSync bool) {
 	if n.bin == "" || ctx.Err() != nil {
 		return false
 	}
@@ -245,7 +294,11 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	}
 	if err == nil {
 		if n.hookProblem == "" {
-			return false
+			if len(n.codexStates) == 0 {
+				return false
+			}
+			target, err := os.Readlink(filepath.Join(n.data, codexHookLink))
+			return err != nil || target != n.bin
 		}
 		n.hookProblem = ""
 		fmt.Fprintf(os.Stderr, "%s: hook executable self-test recovered\n", currentExtensionID)
@@ -268,7 +321,7 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	for i := range n.dirs {
 		if s := &n.dirs[i]; s.settingsPath != "" {
 			previousError := s.Error
-			n.disableHook(s)
+			n.disableHook(s, n.hookProblem)
 			if s.Error != previousError {
 				logDirError(s.Dir, s.Error)
 			}
@@ -277,9 +330,9 @@ func (n *node) checkHookExecutable(ctx context.Context) (recovered bool) {
 	return false
 }
 
-func (n *node) disableHook(s *dirState) {
+func (n *node) disableHook(s *dirState, problem string) {
 	s.Installed = false
-	s.Error = n.hookProblem
+	s.Error = problem
 	if err := n.removeHook(*s); err != nil {
 		s.Error += "; cleanup failed: " + sanitizeDirError(err)
 	}
@@ -345,7 +398,7 @@ func (n *node) install(dirs []string) {
 			}
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
 			if n.hookProblem != "" {
-				n.disableHook(&s)
+				n.disableHook(&s, n.hookProblem)
 			} else if _, err := installHookWith(s.settingsPath, cmp.Or(n.matcher, hookMatcher), hookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
@@ -440,7 +493,7 @@ func (n *node) installAgy(agyDirs []string) {
 			s.settingsPath = agyHooksPath(abs)
 			s.Settings = foldDisplayPath(abs, s.settingsPath)
 			if n.hookProblem != "" {
-				n.disableHook(&s)
+				n.disableHook(&s, n.hookProblem)
 			} else if _, err := installAgyHookWith(s.settingsPath, cmp.Or(n.agyMatcher, agyHookMatcher), agyHookCommand(n.bin, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
@@ -468,7 +521,13 @@ func (n *node) installCodex(dirs []string, harness string, claimedHooks map[stri
 	if len(dirs) == 0 {
 		dirs = []string{defaultDir}
 	}
+	// n.dirs is rebuilt from scratch on every reconciliation, and process-exit cleanup leaves Codex/TRAE groups
+	// in place. Remove this harness's group from directories the new configuration no longer lists, using the
+	// previous reconciliation's snapshot, so a directory dropped from codex_dirs/traex_dirs does not keep a stale
+	// tagged group forever.
+	n.pruneRemovedCodexDirs(harness, dirs, claimedHooks)
 	seen := map[string]bool{}
+	var current []dirState
 	for _, d := range dirs {
 		s := dirState{Dir: d, Harness: harness}
 		abs, err := expand(d)
@@ -496,17 +555,104 @@ func (n *node) installCodex(dirs []string, harness string, claimedHooks map[stri
 			claimedHooks[hooksPath] = harness
 			s.settingsPath = hooksPath
 			if n.hookProblem != "" {
-				n.disableHook(&s)
-			} else if _, err := installHookWith(s.settingsPath, codexHookMatcher, codexHookCommand(n.bin, harness, abs, n.data)); err != nil {
+				n.disableHook(&s, n.hookProblem)
+			} else if bin, err := n.ensureCodexHookLink(); err != nil {
+				n.disableHook(&s, "cannot update hook executable link")
+			} else if _, err := installHookWith(s.settingsPath, codexHookMatcher, codexHookCommand(bin, harness, abs, n.data)); err != nil {
 				s.Error = sanitizeDirError(err)
 			} else {
 				s.Installed = true
 			}
 		}
+		if s.settingsPath != "" {
+			current = append(current, s)
+		}
 		if s.Error != "" {
 			logDirError(d, s.Error)
 		}
 		n.dirs = append(n.dirs, s)
+	}
+	// Replace only this harness's snapshot; the other harness's states stay for its own diff.
+	kept := make([]dirState, 0, len(n.codexStates)+len(current))
+	for _, s := range n.codexStates {
+		if s.Harness != harness {
+			kept = append(kept, s)
+		}
+	}
+	n.codexStates = append(kept, current...)
+}
+
+// loadCodexStates reads the persisted Codex/TRAE directory snapshot left by the previous process. A missing or
+// unreadable file starts empty; the next reconciliation rewrites it.
+func (n *node) loadCodexStates() {
+	if n.data == "" {
+		return
+	}
+	b, err := os.ReadFile(filepath.Join(n.data, codexStateFile))
+	if err != nil {
+		return
+	}
+	var states []dirState
+	if err := json.Unmarshal(b, &states); err != nil {
+		return
+	}
+	for i := range states {
+		s := &states[i]
+		s.Error = ""
+		s.Installed = false
+		// settingsPath is not serialized; re-derive it from the persisted directory so removeHook works after restart.
+		if abs, err := expand(s.Dir); err == nil {
+			s.settingsPath = codexHooksPath(abs)
+		}
+	}
+	n.codexStates = states
+}
+
+// saveCodexStates persists the current snapshot so a restart triggered by a configuration change can diff against
+// the directories this process last managed. Callers hold n.mu.
+func (n *node) saveCodexStates() {
+	if n.data == "" {
+		return
+	}
+	b, err := json.Marshal(n.codexStates)
+	if err != nil {
+		return
+	}
+	path := filepath.Join(n.data, codexStateFile)
+	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, b) {
+		return // a heartbeat reconciliation with no change must not replace the file
+	}
+	if err := writeFileAtomic(path, b); err != nil {
+		fmt.Fprintf(os.Stderr, "%s: cannot save codex directory state\n", currentExtensionID)
+	}
+}
+
+// pruneRemovedCodexDirs removes this extension's tagged groups from previously tracked directories that the new
+// directory list no longer contains. Comparison is on expanded absolute paths, so spelling variants of the same
+// directory (trailing slash, ~ vs absolute) do not count as removed. removeHook identifies ownership only by the
+// shared command tag, so a hooks file shared with the other harness would lose that harness's group too; skip a
+// path the current reconciliation already assigned to the other harness (it reinstalls its own group as needed).
+func (n *node) pruneRemovedCodexDirs(harness string, dirs []string, claimedHooks map[string]string) {
+	current := map[string]bool{}
+	for _, d := range dirs {
+		if abs, err := expand(d); err == nil {
+			current[abs] = true
+		}
+	}
+	for _, s := range n.codexStates {
+		if s.Harness != harness || s.settingsPath == "" {
+			continue
+		}
+		if owner, claimed := claimedHooks[s.settingsPath]; claimed && owner != harness {
+			continue
+		}
+		abs, err := expand(s.Dir)
+		if err != nil || current[abs] {
+			continue
+		}
+		if err := n.removeHook(s); err != nil {
+			logDirError(s.Dir, sanitizeDirError(err))
+		}
 	}
 }
 
@@ -550,6 +696,7 @@ func (n *node) removeHook(s dirState) error {
 // then, so the run context is cancelled: join the ticker goroutine before taking the node lock (a due refresh may be
 // waiting for that lock), then remove the heartbeat and entries. No beat or refresh can afterwards resurrect them.
 func (n *node) cleanup() {
+	n.stopHeartbeat()
 	n.beatWG.Wait()
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -660,6 +807,16 @@ func (n *node) cleanup() {
 		n.dirs = append(n.dirs, s)
 	}
 	for _, s := range n.dirs {
+		// Every process exit runs this cleanup, including a routine restart, upgrade, explicit disable and
+		// uninstall: the SDK passes no stop reason, so the node cannot tell those apart. Removing the Codex and
+		// TRAE groups here and reinstalling them at startup would rewrite hooks.json twice per handoff and
+		// invalidate Codex's file-watching state. Leave those declarations in place: removing the heartbeat above
+		// makes them fail closed until the next process reconciles successfully. A directory removed from
+		// codex_dirs/traex_dirs is cleaned up earlier by installCodex's configuration diff, and a failed hook
+		// probe removes entries through disableHook.
+		if isCodexHarness(s.harness()) {
+			continue
+		}
 		if err := n.removeHook(s); err != nil {
 			logDirError(s.Dir, sanitizeDirError(err))
 		}

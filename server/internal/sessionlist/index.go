@@ -88,6 +88,11 @@ type Fold struct {
 	BackgroundUnreadSet               bool
 	// ListedInAgents marks an eligible Lark-originated assistant conversation moved into the Agents sidebar list (#37843).
 	ListedInAgents bool
+	// HiddenInAgents marks a conversation-dispatched Agent hidden from the Agents list while staying under its owning conversation (#40686).
+	HiddenInAgents bool
+	// BotHome marks a bot's open Home Chat (Session.bot.home == true, #42034) so Counts can report BotHomes in the
+	// same shape without growing Item past its allocation size class.
+	BotHome bool
 	// UnreadDisplay contains the list-only representations for older clients
 	// when the selected Unread group differs from actual origin.
 	UnreadDisplay *UnreadDisplay
@@ -170,6 +175,10 @@ func (v *Item) matchesUnder(machine, session string) bool {
 func (v *Item) backgroundUnread() bool { return v.Fold != nil && v.Fold.BackgroundUnread }
 
 func (v *Item) listedInAgents() bool { return v.Fold != nil && v.Fold.ListedInAgents }
+
+func (v *Item) hiddenInAgents() bool { return v.Fold != nil && v.Fold.HiddenInAgents }
+
+func (v *Item) botHome() bool { return v.Fold != nil && v.Fold.BotHome }
 
 // todo is the open to-do v is on ("" for none).
 func (v *Item) todo() string {
@@ -300,8 +309,11 @@ type Counts struct {
 	// SupervisorHeld: how many of State["needs_you"] only wait on cards their task's supervisor holds (a non-question
 	// card marked delegating, docs/assistant/unified-entry.md "Asks go to the supervisor first"): not the user's until
 	// the supervisor escalates them, so clients take them out of every Needs you count. None of them is in HeldNeeds.
-	SupervisorHeld int    `json:"supervisor_held,omitempty"`
-	Revision       string `json:"revision"`
+	SupervisorHeld int `json:"supervisor_held,omitempty"`
+	// BotHomes counts how many of this view's counted rows are bots' open Home Chats (Session.bot.home == true, #42034),
+	// in the same shape as Counts (without Revision or nested BotHomes). Omitted when there are none.
+	BotHomes *Counts `json:"bot_homes,omitempty"`
+	Revision string  `json:"revision,omitempty"`
 }
 
 // PageWithCounts is a page with its view's current counts (with_counts=1): what a separate ?counts=1 read with the
@@ -381,7 +393,11 @@ type cacheEntry struct {
 type snapshot struct {
 	binding binding
 	result  *result
+	// members holds the frozen matching records for delta cursor snapshots (Since != ""),
+	// where result.events contains only changed/removed items rather than full membership.
+	members map[string]*record
 	expires time.Time
+	ended   bool // before its time (EndCursors)
 }
 
 // Index is safe for concurrent use. Its zero value is ready to use; do not copy
@@ -570,6 +586,15 @@ func (i *Index) Items(ids []string) []Item {
 		}
 	}
 	return out
+}
+
+// EndCursors ends every cursor given so far, as when its time is over: what its next page holds is not to be read any more.
+func (i *Index) EndCursors() {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	for _, s := range i.snapshots { // kept until then, to tell a cursor of another query as before
+		s.ended = true
+	}
 }
 
 func (i *Index) pruneSnapshots() {

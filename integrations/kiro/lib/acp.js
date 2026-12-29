@@ -18,15 +18,19 @@ export function launch(bin, args) {
 // are rediscovered after a restart.
 export const ACP_ARGS = Object.freeze(['acp', '--agent-engine', 'v2'])
 
-export function acpArgs(effort) {
-  return effort ? [...ACP_ARGS, '--effort', effort] : ACP_ARGS
+// `--agent` picks the agent (ACP mode) a session starts or loads on; Kiro reads agent configs once
+// per process, so a supervised conversation's worker is started on its own policy agent.
+export function acpArgs(effort, agent) {
+  if (!effort && !agent) return ACP_ARGS
+  return [...ACP_ARGS, ...(agent ? ['--agent', agent] : []), ...(effort ? ['--effort', effort] : [])]
 }
 
 export class KiroAcp {
-  constructor({ bin, args = ACP_ARGS, cwd, env, onUpdate, onNotify, onPermission, onExit }) {
+  constructor({ bin, args = ACP_ARGS, before = [], cwd, env, onUpdate, onNotify, onPermission, onExit }) {
     this.processGroup = process.platform !== 'win32'
     const { command, args: commandArgs } = launch(bin, args)
-    const child = spawn(command, commandArgs, {
+    const argv = [...before, command, ...commandArgs] // before: what the node puts in front (rt.visitorRun)
+    const child = spawn(argv.shift(), argv, {
       cwd, env, detached: this.processGroup, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'],
     })
     this.child = child
@@ -179,9 +183,17 @@ export class KiroAcp {
   signal(signal) {
     const pid = this.child.pid
     if (!pid) return
+    if (this.processGroup) {
+      try {
+        process.kill(-pid, signal)
+        return
+      } catch (error) {
+        if (error.code === 'ESRCH') return
+        if (error.code !== 'EPERM') throw error
+      }
+    }
     try {
-      if (this.processGroup) process.kill(-pid, signal)
-      else this.child.kill(signal)
+      this.child.kill(signal)
     } catch (error) {
       if (error.code !== 'ESRCH') throw error
     }

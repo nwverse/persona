@@ -39,8 +39,17 @@ type offerSlotHost struct {
 	armed chan struct{}
 }
 
-func (host offerSlotHost) ArmPageRoutine(context.Context, string, string, time.Time) {
-	host.armed <- struct{}{}
+type offerSlotRoutines struct {
+	slotPageRoutines
+	armed chan struct{}
+}
+
+func (r offerSlotRoutines) Arm(context.Context, string, string, time.Time) {
+	r.armed <- struct{}{}
+}
+
+func (host offerSlotHost) PageRoutines() PageRoutines {
+	return offerSlotRoutines{slotPageRoutines: slotPageRoutines{id: host.id}, armed: host.armed}
 }
 
 func (host offerSlotHost) ShowInSidebar(context.Context, []string) error { return nil }
@@ -196,12 +205,18 @@ func TestPageSlotPausedMarkExpiry(t *testing.T) {
 
 type failedSlotHost struct{ refreshSlotHost }
 
-func (host failedSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
-	return proto.Session{}, errors.New("offline")
+type failedSlotRoutines struct{ slotPageRoutines }
+
+func (failedSlotRoutines) BusyRun(context.Context, string, error) (proto.Session, bool) {
+	return proto.Session{}, false
 }
 
-func (host failedSlotHost) BusyTaskRun(context.Context, string, error) (proto.Session, bool) {
-	return proto.Session{}, false
+func (host failedSlotHost) PageRoutines() PageRoutines {
+	return failedSlotRoutines{slotPageRoutines{id: host.id}}
+}
+
+func (host failedSlotHost) RunTaskNow(context.Context, string, time.Time) (proto.Session, error) {
+	return proto.Session{}, errors.New("offline")
 }
 
 type timeoutSlotStore struct{ *db.DB }

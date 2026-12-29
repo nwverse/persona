@@ -50,11 +50,15 @@ type recordWrite struct {
 	data     []byte
 }
 
+// recordStatisticsOperations is how many operations in one commit are enough to look at the table again.
+const recordStatisticsOperations = 5000
+
 // ExtensionRecordsCommitPart accepts one ordered canonical part. The last part
 // performs the complete atomic publish; earlier parts only stage bytes. A
 // committed request always returns its original collection-level receipt after
 // revalidating the installation and request fingerprint.
 func (d *DB) ExtensionRecordsCommitPart(ctx context.Context, scope extension.StorageScope, req extension.RecordPartRequest) (extension.RecordCommitResult, error) {
+	scope = normalizeModuleRecordScope(scope)
 	if err := validateRecordScope(scope); err != nil {
 		return extension.RecordCommitResult{}, err
 	}
@@ -224,6 +228,12 @@ func (d *DB) ExtensionRecordsCommitPart(ctx context.Context, scope extension.Sto
 	}
 	if err := extensionCommitResult(tx.Commit(ctx)); err != nil {
 		return extension.RecordCommitResult{}, err
+	}
+	if req.OpCount >= recordStatisticsOperations {
+		// The planner still counts the table as it was before, and the caller reads what it wrote next: until the database
+		// looks by itself, a minute or more later, each of those reads is planned for a handful of rows. The batch is
+		// stored whatever becomes of this.
+		_, _ = d.pool.Exec(ctx, `ANALYZE extension_records`)
 	}
 	return result, nil
 }

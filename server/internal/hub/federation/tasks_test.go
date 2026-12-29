@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -176,4 +178,151 @@ func TestEmptyAndUnversionedLists(t *testing.T) {
 		t.Fatalf("empty list: %+v, %v", list, headers)
 	}
 	checkUnavailableRevision(t, []Reader{empty, legacy})
+}
+
+// The merged page carries each manager's cards under its own id, for the tasks on the page alone; a manager that sends
+// none leaves its tasks without.
+func TestCardsFollowTheirTasks(t *testing.T) {
+	at := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	page := func(age time.Duration) assistantwire.TaskList {
+		return assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{
+			{ID: "same", Phase: assistantwire.CoreTaskPhaseNeedsYou, UpdatedAt: at.Add(-age)},
+			{ID: "late", Phase: assistantwire.CoreTaskPhaseNeedsYou, UpdatedAt: at.Add(-age - time.Hour)},
+		}}
+	}
+	carded := func(id assistantwire.TaskManagerID, list assistantwire.TaskList) Reader {
+		answer := assistantwire.WaitingCardList{TaskList: list}
+		for _, task := range list.Tasks {
+			answer.Cards = append(answer.Cards, assistantwire.WaitingCard{ID: task.ID, Manager: "assistant",
+				Version: assistantwire.WaitingCardVersion(id.String() + "-" + task.ID.String()), Task: json.RawMessage(`{}`)})
+		}
+		body, err := json.Marshal(answer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return manager(id, assistantwire.HTTPResponse{Status: http.StatusOK, Body: body})
+	}
+	query := url.Values{"limit": {"3"}, "cards": {assistantwire.TaskCardsWaiting}}
+	parsed, err := assistantwire.ReadTaskPage(query)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := httptest.NewRecorder()
+	List(reply, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?"+query.Encode(), nil), parsed,
+		[]Reader{carded("personal", page(0)), carded("team", page(time.Minute)), healthy(t, "older", page(2*time.Minute))})
+	var got assistantwire.WaitingCardList
+	if err := json.Unmarshal(reply.Body.Bytes(), &got); err != nil || len(got.Tasks) != 3 {
+		t.Fatalf("%d %s (%v)", reply.Code, reply.Body, err)
+	}
+	var cards []string
+	for _, card := range got.Cards {
+		cards = append(cards, card.Manager.String()+"/"+string(card.Version))
+	}
+	if want := []string{"personal/personal-same", "team/team-same"}; !slices.Equal(cards, want) {
+		t.Errorf("cards %v, want %v", cards, want)
+	}
+}
+
+func TestCloseGuardHeaderRequiresAllManagers(t *testing.T) {
+	withHeader := func(id assistantwire.TaskManagerID, guardHeader bool) Reader {
+		h := http.Header{}
+		if guardHeader {
+			h.Set(assistantwire.TaskCloseGuardHeader, "1")
+		}
+		return manager(id, assistantwire.HTTPResponse{
+			Status: http.StatusOK,
+			Header: h,
+			Body:   []byte(`{"tasks":[],"counts":{"open":0,"closed":0,"needs_you":0}}`),
+		})
+	}
+	_, allHeaders := readList(t, nil, withHeader("personal", true), withHeader("team", true))
+	if allHeaders.Get(assistantwire.TaskCloseGuardHeader) != "1" {
+		t.Fatalf("expected %s=1 when all managers set it, got %q", assistantwire.TaskCloseGuardHeader, allHeaders.Get(assistantwire.TaskCloseGuardHeader))
+	}
+	_, mixedHeaders := readList(t, nil, withHeader("personal", true), withHeader("team", false))
+	if mixedHeaders.Get(assistantwire.TaskCloseGuardHeader) != "" {
+		t.Fatalf("expected %s omitted for mixed fleet, got %q", assistantwire.TaskCloseGuardHeader, mixedHeaders.Get(assistantwire.TaskCloseGuardHeader))
+	}
+}
+
+func TestMergedRevisionOrderIndependenceAndEmptyReaders(t *testing.T) {
+	t.Run("revision_is_invariant_across_reader_orderings", func(t *testing.T) {
+		empty := assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}
+		a := healthy(t, "personal", empty)
+		b := healthy(t, "team", empty)
+
+		_, hdrAB := readList(t, nil, a, b)
+		_, hdrBA := readList(t, nil, b, a)
+		tagAB := hdrAB.Get(assistantwire.TaskRevisionHeader)
+		tagBA := hdrBA.Get(assistantwire.TaskRevisionHeader)
+		if tagAB == "" || tagAB != tagBA {
+			t.Fatalf("List revision differed by reader order: [a,b]=%q vs [b,a]=%q", tagAB, tagBA)
+		}
+
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+		req.Header.Set("If-None-Match", tagAB)
+		rec := httptest.NewRecorder()
+		Revision(rec, req, []Reader{b, a})
+		if rec.Code != http.StatusNotModified {
+			t.Fatalf("Revision with If-None-Match from opposite reader order returned %d (%s), want 304", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("empty_readers_report_unavailable_revision_and_omit_capability_headers", func(t *testing.T) {
+		reqRev := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+		recRev := httptest.NewRecorder()
+		Revision(recRev, reqRev, nil)
+		if recRev.Code != http.StatusConflict {
+			t.Fatalf("Revision(nil) status = %d body=%s, want 409", recRev.Code, recRev.Body.String())
+		}
+
+		query := url.Values{"include": {"owner_rows"}}
+		_, hdrs := readList(t, query)
+		if got := hdrs.Get(assistantwire.TaskRevisionHeader); got != "" {
+			t.Fatalf("List(nil) emitted bogus revision header %q, want empty", got)
+		}
+		if got := hdrs.Get(assistantwire.TaskOwnerRowsHeader); got != "" {
+			t.Fatalf("List(nil) emitted %s=%q with zero managers, want empty", assistantwire.TaskOwnerRowsHeader, got)
+		}
+		if got := hdrs.Get(assistantwire.TaskCloseGuardHeader); got != "" {
+			t.Fatalf("List(nil) emitted %s=%q with zero managers, want empty", assistantwire.TaskCloseGuardHeader, got)
+		}
+	})
+}
+
+func TestMergedRevisionPermutationProperties(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(2, 5).Draw(rt, "managers")
+		names := []assistantwire.TaskManagerID{"alpha", "beta", "gamma", "delta", "epsilon"}[:n]
+		base := make([]Reader, n)
+		for i, id := range names {
+			rev := rapid.StringMatching(`[a-z0-9]{4,10}`).Draw(rt, "rev_"+id.String())
+			base[i] = manager(id, assistantwire.HTTPResponse{
+				Status: http.StatusOK,
+				Header: http.Header{assistantwire.TaskRevisionHeader: {`W/"` + rev + `"`}},
+				Body:   []byte(`{"tasks":[]}`),
+			})
+		}
+		perm := slices.Clone(base)
+		for i := n - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "swap")
+			perm[i], perm[j] = perm[j], perm[i]
+		}
+
+		tagOf := func(readers []Reader) string {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/revision", nil)
+			Revision(rec, req, readers)
+			if rec.Code != http.StatusOK {
+				rt.Fatalf("Revision status = %d, want 200", rec.Code)
+			}
+			return rec.Header().Get(assistantwire.TaskRevisionHeader)
+		}
+
+		tagA := tagOf(base)
+		tagB := tagOf(perm)
+		if tagA == "" || tagA != tagB {
+			rt.Fatalf("mergedRevision not permutation-invariant: %q != %q", tagA, tagB)
+		}
+	})
 }

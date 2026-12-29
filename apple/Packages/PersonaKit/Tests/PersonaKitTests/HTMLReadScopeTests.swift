@@ -29,9 +29,24 @@ struct HTMLReadScopeTests {
             }
             struct Expected: Decodable {
                 let roots: [Root]
-                let path: String
+                let path: String?
                 let read: Bool
                 let script: Bool
+                /// With no read scope: where the reference is asked for; absent in cases that do not say.
+                let open: String??
+                enum CodingKeys: String, CodingKey { case roots, path, read, script, open }
+                init(from decoder: Decoder) throws {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    roots = try c.decode([Root].self, forKey: .roots)
+                    path = try c.decodeIfPresent(String.self, forKey: .path)
+                    read = try c.decode(Bool.self, forKey: .read)
+                    script = try c.decode(Bool.self, forKey: .script)
+                    if c.contains(.open) {
+                        open = .some(try c.decodeIfPresent(String.self, forKey: .open))
+                    } else {
+                        open = .none
+                    }
+                }
             }
             let name: String
             let input: Input
@@ -54,17 +69,44 @@ struct HTMLReadScopeTests {
         #expect(!cases.isEmpty)
         for c in cases {
             let scope = HTMLReadScope(page: c.input.page, cwd: c.input.cwd, home: c.input.home)
-            let dir = c.input.dir ?? ((HTMLReadScope.expand(c.input.page, c.input.home) ?? c.input.page) as NSString).deletingLastPathComponent
-            let path = HTMLResources.resolve(dir, c.input.ref)
+            let dir = c.input.dir.map { HTMLReadScope.normalize($0) } ?? HTMLReadScope.pageFolder(c.input.page, home: c.input.home)
+            let path = HTMLReadScope.localPath(dir: dir, ref: c.input.ref)
             #expect(scope.roots.map(\.folder) == c.expected.roots.map(\.folder), "\(c.name): roots")
             #expect(scope.roots.map(\.subfolders) == c.expected.roots.map(\.subfolders), "\(c.name): subfolders")
             #expect(path == c.expected.path, "\(c.name): path")
-            #expect(scope.reads(path) == c.expected.read, "\(c.name): read")
+            #expect((path.map(scope.reads) ?? false) == c.expected.read, "\(c.name): read")
             // What the page asks for once it runs: its own address, the same check with the page's folder only.
             let page = HTMLReadScope(page: c.input.page, cwd: nil, home: c.input.home)
-            let url = try #require(HTMLPageSite.address(of: path), "\(c.name): address")
-            #expect((HTMLPageSite.file(for: url, folder: page.roots[0].folder, scope: page) != nil) == c.expected.script, "\(c.name): script")
+            let script = path.flatMap { HTMLPageSite.address(of: $0) }.flatMap { url in
+                page.roots.first.flatMap { HTMLPageSite.file(for: url, folder: $0.folder, scope: page) }
+            }
+            #expect((script != nil) == c.expected.script, "\(c.name): script")
+            // With no read scope (either switch off): where the reference is asked for, `~/…` as written when the home
+            // folder is unknown.
+            if case .some(let open) = c.expected.open {
+                let dir = c.input.dir ?? HTMLReadScope.unscopedPageFolder(c.input.page, home: c.input.home)
+                #expect(HTMLReadScope.unscopedPath(dir: dir, ref: c.input.ref) == open, "\(c.name): open")
+            }
         }
+    }
+
+    /// With either switch off and the home folder unknown, a page named from it asks for its files as written (`~/…`),
+    /// a style sheet's own references from its own folder, and nothing that climbs out of the home folder.
+    @Test func aPageNamedFromAnUnknownHomeAsksForItsFilesAsWritten() async {
+        let files: [String: Data] = [
+            "~/reports/a.css": Data(#"@import "sub/b.css"; .x { background: url(img/c.png) }"#.utf8),
+            "~/reports/sub/b.css": Data(".y { background: url(../../up.png) } .z { background: url(../../../out.png) }".utf8),
+        ]
+        let asked = Asked()
+        let dir = HTMLReadScope.unscopedPageFolder("~/reports/index.html", home: nil)
+        #expect(dir == "~/reports")
+        _ = await HTMLResources.inline(#"<link rel="stylesheet" href="a.css"><img src="../../x.png">"#, dir: dir) { path in
+            await asked.add(path)
+            return files[path] ?? Data([1])
+        }
+        #expect(await asked.paths.sorted() == ["~/reports/a.css", "~/reports/img/c.png", "~/reports/sub/b.css", "~/up.png"])
+        // With a read scope the same page has no folder to read in.
+        #expect(HTMLReadScope.pageFolder("~/reports/index.html", home: nil) == nil)
     }
 
     /// Only what the scope allows is asked of the computer; the rest stays as written and counts as missing.

@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -59,11 +61,52 @@ type nodeAnnouncer interface {
 	NodeAnnounced(id, capability string) bool
 }
 
-// errHandoffElsewhere: an approval of a hand-off card that did not come from a device the hub vouched for.
-var errHandoffElsewhere = i18n.Err("hub-secret_handoff.approve_elsewhere")
-
 // handoffCardWait is how long a hand-off card waits for its answer.
 var handoffCardWait = 10 * time.Minute
+
+// secretRunCardWait is how long the password card waits to be filled in once seen (a variable so tests shorten it;
+// owner_card_expiry.go reads it too).
+var secretRunCardWait = 10 * time.Minute
+
+// secretCards is the Service's password and 1Password cards. Their one state is the Service's storeApprovals, which
+// New is handed, so each use makes them on the Service, a Service a test builds as a literal too.
+func (s *Service) secretCards() *secrets.Component {
+	return assembly.NewSecrets(s, &s.storeApprovals, assembly.SecretsPorts{
+		AskSecretForm: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
+			return s.ask(withCard(ctx, cardSecretForm), ix)
+		},
+		HandoffApprover: func(id string) (string, bool) {
+			claim, ok := s.takeHandoffClaim(id)
+			return claim.approver.DeviceID, ok
+		},
+		OwnerCardMaxWait: func() time.Duration { return ownerCardMaxWait },
+		HandoffCardWait:  func() time.Duration { return handoffCardWait },
+		RunCardWait:      func() time.Duration { return secretRunCardWait },
+		KnowsMachine: func(machine string) bool {
+			return s.devs != nil && s.devs.Has(machine)
+		},
+		MachineByName:   s.machineByName,
+		MachineIDs:      s.machineIDs,
+		MachineName:     s.machineName,
+		VerifySession:   s.verifySecretSession,
+		AssistantCaller: s.assistantCaller,
+		IsGuestSession: func(ctx context.Context, machine, session string) (bool, error) {
+			_, guest, err := s.guestOf(ctx, machine, session)
+			return guest, err
+		},
+		Refs: func() models.LauncherSecrets { return s.refs },
+	})
+}
+
+// toolSecretRun is the secret_run tool (tools.go).
+func (s *Service) toolSecretRun(ctx context.Context, machine, self string, args json.RawMessage) (string, error) {
+	return s.secretCards().Run(ctx, machine, self, args)
+}
+
+// toolSecretStoreFor is the secret_store tool (fleet_tools.go and its root tests).
+func (s *Service) toolSecretStoreFor(ctx context.Context, machine, session string, raw json.RawMessage, asAssistant bool) proto.ToolResult {
+	return s.secretCards().Store(ctx, machine, session, raw, asAssistant)
+}
 
 // handoffVar is one variable to hand over.
 type handoffVar struct {
@@ -151,7 +194,7 @@ func (s *Service) handoffPrepare(ctx context.Context, machine, machineName strin
 func (s *Service) handoffLauncher(ctx context.Context, machine, machineName, launcher string, nodes nodeAnnouncer) (proto.HandoffLauncherKind, string, error) {
 	refuse := fmt.Errorf("secrets can be handed only to Claude Code started by a provider Persona manages, plain claude, "+
 		"a launcher script or a function or alias of the computer's shell, not %q", launcher)
-	if l, managed := s.models().ManagedNamed(ctx, launcher); managed {
+	if l, managed := s.models().ManagedOn(ctx, machine, launcher); managed {
 		if l.AgentType() != "claude" {
 			return "", "", refuse
 		}
@@ -575,9 +618,11 @@ type handoffClaim struct {
 	at       time.Time
 }
 
-// claimHandoffLocked records, under s.fleet.mu as hand-off card id is claimed with r, whether r is an approval from a
+// noteHandoffClaim records, once hand-off card id is claimed with r and before that is told, whether r is an approval from a
 // device the hub vouched for. Claims left behind by a tool that stopped waiting go after an hour.
-func (s *Service) claimHandoffLocked(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+func (s *Service) noteHandoffClaim(id string, r proto.Resolution, approver *assistantwire.HandoffApprover) {
+	s.fleet.mu.Lock()
+	defer s.fleet.mu.Unlock()
 	if !approver.AllowsHandoff() || !proto.SecretHandoffApproves(r) || r.AnsweredBy != "" || r.Remembered {
 		delete(s.fleet.handoffBy, id)
 		return

@@ -158,11 +158,34 @@ describe("decisionFreshness grouping", () => {
     expect(verdict.reasons).toEqual(["aged"]);
   });
 
-  it("uses the fourteen-day boundary inclusively and keeps just-under fourteen days current", () => {
-    const atBoundary = makeTodo("boundary", { created_at: new Date(NOW - 14 * DAY).toISOString(), updated_at: new Date(NOW - 14 * DAY).toISOString() });
-    const justUnder = makeTodo("under", { created_at: new Date(NOW - (14 * DAY - 3600_000)).toISOString(), updated_at: new Date(NOW - (14 * DAY - 3600_000)).toISOString() });
+  it("uses the seven-day boundary inclusively and keeps just-under seven days current", () => {
+    const atBoundary = makeTodo("boundary", { created_at: new Date(NOW - 7 * DAY).toISOString(), updated_at: new Date(NOW - 7 * DAY).toISOString() });
+    const justUnder = makeTodo("under", { created_at: new Date(NOW - (7 * DAY - 3600_000)).toISOString(), updated_at: new Date(NOW - (7 * DAY - 3600_000)).toISOString() });
     expect(decisionFreshness(atBoundary, NOW).group).toBe("recheck");
     expect(decisionFreshness(justUnder, NOW).group).toBe("current");
+  });
+
+  it("moves a 49h needs_recheck ask to recheck on an older hub without server freshness", () => {
+    const todo = makeTodo("needs-recheck-49h", {
+      lifecycle_state: "needs_recheck",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 49 * 3600_000).toISOString() },
+    });
+    expect(decisionFreshness(todo, NOW)).toEqual({ group: "recheck", reasons: ["needs_recheck_age"] });
+  });
+
+  it("trusts the server-owned freshness field when a new hub sends it", () => {
+    const serverCurrent = makeTodo("server-current", {
+      freshness: "current",
+      lifecycle_state: "needs_recheck",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 30 * DAY).toISOString() },
+    });
+    const serverRecheck = makeTodo("server-recheck", {
+      freshness: "recheck",
+      freshness_reason: "needs_recheck_age",
+      ask: { outcome: "decide", verdict: "ok", asked_at: new Date(NOW - 3600_000).toISOString() },
+    });
+    expect(decisionFreshness(serverCurrent, NOW)).toEqual({ group: "current", reasons: [] });
+    expect(decisionFreshness(serverRecheck, NOW)).toEqual({ group: "recheck", reasons: ["needs_recheck_age"] });
   });
 
   it.each(["active", "needs_recheck", ""] as const)(
@@ -174,7 +197,10 @@ describe("decisionFreshness grouping", () => {
         last_reviewed_at: new Date(NOW - 6 * 3600_000).toISOString(),
         ask: { outcome: "decide", verdict: "pick", asked_at: new Date(NOW - 21 * DAY).toISOString() },
       });
-      expect(decisionFreshness(todo, NOW)).toEqual({ group: "recheck", reasons: ["aged"] });
+      expect(decisionFreshness(todo, NOW)).toEqual({
+        group: "recheck",
+        reasons: state === "needs_recheck" ? ["needs_recheck_age", "aged"] : ["aged"],
+      });
     },
   );
 
@@ -188,7 +214,8 @@ describe("decisionFreshness grouping", () => {
   });
 
   it("does not treat an unknown lifecycle state as an explicit verdict", () => {
-    const todo = makeTodo("unknown-state", { lifecycle_state: "something_new" });
+    const recent = new Date(NOW - 3600_000).toISOString();
+    const todo = makeTodo("unknown-state", { created_at: recent, updated_at: recent, lifecycle_state: "something_new" });
     expect(decisionFreshness(todo, NOW).group).toBe("current");
   });
 });
@@ -249,8 +276,8 @@ describe("homeNeedsYouDecisions delivery acceptance and Core phase boundaries", 
   it("keeps explicit delivery acceptance after a dismissed or Later review", () => {
     const base: Partial<Todo> = {
       quiet: true,
-      phase: "needs_you",
-      ask: { verdict: "Approve the release", asked_at: t2 },
+      phase: "pending_review",
+      ask: { outcome: "decide", verdict: "Approve the release", asked_at: t2, recommend: "Merge" },
       delivery: { state: "pr", unblock: "user", gate: "Merge the release" },
       supervision: { supervisor: "dir-a", state: "user_check", reviews: [{ at: t2, verdict: "accepted" }] },
     };
@@ -267,11 +294,41 @@ describe("homeNeedsYouDecisions delivery acceptance and Core phase boundaries", 
       view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
       decision_review: { review_at: t2, dismissal_id: "d2" },
     });
-    expect(homeNeedsYouDecisions([dismissed, later, legacyDismissed]).map((t) => t.id)).toEqual([
-      "delivery-dismissed",
-      "delivery-later",
-      "delivery-legacy-dismissed",
+    const current = makeTodo("delivery-current", base);
+    expect(homeNeedsYouDecisions([dismissed, later, legacyDismissed, current]).map((t) => [t.id, t.ask?.recommend])).toEqual([
+      ["delivery-current", "Merge"],
+      ["delivery-dismissed", undefined],
+      ["delivery-later", undefined],
+      ["delivery-legacy-dismissed", undefined],
     ]);
+  });
+
+  it.each<Partial<Todo>>([
+    { phase: "future_phase" as Todo["phase"] },
+    { view: { phase: "needs_you", section: "future_section" as NonNullable<Todo["view"]>["section"], reason: "owner_decides", rank: 0 } },
+    { view: { phase: "needs_you", section: "needs_you", reason: "future_reason" as NonNullable<Todo["view"]>["reason"], rank: 0 } },
+  ])("falls back to explicit requests when the manager projection is unreadable (%j)", (projection) => {
+    const ask = makeTodo("ask", { ...projection, ask: { outcome: "decide", verdict: "Choose", asked_at: t1 } });
+    const review = makeTodo("review", { ...projection, supervision: { supervisor: "lead", state: "needs_user" } });
+    const approval = makeTodo("approval", { ...projection, delivery: { state: "pr", unblock: "user" } });
+    const ordinary = makeTodo("ordinary", projection);
+    expect(homeNeedsYouDecisions([ordinary, review, approval, ask])).toEqual([approval, ask, review]);
+  });
+
+  it("leaves approvals handled by someone else and settled deliveries out", () => {
+    const base = makeTodo("delivery", {
+      phase: "pending_review",
+      supervision: { supervisor: "lead", state: "user_check" },
+      delivery: { state: "pr", unblock: "user" },
+    });
+    expect(homeNeedsYouDecisions([
+      { ...base, id: "closed", done_at: t2 },
+      { ...base, id: "cancelled", cancelled_at: t2 },
+      { ...base, id: "live", delivery: { state: "live", unblock: "user" } },
+      { ...base, id: "supervised", delivery: { state: "pr", unblock: "supervisor" } },
+      { ...base, id: "working", phase: "working" },
+      { ...base, id: "supervisor-review", supervision: { supervisor: "lead", state: "pending_review" } },
+    ])).toEqual([]);
   });
 
   it("excludes Core rows whose phase is not needs_you even with residual needs_user review", () => {
@@ -281,7 +338,8 @@ describe("homeNeedsYouDecisions delivery acceptance and Core phase boundaries", 
     };
     const working = makeTodo("core-working", { ...residual, phase: "working" });
     const waiting = makeTodo("core-waiting", { ...residual, phase: "waiting" });
+    const pendingReview = makeTodo("core-pending-review", { ...residual, phase: "pending_review" });
     const needsYou = makeTodo("core-needs-you", { ...residual, phase: "needs_you" });
-    expect(homeNeedsYouDecisions([working, waiting, needsYou]).map((t) => t.id)).toEqual(["core-needs-you"]);
+    expect(homeNeedsYouDecisions([working, waiting, pendingReview, needsYou]).map((t) => t.id)).toEqual(["core-needs-you"]);
   });
 });

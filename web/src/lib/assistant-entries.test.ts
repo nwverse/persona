@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import fixture from "../../../spec/fixtures/entries/cases.json";
-import { assistantEntries, decisionLaterKey, needsYouBySupervisor, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem } from "./assistant-entries";
+import { assistantEntries, decisionLaterKey, isRunningItemActive, taskRequestRouting, type AssistantEntriesInput, type NeedsYouItem, type RunningItem } from "./assistant-entries";
+import { needsYouBySupervisor } from "./assistant-entries-tray";
 import { buildRowSteps } from "./assistant-overview";
+import { computeConversationSubtaskStatuses, mergeLeaderCountsWithSubtasks } from "./conversation-subtask-status";
 import { parkedTaskRoots } from "./parked-task-roots";
 import { backgroundSupervisorTitle } from "./background-supervisor";
 import { directUserWaiting, projectDirectWaiting } from "./direct-waiting";
 import { ownerBadge, triageTodos } from "./todo-triage";
-import { isAgentTask, makeSessionLookup } from "./todos";
+import { makeSessionLookup } from "./todos";
+import { isAgentTask } from "./todo-lines";
 import type { FeedItem, TaskPlan } from "./feed";
 import type { Todo } from "./todos";
 import type { Interaction, Session } from "./types";
@@ -21,6 +24,27 @@ it("keeps a partially started plan with deferred tasks in Needs you", () => {
     agents: [{ machine_id: "box", session_id: "s1", linked_at: at }] };
   const got = assistantEntries({ conversation: "main", main: "main", todos: [started], sessions: [], interactions: [], plans: { partial }, feed: [], now: Date.parse(at) });
   expect(got.needsYou.some((item) => item.kind === "plan" && item.key === "plan:partial")).toBe(true);
+});
+
+it("uses only current owner decisions for the badge and tray, without losing an independent approval", () => {
+  const at = "2026-12-01T12:00:00Z";
+  const input = (todos: Todo[]) => assistantEntries({ conversation: "main", main: "main", todos,
+    sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
+  const questions: Todo[] = ["a", "b", "c", "d", "e"].map((id, i) => ({
+    id, title: "Choose a date", origin: "main", created_at: at, updated_at: at,
+    phase: "needs_you", needs: { kind: "decision" }, ask_pending: true,
+    ask: { outcome: "decide", verdict: "When?", asked_at: at }, freshness: i < 2 ? "current" : "recheck",
+  }));
+  const alertIds = (rows: Todo[]) => [...ownerBadge(rows, undefined, Date.parse(at))];
+  expect(alertIds(questions)).toEqual(["a", "b"]);
+  expect(directUserWaiting(input(questions).needsYou).map((item) => item.key)).toEqual(["task:a", "task:b"]);
+  const stale = questions.slice(2);
+  expect(alertIds(stale)).toEqual([]);
+  expect(input(stale).needsYou).toEqual([]);
+  const live: Todo = { ...stale[0], needs: { kind: "tool" } };
+  const delivery: Todo = { ...stale[1], delivery: { state: "pr", unblock: "user" } };
+  expect(alertIds([live, delivery, { ...questions[0], quiet: true }])).toEqual(["c", "d"]);
+  expect(input([live, delivery]).needsYou.map((item) => item.key).sort()).toEqual(["task:c", "task:d"]);
 });
 
 it("keeps a closed to-do with a stale Needs you view out of the tray", () => {
@@ -44,6 +68,43 @@ it("keeps an actionable failed start in Needs you despite done_at", () => {
   };
   const got = assistantEntries({ conversation: "main", main: "main", todos: [failed], sessions: [], interactions: [], plans: {}, feed: [], now: Date.parse(at) });
   expect(got.needsYou.map((item) => item.key)).toEqual(["task:failed"]);
+});
+
+describe("isRunningItemActive (#40744)", () => {
+  const at = "2026-11-10T08:00:00Z";
+  const baseCard = { id: "task:t1", todo_id: "t1", at, updated_at: at, state: "working" };
+  const makeTask = (status: "working" | "waiting" | "unread" | "follow_up" | "not_started", todoPatch: Partial<Todo> = {}, activity?: RunningItem["activity"]): RunningItem => ({
+    kind: "task",
+    key: "task:t1",
+    card: baseCard,
+    todo: { id: "t1", title: "Check", origin: "c1", created_at: at, updated_at: at, agents: [{ machine_id: "box", session_id: "w1", linked_at: at }], ...todoPatch },
+    status,
+    ...(activity ? { activity } : {}),
+    countsOpen: true,
+  });
+
+  it("returns false for idle, unread, follow_up and unstarted non-dispatching tasks", () => {
+    const idleLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", updated_at: at }]);
+    const unreadLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "unread", status: "done", updated_at: at }]);
+    expect(isRunningItemActive(makeTask("follow_up", { phase: "idle", idle: { reason: "finished", since: at } }), idleLookup, {})).toBe(false);
+    expect(isRunningItemActive(makeTask("unread"), unreadLookup, {})).toBe(false);
+    expect(isRunningItemActive(makeTask("not_started", { agents: [] }), idleLookup, {})).toBe(false);
+  });
+
+  it("returns true for live agents, working/waiting status, background activity, starting dispatch, and working view/phase", () => {
+    const idleLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", updated_at: at }]);
+    const bgLookup = makeSessionLookup([{ machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "idle", status: "idle", background_working: true, updated_at: at }]);
+    const agentItem: RunningItem = { kind: "agent", key: "agent:box/w1", session: { machine_id: "box", session_id: "w1", title: "W", cwd: "/w", state: "working", status: "working", updated_at: at } };
+    expect(isRunningItemActive(agentItem, idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("working"), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("waiting"), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("follow_up", {}, { tasks: 1, subagents: 0, workflows: 0 }), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("unread"), bgLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("follow_up", { view: { phase: "working", section: "working", reason: "agent_running", rank: 0 } }), idleLookup, {})).toBe(true);
+    expect(isRunningItemActive(makeTask("not_started", { agents: [], start_waiting: true }), idleLookup, {})).toBe(true);
+    const startingPlan: TaskPlan = { id: "p1", conversation: "c1", state: "started", created_at: at, tasks: [{ title: "Check", prompt: "p", cwd: "/w", machine: "box", todo_id: "t1" }] };
+    expect(isRunningItemActive(makeTask("not_started", { agents: [], plan_id: "p1" }), idleLookup, { p1: startingPlan })).toBe(true);
+  });
 });
 
 describe("explicitly escalated cards at task history boundaries", () => {
@@ -245,6 +306,50 @@ describe("steps carried by an open request", () => {
     ]);
   });
 
+  it("keeps both delivery gates reachable once under a not_started root and its child", () => {
+    const child: Todo = {
+      ...verification, id: "child", ask: undefined, view: { ...view, reason: "owner_decides", steps: { done: 0, total: 1 } },
+      delivery: { state: "pr", unblock: "user", gate: "Merge the change" },
+    };
+    const grandchild: Todo = {
+      ...child, id: "grandchild", part_of: child.id, view: undefined, phase: "pending_review",
+      delivery: { state: "merged", unblock: "user", gate: "Deploy the change" },
+    };
+    const todos = [grandchild, child, parent];
+    const waiting = directUserWaiting(entries(todos).needsYou);
+    expect(waiting).toMatchObject([{
+      key: "task:request", status: "not_started", steps: [{ key: "task:child" }, { key: "task:grandchild" }],
+    }]);
+    const sidebar = computeConversationSubtaskStatuses({ todos, mainId: "main", knownConversationIds: new Set(["direction"]) });
+    expect(sidebar.get("direction")).toMatchObject({ needsYou: 1, items: [{ key: "task:request" }] });
+
+    const core: Todo = {
+      ...parent, view: undefined, phase: "needs_you", ask: { outcome: "decide", verdict: "Proceed?", asked_at: at },
+    };
+    const coreChild = { ...core, id: child.id, part_of: parent.id };
+    const separate = { ...coreChild, id: "todo_od_release" };
+    const rows = directUserWaiting(entries([core, coreChild, grandchild, separate]).needsYou);
+    expect(rows).toHaveLength(2);
+    expect(rows.find((item) => item.key === "task:request")).toMatchObject({
+      steps: [{ key: "task:child" }, { key: "task:grandchild" }],
+    });
+    expect(rows.some((item) => item.key === "task:todo_od_release")).toBe(true);
+  });
+
+  it("keeps a delivery gate visible when its open parent waits for the briefing", () => {
+    const briefingParent: Todo = {
+      ...parent, ask: { outcome: "decide", verdict: "Choose a date", asked_at: at, for_briefing: true },
+    };
+    const delivery: Todo = {
+      ...verification, view: undefined, phase: "pending_review",
+      delivery: { state: "pr", unblock: "user", gate: "Merge the release" },
+    };
+    const todos = [briefingParent, delivery];
+    expect(directUserWaiting(entries(todos).needsYou)).toMatchObject([{ key: "task:verify" }]);
+    const sidebar = computeConversationSubtaskStatuses({ todos, mainId: "main", knownConversationIds: new Set(["direction"]) });
+    expect(sidebar.get("direction")).toMatchObject({ needsYou: 1, items: [{ key: "task:verify" }] });
+  });
+
   it("filters step permissions just like standalone requests and drops an empty wrapper", () => {
     const quiet = { ...confirmation, quiet: true };
     expect(directUserWaiting(entries([parent, quiet], [interaction]).needsYou)).toEqual([]);
@@ -318,7 +423,10 @@ describe("steps carried by an open request", () => {
     const filtered = entries([rolledParent, step], [], { [decisionLaterKey(step)]: true });
     expect(filtered.needsYou).toEqual([]);
 
-    const quietStep: Todo = { ...step, quiet: true };
+    const handedOff: Todo = { ...step, quiet: true };
+    expect(entries([rolledParent, handedOff]).needsYou).toEqual([]);
+
+    const quietStep: Todo = { ...handedOff, supervision: { ...step.supervision, supervisor: "direction" } };
     const visible = entries([rolledParent, quietStep]);
     expect(visible.needsYou).toMatchObject([{ key: "task:request", steps: [{ key: "task:confirm" }] }]);
     expect(directUserWaiting(visible.needsYou, { [decisionLaterKey(quietStep)]: true })).toEqual([]);
@@ -783,6 +891,21 @@ describe("what a supervisor holds in the Assistant's entries", () => {
     expect(keys(held.running)).toEqual(["task:asks"]);
     expect(keys(run([withAgent({ supervision })], [card(false)]).needsYou)).toEqual(["task:asks"]);
   });
+
+  it.each([
+    ["a To-dos view", { view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 } }],
+    ["a Core row", { phase: "needs_you", needs: { kind: "question", since: at } }],
+  ] as [string, Partial<Todo>][])("keeps the held card on a row the hub lists by %s, apart from its asks", (_, patch) => {
+    const held = card(true);
+    expect(run([withAgent({ supervision, ...patch })], [held]).needsYou).toMatchObject([{ key: "task:asks", asks: [], held: [held] }]);
+    const passed = run([withAgent({ supervision, ...patch })], [card(false)]).needsYou[0];
+    expect(passed).toMatchObject({ key: "task:asks", asks: [card(false)] });
+    expect(passed).not.toHaveProperty("held");
+    // one card of the owner's own is what the row asks; the held one stays with the supervisor
+    const both = run([withAgent({ supervision, ...patch })], [held, { ...card(false), id: "ix_2" }]).needsYou[0];
+    expect(both).toMatchObject({ asks: [{ id: "ix_2" }] });
+    expect(both).not.toHaveProperty("held");
+  });
 });
 
 describe("pending plans across Persona conversations", () => {
@@ -1121,7 +1244,7 @@ describe("expired ask_user todo stays in its asking conversation's Needs you (#1
   });
 });
 
-describe("quiet Core task rows without a legacy view", () => {
+describe("quiet task requests across manager projections", () => {
   const at = "2026-12-18T08:00:00Z";
   const coreQuiet = (id: string, patch: Partial<Todo> = {}): Todo => ({
     id, title: id, origin: "main", quiet: true, phase: "needs_you",
@@ -1145,6 +1268,139 @@ describe("quiet Core task rows without a legacy view", () => {
       ask: { outcome: "decide", verdict: "Wait for the briefing", asked_at: at, for_briefing: true },
     });
     expect(run(held)).toMatchObject({ keys: [], waiting: [] });
+  });
+
+  const unreadable: Partial<Todo>[] = [
+    { phase: "future_phase" as Todo["phase"] },
+    { phase: undefined, view: { phase: "needs_you", section: "future_section" as NonNullable<Todo["view"]>["section"], reason: "owner_decides", rank: 0 } },
+    { phase: undefined, view: { phase: "needs_you", section: "needs_you", reason: "future_reason" as NonNullable<Todo["view"]>["reason"], rank: 0 } },
+  ];
+  const staleNode = (id: string, todo: Todo, running: boolean) => ({
+    id, name: id, counts: { working: 0, needs_you: 1, stuck: 0, review: 0 }, running,
+    tasks: [{ id: todo.id, title: todo.title, state: "needs_you" as const, agents: [] }],
+  });
+
+  it.each<Partial<Todo>>([{ phase: "needs_you" }, ...unreadable])("keeps only direct questions alongside a briefing-held decision (%j, #39124)", (projection) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const held = coreQuiet("held", {
+      ...projection, origin: "lead", agents: [{ ...agent, linked_at: at }],
+      ask: { outcome: "decide", verdict: "Pick a date", asked_at: at, for_briefing: true },
+      supervision: { supervisor: "lead", state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+    });
+    for (const quiet of [true, false]) {
+      const count = (kind?: Interaction["kind"]) => {
+        const interactions = kind ? [{ ...agent, kind, id: "card", created_at: at }] : [];
+        const input = { todos: [{ ...held, quiet }], sessions: [], interactions, now: Date.parse(at) };
+        const tray = (conversation: string) => assistantEntries({ ...input, conversation, main: "main", plans: {}, feed: [] }).needsYou;
+        const rows = directUserWaiting(tray("main"));
+        const lead = tray("lead");
+        const sidebar = computeConversationSubtaskStatuses({
+          ...input, mainId: "main", knownConversationIds: new Set(["lead"]),
+          conversationNodes: [staleNode("lead", held, false)],
+        });
+        if (kind === "question") {
+          expect(rows).toMatchObject([{ key: "task:held", asks: interactions }]);
+          expect(lead).toMatchObject([{ key: "task:held", asks: interactions }]);
+        }
+        return { main: projectDirectWaiting(rows, []).count, lead: lead.length, sidebar: sidebar.get("lead")?.needsYou ?? 0 };
+      };
+      const counts = [count(), count("permission"), count("question")];
+      expect(counts.map((c) => c.main)).toEqual([0, 0, 1]);
+      expect(counts.map((c) => c.lead)).toEqual([0, 0, 1]);
+      expect(counts.map((c) => c.sidebar)).toEqual([0, 0, 1]);
+    }
+  });
+
+  it.each(unreadable)("routes a quiet needs_user handoff without a delivery to its current supervisor (%j, #34324)", (projection) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const handedOff = coreQuiet("handoff", {
+      ...projection, origin: "origin", direction_id: "origin", agents: [{ ...agent, linked_at: at }],
+      ask: { outcome: "decide", verdict: "Choose a date", recommend: "Friday", asked_at: at },
+      supervision: { supervisor: "current", state: "needs_user", reviews: [{ at, verdict: "needs_user" }] },
+    });
+    const sessions: Session[] = [{ ...agent, title: "Worker", cwd: "/work", state: "working", status: "working" }];
+    const input = { todos: [handedOff], sessions, now: Date.parse(at) };
+    const tray = (conversation: string, interactions: Interaction[] = []) =>
+      assistantEntries({ ...input, conversation, main: "main", interactions, plans: {}, feed: [] });
+    expect(tray("origin")).toMatchObject({ needsYou: [], verify: [], running: [{ key: "task:handoff" }] });
+    for (const conversation of ["current", "main"]) {
+      expect(directUserWaiting(tray(conversation).needsYou)).toMatchObject([{ key: "task:handoff", todo: { ask: handedOff.ask } }]);
+    }
+    const sidebar = (interactions: Interaction[] = []) => computeConversationSubtaskStatuses({
+      ...input, interactions, mainId: "main", knownConversationIds: new Set(["origin", "current"]),
+      conversationNodes: [staleNode("origin", handedOff, true)],
+    });
+    const statuses = sidebar();
+    expect(statuses.get("origin")).toMatchObject({ needsYou: 0, running: 1 });
+    expect(statuses.get("current")).toMatchObject({ needsYou: 1, items: [{ key: "task:handoff", phase: "needs_you" }] });
+    const question: Interaction = { ...agent, id: "question", kind: "question", created_at: at };
+    const permission: Interaction = { ...agent, id: "permission", kind: "permission", created_at: at };
+    expect(tray("origin", [permission]).needsYou).toEqual([]);
+    expect(sidebar([permission]).get("origin")).toMatchObject({ needsYou: 0, running: 1 });
+    const mixed = [question, permission];
+    expect(tray("origin", mixed)).toMatchObject({
+      needsYou: [{ key: "task:handoff", asks: [question], approvalElsewhere: true }],
+      running: [{ key: "task:handoff" }],
+    });
+    expect(sidebar(mixed).get("origin")).toMatchObject({ needsYou: 1, userCheck: 0 });
+  });
+
+  it.each([
+    ["main", "pending_review"],
+    ["origin", "pending_review"],
+    ["origin", "future_phase"],
+  ])("retains progress in %s and routes the quiet %s delivery to the current supervisor (#34324)", (origin, phase) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const delivery = coreQuiet("delivery", {
+      origin, direction_id: origin, phase: phase as Todo["phase"], agents: [{ ...agent, linked_at: at }],
+      supervision: { supervisor: "current", state: "user_check", reviews: [{ at, verdict: "accepted" }] },
+      delivery: { state: "pr", unblock: "user", gate: "Merge the release" },
+      decision_review: { review_at: at, dismissal_id: "dismissed" },
+    });
+    const sessions: Session[] = [{ ...agent, title: "Worker", cwd: "/work", state: "working", status: "working" }];
+    const interactions: Interaction[] = [{ ...agent, id: "routine-permission", kind: "permission", created_at: at }];
+    const input = { todos: [delivery], main: "main", sessions, interactions, now: Date.parse(at) };
+    const tray = (conversation: string) => assistantEntries({ ...input, conversation, plans: {}, feed: [] });
+    expect(tray(origin)).toMatchObject({ needsYou: [], verify: [], running: [{ key: "task:delivery" }] });
+    expect(directUserWaiting(tray("current").needsYou)).toMatchObject([{ key: "task:delivery" }]);
+    if (origin !== "main") expect(directUserWaiting(tray("main").needsYou)).toMatchObject([{ key: "task:delivery" }]);
+    expect(ownerBadge([delivery], undefined, input.now).size).toBe(0);
+
+    const statuses = computeConversationSubtaskStatuses({
+      ...input, mainId: "main", knownConversationIds: new Set([origin, "current"]),
+      directionTree: { directions: [{
+        id: origin, name: "Original", counts: { working: 0, needs_you: 0, stuck: 0, review: 1, user_check: 1 }, running: true,
+        tasks: [{ id: delivery.id, title: delivery.title, state: "review", agents: [] }],
+      }] },
+    });
+    expect(statuses.get("current")).toMatchObject({ needsYou: 1, items: [{ key: "task:delivery", phase: "needs_you" }] });
+    if (origin !== "main") {
+      expect(statuses.get(origin)).toMatchObject({ needsYou: 0, userCheck: 0, running: 1 });
+      const merged = mergeLeaderCountsWithSubtasks(new Map([[origin, { needs_you: 0, user_check: 1, running: true }]]), statuses);
+      expect(merged.get(origin)).toEqual({ needs_you: 0, running: true });
+    }
+  });
+
+  it.each([
+    ["a decision", { ask: { outcome: "decide", verdict: "Two gates fit", asked_at: at } }],
+    ["a held delivery", { delivery: { state: "pr", unblock: "user", gate: "Merge the release" } }],
+  ] satisfies [string, Partial<Todo>][])("lists a check main handed off with %s under To verify once nothing of it runs (#40216)", (_name, request) => {
+    const agent = { machine_id: "box", session_id: "worker" };
+    const check = coreQuiet("check", {
+      origin: "main", phase: "pending_review", agents: [{ ...agent, linked_at: at }], ...request,
+      supervision: { supervisor: "current", state: "user_check", reviews: [{ at, verdict: "accepted" }] },
+    });
+    const tray = (session: Partial<Session>, interactions: Interaction[] = []) => assistantEntries({
+      conversation: "main", main: "main", todos: [check], interactions, plans: {}, feed: [], now: Date.parse(at),
+      sessions: [{ ...agent, title: "Worker", cwd: "/work", state: "idle", status: "idle", ...session }],
+    });
+    expect(tray({})).toMatchObject({ needsYou: [], verify: [{ key: "task:check" }], running: [] });
+    const working = { state: "working", status: "working" } as const;
+    const permission: Interaction = { ...agent, id: "routine-permission", kind: "permission", created_at: at };
+    const blocked = { state: "needs_you", status: "blocked" } as const;
+    for (const [session, interactions] of [[working, []], [working, [permission]], [blocked, [permission]]] as const) {
+      expect(tray(session, [...interactions])).toMatchObject({ needsYou: [], verify: [], running: [{ key: "task:check" }] });
+    }
   });
 
   it("routes a quiet Core handoff to its current supervisor, not its origin (#34324)", () => {

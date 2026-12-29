@@ -384,7 +384,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 			}
 		}
 		_, err := n.assistantSend(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
-		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") {
+		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-unattested-1") {
@@ -430,7 +430,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		roomID := "room-escalated-retry-1"
 		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
 		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
-		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") {
+		if err == nil || !strings.Contains(err.Error(), "escalated permission mode") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected permission escalation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-escalated-1") {
@@ -485,7 +485,7 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		roomID := "room-mismatch-retry-1"
 		ctx := withNewID(withGuestKind(context.Background(), []string{"agent_read"}, guestMeeting), roomID)
 		_, err := n.assistantSend(ctx, "", n.home, agyAgent, "hi", nil, proto.ModeDefault, "", modelExecution{})
-		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") {
+		if err == nil || !strings.Contains(err.Error(), "failed isolation attestation") || refusalCode(err) != "visitor_start_unconfirmed" {
 			t.Fatalf("expected isolation attestation failure, got: %v", err)
 		}
 		if !slices.Contains(closed, "agy-attested-a") || !slices.Contains(closed, "agy-other-b") {
@@ -847,18 +847,11 @@ func TestGuestRuntimeCompactionCarriesGuestPolicyAndAttestation(t *testing.T) {
 		}
 
 		// n.state == nil must not panic in startRuntimeCompactionLocked.
-		nNil, hubNil := runtimeNode(t)
-		nNil.dir = filepath.Join(nNil.home, ".persona")
-		assistantHub(hubNil)
-		_, connNil := dialBuiltinAgyForInbox(t, nNil, "builtin-guest-nil-state", map[string]any{"guest_isolation": true})
-		savedState := nNil.state
-		nNil.state = nil
+		nNil := detachedNilStateNode(t, n)
 		roomCwdNil := nNil.assistantDirOf(testLegacyGuestMeetingDir + "/" + recID)
-		nNil.runtimes.setSessions(connNil, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
-		_, nilStateErr := nNil.startRuntimeCompactionLocked(context.Background(), connNil, "agy-nil-state-room", true, false, false)
-		nNil.state = savedState
-		if !errors.Is(nilStateErr, errRoomRecord) {
-			t.Fatalf("n.state==nil room compact err = %v, want errRoomRecord", nilStateErr)
+		nNil.runtimes.setSessions(conn, []proto.Session{{SessionID: "agy-nil-state-room", Agent: agyAgent, Cwd: roomCwdNil, Status: proto.StatusIdle}})
+		if _, err := nNil.startRuntimeCompactionLocked(context.Background(), conn, "agy-nil-state-room", true, false, false); !errors.Is(err, errRoomRecord) {
+			t.Fatalf("n.state==nil room compact err = %v, want errRoomRecord", err)
 		}
 	})
 
@@ -1162,4 +1155,13 @@ func TestNonRoomGuestRuntimeDefaultsKindToGuest(t *testing.T) {
 			t.Fatalf("assistant.send with unknown wire guest.kind = %v, want unknown guest kind error", err)
 		}
 	})
+}
+
+// detachedNilStateNode returns an unattached nil-state Node sharing live's thread-safe runtime wiring.
+func detachedNilStateNode(t *testing.T, live *Node) *Node {
+	t.Helper()
+	n, _ := testNode(t)
+	n.state, n.runtimes, n.runtimeHost, n.peer, n.hosts, n.cdirs = nil, live.runtimes, live.runtimeHost, live.peer, live.hosts, live.cdirs
+	n.metas, n.bgScans, n.modes = map[string]quickMeta{}, map[string]*bgScan{}, map[string]sessionModes{}
+	return n
 }

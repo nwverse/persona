@@ -134,7 +134,7 @@ func newStopGateService(t *testing.T, hub *stopGateHub, st assistant.Store, timi
 	if timings != nil {
 		opts.TaskTimings = *timings
 	}
-	s := assistant.New(opts)
+	s := newService(opts)
 	t.Cleanup(s.Close)
 	return s
 }
@@ -657,7 +657,7 @@ func TestManagerStopGatesTaskReviewDismissals(t *testing.T) {
 		s1 := newStopGateService(t, hub, database, nil, nil)
 		stopMgr, stopped, _ := startBusHubRun(t, s1, helloHub(t))
 
-		// Dismiss while running so prepareDismissalForAnswer returns the completion closure.
+		// Dismiss while running so Dismissals.Answering returns the completion closure.
 		if code, body := resumeHTTPJSON(t, s1, http.MethodPost, "/api/v1/todos/"+todoID+"/decision-dismiss", map[string]any{
 			"review_at": reviewAt.Format(time.RFC3339Nano),
 		}); code != http.StatusOK {
@@ -874,7 +874,7 @@ func TestManagerStopGatesExternalParkPRStatusClaim(t *testing.T) {
 	waitChan(t, "Manager 1 BusHub.Run stop", 8*time.Second, stopped)
 
 	postStopClaimWrites.Store(0)
-	code, body := resumeHTTPJSON(t, s1, http.MethodPost, "/api/v1/todos/"+todoID+"/evidence/refresh", map[string]any{"url": prURL})
+	code, body := resumeHTTPJSON(t, s1, http.MethodPost, "/api/v1/tasks/"+todoID+"/evidence/refresh", map[string]any{"url": prURL})
 	s1.Close()
 
 	if code != http.StatusServiceUnavailable {

@@ -28,15 +28,15 @@ const bookKeep = 30 * 24 * time.Hour
 // Config is the root-resolved sweep configuration. Its fields are unexported so the new
 // component adds no exported-field record to the domain ratchet; the root builds it via NewConfig.
 type Config struct {
-	hours      *int
+	hours      int
 	quiet      bool
 	main       string
 	background string
 }
 
 // NewConfig builds a Config from the root settings. hours is the raw
-// assistant.direction_idle_hours pointer (nil resolves to the default 3).
-func NewConfig(hours *int, quiet bool, main, background string) Config {
+// assistant.direction_idle_hours in effect, 0 when off.
+func NewConfig(hours int, quiet bool, main, background string) Config {
 	return Config{hours: hours, quiet: quiet, main: main, background: background}
 }
 
@@ -113,8 +113,15 @@ type candidate struct {
 // Run performs one idle sweep. The caller serializes sweeps (the leader-reports run lock) so the
 // book read-modify-write needs no mutex. All time is injected. Read failures skip the affected
 // direction (or the whole sweep when a shared set/book is unreadable), never notify on uncertainty.
+//
+// A lead is raised only when every gate holds, so the gates run cheapest and most selective first:
+// the last turn end and the idle threshold (a direction at work fails here), then the dedup book (a
+// stretch already told fails here, which is every idle direction between its one line and its next
+// turn), and only then the archive/direction record and the wake state. The book is read on the first
+// lead that is idle-due, so a sweep with nothing due reads and writes no setting at all (#39826). The
+// gates are reads, so their order changes which of them is asked, never which leads are raised.
 func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
-	hours := directionwake.IdleHoursOf(cfg.hours)
+	hours := cfg.hours
 	if hours <= 0 || cfg.quiet {
 		return
 	}
@@ -122,16 +129,28 @@ func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
 	if !ok || len(leads) == 0 {
 		return
 	}
-	b, err := loadBook(ctx, h)
-	if err != nil {
-		h.Logf("direction idle: load book: %v", err)
-		return
-	}
-	dirty := prune(b, now)
+	var b book
+	dirty := false
 	var candidates []candidate
 	for _, lead := range leads {
 		if lead == "" || lead == cfg.main || lead == cfg.background {
 			continue // main/background are not directions
+		}
+		last, lastOK := h.LastTurnEnd(ctx, lead)
+		if !lastOK || !directionwake.IdleDue(last, now, hours) {
+			continue
+		}
+		if b == nil {
+			stored, err := loadBook(ctx, h)
+			if err != nil {
+				h.Logf("direction idle: load book: %v", err)
+				return
+			}
+			b, dirty = stored, prune(stored, now)
+		}
+		key := directionwake.IdleKey(lead, last)
+		if _, told := b[key]; told {
+			continue
 		}
 		closed, loaded := h.Closed(ctx, lead)
 		if !loaded {
@@ -144,18 +163,10 @@ func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
 		if !wakeOK || !wake.FullyEmpty() {
 			continue
 		}
-		last, lastOK := h.LastTurnEnd(ctx, lead)
-		if !lastOK || !directionwake.IdleDue(last, now, hours) {
-			continue
-		}
-		if _, told := b[directionwake.IdleKey(lead, last)]; told {
-			continue
-		}
 		name, space := h.Seat(ctx, lead)
 		if name == "" {
 			name = lead
 		}
-		key := directionwake.IdleKey(lead, last)
 		b[key] = now
 		dirty = true
 		candidates = append(candidates, candidate{

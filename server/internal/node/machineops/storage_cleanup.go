@@ -25,7 +25,7 @@ import (
 
 const (
 	StorageCodeBadRequest        = "bad_request"
-	StorageCodeConfirmNeeded     = "confirmation_required"
+	storageCodeConfirmNeeded     = "confirmation_required"
 	storageDockerCmdTimeout      = 5 * time.Second
 	storageDockerPruneTimeout    = 45 * time.Second
 	storageGitCmdTimeout         = 5 * time.Second
@@ -89,7 +89,7 @@ func RunStorageCleanup(ctx context.Context, deps CleanupDeps, params proto.Stora
 		}
 	}
 	if !params.DryRun && !params.Confirm {
-		return proto.StorageCleanupResult{}, &rpc.Error{Code: StorageCodeConfirmNeeded, Message: "selective cleanup requires dry_run=true or confirm=true"}
+		return proto.StorageCleanupResult{}, &rpc.Error{Code: storageCodeConfirmNeeded, Message: "selective cleanup requires dry_run=true or confirm=true"}
 	}
 
 	overallTimeout := deps.CleanupTimeout

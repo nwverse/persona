@@ -60,7 +60,7 @@ func init() {
 func init() {
 	if filepath.Base(os.Args[0]) == "codex.exe" && slices.Equal(os.Args[1:], []string{"debug", "models", "--bundled"}) {
 		fmt.Println(`{"models":[{"slug":"fixture"}]}`)
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	mode := os.Getenv("PERSONA_TEST_MODEL_NATIVE")
 	if mode == "" || filepath.Base(os.Args[0]) != "codex.exe" {
@@ -72,14 +72,14 @@ func init() {
 		stop := make(chan os.Signal, 1)
 		signal.Notify(stop, os.Interrupt)
 		<-stop
-		os.Exit(0)
+		exitNodeTest(0)
 	}
 	if mode == "quiet" {
-		os.Exit(17)
+		exitNodeTest(17)
 	}
 	if mode == "error" {
 		fmt.Fprintln(os.Stderr, "error: native CLI refused the request")
-		os.Exit(2)
+		exitNodeTest(2)
 	}
 	cwd, _ := os.Getwd()
 	in, _ := io.ReadAll(os.Stdin)
@@ -90,11 +90,11 @@ func init() {
 	}{os.Args[1:], cwd, string(in), os.Getenv(modelSourceEnv), string(config)}
 	raw, _ := json.Marshal(record)
 	if os.WriteFile(os.Getenv("PERSONA_TEST_MODEL_RECORD"), raw, 0600) != nil {
-		os.Exit(3)
+		exitNodeTest(3)
 	}
 	fmt.Println(`{"type":"item.completed","item":{"type":"agent_message","text":"ok"}}`)
 	fmt.Println(`{"type":"turn.completed","usage":{"input_tokens":3,"output_tokens":1}}`)
-	os.Exit(0)
+	exitNodeTest(0)
 }
 
 // W10-1e2: the codex remote private-Unix-socket fixture needs the Windows protected-DACL directory maker. That
@@ -117,7 +117,7 @@ var externalAdapterStageDir string
 // ownToolsRule is the --allowedTools of a Claude Agent Persona starts without its plugin: the Agent's own Persona tools
 // under both registered names (agentAllowedTools); with the plugin the no-ask rule of the current version's office
 // script follows (pluginToolsRule).
-var ownToolsRule = strings.Join(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), ",")
+var ownToolsRule = strings.Join(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools), ",")
 
 // effectMethods are the herdr calls that change what the user's terminal shows or runs.
 var effectMethods = []string{"workspace.create", "tab.create", "pane.send_input", "pane.send_text", "pane.send_keys",

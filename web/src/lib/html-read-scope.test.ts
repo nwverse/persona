@@ -1,13 +1,12 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { resolveRelative } from "./html-preview";
-import { expandHome, folderOf, htmlReadScope, PAGE_FILE_TYPES, readsFile } from "./html-read-scope";
+import { htmlReadScope, localRef, normalizeComputerPath, PAGE_FILE_TYPES, pageFolder, readsFile, unscopedPageFolder, unscopedRef } from "./html-read-scope";
 
 interface Case {
   name: string;
   input: { page: string; cwd: string | null; home: string | null; ref: string; dir?: string };
-  expected: { roots: { folder: string; subfolders: boolean }[]; path: string; read: boolean };
+  expected: { roots: { folder: string; subfolders: boolean }[]; path: string | null; read: boolean; open?: string | null };
 }
 
 const fixture = JSON.parse(
@@ -21,9 +20,14 @@ describe("shared spec/fixtures/html-preview-reads/reads.json", () => {
 
   it.each(fixture.cases.map((c) => [c.name, c] as const))("%s", (_, c) => {
     const scope = htmlReadScope(c.input.page, c.input.cwd, c.input.home);
-    const path = resolveRelative(c.input.dir ?? folderOf(expandHome(c.input.page, c.input.home)), c.input.ref);
+    const dir = c.input.dir ? normalizeComputerPath(c.input.dir) : pageFolder(c.input.page, c.input.home);
+    const path = localRef(dir, c.input.ref);
     expect(scope.roots).toEqual(c.expected.roots);
     expect(path).toBe(c.expected.path);
     expect(readsFile(scope, path)).toBe(c.expected.read);
+    // With no read scope (scripts off): where the reference is asked for, `~/…` as written when the home folder is unknown.
+    if (c.expected.open !== undefined) {
+      expect(unscopedRef(c.input.dir ?? unscopedPageFolder(c.input.page, c.input.home), c.input.ref)).toBe(c.expected.open);
+    }
   });
 });

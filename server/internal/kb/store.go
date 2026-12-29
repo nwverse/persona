@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -54,10 +55,12 @@ type Chat struct {
 	Projects  []string `json:"projects,omitempty"`
 	Tagging
 	// Archive state: the newest position read, when the newest archived message was written, how many lines so far.
-	Cursor   string    `json:"cursor,omitempty"`
-	LastAt   time.Time `json:"last_at,omitempty"`
-	Messages int       `json:"messages"`
-	Mine     bool      `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
+	Cursor         string                `json:"cursor,omitempty"`
+	SourceRevision kbwire.SourceRevision `json:"source_revision,omitempty"`
+	SourceEpoch    kbwire.SourceEpoch    `json:"source_epoch,omitempty"`
+	LastAt         time.Time             `json:"last_at,omitempty"`
+	Messages       int                   `json:"messages"`
+	Mine           bool                  `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
 	// HistoryMode: how its older history was imported (WriteHistory): HistoryFull, every message; HistoryAnchor, only
 	// windows around the owner's messages, the gaps marked by an omission line. "": none imported.
 	HistoryMode string `json:"history_mode,omitempty"`
@@ -161,6 +164,7 @@ type Project struct {
 	Dirty              bool                          `json:"dirty,omitempty"` // has news its summary does not reflect yet
 	OneLine            string                        `json:"one_line,omitempty"`
 	Mode               string                        `json:"project_mode,omitempty"`
+	SummaryPolicy      string                        `json:"summary_policy,omitempty"`
 	SourceURLs         []string                      `json:"source_urls,omitempty"`
 	FieldCoverage      map[string]projectFieldRecord `json:"field_coverage,omitempty"`
 	OneLineNeedsReview bool                          `json:"one_line_needs_summary_review,omitempty"`
@@ -168,6 +172,8 @@ type Project struct {
 	Parent string `json:"parent,omitempty"`
 	// Milestones: the user's milestone flags on it (project_tree.go).
 	Milestones []Milestone `json:"milestones,omitempty"`
+	// LocalOnly prevents a later refresh from sharing partitioned edits.
+	LocalOnly bool `json:"local_only,omitempty"`
 	// SummaryOrigin records whether summary.md was last written by an automated agent ("agent") or manually by a human ("human").
 	SummaryOrigin string    `json:"summary_origin,omitempty"`
 	Created       time.Time `json:"created"`
@@ -285,21 +291,28 @@ type Item struct {
 
 // Store reads and writes the data dir. Writes of one entity are serialized; files are replaced atomically.
 type Store struct {
+	historyMu               sync.Mutex
+	historyRevision         uint64
 	prompt                  atomic.Pointer[promptSnapshot]
 	readOnly                bool
 	Dir                     string
-	projectList, peopleList entryIndex    // immutable rows, published under metaMu
-	meta                    metaCache     // decoded chats' and projects' meta.json (meta_cache.go)
-	itemMeta                itemMetaCache // item JSON metadata without Content (items_meta_cache.go)
+	projectList, peopleList entryIndex       // immutable rows, published under metaMu
+	entryBudget             entryIndexBudget // shared byte ceiling for both indexes
+	meta                    metaCache        // decoded chats' and projects' meta.json (meta_cache.go)
+	itemMeta                itemMetaCache    // item JSON metadata without Content (items_meta_cache.go)
+	receiptsCache           receiptCache     // bounded two-layer .receipts.json/.receipts.log cache (archive_cache.go)
+	ledgerCache             ledgerCache      // bounded two-layer retention.json/.retention.log cache (archive_cache.go)
 	// itemAliases is the lazily loaded canonical-name lookup used by link-stub ingestion.
 	itemAliases itemAliasIndex
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
+	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 
-	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
-	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
-	meetMu     sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
+	recMu          sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
+	journalVersion uint64       // guarded by recFilesMu
+	recFilesMu     sync.RWMutex // acquire before metaMu for recording snapshots and recovery
+	meetMu         sync.Mutex   // meeting.json's read-modify-write (meeting_keep.go); after recMu, before recFilesMu
 	// Two more locks sit between meetMu and recFilesMu and are the recording module's own
 	// (internal/modules/recording/writers, storeState): the live log's (liveMu, a live log's read-modify-write) and,
 	// after it, each hub-mode recording's audio mutex (audioRec.mu); an audio append holds recFilesMu for reading.
@@ -317,10 +330,16 @@ type Store struct {
 	audioRangeSyncPCM func(*os.File) error
 	audioRangeSyncDir func(string) error
 	recordingWrite    func(string, []byte) error // per-store candidate fault injection
-	recordingReadWait func()                     // per-store read-entry observation for concurrency tests
-	itemMetaReadDone  func()                     // per-store metadata-miss observation for cancellation tests
-	itemFullReads     atomic.Int64               // full-body Item reads, for N+1 regression assertions
-	recordingRemove   func(string) error         // per-store commit fault injection
+	// legacyItemWriteFault is a test-only fault seam for the one-time legacy
+	// metadata reconciliation; it is consulted before each conditional write.
+	legacyItemWriteFault func(kind, id string) error
+	// legacyItemFullReads counts full-file reads performed by the legacy item
+	// reconciliation write path, for streaming-scan regression assertions.
+	legacyItemFullReads atomic.Int64
+	recordingReadWait   func()             // per-store read-entry observation for concurrency tests
+	itemMetaReadDone    func()             // per-store metadata-miss observation for cancellation tests
+	itemFullReads       atomic.Int64       // full-body Item reads, for N+1 regression assertions
+	recordingRemove     func(string) error // per-store commit fault injection
 	// kbdocRollbackWrite overrides the durable restore primitive used by a
 	// failed KBDoc group rollback. It is a test-only fault seam (nil means the
 	// normal archiveWrite); forward writes keep bypassing it so recovery and
@@ -360,7 +379,10 @@ type Store struct {
 	personMu  sync.Mutex
 	observeMu sync.RWMutex
 	changed   func(Change)
-	zone      *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
+	// sourceEvents protects the archive's committed event receipts.
+	sourceEvents       sourceEventJournal
+	RecordSourceEvents func() bool
+	zone               *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
 	// settled: the zone every file was last moved into without an error (Rezone skips the walk while it holds).
 	settled string
 	// ingestWrite is a per-store failure-injection seam; nil uses fsync and atomic replacement.
@@ -378,16 +400,56 @@ type Store struct {
 	indexMu        sync.Mutex
 	indexRequested atomic.Uint64
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
+	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
+	mutationVersion atomic.Uint64
+	// countsVersion advances only on mutations that can change EntryCounts (entity creation, deletion,
+	// live/visibility status transitions, topic point-emptiness flips, and meeting/recording updates).
+	countsVersion atomic.Uint64
+	// chatFactsIdx and sources keep chat scalar facts and the project source catalog across calls
+	// (source_catalog_cache.go). Lock order: metaMu, then sources.mu (held across a build), then chatFactsIdx.mu and
+	// meta.mu, both leaves.
+	chatFactsIdx chatFactsIndex
+	sources      sourceCatalogCache
 }
 
-func NewStore(dir string) (*Store, error) {
+// MutationVersion returns the store's monotonic write counter for cache invalidation.
+func (s *Store) MutationVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutationVersion.Load()
+}
+
+func (s *Store) bumpMutationVersion() {
+	if s != nil {
+		s.mutationVersion.Add(1)
+	}
+}
+
+// CountsVersion returns a monotonic counter that advances whenever an in-process store mutation
+// can change Engine.EntryCounts (creation, removal, visibility/status transitions, or meeting/recording updates).
+func (s *Store) CountsVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.countsVersion.Load()
+}
+
+func (s *Store) bumpCountsVersion() {
+	if s != nil {
+		s.countsVersion.Add(1)
+	}
+}
+
+func NewStore(dir string) (*Store, error) { return NewStoreWithEvents(dir, nil) }
+func NewStoreWithEvents(dir string, enabled func() bool) (*Store, error) {
 	for _, k := range []string{KindChat, KindPerson, KindProject, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic} {
 		if err := os.MkdirAll(filepath.Join(dir, k), 0o700); err != nil {
 			return nil, err
 		}
 	}
-	s := &Store{Dir: dir}
-	s.itemMeta.configureFromEnv()
+	s := &Store{Dir: dir, RecordSourceEvents: enabled}
+	s.configureCacheLimits()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
 	}
@@ -396,6 +458,23 @@ func NewStore(dir string) (*Store, error) {
 	}
 	_ = writeIfMissing(filepath.Join(dir, "README.md"), prompts.RenderKBReadme)
 	return s, nil
+}
+
+// configureCacheLimits applies the environment overrides shared by writable and read-only stores. Calling it more
+// than once before use is harmless; indexes keep pointing at the same shared budget.
+func (s *Store) configureCacheLimits() {
+	s.meta.configureFromEnv()
+	s.itemMeta.configureFromEnv()
+	s.receiptsCache.configureFromEnv()
+	s.ledgerCache.configureFromEnv()
+	s.entryBudget.maxBytes.Store(itemMetaEnvLimit(entryIndexEnvBytes, defaultEntryIndexCacheBytes))
+	s.projectList.budget = &s.entryBudget
+	s.peopleList.budget = &s.entryBudget
+	s.chatFactsIdx.configureFromEnv()
+	s.itemAliases.configureFromEnv()
+	s.topicMarks.configureFromEnv()
+	s.distillHashes.configureFromEnv()
+	s.distillLogCounts.configureFromEnv()
 }
 
 // SafeID turns a source id into a directory name.
@@ -567,34 +646,14 @@ func writeIfMissing(p string, content func() string) error {
 }
 
 func (s *Store) Chat(id string) (*Chat, bool) {
-	var c Chat
-	ok, err := s.readMeta(s.path(KindChat, id, "meta.json"), &c)
-	if !ok || err != nil {
-		return nil, false
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true
+	c, ok, _ := s.readChat(id, false)
+	return c, ok
 }
 
 // ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
 // non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
 func (s *Store) ChatStrict(id string) (*Chat, bool, error) {
-	if s == nil || SafeID(id) == "" {
-		return nil, false, fmt.Errorf("invalid chat id %q", id)
-	}
-	var c Chat
-	ok, err := s.readMetaStrict(s.path(KindChat, id, "meta.json"), &c)
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true, nil
+	return s.readChat(id, true)
 }
 
 func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &c.Tagging, false) }
@@ -660,6 +719,9 @@ func (s *Store) ProjectStrict(slug string) (*Project, bool, error) {
 }
 
 func (s *Store) PutProject(p *Project) error {
+	if err := validateSummaryPolicy(p.SummaryPolicy); err != nil {
+		return err
+	}
 	p.Updated = time.Now().UTC()
 	return s.putEntity(KindProject, p.Slug, p, &p.Tagging, false)
 }
@@ -750,6 +812,28 @@ func (s *Store) PutSummary(kind, id, text string) error {
 	return s.putSummary(kind, id, text, false)
 }
 
+// Match only explicit main-chat headers. A date or time alone may be part of the update.
+var personaLogPrefix = lazyre.New(`^(?:(?:(?:\d{4}-)?\d{2}-\d{2}[ T])?\d{2}:\d{2} · )?Persona · `)
+
+// sanitizeLogBody keeps the text in one column so guest readers can reject ambiguous legacy lines.
+func sanitizeLogBody(source, line string) string {
+	body := strings.Join(strings.Fields(line), " ")
+	if source == "Persona" {
+		for {
+			prefix := personaLogPrefix.FindString(body)
+			if prefix == "" {
+				break
+			}
+			body = body[len(prefix):]
+		}
+	}
+	// Adjacent separators share a space, so one pass can miss every other dot.
+	for strings.Contains(body, logSep) {
+		body = strings.ReplaceAll(body, logSep, " — ")
+	}
+	return clip(body, 200)
+}
+
 // AppendLog adds a line to a project's timeline (its time in the archive's zone).
 func (s *Store) AppendLog(slug string, at time.Time, source, line string) error {
 	return s.appendProjectLog(slug, at, source, line, "")
@@ -781,7 +865,7 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	timestamp := at.In(zone).Format("2006-01-02 15:04")
 	if opID == "" {
 		changed = true
-		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
+		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, sanitizeLogBody(source, line)))
 	}
 	record := keyedProjectLogRecord(source, line, opID)
 	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
@@ -816,22 +900,47 @@ func (s *Store) projectLog(slug string, n int) []string {
 const logChunk = 64 << 10
 
 // scanLog moves a project's timeline into the archive's zone if it must (settleLogLocked), then hands f its "- " lines,
-// newest first, until f returns false. Only as much of the file is read as those lines take; a line f is handed is
-// valid only until f returns. A missing or unreadable timeline has no lines.
+// newest first, across the active log.md tail and any historical archive shards under logs/*.md, until f returns false.
+// Only as much of the timeline is read as those lines take; a line f is handed is valid only until f returns. A missing
+// or unreadable timeline has no lines.
 func (s *Store) scanLog(slug string, f func(line []byte) bool) {
+	if !validProjectSlug(slug) {
+		return
+	}
 	s.lockArchive()
 	_, _ = s.settleLogLocked(slug)
 	s.unlockArchive()
-	file, err := os.Open(s.path(KindProject, slug, "log.md"))
+	stopped := false
+	visit := func(line []byte) bool {
+		if !f(line) {
+			stopped = true
+			return false
+		}
+		return true
+	}
+	if file, info, err := openRegularFileStrict(s.path(KindProject, slug, "log.md")); err == nil {
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
+		if stopped {
+			return
+		}
+	}
+	shards, err := s.projectLogShardPaths(slug)
 	if err != nil {
 		return
 	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return
+	for i := len(shards) - 1; i >= 0 && !stopped; i-- {
+		file, info, err := openRegularFileStrict(shards[i])
+		if err != nil {
+			continue
+		}
+		if info.Size() > 0 {
+			_ = scanLogFile(file, info.Size(), visit)
+		}
+		_ = file.Close()
 	}
-	_ = scanLogFile(file, info.Size(), f)
 }
 
 // scanLogFile visits the timeline entries in the first size bytes of the open file, newest first.
@@ -1127,6 +1236,9 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		}
 	}
 	removed += s.sweepAttachmentPoolLocked(livePool)
+	if removed > 0 {
+		s.bumpMutationVersion()
+	}
 	return removed
 }
 

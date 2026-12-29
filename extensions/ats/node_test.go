@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -755,5 +757,133 @@ func TestProbeLauncherCatalogIsOptional(t *testing.T) {
 	case <-redirects:
 		t.Fatal("the catalog probe followed the redirect")
 	default:
+	}
+}
+
+func TestResolveCommitSerializesConcurrentTargetedFetches(t *testing.T) {
+	_, remote := newTestRepo(t)
+	if err := os.WriteFile(filepath.Join(remote, "a.txt"), []byte("a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-a")
+	shaA := runGit(t, remote, "rev-parse", "HEAD")
+
+	clone := filepath.Join(t.TempDir(), "clone")
+	runGit(t, t.TempDir(), "clone", "-q", remote, clone)
+
+	runGit(t, remote, "checkout", "-q", "-b", "branch-b", shaA+"~1")
+	if err := os.WriteFile(filepath.Join(remote, "b.txt"), []byte("b\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-b")
+	shaB := runGit(t, remote, "rev-parse", "HEAD")
+
+	runGit(t, remote, "checkout", "-q", "-b", "branch-c", shaA+"~1")
+	if err := os.WriteFile(filepath.Join(remote, "c.txt"), []byte("c\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, remote, "add", ".")
+	runGit(t, remote, "commit", "-q", "-m", "commit-c")
+	shaC := runGit(t, remote, "rev-parse", "HEAD")
+
+	// Resolve two uncached custom refs on the same local clone concurrently; each must receive its own SHA.
+	runGit(t, remote, "update-ref", "refs/custom/b", shaB)
+	runGit(t, remote, "update-ref", "refs/custom/c", shaC)
+
+	type result struct {
+		got, want string
+		err       error
+	}
+	out := make(chan result, 2)
+	for ref, want := range map[string]string{"refs/custom/b": shaB, "refs/custom/c": shaC} {
+		go func(ref, want string) {
+			got, err := resolveCommit(t.Context(), clone, ref)
+			out <- result{got: got, want: want, err: err}
+		}(ref, want)
+	}
+	for range 2 {
+		res := <-out
+		if res.err != nil || res.got != res.want {
+			t.Fatalf("concurrent resolveCommit = (%q, %v), want %q", res.got, res.err, res.want)
+		}
+	}
+}
+
+func TestReleaseWaitsForCanceledAcceptanceWithoutStaleResult(t *testing.T) {
+	root, repo := newTestRepo(t)
+	w, done := newTestWorker(t, root)
+	prep, err := w.prepare(t.Context(), prepareParams{TaskID: "task_a", Attempt: 1, Repo: repo})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readyFIFO := filepath.Join(t.TempDir(), "ready.fifo")
+	if err := syscall.Mkfifo(readyFIFO, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan error, 1)
+	go func() {
+		f, err := os.Open(readyFIFO)
+		if err != nil {
+			started <- err
+			return
+		}
+		defer f.Close()
+		buf := make([]byte, 1)
+		_, err = f.Read(buf)
+		started <- err
+	}()
+
+	cmd := fmt.Sprintf("printf x > %q; exec sleep 30", readyFIFO)
+	if err := w.accept(t.Context(), acceptParams{
+		PermissionProfile: PermissionDefault,
+		TaskID:            "task_a",
+		Attempt:           1,
+		Command:           cmd,
+		TimeoutSeconds:    30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	startTimer := time.NewTimer(10 * time.Second)
+	defer startTimer.Stop()
+	select {
+	case err := <-started:
+		if err != nil {
+			t.Fatalf("wait for acceptance start: %v", err)
+		}
+	case <-startTimer.C:
+		t.Fatal("acceptance command never started")
+	}
+
+	res, err := w.release(t.Context(), releaseParams{
+		TaskID:  "task_a",
+		Attempt: 1,
+		Repo:    repo,
+		BaseSHA: prep.BaseSHA,
+	})
+	if err != nil || !res.Removed {
+		t.Fatalf("release during running acceptance = (%+v, %v), want Removed=true", res, err)
+	}
+
+	w.mu.Lock()
+	_, stillRunning := w.running["task_a-1"]
+	w.mu.Unlock()
+	if stillRunning {
+		t.Fatal("release returned while acceptance goroutine was still running")
+	}
+
+	staleTimer := time.NewTimer(300 * time.Millisecond)
+	defer staleTimer.Stop()
+	select {
+	case got := <-done:
+		t.Fatalf("received stale ats.accepted notification after release: %+v", got)
+	case <-staleTimer.C:
+	}
+
+	if _, err := os.Stat(w.resultFile("task_a-1")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale result file persisted after release: err=%v", err)
 	}
 }

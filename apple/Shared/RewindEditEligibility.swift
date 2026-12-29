@@ -260,6 +260,12 @@ nonisolated struct RewindEditEligibility: Codable, Hashable, Sendable {
     static func evaluate(session: Session?, item: Item, items: [Item],
                          viewerRole: String = "full", localSending: Bool = false, localQueued: Bool = false) -> Self {
         guard let session else { return denied(.unsupported) }
+        return evaluate(input(session: session, item: item, items: items, viewerRole: viewerRole, localSending: localSending, localQueued: localQueued))
+    }
+
+    /// What the rules read of a live `Session` + `Item`; `RewindPoint` reads the same.
+    static func input(session: Session, item: Item, items: [Item],
+                      viewerRole: String = "full", localSending: Bool = false, localQueued: Bool = false) -> RewindEditEligibilityInput {
         let entry = item.id.split(separator: "#").first.map(String.init) ?? item.id
         let sameEntry = items.filter { ($0.id.split(separator: "#").first.map(String.init) ?? $0.id) == entry }
         let hasBinaryImage = sameEntry.contains { $0.role == "user" && $0.kind == .image && $0.toolUseID == nil }
@@ -311,7 +317,7 @@ nonisolated struct RewindEditEligibility: Codable, Hashable, Sendable {
             localSending: isBusy,
             capabilities: session.capabilities
         )
-        return evaluate(RewindEditEligibilityInput(viewerRole: viewerRole, session: sessionInput, item: itemInput))
+        return RewindEditEligibilityInput(viewerRole: viewerRole, session: sessionInput, item: itemInput)
     }
 
     /// Whether a terminal Claude session needs the post-rewind settle delay + `clear_draft` (#4605).

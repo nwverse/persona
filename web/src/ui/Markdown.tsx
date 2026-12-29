@@ -5,8 +5,10 @@ import remarkCjkFriendly from "remark-cjk-friendly/parseOnly";
 import remarkMath from "remark-math";
 import type { Pluggable, PluggableList } from "unified";
 import { linkRoute, type LinkRoute } from "../lib/links";
-import { clickLink, linkHref, prefetchLink } from "../lib/link-more";
-import { isMachineRef, isWindowsDrivePath, linkLine, resolveRef, windowsFilePath } from "../lib/files";
+import { activatePendingLink, auxClickLink, clickLink, linkHref, parseConversationScheme, prefetchLink, resolveConversationMatch } from "../lib/link-more";
+import { useResolvedLink } from "../lib/use-link";
+import { isMachineRef, isWindowsDrivePath, resolveRef, windowsFilePath } from "../lib/machine-refs";
+import { linkLine } from "../lib/file-links";
 import { sameManager, useLinkManager } from "../lib/manager-choice";
 import { useReadOnlyFile } from "../lib/panel";
 import { useStore, type State } from "../lib/store";
@@ -16,7 +18,9 @@ import type { Session } from "../lib/types";
 import { useReviewSourceContext } from "./review-source-context";
 import { copyText, toast } from "./atoms";
 import { tableHtml, tableToTsv } from "./tableCopy";
-import { pinTableScrollbar } from "./table-scrollbar";
+import { pinTableScrollbar, SCROLL_BOXES } from "./table-scrollbar";
+import "./table-head.css";
+import "./table-tools.css";
 import { writeRichClipboard } from "./richClipboard";
 import { t } from "../i18n";
 import { Icon, type IconName } from "./icons";
@@ -25,22 +29,22 @@ import { openRestCatalogGate } from "../lib/first-screen-gate";
 import { lazyOverlay } from "../views/LazyOverlay";
 import { ExternalImage } from "./ExternalImage";
 import { outwardPlace } from "./outward-place";
-import { ReplyPicturesContext } from "./reply-pictures-context";
+import { ComposerDraftPreview, ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES, CardItem } from "./AssistantCard";
 import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assistant-card-text";
-import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, useFileLabel, writtenText } from "./PathLinks";
 import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget } from "./session-links";
-import { linkify, normalizeMath, hasMath } from "./markdown-syntax";
+import { hasMath } from "./markdown-syntax";
 import { usePathLinks } from "../lib/path-presence";
 import { StreamChunk } from "./stream/Chunk";
-import { longMarkdownBlocks, splitChunks, type LongMarkdownBlock } from "./stream/chunks";
+import { longMarkdownBlocks, type LongMarkdownBlock } from "./stream/chunks";
 import { codeHighlight, hasLanguageFence, HighlightWanted, useAskHighlight, useBlockHighlight, useHighlight } from "./stream/highlight";
 import { useKatexStyle, useMath } from "./stream/math";
-import { useReplyMotion } from "./stream/motion";
-import { repairStreamingMarkdown } from "./stream/repair";
-import { remarkSoftBreaks, replyBreaks } from "./reply-breaks";
-import { useThrottledText } from "./stream/throttle";
+import { useReplyMotion } from "./stream/reply-motion";
+import { createStreamingMarkdownCache, prepareChunkMarkdown } from "./stream/prefix-cache";
+import { remarkSoftBreaks } from "./reply-breaks";
+import { useThrottledText } from "./stream/throttled-text";
 import { whenIdle } from "./stream/idle";
 import { createWordFadeState, rememberShown, remainingMs, shownBefore, type WordFadeState } from "./stream/wordFade";
 import { getCompiledMarkdown, getPreparedMarkdown, markdownCache, markdownKey, rememberCompiledMarkdown, rememberPreparedMarkdown } from "./markdown-cache";
@@ -48,7 +52,8 @@ import { MarkdownFileLinks, MarkdownOverride, MarkdownPartStart } from "./markdo
 import { MarkdownText } from "./markdown-text";
 import "./markdown-links.css";
 import "./stream/stream.css";
-import { ReplyQuote, ReplyStreaming, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyQuote, rehypeLinkedCode } from "./ReplyBlocks";
+import { ReplyStreaming } from "./reply-streaming";
 import { rehypeAgentEmbeds, rehypePathLinks, rehypeTableBreaks } from "./markdown-rehype";
 import { applyOverrideRehype, compileMarkdownSync, markdownPrepKey, prepareMarkdown, type MarkdownCompileRequest } from "./markdown-compile";
 import type { RenderRoot } from "./markdown-ir";
@@ -56,6 +61,7 @@ import { renderMarkdown } from "./markdown-render";
 import { compileInWorker, markdownWorkerSupported } from "./markdown-worker";
 import { useBlockShare } from "./block-share";
 import { CodeTerminal, isShellLanguage } from "./code-terminal";
+import { SLOP } from "../lib/drawer";
 
 export { trimURL, splitCode, normalizeMath, linkify, hasMath } from "./markdown-syntax";
 export { rehypeTableBreaks } from "./markdown-rehype";
@@ -69,6 +75,7 @@ const VirtualReplyMarkdown = lazy(() => import("./VirtualReplyMarkdown"));
 // everything else as react-markdown decides (javascript:, file:, data: and other apps' schemes are dropped).
 export function markdownUrl(url: string): string {
   if (isWindowsDrivePath(url)) return url;
+  if (parseConversationScheme(url)) return url;
   const kind = linkRoute(url).kind;
   return kind === "session" || kind === "app" ? url : defaultUrlTransform(url);
 }
@@ -113,8 +120,10 @@ const ENTITY_GLYPHS: Partial<Record<LinkRoute["kind"], IconName>> = {
 // A web link opens where it belongs (lib/links.ts): Feishu documents in the side panel (read as the chat's manager),
 // conversations in place, pages in a new tab. ⌘ / Ctrl / middle click is always the browser's new tab.
 // `line`: a path a message names at a line (src/a.ts:12, PathLinks.tsx, or `#L12` in a Markdown link) opens there.
-function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean }) {
-  const openFile = useContext(MarkdownFileLinks);
+function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly, draft }: { href?: string; children?: React.ReactNode; mid?: string; cwd?: string; line?: number; title?: string; detected?: boolean; readOnly?: boolean; draft?: boolean }) {
+  const viewer = useContext(MarkdownFileLinks);
+  const sourceCtx = useReviewSourceContext();
+  const openFile = draft ? null : viewer;
   const manager = useLinkManager();
   if (!mid && openFile && href && isMachineRef(href)) {
     // Machine paths have no browser destination. Keep the link focusable and activate it in the viewer.
@@ -136,22 +145,24 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
       </a>
     );
   }
-  const sourceCtx = useReviewSourceContext();
   const activeAssistantSid = sourceCtx.assistant ? sourceCtx.sid : undefined;
-  const route = href ? linkRoute(href) : undefined;
+  const convRef = href ? parseConversationScheme(href) : null;
+  const route = href ? (convRef ? { kind: "conversation", ...convRef } as const : linkRoute(href)) : undefined;
   // a conversation, an Agent, or one message of either (?at=): never a file on the chat's computer
   const sessionLink = !detected ? sessionTarget(route) : undefined;
-  const path = mid && href && !sessionLink ? resolveRef(cwd ?? "", href) : "";
+  const path = mid && href && !sessionLink && (!draft || route?.kind === "none") ? resolveRef(cwd ?? "", href) : "";
+  if (draft && !path && (!route || route.kind === "none" || route.kind === "system")) return <span>{children}</span>;
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
   if (path && mid && !readOnly && MD_LINK_PATH.test(path)) {
-    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
+    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} address={href!} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
   }
   if (mid && href && path) {
     return <MachinePathLink mid={mid} cwd={cwd} path={href} line={targetLine} sid={activeAssistantSid} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
   }
-  const glyph = route && ENTITY_GLYPHS[route.kind];
-  const label = typeof children === "string" ? children.trim() : undefined;
-  const link = { href, hover, glyph, manager, children };
+  // A draft shows exactly the written label, without cached titles or document prefetch.
+  const glyph = draft ? undefined : route && ENTITY_GLYPHS[route.kind];
+  const label = !draft && typeof children === "string" ? children.trim() : undefined;
+  const link = { href, hover, glyph, manager, children, draft };
   if (route?.kind === "task" && route.id.startsWith("todo_") && label &&
       (label === route.id || label === href || label === `/todos/${route.id}`)) {
     return <CachedTodoLink {...link} id={route.id} manager={route.manager ?? manager} />;
@@ -163,6 +174,7 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
 }
 
 type InlineLinkProps = {
+  draft?: boolean;
   href?: string;
   hover?: string;
   glyph?: IconName;
@@ -170,10 +182,109 @@ type InlineLinkProps = {
   children?: React.ReactNode;
 };
 
+const todoByIdCache = new WeakMap<State["todos"], Map<string, State["todos"][number][]>>();
+function todosById(todos: State["todos"]): Map<string, State["todos"][number][]> {
+  let map = todoByIdCache.get(todos);
+  if (!map) {
+    map = new Map();
+    for (const todo of todos) {
+      const bucket = map.get(todo.id);
+      if (bucket) bucket.push(todo);
+      else map.set(todo.id, [todo]);
+    }
+    todoByIdCache.set(todos, map);
+  }
+  return map;
+}
+
+const machineNameCache = new WeakMap<State["machines"], Map<string, string>>();
+function machineNameById(machines: State["machines"], mid: string): string {
+  let map = machineNameCache.get(machines);
+  if (!map) {
+    map = new Map();
+    for (const m of machines) {
+      if (!map.has(m.id)) map.set(m.id, m.name);
+    }
+    machineNameCache.set(machines, map);
+  }
+  return map.get(mid) || mid;
+}
+
+const sessionBySidCache = new WeakMap<Session[], Map<string, Session>>();
+function sessionBySid(rows: Session[], sid: string): Session | undefined {
+  let map = sessionBySidCache.get(rows);
+  if (!map) {
+    map = new Map();
+    for (const row of rows) {
+      if (!map.has(row.session_id)) map.set(row.session_id, row);
+    }
+    sessionBySidCache.set(rows, map);
+  }
+  return map.get(sid);
+}
+
+const summaryByMidSidCache = new WeakMap<Session[], Map<string, Session>>();
+function summaryByMidSid(rows: Session[], mid: string, sid: string): Session | undefined {
+  let map = summaryByMidSidCache.get(rows);
+  if (!map) {
+    map = new Map();
+    for (const row of rows) {
+      const key = `${row.machine_id}\u001f${row.session_id}`;
+      if (!map.has(key)) map.set(key, row);
+    }
+    summaryByMidSidCache.set(rows, map);
+  }
+  return map.get(`${mid}\u001f${sid}`);
+}
+
+type ConvEntry = { row: Session; owner: string | undefined; sourceMid?: string };
+type ConvIndex = {
+  sessions: State["sessions"];
+  assistant: State["assistant"];
+  sessionSummaries: State["sessionSummaries"];
+  exactBySid: Map<string, ConvEntry[]>;
+  prefix8: Map<string, ConvEntry[]>;
+};
+let lastConvIndex: ConvIndex | null = null;
+
+function pushConvEntry(map: Map<string, ConvEntry[]>, key: string, entry: ConvEntry): void {
+  const bucket = map.get(key);
+  if (bucket) bucket.push(entry);
+  else map.set(key, [entry]);
+}
+
+function conversationIndex(sessions: State["sessions"], assistant: State["assistant"], sessionSummaries: State["sessionSummaries"]): ConvIndex {
+  if (lastConvIndex && lastConvIndex.sessions === sessions && lastConvIndex.assistant === assistant && lastConvIndex.sessionSummaries === sessionSummaries) {
+    return lastConvIndex;
+  }
+  const exactBySid = new Map<string, ConvEntry[]>();
+  const prefix8 = new Map<string, ConvEntry[]>();
+  const add = (row: Session, fromProfile: boolean, sourceMid?: string) => {
+    if (row.deleted || (!fromProfile && !row.assistant)) return;
+    const entry: ConvEntry = { row, owner: row.manager ?? (fromProfile ? assistant?.manager : undefined), sourceMid };
+    pushConvEntry(exactBySid, row.session_id, entry);
+    if (row.session_id.length >= 8) pushConvEntry(prefix8, row.session_id.slice(0, 8), entry);
+  };
+  for (const [m, rows] of Object.entries(sessions)) {
+    for (const row of rows) add(row, false, m);
+  }
+  if (assistant?.conversations) {
+    for (const row of assistant.conversations) add(row, true);
+  }
+  for (const row of sessionSummaries) add(row, false);
+  lastConvIndex = { sessions, assistant, sessionSummaries, exactBySid, prefix8 };
+  return lastConvIndex;
+}
+
 // A bare to-do label can follow a cached row even after the surrounding Markdown tree has been kept. Without a title in
 // the cache it says what it opens, never the id (#36373).
 function CachedTodoLink({ id, manager, ...link }: InlineLinkProps & { id: string }) {
-  const title = useStore((s) => s.todos.find((todo) => todo.id === id && (!manager || sameManager(todo.manager, manager)))?.title?.trim());
+  const title = useStore((s) => {
+    const matches = todosById(s.todos).get(id);
+    if (!matches) return undefined;
+    const row = manager ? matches.find((todo) => sameManager(todo.manager, manager)) : matches[0];
+    return row?.title?.trim();
+  });
   return <InlineLink {...link} manager={manager} hover={id}>{title || t("ui-markdown.link_todo")}</InlineLink>;
 }
 
@@ -181,72 +292,97 @@ function sessionsOn(sessions: State["sessions"], mid: string): Session[] {
   return Object.hasOwn(sessions, mid) ? sessions[mid] : [];
 }
 
-function cachedConversation({ sessions, assistant, sessionSummaries }: State, { sid, mid }: { sid: string; mid?: string }, manager?: string): Session | undefined {
-  const profile = assistant?.conversations;
-  const lists = [...(mid ? [sessionsOn(sessions, mid)] : Object.values(sessions)), profile, sessionSummaries];
+function resolveConvBucket(entries: readonly ConvEntry[] | undefined, sid: string, mid: string | undefined, manager: string | undefined, exactOnly: boolean): Session | null | undefined {
+  if (!entries) return undefined;
   let match: Session | undefined;
   let owner: string | undefined;
-  let exact = false;
   let ambiguous = false;
-  for (const rows of lists) {
-    if (!rows) continue;
-    const fromProfile = rows === profile;
-    for (const row of rows) {
-      if (row.deleted || (!fromProfile && !row.assistant) || (mid && row.machine_id !== mid)) continue;
-      const rowExact = row.session_id === sid;
-      if (!rowExact && (exact || !conversationPrefix(sid, row.session_id))) continue;
-      const rowOwner = row.manager ?? (fromProfile ? assistant?.manager : undefined);
-      if (manager && !sameManager(rowOwner, manager)) continue;
-      if (!match || (rowExact && !exact)) {
-        match = row;
-        owner = rowOwner;
-        exact = rowExact;
-        ambiguous = false;
-      } else if (match.session_id !== row.session_id || match.machine_id !== row.machine_id || !sameManager(owner, rowOwner)) {
-        // The same row can be in several caches. Only distinct destinations make a prefix ambiguous.
-        ambiguous = true;
-      } else if ((row.rev ?? 0) > (match.rev ?? 0)) {
-        match = row;
-      }
+  for (const { row, owner: rowOwner, sourceMid } of entries) {
+    if (mid && (row.machine_id !== mid || (sourceMid !== undefined && sourceMid !== mid))) continue;
+    if (!exactOnly && !conversationPrefix(sid, row.session_id)) continue;
+    if (manager && !sameManager(rowOwner, manager)) continue;
+    if (!match) {
+      match = row;
+      owner = rowOwner;
+    } else if (match.session_id !== row.session_id || match.machine_id !== row.machine_id || !sameManager(owner, rowOwner)) {
+      // The same row can be in several caches. Only distinct destinations make a prefix ambiguous.
+      ambiguous = true;
+    } else if ((row.rev ?? 0) > (match.rev ?? 0)) {
+      match = row;
     }
   }
-  return ambiguous ? undefined : match;
+  if (!match) return undefined;
+  return ambiguous ? null : match;
+}
+
+function cachedConversation({ sessions, assistant, sessionSummaries }: State, { sid, mid }: { sid: string; mid?: string }, manager?: string): Session | undefined {
+  const index = conversationIndex(sessions, assistant, sessionSummaries);
+  const exact = resolveConvBucket(index.exactBySid.get(sid), sid, mid, manager, true);
+  if (exact !== undefined) return exact ?? undefined;
+  if (sid.length < 8) return undefined;
+  const prefixed = resolveConvBucket(index.prefix8.get(sid.slice(0, 8)), sid, mid, manager, false);
+  return prefixed ?? undefined;
 }
 
 // Without a title in the cache it says what it opens, never the id: a Persona chat, or a session on that computer
 // (#36373). A link to one message of either says so after the name.
 function CachedSessionLink({ route, ...link }: InlineLinkProps & { route: SessionTarget }) {
-  const name = useStore((s) => {
+  const convRef = link.href ? parseConversationScheme(link.href) : null;
+  const view = useStore((s) => {
+    if (convRef) {
+      const match = resolveConversationMatch(convRef, link.manager, s);
+      if (match.target.kind === "conversation") {
+        const row = match.row ?? cachedConversation(s, match.target, match.target.manager ?? link.manager);
+        const title = row && conversationTitle(row);
+        const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+        return { kind: match.target.kind, name };
+      }
+      const { mid } = match.target;
+      const name = match.row && !match.row.deleted ? sessionTitle(match.row) : t("ui-markdown.link_session", { machine: machineNameById(s.machines, mid) });
+      return { kind: match.target.kind, name };
+    }
     if (route.kind === "conversation") {
       const row = cachedConversation(s, route, route.manager ?? link.manager);
       const title = row && conversationTitle(row);
-      return title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      const name = title && title !== t("assistant-conversations.untitled") && title !== row.session_id ? title : t("ui-markdown.link_conversation");
+      return { kind: route.kind, name };
     }
     const { mid, sid } = route;
-    const detail = sessionsOn(s.sessions, mid).find((row) => row.session_id === sid);
-    const listed = s.sessionSummaries.find((row) => row.machine_id === mid && row.session_id === sid);
+    const detail = sessionBySid(sessionsOn(s.sessions, mid), sid);
+    const listed = summaryByMidSid(s.sessionSummaries, mid, sid);
     // The paged list can update while an already opened chat still holds an older complete row.
     const row = detail && (detail.rev ?? 0) >= (listed?.rev ?? 0) ? detail : listed;
-    if (row && !row.deleted) return sessionTitle(row);
-    return t("ui-markdown.link_session", { machine: s.machines.find((m) => m.id === mid)?.name || mid });
+    const name = row && !row.deleted ? sessionTitle(row) : t("ui-markdown.link_session", { machine: machineNameById(s.machines, mid) });
+    return { kind: route.kind, name };
   });
-  const glyph = route.kind === "agent" ? "agent" : "chat";
-  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name }) : name}</InlineLink>;
+  const glyph = view.kind === "agent" ? "agent" : "chat";
+  return <InlineLink {...link} glyph={glyph} hover={route.sid}>{route.at ? t("ui-markdown.link_message", { name: view.name }) : view.name}</InlineLink>;
 }
 
-function InlineLink({ href, hover, glyph, manager, children }: InlineLinkProps) {
+function InlineLink({ href, hover, glyph, manager, children, draft }: InlineLinkProps) {
+  const resolved = useResolvedLink(href, manager);
+  const resolvedHref = resolved?.href;
+  const pending = Boolean(resolved?.pending);
+  const kind = resolved?.kind;
+  const effectiveGlyph = draft ? glyph : kind ? (kind === "agent" ? "agent" : "chat") : glyph;
   const title = textOf(children).trim();
+  const label = title && title !== href ? title : undefined;
   return (
     <a
-      href={href ? linkHref(href) : undefined}
+      href={resolvedHref}
+      role={pending ? "link" : undefined}
+      tabIndex={pending ? 0 : undefined}
       title={hover}
-      className={glyph ? "entity-link" : undefined}
+      className={effectiveGlyph ? "entity-link" : undefined}
       target="_blank"
       rel="noreferrer noopener"
-      onClick={(e) => clickLink(e, href, title && title !== href ? title : undefined, manager)}
-      onPointerEnter={() => prefetchLink(href, manager)}
+      onClick={(e) => clickLink(e, href, label, manager)}
+      onAuxClick={pending ? (e) => auxClickLink(e, href, label, manager) : undefined}
+      onKeyDown={pending ? (e) => activatePendingLink(e, href, label, manager) : undefined}
+      onPointerEnter={draft ? undefined : () => prefetchLink(href, manager)}
+      onFocus={draft || !pending ? undefined : () => prefetchLink(href, manager)}
     >
-      {glyph ? prefixGlyph(children, <Icon name={glyph} className="path-link-glyph" />) : children}
+      {effectiveGlyph ? prefixGlyph(children, <Icon name={effectiveGlyph} className="path-link-glyph" />) : children}
     </a>
   );
 }
@@ -258,6 +394,7 @@ function MarkdownReviewLink({
   mid,
   cwd,
   path,
+  address,
   targetLine,
   hover,
   detected,
@@ -266,20 +403,25 @@ function MarkdownReviewLink({
 }: {
   mid: string;
   cwd?: string;
+  /** The file, resolved in `cwd`; `address` is the link's own, as written. */
   path: string;
+  address: string;
   targetLine?: number;
   hover?: string;
   detected?: boolean;
   sourceSession?: string;
   children?: React.ReactNode;
 }) {
+  const externalReviewOn = useStore((s) => s.conn === "online" && s.loaded && s.features.includes("modules") && s.features.includes("module.external-review"));
   const [pop, setPop] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const { marked, label } = useFileLabel({ mid, cwd, path: address, detected, children });
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const timer = useRef(0);
   const touchRef = useRef(false);
 
   const open = () => {
+    if (!externalReviewOn) return;
     clearTimeout(timer.current);
     setMounted(true);
     setPop(true);
@@ -301,7 +443,7 @@ function MarkdownReviewLink({
         href={pathHref(mid, cwd, path, targetLine)}
         title={pop ? undefined : hover}
         aria-label={detected ? hover : undefined}
-        className={detected ? "path-link" : undefined}
+        className={marked ? "path-link" : undefined}
         data-path={path}
         target="_blank"
         rel="noreferrer noopener"
@@ -334,7 +476,7 @@ function MarkdownReviewLink({
           if (e.key === "Escape") closeNow();
         }}
       >
-        {children}
+        {label}
       </a>
       {mounted && (
         <MarkdownReviewPopover
@@ -408,8 +550,17 @@ function renderPre(children: React.ReactNode, pending = false) {
   return <CodeBlock lang={lang}>{children}</CodeBlock>;
 }
 
+// Cached drafts can appear in different chats. Only their anchors use the current machine and folder.
+function markdownAnchor(draft: boolean): Components["a"] {
+  return function Anchor({ href, title, children }) {
+    const block = useContext(ReplyPicturesContext);
+    const source = draft ? block : undefined;
+    return <Link href={href} mid={source?.mid} cwd={source?.cwd} title={draft ? title : undefined} readOnly={draft} draft={draft}>{children}</Link>;
+  };
+}
+
 export const markdownComponents: Components = {
-  a: ({ href, children }) => <Link href={href}>{children}</Link>,
+  a: markdownAnchor(false),
   // third-party images stay unloaded until tapped (#8162); the hub's own images render inline
   img: (props) => <ExternalImage {...props} />,
   pre: ({ children, ...props }) => renderPre(children, "data-assistant-card-pending" in props),
@@ -511,14 +662,18 @@ export function cellFits(node: unknown): boolean {
   return Boolean(node) && walk(node as HastNode);
 }
 
+/** Whether the page has text selected: a click that ends a selection is the selection's, not a copy. */
+function hasTextSelection(): boolean {
+  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
+  return sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
+}
+
 function handleInlineCodeCopy(e: React.MouseEvent<HTMLElement> | React.KeyboardEvent<HTMLElement>) {
   // Ignore fenced code blocks and code inside links.
   const el = e.currentTarget;
   if (el.closest("pre, a")) return;
   if ("key" in e && e.key !== "Enter" && e.key !== " ") return;
-  const sel = typeof window !== "undefined" ? window.getSelection?.() : null;
-  const hasSelection = sel ? (typeof sel.isCollapsed === "boolean" ? !sel.isCollapsed : Boolean(sel.toString?.())) : false;
-  if (!("key" in e) && hasSelection) return;
+  if (!("key" in e) && hasTextSelection()) return;
   e.preventDefault?.();
   const text = el.textContent ?? "";
   if (!text) return;
@@ -543,17 +698,24 @@ function textOf(node: React.ReactNode): string {
   return "";
 }
 
+// What a click in a code block's body leaves to itself rather than copying the block.
+const BODY_CONTROLS = "a, button, input, select, textarea, label, summary, [role='button'], [role='link'], [contenteditable='true']";
+
 // A fenced block colors itself once the grammars are in and it is near the viewport (stream/highlight.ts, #2465): its
 // <code> takes rehype-highlight's classes and tokens. Copying takes its text, which highlighting does not change.
 function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: string }) {
+  const label = lang || codeLanguage(children);
   const blockRef = useRef<HTMLDivElement>(null);
   const pre = useRef<HTMLPreElement>(null);
   const code = Array.isArray(children) ? (children.length === 1 ? children[0] : null) : children;
   const lit = useBlockHighlight(pre, isValidElement(code) ? codeClass(code) : undefined, textOf(children));
-  const [wrapped, setWrapped] = useState(false);
+  // Verse starts wrapped; every other fence starts unwrapped. Keep an explicit click separate from that default so a
+  // streaming block whose language arrives after it first mounted ("" → poetry) still adopts the verse default.
+  const verse = label === "poetry" || label === "poem";
+  const [wrappedOverride, setWrapped] = useState<boolean | null>(null);
+  const wrapped = wrappedOverride ?? verse;
   const [copied, setCopied] = useState(false);
   const timerRef = useRef<number | undefined>(undefined);
-  const label = lang || codeLanguage(children);
   // a chat's Put in terminal (ui/code-terminal.ts) on a shell's block, once the reply is written: after Copy and Wrap in
   // the DOM (drawn left of them, so neither moves when it comes), saying what happened under the bar
   const chat = useContext(CodeTerminal);
@@ -569,6 +731,19 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
     setCopied(true);
     window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => setCopied(false), 1500);
+  };
+
+  // a click or tap on the block's body copies it as Copy does (#34241): only one that stayed where it went down (a drag
+  // selects or scrolls), left nothing selected, was not a long press (its menu) or taken by the page to scroll, and did
+  // not land on a link or control in the block
+  const press = useRef<{ x: number; y: number } | null>(null);
+  const handleBodyClick = (e: React.MouseEvent<HTMLPreElement>) => {
+    const start = press.current;
+    press.current = null;
+    if (!start || e.defaultPrevented || e.button !== 0 || Math.hypot(e.clientX - start.x, e.clientY - start.y) >= SLOP) return;
+    const hit = (e.target as Element).closest(BODY_CONTROLS);
+    if ((hit && e.currentTarget.contains(hit)) || hasTextSelection()) return;
+    handleCopy();
   };
 
   // a title bar on top, as Telegram draws it (#2984): the language, line-wrap toggle, and Copy. The bar and the notice
@@ -604,7 +779,7 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
               title={t("ui-markdown.toggle_wrap")}
               aria-pressed={wrapped}
               data-code-wrap
-              onClick={() => setWrapped((w) => !w)}
+              onClick={() => setWrapped(!wrapped)}
               className={`touch-hit inline-flex min-h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-[6px] px-1.5 py-0.5 transition-colors duration-150 ${
                 wrapped ? "bg-hover-2 text-ink" : "text-ink-3 hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
               }`}
@@ -633,25 +808,35 @@ function CodeBlock({ children, lang = "" }: { children: React.ReactNode; lang?: 
         </div>
         {terminal && <div ref={setNotice} data-code-notice="" />}
       </div>
-      <pre ref={pre}>{lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}</pre>
+      <pre
+        ref={pre}
+        onPointerDown={(e) => (press.current = e.button === 0 ? { x: e.clientX, y: e.clientY } : null)}
+        onPointerCancel={() => (press.current = null)}
+        onContextMenu={() => (press.current = null)}
+        onClick={handleBodyClick}
+      >
+        {lit && isValidElement(code) ? cloneElement(code as ReactElement<{ className?: string }>, lit) : children}
+      </pre>
     </div>
   );
 }
 
-// The same hover button as a code block, on the table's corner. The wrap is only a positioning box: the table
+// The same buttons as on a code block, on the table's corner. The wrap is only a positioning box: the table
 // keeps its width, scroll and margin (styles.css passes the prose edge rule through). The button is out of the
 // table, so a copy does not pick it up as a cell, and it stays put while a wide table scrolls. It is the control's
 // own 24px, not the 44px touch pad: it sits on a cell, and that pad would take the tap meant for a corner link.
 // It never covers header words (audit item 77): the last header cell keeps room for it (styles.css), and it sits on a
 // cap the header row's height and color, so a wide table's header words scrolled under it fade out at the edge
-// instead of running under the button. The cap shows with the button: on hover and on keyboard focus, not on any focus
-// (a button keeps the focus after a click, and the cap would stay over the header with the button taking no clicks).
+// instead of running under the button. The cap shows with the button (table-tools.css): while the mouse is on the header
+// row, on keyboard focus anywhere in the table, and always on a touch screen; not on any focus (a button keeps the focus
+// after a click, and the cap would stay over the header with the button taking no clicks).
 // The first placement is the ResizeObserver's first report (after layout, before paint), not a read in the effect: that
 // read laid out every table's exchange when a long chat opened, the ones skipped off screen too (#2905). A table in a
 // skipped exchange is placed when the exchange is drawn; the button only shows on hover, so it is there before it is seen.
 // The same report says whether the table overflows its column; a wide one in a chat gets a horizontal scrollbar pinned to
-// the chat's bottom edge while its own is below it (table-scrollbar.ts).
-interface TableCapWrite { pin: () => void; place: () => void }
+// the chat's bottom edge while its own is below it (table-scrollbar.ts). And it says whether the table is taller than the
+// area it scrolls in: the header row of one that is stays at the top of that area, with the buttons (table-head.css).
+interface TableCapWrite { pin?: () => void; place: () => void }
 /** What each observed element's table reads; one ResizeObserver for every table on the page. Its report reads every
  *  table it names first, then moves the scrollbars, then writes every cap: a long chat's tables were each read after
  *  the last one's writes, and each read laid the page out again, two layouts a table when a chat with tables opened. */
@@ -662,7 +847,7 @@ function observeTableCap(els: (Element | null)[], read: () => TableCapWrite | nu
     const reads = new Set<() => TableCapWrite | null>();
     for (const e of entries) for (const r of tableCaps.get(e.target) ?? []) reads.add(r);
     const writes = [...reads].map((r) => r()).filter((w): w is TableCapWrite => w !== null);
-    for (const w of writes) w.pin();
+    for (const w of writes) w.pin?.();
     for (const w of writes) w.place();
   });
   const observer = tableCapObserver;
@@ -693,6 +878,15 @@ function setStyle(el: HTMLElement, key: "top" | "right" | "height", value: strin
   if (el.style[key] !== value) el.style[key] = value;
 }
 
+/** Marks a tall table and sets how far down it its header row can go (table-head.css); 0 for any other table. On the
+ *  wrap, not the table: a copied table is the table's own markup. */
+function setHeadTravel(wrap: HTMLElement, travel: number) {
+  const value = travel > 0 ? `${travel}px` : "";
+  if (wrap.style.getPropertyValue("--head-travel") === value) return;
+  wrap.style.setProperty("--head-travel", value);
+  wrap.toggleAttribute("data-tall-table", value !== "");
+}
+
 function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"table">) {
   const wrapRef = useRef<HTMLDivElement>(null);
   const tableRef = useRef<HTMLTableElement>(null);
@@ -705,6 +899,20 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
     const cap = capRef.current;
     if (!table || !cap) return;
     const pin = pinTableScrollbar(table);
+    // How tall the table was at its own last report, and how far its header can go: a report of the area it scrolls in
+    // compares that height, and never reads a table again. A long document's tables off screen are not laid out.
+    let tall = 0;
+    let travel = 0;
+    // That area is looked up each time (a fold that opens is no longer one): the chat or a box in it, else the window.
+    const headTravel = () => tall > (table.closest(SCROLL_BOXES) ?? document.documentElement).clientHeight ? travel : 0;
+    const areaResized = (): TableCapWrite | null => {
+      if (!tall || !cap.parentElement) return null;
+      const host = cap.parentElement;
+      const far = headTravel();
+      return { place: () => setHeadTravel(host, far) };
+    };
+    const areas: Element[] = [document.documentElement];
+    for (let box = table.closest(SCROLL_BOXES); box; box = box.parentElement?.closest(SCROLL_BOXES) ?? null) areas.push(box);
     // Every read first, the writes after: the cap's placement, read in the same report as every other table's.
     const read = (): TableCapWrite | null => {
       const host = cap.parentElement;
@@ -715,30 +923,37 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
       // the header row, its bottom line left showing
       const head = table.rows[0];
       const height = head ? Math.max(0, head.offsetHeight - 1) : undefined;
+      tall = table.offsetHeight;
+      travel = table.tHead ? table.clientHeight - table.tHead.offsetHeight : 0;
+      const far = headTravel();
       return {
         pin: () => pin?.update(wide),
         place: () => {
+          host.toggleAttribute("data-wide-table", wide);
           setStyle(cap, "top", `${top}px`);
           setStyle(cap, "right", `${gap}px`);
           if (height !== undefined) setStyle(cap, "height", `${height}px`);
+          setHeadTravel(host, far);
         },
       };
     };
     if (typeof ResizeObserver === "undefined") {
       const write = read();
-      write?.pin();
+      write?.pin?.();
       write?.place();
       return pin?.stop;
     }
     const stop = observeTableCap([table, cap.parentElement], read);
+    const stopAreas = observeTableCap(areas, areaResized);
     return () => {
       stop();
+      stopAreas();
       pin?.stop();
     };
   }, []);
-  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none group-hover/table:pointer-events-auto hover:text-ink focus-visible:pointer-events-auto [@media(hover:none)]:pointer-events-auto";
+  const tableTool = "flex size-6 shrink-0 items-center justify-center rounded-chip bg-surface text-ink-3 shadow-btn pointer-events-none hover:text-ink [@media(hover:none)]:pointer-events-auto";
   return (
-    <div ref={wrapRef} className="md-table group/table relative min-w-0 max-w-full">
+    <div ref={wrapRef} className="md-table relative min-w-0 max-w-full">
       <table {...rest} ref={tableRef}>
         {children}
       </table>
@@ -747,8 +962,8 @@ function TableBlock({ children, ref: _ref, ...rest }: React.ComponentProps<"tabl
         data-table-copy
         className={
           canShare
-            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
-            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 group-hover/table:opacity-100 has-[:focus-visible]:opacity-100 dark:to-hover [@media(hover:none)]:opacity-100"
+            ? "pointer-events-none absolute top-0 right-0 flex h-9 items-center justify-end gap-1 rounded-tr-card bg-linear-to-r from-transparent to-inset to-30% pl-3 pr-1.5 opacity-0 transition-opacity duration-150 select-none dark:to-hover [@media(hover:none)]:opacity-100"
+            : "pointer-events-none absolute top-0 right-0 flex h-9 w-9 items-center justify-end rounded-tr-card bg-linear-to-r from-transparent to-inset to-40% pr-1.5 opacity-0 transition-opacity duration-150 select-none dark:to-hover [@media(hover:none)]:opacity-100"
         }
       >
         {canShare && (
@@ -970,22 +1185,21 @@ function LongMarkdown({ text, ...props }: RenderProps) {
   );
 }
 
-function prepareChunkMarkdown(text: string, streaming: boolean, lineBreaks: boolean, sharePreview: boolean): string {
-  if (sharePreview) return linkify(text, { math: false });
-  const lines = lineBreaks ? replyBreaks(text) : text;
-  return linkify(normalizeMath(streaming ? repairStreamingMarkdown(lines) : lines), { math: true });
-}
+
 
 function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, fade, skipFade, lineBreaks, askImages, readOnly, replyItem, outward, sharePreview, over }: RenderProps) {
   const inheritedReadOnly = useReadOnlyFile();
   const openFile = useContext(MarkdownFileLinks);
   const ro = Boolean(readOnly || inheritedReadOnly);
+  const draftPreview = useContext(ComposerDraftPreview);
+  const draftLinks = Boolean(sharePreview && draftPreview && !outward);
+  const { components: previewComponents, sharePreviewUrl, REMARK_SHARE_PREVIEW } = draftLinks ? DRAFT_PREVIEW : PUBLIC_PREVIEW;
   const components = useMemo<Components>(() => {
-    if (sharePreview) return SHARE_PREVIEW_COMPONENTS;
+    if (sharePreview) return previewComponents;
     const base = mid ? componentsFor(mid, cwd, ro) : markdownComponents;
     const merged = over ? { ...base, ...over.components } : base;
     return outward ? { ...merged, ...OUTWARD_COMPONENTS } : merged;
-  }, [mid, cwd, ro, over, outward, sharePreview]);
+  }, [mid, cwd, ro, over, outward, sharePreview, previewComponents]);
   const motion = useReplyMotion() && !skipFade;
   const fadeOnce = Boolean(fade && !streaming) && motion;
   const wordFade = useWordFade(Boolean(streaming) && motion, fadeOnce, text);
@@ -1003,10 +1217,27 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
   // Streaming, fading (including the handoff to the finished block) and the rollback switch (markdownCache.on = false)
   // still parse on the main thread; other finished blocks compile in the Markdown worker and only render here.
   const mainThreadMarkdown = needsChunks || !cacheOn || fadeFallback;
-  const md = useMemo(
-    () => (mainThreadMarkdown ? prepareChunkMarkdown(text, Boolean(streaming), Boolean(lineBreaks), Boolean(sharePreview)) : ""),
-    [mainThreadMarkdown, text, streaming, lineBreaks, sharePreview],
-  );
+  const streamPrepCacheRef = useRef<ReturnType<typeof createStreamingMarkdownCache> | null>(null);
+  const prepared = useMemo(() => {
+    if (!mainThreadMarkdown) {
+      streamPrepCacheRef.current?.reset();
+      return { md: "", chunks: null };
+    }
+    const split = Boolean(needsChunks && keepChunks && !over);
+    if (!split) {
+      streamPrepCacheRef.current?.reset();
+      const md = prepareChunkMarkdown(text, Boolean(streaming), Boolean(lineBreaks), Boolean(sharePreview));
+      return { md, chunks: needsChunks ? [{ start: 0, content: md }] : null };
+    }
+    streamPrepCacheRef.current ??= createStreamingMarkdownCache();
+    return streamPrepCacheRef.current.prepareAndSplit(text, {
+      streaming: Boolean(streaming),
+      lineBreaks: Boolean(lineBreaks),
+      sharePreview: Boolean(sharePreview),
+      split: true,
+    });
+  }, [mainThreadMarkdown, needsChunks, keepChunks, over, text, streaming, lineBreaks, sharePreview]);
+  const md = prepared.md;
   const settled = streaming ? writtenText(text) : text;
   const paths = useMemo(() => mainThreadMarkdown && !sharePreview && mid
     ? textPaths(settled).filter((path) => !path.startsWith("/") || !sessionTarget(linkRoute(path)))
@@ -1029,7 +1260,8 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
   const wantsReplyImages = useMemo(() => !sharePreview && !outward && (mid ? /!\[[^\]\n]*\]\(/.test(text) : /!\[[^\]\n]*\]\(\s*<?https?:/i.test(text)), [text, mid, outward, sharePreview]);
   const images = useReplyImages(wantsReplyImages)?.rehypeReplyImages;
   const wantsAgentEmbed = useMemo(() => !sharePreview && !outward && Boolean(mid) && /<agent-embed\b/i.test(text), [text, mid, outward, sharePreview]);
-  // Keep the viewer scoped to the entire reply even when other blocks are unmounted.
+  // Keep the viewer scoped to the entire reply even when other blocks are unmounted. Draft link behavior is carried
+  // by the dedicated draft anchor/components, not by this picture context.
   const picturesContext = useMemo(() => ({ text: pictureText, ask: Boolean(askImages), mid, cwd, replyItem }), [pictureText, askImages, mid, cwd, replyItem]);
   // Keep file labels intact while the message is being written. Reuse the plugin list when there are no paths.
   const compactFileLinks = Boolean(key && !streaming);
@@ -1042,11 +1274,7 @@ function RichMarkdown({ text, pictureText, small, compact, mid, cwd, streaming, 
     [key, highlight, katex, images, wantsAgentEmbed, Boolean(mid), compactFileLinks, over, sharePreview],
   );
   const urlTransform = sharePreview ? sharePreviewUrl : !outward && (mid || openFile) ? machineMarkdownUrl : markdownUrl;
-  const chunks = useMemo(() => {
-    if (!needsChunks) return null;
-    if (keepChunks && !over) return splitChunks(md);
-    return [{ start: 0, content: md }];
-  }, [md, keepChunks, needsChunks, over]);
+  const chunks = prepared.chunks;
   const fallback = fadeFallback && cacheOn
     ? <ReactMarkdown remarkPlugins={remarkPlugins} rehypePlugins={rehypePlugins} components={components} urlTransform={urlTransform}>{md}</ReactMarkdown>
     : undefined;
@@ -1234,7 +1462,18 @@ function FinishedMarkdown({
 // remark-cjk-friendly: **bold** right next to full-width CJK punctuation is still emphasis (CommonMark's flanking rules miss it).
 const REMARK: PluggableList = [remarkGfm, remarkMath, remarkCjkFriendly];
 const REMARK_LINES: PluggableList = [...REMARK, remarkSoftBreaks];
-const REMARK_SHARE_PREVIEW: PluggableList = [remarkGfm, remarkCjkFriendly];
+// Preview media and cards stay inert in both modes. Keep separate remark lists because the finished
+// Markdown cache uses their identity to distinguish trees with different link policies.
+const PUBLIC_PREVIEW = {
+  components: SHARE_PREVIEW_COMPONENTS,
+  sharePreviewUrl,
+  REMARK_SHARE_PREVIEW: [remarkGfm, remarkCjkFriendly] as PluggableList,
+};
+const DRAFT_PREVIEW = {
+  components: { ...SHARE_PREVIEW_COMPONENTS, a: markdownAnchor(true) } satisfies Components,
+  sharePreviewUrl: markdownUrl,
+  REMARK_SHARE_PREVIEW: [...PUBLIC_PREVIEW.REMARK_SHARE_PREVIEW],
+};
 
 /**
  * The message's fade timeline: while it streams (a fresh one per stream), or for a block that arrived whole until its

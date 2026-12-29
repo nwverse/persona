@@ -4,13 +4,15 @@ import (
 	"context"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type todoWriteResponse struct {
-	Todo *Todo `json:"todo,omitempty"`
-	OK   bool  `json:"ok,omitempty"`
+	Todo          *Todo                            `json:"todo,omitempty"`
+	OK            bool                             `json:"ok,omitempty"`
+	CloseWarnings []assistantwire.TodoCloseBlocker `json:"close_warnings,omitempty"`
 	assistantwire.TodoWriteDelta
 }
 
@@ -32,7 +34,7 @@ type todoWriteObservation struct {
 // parents. Closing a prerequisite includes its direct dependents and their parents. Nothing reads the full board.
 func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, completion bool) *todoWriteObservation {
 	cfg, _ := s.settingsLastGood(ctx)
-	obs := &todoWriteObservation{cfg: cfg, now: s.todoViewNow(), writes: s.trevision.writes.Load()}
+	obs := &todoWriteObservation{cfg: cfg, now: s.viewBook.Now(), writes: s.revision.Writes()}
 	heads := map[string]bool{id: true}
 	if newParent != "" {
 		heads[newParent] = true
@@ -54,7 +56,7 @@ func (s *Service) observeTodoWrite(ctx context.Context, id, newParent string, co
 	obs.ids = s.todosAroundLocked(heads)
 	s.todos.mu.RUnlock()
 	rows, p, err := s.projectTodoWriteWindow(ctx, obs)
-	if err == nil && obs.writes == s.trevision.writes.Load() {
+	if err == nil && obs.writes == s.revision.Writes() {
 		obs.counts = todoWriteCounts(rows, p)
 		obs.valid = true
 	}
@@ -92,7 +94,7 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 	if obs.ids == nil {
 		return out
 	}
-	writes := s.trevision.writes.Load()
+	writes := s.revision.Writes()
 	rows, p, err := s.projectTodoWriteWindow(ctx, obs)
 	if err != nil {
 		return out
@@ -107,9 +109,9 @@ func (s *Service) todoWriteReply(ctx context.Context, id string, obs *todoWriteO
 	}
 	// A raced snapshot still returns the successful write. Clients apply a count delta only to its named base.
 	cfg, _ := s.settingsLastGood(ctx)
-	if obs.valid && obs.boardOK && writes == obs.writes+1 && writes == s.trevision.writes.Load() &&
+	if obs.valid && obs.boardOK && writes == obs.writes+1 && writes == s.revision.Writes() &&
 		todoRevisionPrefsOf(cfg) == todoRevisionPrefsOf(obs.cfg) {
-		delta := subtractBoardCounts(todoWriteCounts(rows, p), obs.counts)
+		delta := lifecycleapi.SubtractBoardCounts(todoWriteCounts(rows, p), obs.counts)
 		out.Counts = &delta
 		// The base revision names the full pre-write board at the observation clock (including clock-driven
 		// reclassifications outside the write window); the count revision names the full post-write board at the
@@ -143,10 +145,5 @@ func todoWriteCounts(rows []listedTodo, p todoProjection) assistantwire.TodoBoar
 }
 
 func subtractBoardCounts(a, b assistantwire.TodoBoardCounts) assistantwire.TodoBoardCounts {
-	return assistantwire.TodoBoardCounts{
-		NeedsYou: a.NeedsYou - b.NeedsYou, CanWait: a.CanWait - b.CanWait,
-		InProgress: a.InProgress - b.InProgress, PendingReview: a.PendingReview - b.PendingReview,
-		Waiting: a.Waiting - b.Waiting, Todo: a.Todo - b.Todo, Someday: a.Someday - b.Someday,
-		Done: a.Done - b.Done, Cancelled: a.Cancelled - b.Cancelled, OpenTotal: a.OpenTotal - b.OpenTotal,
-	}
+	return lifecycleapi.SubtractBoardCounts(a, b)
 }

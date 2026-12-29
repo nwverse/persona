@@ -46,13 +46,13 @@ func (g Gap) Fix() string       { return g.fix }
 
 // followUpFact is one follow-up target's live state.
 type followUpFact struct {
-	id           string
-	known        bool
-	open         bool
-	supervised   bool
-	linked       bool
-	boundNext    bool
-	completedMet bool
+	id             string
+	known          bool
+	open           bool
+	supervised     bool
+	boundNext      bool
+	completedMet   bool
+	ownerAbandoned bool
 }
 
 // Facts is the live fact set for one finding. Fields are unexported with a
@@ -83,12 +83,19 @@ func (b *FactsBuilder) Done(evidence string) *FactsBuilder {
 	b.f.doneEvidenceNonEmpty = strings.TrimSpace(evidence) != ""
 	return b
 }
-func (b *FactsBuilder) FollowUp(id string, known, open, supervised, linked, boundNext, completedMet bool) *FactsBuilder {
+func (b *FactsBuilder) FollowUp(id string, known bool, target FollowUp, ownerAbandoned bool) *FactsBuilder {
 	b.f.hasFollowUp = true
 	b.f.followUps = append(b.f.followUps, followUpFact{
-		id: id, known: known, open: open, supervised: supervised,
-		linked: linked, boundNext: boundNext, completedMet: completedMet,
+		id: id, known: known, open: target.doneAt == nil, supervised: target.supervised,
+		boundNext:      !(ownerAbandoned && target.doneAt == nil) && target.HandoffBound(b.f.next),
+		completedMet:   target.CompletedMet(b.f.next),
+		ownerAbandoned: target.cancelled && ownerAbandoned,
 	})
+	return b
+}
+func (b *FactsBuilder) DeletedAbandonedFollowUp(id string) *FactsBuilder {
+	b.f.hasFollowUp = true
+	b.f.followUps = append(b.f.followUps, followUpFact{id: id, known: true, ownerAbandoned: true})
 	return b
 }
 func (b *FactsBuilder) Decision(ok bool) *FactsBuilder {
@@ -113,15 +120,16 @@ func (b *FactsBuilder) Build() Facts { return b.f }
 
 // UnreportedInvestigation reports whether an investigation_findings payload is
 // an empty legacy placeholder without an active opt-in or report (no version,
-// confirmation, round, stale or required marker, report timestamp, reporting
-// worker, or finding items). Closeout-rejection bookkeeping alone does not
-// constitute a findings report.
-func UnreportedInvestigation(version, confirmed uint64, round int, stale, required bool, reportedAt time.Time, workerMachine, workerSession string, itemCount int) bool {
+// confirmation, round, stale or required marker, initialized items slice,
+// report timestamp, reporting worker, or finding items). Closeout-rejection
+// bookkeeping alone does not constitute a findings report.
+func UnreportedInvestigation(version, confirmed uint64, round int, stale, required, itemsInitialized bool, reportedAt time.Time, workerMachine, workerSession string, itemCount int) bool {
 	return version == 0 &&
 		confirmed == 0 &&
 		round == 0 &&
 		!stale &&
 		!required &&
+		!itemsInitialized &&
 		reportedAt.IsZero() &&
 		workerMachine == "" &&
 		workerSession == "" &&
@@ -172,6 +180,8 @@ func ForFinding(f Facts) []Gap {
 				continue
 			}
 			switch {
+			case !fu.open && fu.ownerAbandoned:
+				continue
 			case !fu.supervised:
 				add(KindFollowUpUnsupervised,
 					fmt.Sprintf("Follow-up %q must have a supervisor. Supervise it with task_plan/task_review before handing the finding to it.", fu.id))

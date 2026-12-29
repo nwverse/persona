@@ -30,6 +30,7 @@ func TestConformance(t *testing.T) {
 	a := newApp()
 	a.rb = rulebook.NewService(nil, nil, time.UTC)
 	exttest.Check(t, manifest, exttest.Serve(t, program(a)))
+	t.Cleanup(a.Close)
 }
 
 func TestInitUsesOneHubCredentialPair(t *testing.T) {
@@ -72,6 +73,7 @@ func TestInitUsesOneHubCredentialPair(t *testing.T) {
 func TestConformanceWithRulebooksHub(t *testing.T) {
 	a := newApp()
 	h := exttest.Start(t, manifest, exttest.Serve(t, program(a)))
+	t.Cleanup(a.Close) // stop backfill before the host removes its data directory
 	h.Answer("assistant.rulebooks.list", func(json.RawMessage) (any, error) {
 		return wire.AssistantRulebooksListResult{
 			Rulebooks: []wire.AssistantRulebookConfig{{
@@ -266,8 +268,8 @@ func TestManifestDefaults(t *testing.T) {
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Version != "0.7.62" {
-		t.Errorf("manifest version = %q, want 0.7.62", m.Version)
+	if m.Version != "0.7.65" {
+		t.Errorf("manifest version = %q, want 0.7.65", m.Version)
 	}
 	for _, wantScope := range []string{"assistant.entries.read", "assistant.entries.write"} {
 		if !slices.Contains(m.Permissions.Hub, wantScope) {
@@ -448,8 +450,8 @@ func TestManifestMemorySourceMethods(t *testing.T) {
 	if parsed.ID != "enkeep-memory" {
 		t.Fatalf("manifest id = %q, want enkeep-memory", parsed.ID)
 	}
-	if parsed.Version != "0.7.62" {
-		t.Fatalf("manifest version = %q, want 0.7.62", parsed.Version)
+	if parsed.Version != "0.7.65" {
+		t.Fatalf("manifest version = %q, want 0.7.65", parsed.Version)
 	}
 	if len(parsed.Contributes.MemorySources) != 1 {
 		t.Fatalf("memory_sources count = %d, want 1", len(parsed.Contributes.MemorySources))
@@ -458,7 +460,7 @@ func TestManifestMemorySourceMethods(t *testing.T) {
 	if ms.ID != memorySourceID {
 		t.Fatalf("memory_sources[0].id = %q, want %q", ms.ID, memorySourceID)
 	}
-	wantMethods := []string{"tension_brief", "ledger_feedback"}
+	wantMethods := []string{"tension_brief", "ledger_feedback", "recall"}
 	if !reflect.DeepEqual(ms.Methods, wantMethods) {
 		t.Fatalf("memory_sources[0].methods = %v, want %v", ms.Methods, wantMethods)
 	}

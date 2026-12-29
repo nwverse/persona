@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -124,6 +125,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			recoveryDelivered, _ = (*result.Output).(*compactRecoveryHookOutput)
 		}
 		resp = result
+	} else if !n.bindRequest(ctx, c, &req) {
+		resp = map[bool]any{true: map[string]any{"tools": []proto.Tool{}}, false: toolVisibilityDenied()}[req.Kind == "mcp.tools"]
 	} else {
 		switch req.Kind {
 		case nodeclient.AgyHookKind: // an Antigravity CLI hook's report of the pane's conversation (agyhooks.go)
@@ -235,6 +238,8 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			resp = n.launcherEnvFor(req)
+		case readonlyreport.ReissueKind:
+			resp = n.reissueReadonlyReportsFor(ctx, c, req)
 		case "launcher.pi": // pi's Persona extension: the providers pi can use here (pi_providers.go)
 			if n.guestOrUnloadedAssistantSockCaller(ctx, c) {
 				resp = map[string]any{"error": asideScriptRefusal}
@@ -291,7 +296,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					session = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
 				}
 				callerCwd := n.mcpCallerCwd(c, session)
-				params := mcpToolsParams(req.Input, session, false, false)
+				params := localext.Query(req.Input, session, false, false)
 				params.CallerCwd = callerCwd
 				params.ToolSet = assistantwire.ToolSetDesktop
 				res, err := n.discoverMCP(ctx, params)
@@ -316,14 +321,19 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				break
 			}
 			if session == "" && !assistant {
-				if req.CodexThreadID != "" {
-					session = n.taskCodexCaller(req.CodexThreadID)
-				} else {
-					session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+				line := n.peerLineage(c)
+				var inT3 bool
+				if len(line) > 0 {
+					session, inT3 = n.t3codeCodexCaller(line, parentPID, req)
 				}
-				if session == "" {
-					if pid, err := peerPID(c); err == nil {
-						session = n.a2aAgentCallerCtx(ctx, pid, parentPID, req, "")
+				if !inT3 {
+					if req.CodexThreadID != "" {
+						session = n.taskCodexCaller(req.CodexThreadID)
+					} else {
+						session = n.paneCaller(req.Pane) // an agent's: the hub tells a task leader's tools from any other's by it
+					}
+					if session == "" && len(line) > 0 {
+						session = n.a2aAgentCallerCtx(ctx, line[0], parentPID, req, "")
 					}
 				}
 			}
@@ -343,7 +353,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(session)
 			}
-			params := mcpToolsParams(req.Input, mcpSID, assistant, guest)
+			params := localext.Query(req.Input, mcpSID, assistant, guest)
 			params.WithSOTASurface = req.WithSOTASurface
 			params.WithSOTASurfaceScene = req.WithSOTASurfaceScene
 			params.SOTAClient = req.SOTAClient
@@ -359,7 +369,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				// runtime socket: the command gates' tools are its own, as there (runtimehost.go). Claude Code's assistant
 				// runs those commands with Bash, through its hook. Only a full list: an unchanged one keeps what was sent.
 				// shortcut: a gate that comes or goes while the hub's tools stay the same shows at their next change.
-				visibility := discoveryVisibility(res)
+				visibility := localext.DiscoveryVisibility(res)
 				visitor := n.isVisitorSession(session)
 				if res.Tools != nil && rt != nil && !guest && !visitor && req.ToolSet == "" && res.Error == "" {
 					res.Tools = append(res.Tools, visibility.Filter(n.gateTools(), compat.MCPToolIdentity)...)
@@ -374,10 +384,16 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 					}
 				}
 				res.ToolVisibility = nil // decision metadata stays between the manager and node
-				resp = assistantwire.MCPLocalToolsReply{
+				reply := assistantwire.MCPLocalToolsReply{
 					MCPToolsReply: res, Session: wireids.SessionID(session), HideWorkSearch: !visibility.Allows(assistantwire.MCPWorkSearchTool), Space: assistant && !guest && !visitor && assistantSpace(callerCwd) != spaceMain,
 				}
+				if assistant && !guest && !visitor && req.ToolSet == "" {
+					reply.OpeningList, _ = n.openingTools(session, rt, "")
+				}
+				resp = reply
 			}
+		case "mcp.opening_list":
+			resp = n.offerOpeningTools(ctx, c, req)
 		case nodeclient.ReportSubmit:
 			resp = n.submitWorkerReport(ctx, c, req)
 		case "cli.call": // personad tg: the node, not the caller, says whether it is the assistant (clicall.go)
@@ -389,7 +405,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			}
 			req.Name = compat.MCPToolIdentity(req.Name)
 			if req.A2AToken != "" {
-				if !n.localOwner(ctx, c) {
+				if req.CodeWriteHash != "" || !n.localOwner(ctx, c) {
 					resp = proto.TextResult("A2A requires the runtime to own this session", true)
 					break
 				}
@@ -435,6 +451,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				rt        *runtimeConn
 				sid       string
 			)
+			var readScopeSession string
 			if desktopAuth.isDesktop {
 				session = desktopAuth.sessionID
 				sid = desktopAuth.sessionID
@@ -447,10 +464,14 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				if session == "" && !assistant && req.CodexThreadID != "" && slices.Contains(callerTools, req.Name) {
 					sid = n.taskCodexCaller(req.CodexThreadID)
 				}
-				if sid == "" && !assistant && slices.Contains(callerTools, req.Name) && c != nil {
-					if pid, err := peerPID(c); err == nil {
-						if rtSID, inRuntime := n.runtimeAgentCaller(lineage(pid, parentPID), req, session); inRuntime {
-							sid = rtSID
+				if !assistant && slices.Contains(callerTools, req.Name) {
+					if line := n.peerLineage(c); len(line) > 0 {
+						if t3, inT3 := n.t3codeCodexCaller(line, parentPID, req); inT3 {
+							sid = t3
+						} else if sid == "" {
+							if rtSID, inRuntime := n.runtimeAgentCaller(line, req, session); inRuntime {
+								sid = rtSID
+							}
 						}
 					}
 				}
@@ -491,6 +512,11 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 						break
 					}
 				}
+				if sid == "" && !assistant && !req.Guest && len(peerLine) > 0 {
+					// Dynamic tool names are outside callerTools. Attest the worker for read scopes
+					// without changing the session used by ordinary connector calls.
+					readScopeSession = n.a2aAgentCallerCtx(ctx, peerLine[0], parentPID, req, "")
+				}
 			}
 			viewSession := sid
 			if viewSession == "" && !assistant && req.Pane != "" {
@@ -504,7 +530,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				resp = toolVisibilityDenied()
 				break
 			}
-			if !detectedGuest && n.guestCaller(c) {
+			if !detectedGuest && n.guestCaller(c) || req.CodeWriteHash != "" && (!req.CodeWriteSessionAllowed(sid, assistant, guest) || req.Name == toolMailSaveAttachment || n.gateTool(req.Name) != nil) {
 				resp = toolVisibilityDenied()
 				break
 			}
@@ -528,7 +554,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if detectedGuest {
 				mcpSID = n.guestMCPSessionID(sid)
 			}
-			params := req.MCPCallParams(mcpSID, assistant, guest, mcpOpID(req.OpID))
+			params := req.MCPCallParams(mcpSID, assistant, guest, runtimereg.MCPOpID(req.OpID))
 			assistantwire.MarkVerifiedSecretStoreCaller(params, req.Name, assistant, guest, desktopAuth.isDesktop)
 			if !desktopAuth.isDesktop && assistantwire.IsResourceLaneTool(req.Name) {
 				params["verified_lane_caller"] = true
@@ -540,6 +566,10 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 				params["visibility_session_id"] = viewSession
 			}
 			n.putMCPCallerCwd(c, params, sid)
+			if readScopeSession != "" && !guest {
+				params["read_scope_session_id"] = readScopeSession
+				n.putMCPCallerCwd(c, params, readScopeSession)
+			}
 			// Only attach live source_permission when the caller is not making a mismatched session claim.
 			if assistant || req.SessionID == "" || n.canonicalAssistantSession(req.SessionID) == sid {
 				n.putSourcePermission(c, params, sid, req.Name, req.Args)
@@ -547,6 +577,7 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 			if origin := n.assistantOrigin(sid); origin != "" {
 				params["origin"] = origin
 			}
+			n.routerMCPAttestation(sid).ApplyCallParams(params, !guest && sid != "")
 			if req.WaitUpdates {
 				waitID, wait = n.beginMCPWait(c)
 				if wait != nil {
@@ -591,5 +622,9 @@ func (n *Node) serveHookConn(ctx context.Context, c net.Conn, binding *socketBin
 }
 
 func (n *Node) localOwner(ctx context.Context, c net.Conn) bool {
-	return n.awaitStateLoaded(ctx) == nil && !n.guestCaller(c) && !n.closedRuntimeWorkerCaller(c)
+	if n.awaitStateLoaded(ctx) != nil || n.guestCaller(c) || n.closedRuntimeWorkerCaller(c) {
+		return false
+	}
+	visitor, unsure := n.requestOf(c, 0)
+	return visitor == "" && len(unsure) == 0
 }

@@ -40,18 +40,19 @@ type (
 )
 
 const (
-	FeishuText          = assistantwire.FeishuText
-	FeishuReact         = assistantwire.FeishuReact
-	FeishuUnreact       = assistantwire.FeishuUnreact
-	FeishuMessages      = assistantwire.FeishuMessages
-	FeishuResource      = assistantwire.FeishuResource
-	FeishuSave          = assistantwire.FeishuSave
-	FeishuUserName      = assistantwire.FeishuUserName
-	FeishuFromElsewhere = assistantwire.FeishuFromElsewhere
-	FeishuFromRead      = assistantwire.FeishuFromRead
-	InteractionsGet     = assistantwire.InteractionsGet
-	NotifyQuietGet      = assistantwire.NotifyQuietGet
-	CodeTryAgain        = assistantwire.CodeTryAgain
+	FeishuText             = assistantwire.FeishuText
+	FeishuReact            = assistantwire.FeishuReact
+	FeishuUnreact          = assistantwire.FeishuUnreact
+	FeishuMessages         = assistantwire.FeishuMessages
+	FeishuResource         = assistantwire.FeishuResource
+	FeishuSave             = assistantwire.FeishuSave
+	FeishuUserName         = assistantwire.FeishuUserName
+	FeishuFromElsewhere    = assistantwire.FeishuFromElsewhere
+	FeishuFromRead         = assistantwire.FeishuFromRead
+	FeishuFromGroupMention = assistantwire.FeishuFromGroupMention
+	InteractionsGet        = assistantwire.InteractionsGet
+	NotifyQuietGet         = assistantwire.NotifyQuietGet
+	CodeTryAgain           = assistantwire.CodeTryAgain
 )
 
 // The core's text helpers (internal/textfmt).
@@ -155,7 +156,7 @@ func (s core) resolveBotTarget(ctx context.Context, t botTarget) (resolvedTarget
 }
 
 func (s core) retryInbound(ctx context.Context, op string, isRetryable func(error) bool, fn func() error) error {
-	return botcard.RetryInbound(ctx, s.h, s.timingList("inbound_retry_delays"), s.timing("bus_ready_wait"), op, isRetryable, s.logf, fn)
+	return botcard.RetryInbound(ctx, s.h.Host, s.timingList("inbound_retry_delays"), s.timing("bus_ready_wait"), op, isRetryable, s.logf, fn)
 }
 
 func (s core) inboundCtx(messageID string) (context.Context, context.CancelFunc) {
@@ -163,7 +164,7 @@ func (s core) inboundCtx(messageID string) (context.Context, context.CancelFunc)
 }
 
 func (s core) classifyInboundFailure(ctx context.Context, chatID, threadID, messageID, space string, recorded bool, err error) string {
-	return botcard.ClassifyAndAlertInbound(ctx, s.h, s.botLang(ctx), chatID, threadID, messageID, space, recorded, err)
+	return botcard.ClassifyAndAlertInbound(ctx, s.h.Host, s.botLang(ctx), chatID, threadID, messageID, space, recorded, err)
 }
 
 func (s core) notifyInboundFailure(ctx context.Context, to feishuTarget, chatID, threadID, messageID, space string, recorded bool, err error) {

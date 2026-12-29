@@ -21,7 +21,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	agytranscript "github.com/nwverse/persona/server/internal/node/agentexec/agy/transcript"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -32,7 +34,7 @@ func TestAgyPaneUserImagesAndCheckpoints(t *testing.T) {
 	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
 	seedAgents(t, node, herdr, agyTestAgent(agyTestPane, home, agyTestID))
 	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jB9sAAAAASUVORK5CYII="
-	agyTestFile(t, node.agyDataRoot(), agyTestID, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","content":"<USER_REQUEST>\n<persona-context>snapshot</persona-context>\n> a quote\nLook\n<attached_images>\nuser.png\n</attached_images>\n</USER_REQUEST><ADDITIONAL_METADATA>hidden time</ADDITIONAL_METADATA>","media":[{"mime_type":"image/png","uri":"./user.png"},{"mime_type":"image/png","data":%q}]}
+	agyTestFile(t, node.agyDataRoot(), agyTestID, fmt.Sprintf(`{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-01T00:00:00Z","content":"<USER_REQUEST>\n<persona-context>snapshot</persona-context>\n> a quote\nLook\n<attached_images>\nuser.png\n</attached_images>\n</USER_REQUEST><ADDITIONAL_METADATA>hidden time</ADDITIONAL_METADATA>","media":[{"mime_type":"image/png","uri":"./user.png"},{"mime_type":"image/png","data":%q}]}
 {"step_index":1,"type":"PLANNER_RESPONSE","thinking":"Private thinking","content":"<!-- Private note -->\n**Done**."}
 {"step_index":2,"type":"USER_INPUT","client_msg_id":"photo-only","media":[{"mime_type":"image/png","data":%q},{"mime_type":"image/png","data":%q}]}
 {"step_index":3,"type":"CHECKPOINT"}
@@ -44,7 +46,7 @@ func TestAgyPaneUserImagesAndCheckpoints(t *testing.T) {
 		t.Fatalf("user inputs: %+v", index)
 	}
 	frozen := agyTestCall(t, node, "session.items", agyTestRow, map[string]any{"user_inputs": true, "before_seq": 2}).(proto.UserInputIndex)
-	wantFrozen := proto.UserInputPosition{ID: index.Inputs[0].ID, Seq: 1, Preview: "Look"}
+	wantFrozen := proto.UserInputPosition{ID: index.Inputs[0].ID, Seq: 1, TS: time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), Preview: "Look"}
 	if frozen.Total != 1 || !frozen.Inputs[0].Equal(wantFrozen) || frozen.History != index.History {
 		t.Fatalf("frozen user inputs: %+v", frozen)
 	}
@@ -113,7 +115,7 @@ func TestAgyPaneSessionImage(t *testing.T) {
 	}
 	uri := (&url.URL{Scheme: "file", Path: uriPath}).String()
 	oversize := filepath.Join(brain, "large.png")
-	agyTestWrite(t, oversize, string(data)+strings.Repeat("0", agyMaxImageBytes))
+	agyTestWrite(t, oversize, string(data)+strings.Repeat("0", agytranscript.MaxImageBytes))
 	unknown := filepath.Join(brain, "unknown.png")
 	agyTestWrite(t, unknown, "\x00\x01\x02\x03")
 	svg := filepath.Join(brain, "markup.png")
@@ -141,7 +143,7 @@ func TestAgyPaneSessionImage(t *testing.T) {
 		{name: "inline", media: *newAgyMedia().SetMime("image/png").SetData(png), valid: true},
 		{name: "missing", media: *newAgyMedia().SetMime("image/png").SetURI("missing.png")},
 		{name: "over size", media: *newAgyMedia().SetMime("image/png").SetURI(oversize)},
-		{name: "over size inline", media: *newAgyMedia().SetMime("image/png").SetData(strings.Repeat("A", base64.StdEncoding.EncodedLen(agyMaxImageBytes)+4))},
+		{name: "over size inline", media: *newAgyMedia().SetMime("image/png").SetData(strings.Repeat("A", base64.StdEncoding.EncodedLen(agytranscript.MaxImageBytes)+4))},
 		{name: "invalid inline", media: *newAgyMedia().SetMime("image/png").SetData("!invalid")},
 		{name: "bad WebP signature", media: *newAgyMedia().SetMime("image/webp").SetData(base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WEBPVP")))},
 		{name: "unsupported network URI", media: *newAgyMedia().SetMime("image/png").SetURI("https://example.com/screenshot.png")},
@@ -391,14 +393,12 @@ func TestAgyPaneConversationIsolation(t *testing.T) {
 	}
 	assertMissingItem(row2, items[0].ID)
 	t.Run("snapshot_mismatch", func(t *testing.T) {
-		n.mu.Lock()
-		row := n.agents[row2]
+		row := n.panes.View().Agent(row2)
 		stale := *row.AgentSession
 		stale.Value = "33333333-4444-4555-8666-777777777777"
 		row.AgentSession = &stale
 		// Leave the raw snapshot untouched so the merged row disagrees with its pane's report.
-		n.agents[row2] = row
-		n.mu.Unlock()
+		seedLiveAgent(n, row2, row)
 		got, _ := agyTestItems(t, n, row2, nil)
 		if len(got) != 1 || got[0].Kind != "notice" {
 			t.Fatalf("snapshot mismatch: %+v", got)
@@ -724,10 +724,8 @@ func TestAgyPaneWatchConversationIsolation(t *testing.T) {
 		return a
 	}
 	setSnapshot := func(pane host.Agent, others ...host.Agent) {
-		n.mu.Lock()
-		n.hostAgents = map[string][]host.Agent{host.Herdr: append([]host.Agent{pane}, others...)}
-		n.agents[agyTestRow] = pane
-		n.mu.Unlock()
+		seedHostAnswer(n, host.Herdr, 1, append([]host.Agent{pane}, others...), nil)
+		seedLiveAgent(n, agyTestRow, pane)
 	}
 	const user = `{"step_index":0,"type":"USER_INPUT","content":%q}` + "\n"
 	agyTestFile(t, n.agyDataRoot(), agyTestID, fmt.Sprintf(user, "first conversation"))
@@ -1173,7 +1171,7 @@ func TestAgySubagentColdBindResolvesParent(t *testing.T) {
 	agyTestFile(t, root, cycleA, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", cycleB))
 	agyTestFile(t, root, cycleB, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", cycleA))
 
-	resetBound := func() { n.mu.Lock(); delete(n.agyBound, agyTestPane); n.mu.Unlock() }
+	resetBound := func() { n.mu.Lock(); n.panes.LookAgy("", agyTestPane); n.mu.Unlock() }
 	for _, id := range []string{childID, grandchildID} {
 		resetBound()
 		seedAgents(t, n, f, agyTestAgent(agyTestPane, home, id))
@@ -1641,9 +1639,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 		agyTestFile(t, root, id, fmt.Sprintf(`{"step_index":0,"type":"SYSTEM_MESSAGE","source":"SYSTEM","content":"[Message] sender=%s"}`+"\n", sender))
 	}
 	setHook := func(conv, ev string) {
-		n.mu.Lock()
-		n.agyReports[agyTestPane] = agyHookReport{conversation: conv, event: ev, at: time.Now()}
-		n.mu.Unlock()
+		seedAgyReport(n, agyTestPane, panes.NewAgyReport(conv, "", ev, time.Now()))
 	}
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, parentID))
 	n.hookReport(agyTestPane, "PreInvocation", parentID)
@@ -1666,9 +1662,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	if len(hub.spans()) != 0 || n.agyConversation(agyTestRow, agyTestPane) != parentID {
 		t.Fatalf("herdr=subA, hook=subB failed: spans=%+v", hub.spans())
 	}
-	n.mu.Lock()
-	delete(n.agyBound, agyTestPane)
-	n.mu.Unlock()
+	n.panes.LookAgy("", agyTestPane) // no row speaks for the pane: its binding ends
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, subA), agyTestAgent("w1:p2", home, parentID))
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != "" {
 		t.Fatalf("cross-pane conflict = %q, want empty", got)
@@ -1678,9 +1672,7 @@ func TestAgySubagentHookAndHerdrDisagreementKeepsPaneBound(t *testing.T) {
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != "" {
 		t.Fatalf("genuine disagreement = %q, want empty", got)
 	}
-	n.mu.Lock()
-	n.addAgyClearedLocked(agyTestPane, clearedOld)
-	n.mu.Unlock()
+	seedAgyCleared(n, agyTestPane, clearedOld)
 	setHook(freshParent, "PreInvocation")
 	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, clearedSub))
 	if got := n.agyConversation(agyTestRow, agyTestPane); got != freshParent {
@@ -1713,7 +1705,7 @@ func TestAgyPerfOptimizationsPreserveSemantics(t *testing.T) {
 	}, "\n") + "\n")
 	fullSteps, _ := parseAgySteps(raw, conv)
 	uFull, uMeta := extractAgyUsage(fullSteps), extractAgyUsage(parseAgyStepsMeta(raw, conv))
-	if len(fullSteps) != len(parseAgyStepsMeta(raw, conv)) || uFull.Model() != uMeta.Model() || uFull.ContextTokens() != uMeta.ContextTokens() || uFull.OutputTokens() != uMeta.OutputTokens() || uFull.Turns() != uMeta.Turns() || uFull.Compactions() != uMeta.Compactions() || uFull.LastInput() != uMeta.LastInput() || len(uFull.Checkpoints()) != len(uMeta.Checkpoints()) || summarizeAgyTurn(fullSteps) != summarizeAgyTurn(parseAgyStepsMeta(raw, conv)) {
+	if len(fullSteps) != len(parseAgyStepsMeta(raw, conv)) || uFull.Model() != uMeta.Model() || uFull.ContextTokens() != uMeta.ContextTokens() || uFull.OutputTokens() != uMeta.OutputTokens() || uFull.Turns() != uMeta.Turns() || uFull.Compactions() != uMeta.Compactions() || uFull.LastInput() != uMeta.LastInput() || len(uFull.Checkpoints()) != len(uMeta.Checkpoints()) || agytranscript.SummarizeTurn(fullSteps) != agytranscript.SummarizeTurn(parseAgyStepsMeta(raw, conv)) {
 		t.Fatalf("meta/full mismatch: usage=%+v/%+v", uMeta, uFull)
 	}
 	dir := t.TempDir()

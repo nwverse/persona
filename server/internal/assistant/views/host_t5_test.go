@@ -105,13 +105,17 @@ func (h *pagesHost) DashboardsSetting(context.Context) bool {
 // nothing: it reads the schedule, finds no task with the page's id, and neither saves nor deletes one. That is what
 // these answer. A page with a routine needs the schedule and its test stays in the root, so a routine id panics here.
 
-func (h *pagesHost) PageRoutineRemoved(_ context.Context, _ string, routineID string) {
+type pagesHostRoutines struct{ PageRoutines }
+
+func (pagesHostRoutines) Removed(_ context.Context, _ string, routineID string) {
 	noPageRoutine(routineID)
 }
 
-func (h *pagesHost) PageRoutineDeleted(_ context.Context, _ string, routineID string) {
+func (pagesHostRoutines) Deleted(_ context.Context, _ string, routineID string) {
 	noPageRoutine(routineID)
 }
+
+func (h *pagesHost) PageRoutines() PageRoutines { return pagesHostRoutines{} }
 
 func noPageRoutine(routineID string) {
 	if routineID != "" {

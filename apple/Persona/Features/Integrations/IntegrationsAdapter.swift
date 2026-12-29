@@ -1,6 +1,7 @@
 #if os(iOS) && canImport(PersonaIntegrations)
 import Foundation
 import Observation
+import os
 import PersonaIntegrations
 import PersonaWire
 
@@ -11,7 +12,6 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
     var group: String
     var config: ServerConfig
     var routedBaseURL: URL
-    var usesExtensionRoutes: Bool
     var isDemo: Bool
 
     /// Canonical hub base for building Integration API requests.
@@ -47,7 +47,6 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
             group: api.group,
             config: api.config,
             routedBaseURL: routedBaseURL(for: api.config),
-            usesExtensionRoutes: api.extensionsAPI,
             isDemo: api.config.isDemo
         )
     }
@@ -60,8 +59,8 @@ nonisolated struct IntegrationsHubScope: Equatable, Sendable {
 
 /// Keeps redirects disabled so device credentials and manager headers are never forwarded to another host,
 /// and the response always comes from the requested route (`docs/apple/integrations.md`).
-nonisolated final class IntegrationsNoRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-    static let shared = IntegrationsNoRedirectDelegate()
+nonisolated enum IntegrationsNoRedirectDelegate {
+    static let shared: HubRedirectPolicyDelegate = .blockAll
 
     static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
@@ -71,20 +70,6 @@ nonisolated final class IntegrationsNoRedirectDelegate: NSObject, URLSessionTask
         configuration.timeoutIntervalForResource = 60
         return URLSession(configuration: configuration)
     }()
-
-    func urlSession(
-        _ session: URLSession,
-        task: URLSessionTask,
-        willPerformHTTPRedirection response: HTTPURLResponse,
-        newRequest request: URLRequest,
-        completionHandler: @escaping @Sendable (URLRequest?) -> Void
-    ) {
-        completionHandler(nil)
-    }
-
-    func urlSession(_ session: URLSession, task: URLSessionTask, didFinishCollecting metrics: URLSessionTaskMetrics) {
-        HubRedirects.finished?(task, metrics)
-    }
 }
 
 /// Builds the authenticated, no-redirect transport handed to `IntegrationsClient`.
@@ -222,9 +207,27 @@ nonisolated enum IntegrationsTransport {
 final class IntegrationsHost {
     typealias StoreFactory = (IntegrationsHubScope) -> IntegrationsStore
 
+    private final class InFlightCatalogSync: Sendable {
+        let manager: IntegrationManagerID
+        private let cancelled = OSAllocatedUnfairLock(initialState: false)
+
+        nonisolated init(manager: IntegrationManagerID) {
+            self.manager = manager
+        }
+
+        nonisolated var isCancelled: Bool {
+            cancelled.withLock { $0 }
+        }
+
+        nonisolated func markCancelled() {
+            cancelled.withLock { $0 = true }
+        }
+    }
+
     private(set) var store: IntegrationsStore?
     private(set) var scope: IntegrationsHubScope?
     @ObservationIgnored private var factory: StoreFactory?
+    @ObservationIgnored private var inFlightCatalogSync: InFlightCatalogSync?
 
     init() {}
 
@@ -258,6 +261,7 @@ final class IntegrationsHost {
         guard let newScope else {
             scope = nil
             store = nil
+            inFlightCatalogSync = nil
             return nil
         }
         let activeStore: IntegrationsStore
@@ -271,7 +275,6 @@ final class IntegrationsHost {
                 let transport = IntegrationsTransport.make(scope: newScope, activeConfig: activeConfig, localTransport: localTransport)
                 let client = IntegrationsClient(
                     baseURL: newScope.routedBaseURL,
-                    usesExtensionRoutes: newScope.usesExtensionRoutes,
                     language: { LanguageStore.shared.launched },
                     transport: transport
                 )
@@ -279,9 +282,44 @@ final class IntegrationsHost {
             }
             scope = newScope
             store = built
+            inFlightCatalogSync = nil
             activeStore = built
         }
-        await activeStore.send(.selectManager(manager))
+        let needsSelect = activeStore.viewState.manager != manager
+        let needsRecoverIdle: Bool
+        if case .idle = activeStore.viewState.catalog {
+            needsRecoverIdle = true
+        } else {
+            needsRecoverIdle = false
+        }
+        let needsTakeoverCancelled: Bool
+        if case .loading = activeStore.viewState.catalog,
+           let current = inFlightCatalogSync,
+           current.manager == manager,
+           current.isCancelled {
+            needsTakeoverCancelled = true
+        } else {
+            needsTakeoverCancelled = false
+        }
+        guard needsSelect || needsRecoverIdle || needsTakeoverCancelled else {
+            return activeStore
+        }
+        let token = InFlightCatalogSync(manager: manager)
+        inFlightCatalogSync = token
+        await withTaskCancellationHandler {
+            defer {
+                if inFlightCatalogSync === token {
+                    inFlightCatalogSync = nil
+                }
+            }
+            if needsSelect {
+                await activeStore.send(.selectManager(manager))
+            } else {
+                await activeStore.send(.refreshCatalog(manager))
+            }
+        } onCancel: {
+            token.markCancelled()
+        }
         return activeStore
     }
 

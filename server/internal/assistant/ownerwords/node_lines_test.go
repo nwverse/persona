@@ -34,7 +34,7 @@ func TestNodeLinesKeepTheOwnersTypedLines(t *testing.T) {
 		res.Senders = []proto.SenderMatch{{Key: "i7", Session: "main", Tool: "mcp__persona__agent_send"}}
 		return nil
 	}}
-	w := ownerwords.New(senders)
+	w := ownerwords.New(senders, ownerwords.WithNodeCaller(senders))
 	at := time.Date(2026, 12, 7, 9, 0, 0, 0, time.UTC)
 	line := func(item, text string, f func(*assistantwire.OwnerLine)) assistantwire.OwnerLine {
 		l := assistantwire.OwnerLine{SessionID: "agent-1", Item: assistantwire.TranscriptItemID(item), At: at, Text: text,
@@ -115,7 +115,7 @@ func TestNodeLinesKeepTheOwnersTypedLines(t *testing.T) {
 	failing := &callingHost{Host: ownerwordstest.Host{Database: &ownerwordstest.Store{}, Log: t.Logf}, call: func(string, string, any, any) error {
 		return errors.New("offline")
 	}}
-	if _, err := ownerwords.New(failing).NodeLines(context.Background(), "mac-1", "hub", req, nil); err == nil {
+	if _, err := ownerwords.New(failing, ownerwords.WithNodeCaller(failing)).NodeLines(context.Background(), "mac-1", "hub", req, nil); err == nil {
 		t.Fatal("lines were taken with no search for their sender on the assistant's computer")
 	}
 	// Lines that arrived on the assistant's own computer: its node looked already, nothing more to ask.
@@ -187,7 +187,7 @@ func TestNodeLinesKeepTheOwnersShortReplies(t *testing.T) {
 		line("i4", "ok", assistantwire.OwnerLineSearchComplete), // the main chat sent it (found on the assistant's computer)
 		line("i5", "行", ""), // an older node: not looked up
 	}})
-	if out, err := ownerwords.New(host).NodeLines(context.Background(), "mac-1", "hub", req, nil); err != nil || out.Taken != 5 {
+	if out, err := ownerwords.New(host, ownerwords.WithNodeCaller(host)).NodeLines(context.Background(), "mac-1", "hub", req, nil); err != nil || out.Taken != 5 {
 		t.Fatalf("taken %+v, %v; want all 5", out, err)
 	}
 	var kept []string
@@ -204,5 +204,51 @@ func TestNodeLinesKeepTheOwnersShortReplies(t *testing.T) {
 		if !q.Delivered || len(q.Windows) != 1 || q.Lookback != int(proto.SenderShortLookback/time.Second) {
 			t.Fatalf("a short line's query %+v, want its whole words, delivered only, within the short lookback", q)
 		}
+	}
+}
+
+func TestNodeLinesExplicitCallerRequiredAndRaceSafe(t *testing.T) {
+	at := time.Date(2026, 12, 10, 8, 20, 9, 0, time.UTC)
+	req, _ := json.Marshal(assistantwire.OwnerLinesRequest{Lines: []assistantwire.OwnerLine{{
+		SessionID: "agent-1", Item: "i1", At: at, Text: "Ship the explicit port",
+		TypedTurn: true, Search: assistantwire.OwnerLineSearchComplete,
+	}}})
+
+	// Omitting WithNodeCaller must not implicitly assert Call on the host; remote batches fail closed.
+	stWithout := &ownerwordstest.Store{}
+	implicitCalls := 0
+	hostWithout := &callingHost{Host: ownerwordstest.Host{Database: stWithout, Log: t.Logf}, call: func(string, string, any, any) error {
+		implicitCalls++
+		return nil
+	}}
+	if _, err := ownerwords.New(hostWithout).NodeLines(t.Context(), "mac-1", "hub", req, nil); err == nil {
+		t.Fatal("expected NodeLines without WithNodeCaller to fail closed for remote machine")
+	}
+	if implicitCalls != 0 || len(stWithout.Rows()) != 0 {
+		t.Fatalf("implicit call=%d stored=%d, want 0/0", implicitCalls, len(stWithout.Rows()))
+	}
+
+	// Wiring WithNodeCaller succeeds concurrently under -race.
+	stWith := &ownerwordstest.Store{}
+	hostWith := &callingHost{Host: ownerwordstest.Host{Database: stWith, Log: t.Logf}, call: func(_, _ string, _ any, out any) error {
+		res := out.(*proto.SendersResult)
+		res.Stats.Complete = true
+		return nil
+	}}
+	w := ownerwords.New(hostWith, ownerwords.WithNodeCaller(hostWith))
+	errCh := make(chan error, 6)
+	for range 6 {
+		go func() {
+			_, err := w.NodeLines(t.Context(), "mac-1", "hub", req, nil)
+			errCh <- err
+		}()
+	}
+	for range 6 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent NodeLines failed: %v", err)
+		}
+	}
+	if len(stWith.Rows()) != 1 {
+		t.Fatalf("stored rows = %d, want 1", len(stWith.Rows()))
 	}
 }

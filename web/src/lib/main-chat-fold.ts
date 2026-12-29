@@ -71,6 +71,14 @@ function terminalNotice(it: Item, strictDetach = false): boolean {
   return !!text && (INTERRUPT_MARKERS.has(text) || !text.endsWith(RETRY_SUFFIX) && parseAPIError(text) !== null);
 }
 
+/** An item that ends its round in failure, by the hub's rule (fold_background.go lastRoundFailure): a refusal, an
+ *  interruption, an API error that is not being retried, or a failed or cut-off reply. A failed tool call is none. */
+export function isRoundFailure(it: Item): boolean {
+  if (it.model_refusal) return true;
+  if (it.role === "assistant" && it.kind === "text" && !it.narration) return it.is_error === true || isCutOffReply(it.text);
+  return terminalNotice(it) || it.kind === "notice" && !it.task && !it.wake && !it.text?.trimEnd().endsWith(RETRY_SUFFIX) && isCutOffReply(it.text);
+}
+
 function pairedResult(use: Item, results?: ReadonlyMap<string, Item>): Item | undefined {
   return results?.get(use.id) ?? (use.tool_use_id ? results?.get(use.tool_use_id) : undefined);
 }
@@ -378,14 +386,43 @@ export function lastFormalReply(items: readonly Item[]): number {
     else if (it.kind === "fold") reply = -1;
     else if (it.kind === "tool_use") {
       const { bareName } = readPersonaToolCall(it);
-      if (bareName !== "supervision_finish" && bareName !== "schedule_run_quiet") reply = -1;
+      if (bareName !== "supervision_finish" && bareName !== "schedule_run_quiet" && bareName !== "message_react") reply = -1;
     }
   });
   return reply;
 }
 
+/** Raw streams keep reaction wake metadata and paired receipts. Re-evaluate on every
+ * page merge so a missing opening, ambiguous call, active card or later owner action stays visible. */
+export function silentReactionFinish(
+  items: readonly Item[], results?: ReadonlyMap<string, Item>, ambiguous?: ReadonlySet<string>, active?: ActivePendingSignals,
+): number {
+  const first = items[0];
+  if (!first || first.role !== "user" || first.kind !== "text" || first.from || first.queued) return -1;
+  const source = sourceOf(first, null);
+  if (source?.kind !== "reaction" || !source.reaction_id || source.owner_quoted || source.owner_subscribed ||
+      roundSignal(items, results, active, true, ambiguous) === "owner") return -1;
+  let finish = -1;
+  for (const [index, item] of items.entries()) {
+    if (item.wake || item.is_error || isOwnerInjected(injectedOf(item)) ||
+        index > 0 && item.role === "user" && !item.tool_use_id && (item.kind === "text" || item.kind === "image")) return -1;
+    if (item.kind !== "tool_use") continue;
+    const res = pairedResult(item, results);
+    if (finish >= 0 || !res || !item.tool_use_id || !items.includes(res) || isIncompleteTool(item) ||
+        active?.activeToolUseIds?.has(item.tool_use_id)) return -1;
+    if (readPersonaToolCall(item).bareName !== "message_react") continue;
+    const receipt = strictReceiptObject(res);
+    if (receipt?.disposition !== "silent") continue;
+    if (isIncompleteTool(res) || receipt.reaction_id !== source.reaction_id || receipt.noop || receipt.downgraded) return -1;
+    finish = index;
+  }
+  return finish;
+}
+
 /** The index of the last call whose receipt recorded a silent finish, or -1: a no-op or downgraded receipt recorded none. */
 function silentFinishRecorded(items: readonly Item[], results?: ReadonlyMap<string, Item>): number {
+  const reaction = silentReactionFinish(items, results);
+  if (reaction >= 0) return reaction;
   return items.findLastIndex((it) => {
     if (it.kind !== "tool_use" || readPersonaToolCall(it).bareName !== "supervision_finish") return false;
     const res = pairedResult(it, results);

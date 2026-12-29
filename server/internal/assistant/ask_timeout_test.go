@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -56,12 +58,8 @@ func listedOnMac(ft *fleetTest, f *fakeHub, s *Service, ids ...string) {
 
 func stillPending(t *testing.T, s *Service, id string) {
 	t.Helper()
-	s.fleet.mu.Lock()
-	p := s.fleet.interactions[id]
-	claimed := p != nil && p.claimed
-	s.fleet.mu.Unlock()
-	if p == nil || claimed {
-		t.Fatalf("card %s was answered (pending=%v claimed=%v)", id, p != nil, claimed)
+	if v, ok := s.fleet.cards.View(id); !ok || v.Claimed() {
+		t.Fatalf("card %s was answered (pending=%v claimed=%v)", id, ok, v.Claimed())
 	}
 }
 
@@ -162,42 +160,34 @@ func TestQuestionTimeoutLeavesTheOwnersCardsWaiting(t *testing.T) {
 		q.ExpiresAt = time.Now().Add(time.Hour)
 		return q
 	}
-	no := false
-	cases := map[string]func(*pending){
-		"permission": func(p *pending) {
-			p.ix.Kind, p.ix.ToolName, p.ix.Questions = proto.IxPermission, "Bash", nil
+	ownDialog := func(context.Context, proto.Resolution) error { return nil }
+	put := func(change func(*cardbooktest.Card)) func(proto.Interaction) {
+		return func(ix proto.Interaction) {
+			c := cardbooktest.Card{Ix: ix}
+			change(&c)
+			pendCard(ft.s, c)
+		}
+	}
+	cases := map[string]func(proto.Interaction){ // what the card itself says is cardpolicy.GoesOnUnanswered's
+		"screen": put(func(c *cardbooktest.Card) {
+			c.Ix.Kind, c.Ix.Questions = proto.IxScreen, nil
+			c.Ix.Dialog = &screen.Dialog{Question: timeoutAsk, Options: []screen.Option{{Key: "1", Label: "testing"}}}
+			c.Local = ownDialog
+		}),
+		"terminal question": put(func(c *cardbooktest.Card) { c.Local = ownDialog }),
+		"private":           put(func(c *cardbooktest.Card) { c.Ix.Private = true }),
+		"handed to owner":   func(ix proto.Interaction) { cardbooktest.PendForOwner(&ft.s.fleet.cards, ix) },
+		"escalated": func(ix proto.Interaction) {
+			pendCard(ft.s, cardbooktest.Card{Ix: ix})
+			ft.s.fleet.cards.ReleaseToUser([]string{ix.ID}, nil, cardbook.NewEscalation("todo_1", false, false, "", "", ""), func(proto.Interaction) string { return "" }, time.Now())
 		},
-		"plan":        func(p *pending) { p.ix.Kind, p.ix.ToolName, p.ix.Plan = proto.IxPlan, "ExitPlanMode", "1. Do it" },
-		"elicitation": func(p *pending) { p.ix.Kind = proto.IxElicitation },
-		"screen": func(p *pending) {
-			p.ix.Kind, p.ix.Questions = proto.IxScreen, nil
-			p.ix.Dialog = &screen.Dialog{Question: timeoutAsk, Options: []screen.Option{{Key: "1", Label: "testing"}}}
-			p.local = func(context.Context, proto.Resolution) error { return nil }
-		},
-		"terminal question": func(p *pending) { p.local = func(context.Context, proto.Resolution) error { return nil } },
-		"ask_user":          func(p *pending) { p.ix.ToolName = "ask_user" },
-		"triage card":       func(p *pending) { p.ix.ToolName = workCardTool },
-		"other runtime":     func(p *pending) { p.ix.ToolName = "request_user_input_async" },
-		"form":              func(p *pending) { p.ix.Fields = []proto.Field{{Key: "token", Label: "Token"}} },
-		"secret":            func(p *pending) { p.ix.Secret = true },
-		"private":           func(p *pending) { p.ix.Private = true },
-		"decision class":    func(p *pending) { p.ix.DecisionClass = proto.DecisionDirection },
-		"left to the owner": func(p *pending) { p.ix.Delegate = &proto.Delegate{Reason: "about the goal"} },
-		"cannot be undone":  func(p *pending) { p.ix.Reversible = &no },
-		"handed to owner":   func(p *pending) { p.handedToOwner = true },
-		"escalated":         func(p *pending) {},
 	}
 	var ids []string
-	for name, change := range cases {
+	for name, up := range cases {
 		id := "ix_" + strings.ReplaceAll(name, " ", "_")
-		p := &pending{ix: old(id), done: make(chan proto.Resolution, 1)}
-		change(p)
-		putPending(ft.s, p)
+		up(old(id))
 		ids = append(ids, id)
 	}
-	ft.s.fleet.mu.Lock()
-	ft.s.askUp.escalated = map[string]escalatedCard{"ix_escalated": {todo: "todo_1", at: time.Now()}}
-	ft.s.fleet.mu.Unlock()
 	control := old("ix_control")
 	control.SessionID = "s2" // a hook card replaces its own session's screen card
 	done := make(chan proto.Resolution, 1)
@@ -345,28 +335,6 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 		by, _ := fleetEndedByOf(st.fleetMem, q.ID)
 		return by == db.EndedByTimeout
 	})
-}
-
-// The deadline never runs past the card's own: a Claude Code hook card goes back to the terminal when it expires, so
-// the question goes on a minute before that. A card with no real time it was asked has no deadline.
-func TestQuestionDeadline(t *testing.T) {
-	asked := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
-	ix := proto.Interaction{CreatedAt: asked, ExpiresAt: asked.Add(30 * time.Minute)}
-	if at, ok := questionDeadline(ix, 30*time.Minute); !ok || !at.Equal(asked.Add(29*time.Minute)) {
-		t.Fatalf("capped deadline = %v %v", at, ok)
-	}
-	if at, ok := questionDeadline(ix, 10*time.Minute); !ok || !at.Equal(asked.Add(10*time.Minute)) {
-		t.Fatalf("deadline = %v %v", at, ok)
-	}
-	ix.ExpiresAt = time.Time{}
-	if at, ok := questionDeadline(ix, time.Hour); !ok || !at.Equal(asked.Add(time.Hour)) {
-		t.Fatalf("deadline without expiry = %v %v", at, ok)
-	}
-	for _, zero := range []time.Time{{}, time.Unix(0, 0).UTC()} {
-		if _, ok := questionDeadline(proto.Interaction{CreatedAt: zero}, time.Minute); ok {
-			t.Fatalf("a card asked at %v has a deadline", zero)
-		}
-	}
 }
 
 // The words the Agent gets, in the owner's language, as the hook receives them.

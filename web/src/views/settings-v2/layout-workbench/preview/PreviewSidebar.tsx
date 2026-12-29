@@ -5,20 +5,28 @@ import { t } from "../../../../i18n";
 import { ApiError } from "../../../../lib/api";
 import { conversationPinsOrthogonal } from "../../../../lib/assistant-conversation-pins";
 import {
-  isDefaultRowDisplay,
+  maskedRowDetailCount,
   isProtectedNavPage,
   resetSidebarRowDisplay,
   restoreSidebarRowDisplay,
+  setLocalEnabledNavPage,
   setNavPageHidden,
   useHiddenNavPages,
+  UNMASKED_ROW_DISPLAY,
+  useLocalEnabledNavPages,
   useSidebarRowDisplay,
 } from "../../../../lib/sidebar-display";
 import {
+  isBuiltInSidebarPage,
   pageKey as canonicalPageKey,
+  projectLegacyHealthOmitted,
+  readSidebarEnabled,
   readSidebarOmitted,
+  useSidebarEnabled,
   useSidebarOmitted,
+  useSidebarPrefs,
 } from "../../../../lib/sidebar-pages";
-import { hasSidebarVisibility, patchSidebarVisibility } from "../../../../lib/start-page";
+import { hasSidebarVisibility, hasSidebarVisibilityV2, patchSidebarEnabled, patchSidebarVisibility } from "../../../../lib/start-page";
 import { useStore } from "../../../../lib/store";
 import { AssistantAvatar } from "../../../../ui/AssistantAvatar";
 import { IconButton, Menu, SidebarFoldChevron, cx, toast, useMenu } from "../../../../ui/atoms";
@@ -56,6 +64,7 @@ import {
   sidebarRowDisplayClass,
   sidebarSpacesTriggerClass,
   tagGroupBarStyle,
+  tagGroupRowsStyle,
   treeBranchRowClass,
 } from "../../../SidebarLazyAtoms";
 import { PAGE_FOLD_HEADER_CLASS, type PageArrangement } from "../../../SidebarPageList";
@@ -143,41 +152,58 @@ export function PreviewSidebar({
   const [pendingRestoreKeys, setPendingRestoreKeys] = useState<ReadonlySet<string>>(() => new Set());
 
   const allSidebarPages = useAllSidebarPages();
+  const sidebarPrefs = useSidebarPrefs();
   const localHiddenPages = useHiddenNavPages();
-  const localRowDisplay = useSidebarRowDisplay();
+  const localEnabledPages = useLocalEnabledNavPages();
+  const localRowDisplay = useSidebarRowDisplay(UNMASKED_ROW_DISPLAY);
   const sharedOmittedPages = useSidebarOmitted();
-  const sidebarVisibilitySupported = useStore((s) => hasSidebarVisibility(s.features));
+  const sharedEnabledPages = useSidebarEnabled();
+  const sidebarVisibilitySupported = useStore((s) => s.conn === "online" && hasSidebarVisibility(s.features));
+  const sidebarVisibilityV2Supported = useStore((s) => s.conn === "online" && hasSidebarVisibilityV2(s.features));
+  const negotiatedVisibilityV2 = useStore((s) => hasSidebarVisibilityV2(s.features));
+  const effectiveEnabledPages = useMemo(
+    () => (negotiatedVisibilityV2 ? sharedEnabledPages : readSidebarEnabled([...localEnabledPages])),
+    [negotiatedVisibilityV2, sharedEnabledPages, localEnabledPages],
+  );
   const orthogonalPins = useStore((s) => conversationPinsOrthogonal(s.assistant));
 
+  const projectedSharedOmitted = useMemo(() => {
+    const pageKeys = allSidebarPages.map((page) => page.k);
+    return projectLegacyHealthOmitted(pageKeys, sidebarPrefs, sharedOmittedPages) ?? sharedOmittedPages;
+  }, [allSidebarPages, sidebarPrefs, sharedOmittedPages]);
+
   const previewHiddenNavPages = useMemo<PreviewHiddenNavEntry[]>(() => {
-    const canonicalLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
-    if (!canonicalLocal.size && !sharedOmittedPages.size) return [];
+    const pageKeys = allSidebarPages.map((page) => page.k);
+    const rawLocal = localHiddenPages.size ? readSidebarOmitted([...localHiddenPages]) : localHiddenPages;
+    const canonicalLocal = projectLegacyHealthOmitted(pageKeys, sidebarPrefs, rawLocal) ?? rawLocal;
+    const projectedShared = projectedSharedOmitted;
     const byKey = new Map(allSidebarPages.map((page) => [page.k, page]));
     const orderedKeys: string[] = [];
     const seen = new Set<string>();
     for (const page of allSidebarPages) {
       if (isProtectedNavPage(page.k)) continue;
-      if (sharedOmittedPages.has(page.k) || canonicalLocal.has(page.k)) {
+      const defaultHiddenBuiltIn = isBuiltInSidebarPage(page.k) && !effectiveEnabledPages.has(page.k);
+      if (defaultHiddenBuiltIn || projectedShared.has(page.k) || canonicalLocal.has(page.k)) {
         orderedKeys.push(page.k);
         seen.add(page.k);
       }
     }
-    for (const key of [...sharedOmittedPages, ...canonicalLocal]) {
+    for (const key of [...projectedShared, ...canonicalLocal]) {
       if (!seen.has(key) && !isProtectedNavPage(key)) {
         orderedKeys.push(key);
         seen.add(key);
       }
     }
     return orderedKeys.map((key) => {
-      const inShared = sharedOmittedPages.has(key);
-      const inLocal = canonicalLocal.has(key);
+      const inShared = projectedShared.has(key) || (isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key) && negotiatedVisibilityV2);
+      const inLocal = canonicalLocal.has(key) || (isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key) && !negotiatedVisibilityV2);
       const source: SidebarMaskSource = inShared && inLocal ? "both" : inShared ? "shared" : "local";
       return {
         page: byKey.get(key) ?? { k: key, to: { name: "persona" }, icon: "layers", label: key },
         source,
       };
     });
-  }, [allSidebarPages, localHiddenPages, sharedOmittedPages]);
+  }, [allSidebarPages, sidebarPrefs, localHiddenPages, projectedSharedOmitted, effectiveEnabledPages, negotiatedVisibilityV2]);
 
   const setRestorePending = (key: string, pending: boolean) => {
     setPendingRestoreKeys((prev) => {
@@ -192,6 +218,11 @@ export function PreviewSidebar({
   const clearLocalPageKey = (key: string) => {
     const canonical = canonicalPageKey(key);
     const matches = [...localHiddenPages].filter((raw) => raw === key || canonicalPageKey(raw) === canonical);
+    if (canonical === "p:health/home") {
+      for (const raw of localHiddenPages) {
+        if (canonicalPageKey(raw) === "health" && !matches.includes(raw)) matches.push(raw);
+      }
+    }
     const targets = matches.length ? matches : [key];
     for (const raw of targets) setNavPageHidden(raw, false);
     return targets;
@@ -199,14 +230,41 @@ export function PreviewSidebar({
 
   const handlePreviewRestoreNav = async (entry: PreviewHiddenNavEntry) => {
     const key = entry.page.k;
+    const builtInDefaultHidden = isBuiltInSidebarPage(key) && !effectiveEnabledPages.has(key);
     if (entry.source === "local" || (entry.source === "both" && !sidebarVisibilitySupported)) {
       const cleared = clearLocalPageKey(key);
+      if (builtInDefaultHidden) setLocalEnabledNavPage(key, true);
       toast(t("settings-ui-layout.nav_local_restore_page_done", { name: entry.page.label }), "ok", {
         label: t("settings-ui-layout.nav_local_clear_undo"),
         run: () => {
+          if (builtInDefaultHidden) setLocalEnabledNavPage(key, false);
           for (const raw of cleared) setNavPageHidden(raw, true);
         },
       });
+      return;
+    }
+    if (builtInDefaultHidden && sidebarVisibilityV2Supported) {
+      setRestorePending(key, true);
+      try {
+        const res = await patchSidebarEnabled("enable_page", key);
+        if (res === "unsupported") {
+          toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+          return;
+        }
+        if (projectedSharedOmitted.has(key) && sidebarVisibilitySupported) {
+          const omitRes = await patchSidebarVisibility("restore_page", key);
+          if (omitRes === "unsupported") {
+            toast(t("settings-ui-layout.nav_omit_error_unsupported"), "info");
+            return;
+          }
+        }
+        toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
+      } catch (err) {
+        const serverMsg = err instanceof ApiError && typeof err.body?.error === "string" ? err.body.error.trim() : "";
+        toast(serverMsg || t("settings-ui-layout.nav_omit_error_generic"), "error");
+      } finally {
+        setRestorePending(key, false);
+      }
       return;
     }
     if (!sidebarVisibilitySupported) return;
@@ -219,6 +277,7 @@ export function PreviewSidebar({
       }
       if (entry.source === "both") {
         clearLocalPageKey(key);
+        if (builtInDefaultHidden) setLocalEnabledNavPage(key, true);
       }
       toast(t("settings-ui-layout.nav_restored_done", { name: entry.page.label }), "ok");
     } catch (err) {
@@ -241,6 +300,7 @@ export function PreviewSidebar({
   const sidebarConvRegion = regionsById.get("core/navigation.sidebar-conversations")!;
   const sidebarAgentsRegion = regionsById.get("core/navigation.sidebar-agents")!;
   const sidebarFooterRegion = regionsById.get("core/navigation.sidebar-footer")!;
+  const leftOut = (regionId: string) => Boolean(regionsById.get(regionId)?.leftOut);
 
   const sidebarAsRail = sidebarHeaderRegion.variant === "rail";
   const sidebarCompact = sidebarHeaderRegion.variant === "compact";
@@ -253,12 +313,9 @@ export function PreviewSidebar({
   const localMaskedRowMeta = (entry: ReturnType<typeof entryOf>, localAllowed: boolean) =>
     Boolean(entry && entry.visibility !== "hidden" && !localAllowed);
 
-  const localRowMaskCount = isDefaultRowDisplay(localRowDisplay)
-    ? 0
-    : (localRowDisplay.machineBadge ? 0 : 1) +
-      (localRowDisplay.originMark ? 0 : 1) +
-      (localRowDisplay.timestamp ? 0 : 1) +
-      (localRowDisplay.secondaryHints ? 0 : 1);
+  // These details are all advanced options: say nothing about them while those are left out.
+  const rowDetailsShown = Boolean(entryOf(sidebarConvRegion, "core/navigation.conversation-row-timestamp"));
+  const localRowMaskCount = rowDetailsShown ? maskedRowDetailCount(localRowDisplay) : 0;
 
   const rawHeaderBarEntries = sidebarHeaderRegion.items.filter((entry) => {
     const id = entry.item.id;
@@ -828,11 +885,11 @@ export function PreviewSidebar({
                               <span className="min-w-0 flex-1">
                                 <div className={cx("sidebar-row flex items-center gap-2 text-meta text-ink-2", showDirTodos ? "pl-1" : "pl-0")}>
                                   {statusSlot("working")}
-                                  <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_pinned_chat")}</span>
+                                  <span className={cx("min-w-0 truncate", !shown(convRowDirectionBadgeEntry) && "flex-1")}>{t("settings-ui-layout.sample_pinned_chat")}</span>
                                   {shown(convRowDirectionBadgeEntry) && (
                                     <button
                                       type="button"
-                                      className={cx(CONVERSATION_DIRECTION_BADGE_CLASS, "rounded-chip p-0.5 hover:bg-hover-2 hover:text-ink")}
+                                      className={cx(CONVERSATION_DIRECTION_BADGE_CLASS, "mr-auto rounded-chip p-0.5 hover:bg-hover-2 hover:text-ink")}
                                       data-direction-indicator=""
                                       data-ui-placement="core/navigation.conversation-row-direction-badge"
                                       data-ui-focused={focusedItemId === "core/navigation.conversation-row-direction-badge" ? "true" : undefined}
@@ -931,11 +988,11 @@ export function PreviewSidebar({
                         <div data-conv-heading="" className="flex items-center gap-1 px-1 py-0.5">
                           <TagGroupCapsuleVisual label={t("settings-ui-layout.sample_tag_group_name")} open color="blue" />
                         </div>
-                        <div data-conv-rows="" className="relative flex flex-col gap-px">
-                          <span aria-hidden="true" style={tagGroupBarStyle("blue", 7)} />
+                        <div data-conv-rows="" className="relative flex flex-col gap-px" style={tagGroupRowsStyle()}>
+                          <span aria-hidden="true" style={tagGroupBarStyle("blue")} />
                           <div
                             data-preview-conv-row="tag-group"
-                            className="sidebar-row flex items-center gap-2 rounded-row px-2 text-meta text-ink-2"
+                            className="sidebar-row sidebar-row-start flex items-center gap-2 rounded-row pr-2 text-meta text-ink-2"
                           >
                             {statusSlot("idle")}
                             <span className="min-w-0 flex-1 truncate">{t("settings-ui-layout.sample_tag_group_chat")}</span>
@@ -999,7 +1056,7 @@ export function PreviewSidebar({
                                   <span>{t("settings-ui-layout.item_sidebar_conv_hover_card")}</span>
                                 </button>
                               )}
-                              <button
+                              {!leftOut("core/navigation.sidebar-hover-card") && <button
                                 type="button"
                                 className="uil-preview-row-more"
                                 data-testid="uil-preview-hover-card-trigger"
@@ -1012,7 +1069,7 @@ export function PreviewSidebar({
                                 }}
                               >
                                 <Icon name="sliders" size={10} />
-                              </button>
+                              </button>}
                             </div>
                           }
                         />
@@ -1079,7 +1136,7 @@ export function PreviewSidebar({
                                 </button>
                               )}
                               {chat.active ? (
-                                <button
+                                !leftOut("core/navigation.sidebar-conversation-menu") && <button
                                   type="button"
                                   className="uil-preview-row-more"
                                   data-testid="uil-preview-conv-menu-trigger"
@@ -1423,7 +1480,7 @@ export function PreviewSidebar({
                     </span>
                   </button>
                 )}
-                <button
+                {!leftOut("core/usage.popover") && <button
                   type="button"
                   className="uil-preview-row-more shrink-0"
                   data-testid="uil-preview-usage-popover-trigger"
@@ -1436,7 +1493,7 @@ export function PreviewSidebar({
                   }}
                 >
                   <Icon name="sliders" size={11} />
-                </button>
+                </button>}
               </div>
             );
           })()}

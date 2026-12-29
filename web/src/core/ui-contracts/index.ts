@@ -33,7 +33,7 @@ export type ShellHost =
   | Host<"message-stream", "core/message.process-blocks" | "core/conversation.interactive-cards">
   | Host<"message-action", "core/message.footer" | "core/message.more" | "core/message.selection-toolbar">
   | Host<"display-mode", "core/message.process-blocks" | "core/message.footer">
-  | Host<"composer", "core/composer.actions" | "core/composer.attachments-menu" | "core/composer.trailing-actions" | "core/composer.input-and-delivery">
+  | Host<"composer", "core/composer.actions" | "core/composer.attachments-menu" | "core/composer.draft-tools" | "core/composer.trailing-actions" | "core/composer.input-and-delivery">
   | Host<"status-bar", "core/composer.status-bar" | "core/conversation.activity-status">
   | Host<"root-overlay", "core/shell.side-panel" | "core/shell.split-stage" | "core/shell.assistant-tray"
     | "core/shell.usage-popover" | "core/shell.search-and-command-palette">;
@@ -42,15 +42,12 @@ export type ShellRegion = ShellHost["region"];
 
 type EntryID<Entry> = Entry extends { id: infer ID } ? ID : Entry;
 type Entries<R> = R extends { access: "editable"; entries: readonly (infer E)[] } ? EntryID<E> : never;
-// Board mode already ships in Tasks, ahead of its adoption by the public toolbar.
-type BoardMode<R> = Extract<WebUIPlacementRegion, { id: R }> extends { pendingEntries: readonly (infer E)[] }
-  ? Extract<EntryID<E>, "module/task-workspace/board-mode"> : never;
 type BoundID = { [R in WebUIPlacementRegion as R["id"]]: Entries<R> };
 
 // Distribute over hosts to keep each role paired with its own region and registered entries.
 // Whole surfaces and protected paths belong to the host and offer no optional entries.
 type Contribution<H extends ShellHost> = H extends ShellHost ? H & {
-  readonly id: H["role"] extends "module-slot" ? Extract<BoundID[H["region"]] | BoardMode<H["region"]>, `module/${string}/${string}`>
+  readonly id: H["role"] extends "module-slot" ? Extract<BoundID[H["region"]], `module/${string}/${string}`>
     : H["role"] extends "row-decoration" ? Extract<BoundID[H["region"]], `core/navigation.conversation-row-${string}`>
     : H["role"] extends "display-mode" ? Extract<BoundID[H["region"]], "core/message.turn-usage" | BoundID["core/message.process-blocks"]>
     : BoundID[H["region"]];

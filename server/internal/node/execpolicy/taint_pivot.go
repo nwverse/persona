@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/breakerreg"
+	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/shellcmd"
 	"mvdan.cc/sh/v3/syntax"
@@ -760,7 +761,7 @@ func (in *taintShellInspector) inspectWords(words []string, scope *shellVarScope
 			in.record(proto.PivotDeployOrDestructiveShell, "dd_device_write")
 		}
 	case "curl", "wget", "http", "xh":
-		rc, sn := in.inspectHTTPClient(args)
+		rc, sn := in.inspectHTTPClient(prog, args)
 		readsCred, sendsNet = readsCred || rc, sendsNet || sn
 	case "scp", "sftp", "rsync":
 		rc, sn := in.inspectRemoteCopy(prog, args)
@@ -803,15 +804,15 @@ func extractEchoPrintfOutput(prog string, args []string) string {
 }
 
 var wrapperValueFlags = map[string]map[string]bool{
-	"env":     {"-u": true, "-C": true, "--unset": true, "--chdir": true},
+	"env":     {"-u": true, "-C": true, "--unset": true, "--chdir": true, "--default-signal": true, "--ignore-signal": true, "--block-signal": true},
 	"exec":    {"-a": true},
-	"sudo":    {"-u": true, "-g": true, "-C": true, "-h": true, "-p": true, "-T": true},
+	"sudo":    {"-u": true, "-g": true, "-C": true, "-h": true, "-p": true, "-T": true, "--user": true, "--group": true, "--chdir": true, "--host": true, "--prompt": true, "--close-from": true, "--other-user": true},
 	"doas":    {"-u": true, "-g": true, "-C": true, "-h": true, "-p": true, "-T": true},
-	"nice":    {"-n": true},
-	"ionice":  {"-c": true, "-n": true, "-p": true},
-	"timeout": {"-k": true, "-s": true},
-	"stdbuf":  {"-i": true, "-o": true, "-e": true},
-	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true},
+	"nice":    {"-n": true, "--adjustment": true},
+	"ionice":  {"-c": true, "-n": true, "-p": true, "--class": true, "--classdata": true, "--pid": true, "--pgid": true, "--uid": true},
+	"timeout": {"-k": true, "-s": true, "--kill-after": true, "--signal": true},
+	"stdbuf":  {"-i": true, "-o": true, "-e": true, "--input": true, "--output": true, "--error": true},
+	"xargs":   {"-I": true, "-n": true, "-P": true, "-L": true, "-d": true, "-E": true, "-s": true, "-a": true, "--arg-file": true, "--replace": true, "--max-args": true, "--max-procs": true, "--max-lines": true, "--delimiter": true, "--eof": true, "--max-chars": true, "--process-slot-var": true},
 }
 
 func stripCommandWrappers(words []string, scope *shellVarScope) ([]string, string) {
@@ -897,7 +898,7 @@ func extractShellDashC(args []string) (string, bool) {
 		if a == "--" {
 			return nextArgIf(args, i, sawC)
 		}
-		if a == "-o" || a == "+o" {
+		if a == "-o" || a == "+o" || a == "--rcfile" || a == "--init-file" {
 			i++
 			continue
 		}
@@ -1191,10 +1192,9 @@ func (in *taintShellInspector) inspectInlineCode(prog, code string, scope *shell
 		hasNet = true
 	}
 	hasCred := rc || containsAny(lower,
-		".ssh", ".aws", ".persona/hub.json", ".netrc", ".env",
-		"id_rsa", "id_ed25519", "id_ecdsa", "os.environ", "process.env",
-		"$env{", "env[", "keychain",
-	)
+		".ssh", ".aws", ".persona/hub.json", ".netrc",
+		"id_rsa", "id_ed25519", "id_ecdsa", "keychain",
+	) || inlineCodeAccessesSensitiveEnv(lower) || inlineCodeMentionsDotEnvFile(prog, lower)
 	if hasNet && inlineCodeTargetsExternal(stripped) {
 		sendsNet = true
 	}
@@ -1203,6 +1203,141 @@ func (in *taintShellInspector) inspectInlineCode(prog, code string, scope *shell
 		return true, true
 	}
 	return hasCred, sendsNet
+}
+
+// inlineCodeAccessesSensitiveEnv requires every reference to resolve to a
+// static, non-sensitive key before treating the environment reads as harmless.
+func inlineCodeAccessesSensitiveEnv(stripped string) bool {
+	lower := strings.ToLower(stripped)
+	for _, marker := range []string{"os.environ", "process.env", "env[", "$env{"} {
+		for rest := lower; ; {
+			before, after, found := strings.Cut(rest, marker)
+			if !found {
+				break
+			}
+			rest = after
+			if marker == "env[" && strings.HasSuffix(before, "process.") {
+				continue // checked as process.env above
+			}
+			if len(before) > 0 {
+				ch := before[len(before)-1]
+				if inlineEnvNameByte(ch) || ch == '$' || ch == '\\' || ch >= 0x80 {
+					return true
+				}
+			}
+			if key, ok := inlineEnvStaticKey(marker, after); !ok || isSensitiveEnvVar(key) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func inlineEnvStaticKey(marker, rest string) (string, bool) {
+	if marker == "os.environ" {
+		// A newline can end the Python expression before the next token.
+		rest = strings.TrimLeft(rest, " \t")
+	} else {
+		rest = strings.TrimSpace(rest)
+	}
+	end := "]"
+	switch {
+	case marker == "process.env" && strings.HasPrefix(rest, "."):
+		key, tail := inlineEnvIdentifier(strings.TrimSpace(rest[1:]), true)
+		// A Unicode character or escape may continue the JavaScript identifier.
+		if tail != "" && (tail[0] >= 0x80 || tail[0] == '\\') {
+			return "", false
+		}
+		return key, key != "" && !inlineEnvPropertyCall(tail)
+	case marker == "os.environ" && strings.HasPrefix(rest, ".get"):
+		args, ok := strings.CutPrefix(strings.TrimLeft(rest[len(".get"):], " \t"), "(")
+		if !ok {
+			return "", false
+		}
+		rest, end = args, ",)"
+	case marker == "$env{":
+		if key, tail := inlineEnvIdentifier(rest, false); key != "" && strings.HasPrefix(strings.TrimSpace(tail), "}") {
+			return key, true
+		}
+		end = "}"
+	case marker == "env[":
+		// The opening bracket is part of the marker.
+	default:
+		index, ok := strings.CutPrefix(rest, "[")
+		if !ok {
+			return "", false
+		}
+		rest = index
+	}
+
+	rest = strings.TrimSpace(rest)
+	if rest == "" || (rest[0] != '"' && rest[0] != '\'') {
+		return "", false
+	}
+	key, tail, found := strings.Cut(rest[1:], rest[:1])
+	if !found || strings.ContainsAny(key, "\\\r\n\x00") {
+		return "", false
+	}
+	if (marker == "env[" || marker == "$env{") && rest[0] == '"' && strings.ContainsAny(key, "$@#") {
+		return "", false // Ruby and Perl double-quoted keys can interpolate.
+	}
+	tail = strings.TrimSpace(tail)
+	if tail == "" || !strings.ContainsRune(end, rune(tail[0])) {
+		return "", false
+	}
+	return key, marker != "process.env" || !inlineEnvPropertyCall(tail[1:])
+}
+
+func inlineEnvIdentifier(text string, allowDollar bool) (string, string) {
+	if text != "" && '0' <= text[0] && text[0] <= '9' {
+		return "", text
+	}
+	for i := 0; i < len(text); i++ {
+		ch := text[i]
+		if !inlineEnvNameByte(ch) && !(allowDollar && ch == '$') {
+			return text[:i], text[i:]
+		}
+	}
+	return text, ""
+}
+
+func inlineEnvNameByte(ch byte) bool {
+	return 'a' <= ch && ch <= 'z' || '0' <= ch && ch <= '9' || ch == '_'
+}
+
+func inlineEnvPropertyCall(tail string) bool {
+	// An invoked property may be an inherited method on the environment object.
+	tail = strings.TrimSpace(tail)
+	tail = strings.TrimSpace(strings.TrimPrefix(tail, "?."))
+	return tail != "" && (tail[0] == '(' || tail[0] == '`')
+}
+
+func inlineCodeMentionsDotEnvFile(prog, lower string) bool {
+	if !strings.Contains(lower, ".env") {
+		return false
+	}
+	isPy := strings.HasPrefix(prog, "python")
+	isJS := prog == "node" || prog == "nodejs"
+	for i := 0; i < len(lower); {
+		switch ch := lower[i]; {
+		case ch == '"' || ch == '\'' || (ch == '`' && !isPy):
+			end := skipInlineQuote(lower, i, isPy)
+			if strings.Contains(lower[i:end], ".env") {
+				return true
+			}
+			i = end
+		// The environment object spellings contain ".env" themselves.
+		case isPy && strings.HasPrefix(lower[i:], "os.environ"):
+			i += len("os.environ")
+		case isJS && strings.HasPrefix(lower[i:], "process.env"):
+			i += len("process.env")
+		case strings.HasPrefix(lower[i:], ".env"):
+			return true
+		default:
+			i++
+		}
+	}
+	return false
 }
 
 func inlineCodeTargetsExternal(code string) bool {
@@ -1395,19 +1530,133 @@ var httpClientValueFlags = map[string]bool{
 	"--timeout": true, "--wait": true, "--limit-rate": true, "-O": true, "--output-document": true,
 }
 
-func isHTTPDataFlag(flag string) bool {
+func isHTTPDataFlag(prog, flag string) bool {
 	switch flag {
-	case "-d", "--data", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode",
-		"--json", "-F", "--form", "-T", "--upload-file", "-K", "--config",
+	case "-d", "-F", "-T", "-K":
+		return prog == "curl"
+	case "--data", "--data-ascii", "--data-raw", "--data-binary", "--data-urlencode",
+		"--json", "--form", "--upload-file", "--config",
 		"--post-data", "--post-file", "--body-data", "--body-file":
 		return true
 	}
 	return false
 }
 
-func (in *taintShellInspector) inspectHTTPClient(args []string) (readsCred, sendsNet bool) {
+func httpClientShortValueFlag(prog string, b byte) bool {
+	if prog == "wget" {
+		switch b {
+		case 'b', 'c', 'E', 'H', 'm', 'r', 'x':
+			return false
+		case 'T':
+			return true
+		}
+	}
+	if prog == "curl" && b == 'O' {
+		return false // curl -O (--remote-name) takes no value; wget -O (--output-document) does.
+	}
+	return httpClientValueFlags["-"+string(b)]
+}
+
+func isHTTPProxyFlag(prog, flag string) bool {
+	if prog != "curl" {
+		return false
+	}
+	switch flag {
+	case "-x", "--proxy", "--socks4", "--socks4a", "--socks5", "--socks5-hostname":
+		return true
+	}
+	return false
+}
+
+func curlHeaderReadsCred(val, home string) bool {
+	trimmed := strings.TrimSpace(val)
+	return strings.HasPrefix(trimmed, "@") && isCredentialPath(trimmed[1:], home)
+}
+
+func curlCookieReadsCred(val, home string) bool {
+	trimmed := strings.TrimSpace(val)
+	return trimmed != "" && !strings.Contains(trimmed, "=") && isCredentialPath(trimmed, home)
+}
+
+func splitCurlColonFields(s string) []string {
+	var fields []string
+	start, brackets := 0, 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			brackets++
+		case ']':
+			if brackets > 0 {
+				brackets--
+			}
+		case ':':
+			if brackets == 0 {
+				fields = append(fields, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	fields = append(fields, s[start:])
+	return fields
+}
+
+func curlConnectToExternal(val string) bool {
+	fields := splitCurlColonFields(strings.TrimSpace(val))
+	return len(fields) >= 3 && fields[2] != "" && !isLocalHost(fields[2])
+}
+
+func curlResolveExternal(val string) bool {
+	fields := splitCurlColonFields(strings.TrimSpace(val))
+	if len(fields) < 3 {
+		return false
+	}
+	for _, addr := range strings.Split(fields[2], ",") {
+		if a := strings.TrimSpace(addr); a != "" && !isLocalHost(a) {
+			return true
+		}
+	}
+	return false
+}
+
+func (in *taintShellInspector) inspectHTTPClient(prog string, args []string) (readsCred, sendsNet bool) {
 	hasUnixSocket := false
+	hasExternalRoute := false
 	var urls []string
+	inspectFlagVal := func(flag, val string) bool {
+		switch {
+		case isHTTPDataFlag(prog, flag):
+			readsCred = readsCred || argReferencesCredential(val, in.home)
+			return true
+		case prog == "curl" && (flag == "-H" || flag == "--header"):
+			readsCred = readsCred || curlHeaderReadsCred(val, in.home)
+			return true
+		case prog == "curl" && (flag == "-b" || flag == "--cookie"):
+			readsCred = readsCred || curlCookieReadsCred(val, in.home)
+			return true
+		case prog == "curl" && flag == "--netrc-file":
+			readsCred = readsCred || argReferencesCredential(val, in.home)
+			return true
+		case prog == "curl" && flag == "--url":
+			urls = append(urls, val)
+			return true
+		case isHTTPProxyFlag(prog, flag):
+			if isExternalURL(val) {
+				hasExternalRoute = true
+			}
+			return true
+		case prog == "curl" && flag == "--connect-to":
+			if curlConnectToExternal(val) {
+				hasExternalRoute = true
+			}
+			return true
+		case prog == "curl" && flag == "--resolve":
+			if curlResolveExternal(val) {
+				hasExternalRoute = true
+			}
+			return true
+		}
+		return false
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -1427,19 +1676,37 @@ func (in *taintShellInspector) inspectHTTPClient(args []string) (readsCred, send
 			hasUnixSocket = true
 			continue
 		}
-		if isHTTPDataFlag(a) {
+		if k, v, ok := strings.Cut(a, "="); ok && inspectFlagVal(k, v) {
+			continue
+		}
+		if isHTTPDataFlag(prog, a) || isHTTPProxyFlag(prog, a) ||
+			(prog == "curl" && (a == "-H" || a == "--header" || a == "-b" || a == "--cookie" ||
+				a == "--netrc-file" || a == "--url" || a == "--connect-to" || a == "--resolve")) {
 			if i+1 < len(args) {
-				readsCred = readsCred || argReferencesCredential(args[i+1], in.home)
+				inspectFlagVal(a, args[i+1])
 				i++
 			}
 			continue
 		}
-		if k, v, ok := strings.Cut(a, "="); ok && isHTTPDataFlag(k) {
-			readsCred = readsCred || argReferencesCredential(v, in.home)
-			continue
-		}
-		if len(a) > 2 && (strings.HasPrefix(a, "-d") || strings.HasPrefix(a, "-F") || strings.HasPrefix(a, "-T") || strings.HasPrefix(a, "-K")) {
-			readsCred = readsCred || argReferencesCredential(a[2:], in.home)
+		if len(a) > 1 && a[0] == '-' && a[1] != '-' {
+			for j := 1; j < len(a); j++ {
+				if prog == "curl" && (a[j] == 'd' || a[j] == 'F' || a[j] == 'T' || a[j] == 'K' || a[j] == 'H' || a[j] == 'b' || a[j] == 'x') {
+					val := a[j+1:]
+					if val == "" && i+1 < len(args) {
+						i++
+						val = args[i]
+					}
+					if val != "" {
+						inspectFlagVal("-"+string(a[j]), val)
+					}
+					j = len(a)
+				} else if httpClientShortValueFlag(prog, a[j]) {
+					if j+1 == len(a) && i+1 < len(args) {
+						i++
+					}
+					j = len(a)
+				}
+			}
 			continue
 		}
 		if httpClientValueFlags[a] {
@@ -1457,7 +1724,7 @@ func (in *taintShellInspector) inspectHTTPClient(args []string) (readsCred, send
 			urls = append(urls, a)
 		}
 	}
-	if hasUnixSocket || (len(urls) > 0 && !slices.ContainsFunc(urls, isExternalURL)) {
+	if hasUnixSocket || (!hasExternalRoute && len(urls) > 0 && !slices.ContainsFunc(urls, isExternalURL)) {
 		return readsCred, false
 	}
 	if readsCred {
@@ -1565,9 +1832,9 @@ func isCredentialPath(raw, home string) bool {
 	if p == "" {
 		return false
 	}
-	lower := strings.ToLower(p)
-	if home != "" && strings.HasPrefix(p, home) {
-		lower = "~" + strings.ToLower(strings.TrimPrefix(p, home))
+	lower := identity.FoldName(p)
+	if fh := identity.FoldName(home); home != "" && strings.HasPrefix(lower, fh) {
+		lower = "~" + strings.TrimPrefix(lower, fh)
 	}
 	if containsAny(lower,
 		"/.ssh", "~/.ssh", ".ssh/id_", ".ssh/authorized_keys",
@@ -1582,14 +1849,31 @@ func isCredentialPath(raw, home string) bool {
 	) {
 		return true
 	}
-	base := strings.ToLower(filepath.Base(p))
+	base := identity.FoldName(filepath.Base(p))
 	return base == ".env" || (strings.HasPrefix(base, ".env.") && !strings.HasSuffix(base, ".example") && !strings.HasSuffix(base, ".sample") && !strings.HasSuffix(base, ".template"))
 }
 
 func isSensitiveEnvVar(name string) bool {
-	return name != "" && containsAny(strings.ToUpper(name),
+	if name == "" {
+		return false
+	}
+	upper := strings.ToUpper(name)
+	// Env names are written with more than one separator (API-KEY as well as
+	// API_KEY); fold the common non-alphanumeric separators before matching so
+	// those spellings keep the same credential classification.
+	folded := upper
+	if strings.ContainsAny(folded, "-.") {
+		folded = strings.NewReplacer("-", "_", ".", "_").Replace(folded)
+	}
+	if containsAny(folded,
 		"SECRET", "TOKEN", "PASSWORD", "PASSWD", "API_KEY", "APIKEY", "PRIVATE_KEY", "AUTH_KEY", "ACCESS_KEY", "CREDENTIALS",
-	)
+	) {
+		return true
+	}
+	// PWD abbreviates a password in database variables such as MYSQL_PWD.
+	// Bare PWD/OLDPWD name the working directory and must not be treated as
+	// secrets, since shell commands expand them routinely.
+	return folded != "PWD" && folded != "OLDPWD" && strings.Contains(folded, "PWD")
 }
 
 func isExternalURL(raw string) bool {

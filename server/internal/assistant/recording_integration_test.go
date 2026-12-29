@@ -21,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/donealert"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -28,10 +29,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -41,7 +40,7 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	p, _ := b.client.HelloParams().(map[string]any)
 	caps, _ := p["capabilities"].([]string)
 	// The recording module's capabilities, only when the build has it (persona_without_recording leaves them out).
-	if on := recordinghost.InBuild(moduleswitch.Set{}); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
+	if on := meetingbook.RecordingCompiled(); slices.Contains(caps, assistantwire.CapabilityRecordingDay) != on ||
 		slices.Contains(caps, assistantwire.CapabilityMeetingAttendance) != on {
 		t.Fatalf("capabilities %v (module in the build: %v)", caps, on)
 	}
@@ -534,7 +533,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		gen, ok := donealert.TurnGen(ft.s.turnsBook(), key)
+		gen, ok := donealert.TurnGen(&ft.s.fleet.done, key)
 		if !ok {
 			t.Fatal("no turn tracked")
 		}
@@ -542,7 +541,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	}
 	work := proto.Session{SessionID: "s1", Title: "Main", Cwd: "/code/app", Agent: "claude", Assistant: true, Status: proto.StatusWorking,
 		PaneID: "p1", UpdatedAt: now()}
-	ft.s.justMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
 	ft.sessions("mac", work)
 	stopped := work
 	stopped.Status, stopped.LastText = proto.StatusDone, "Looking it up in the background."
@@ -553,7 +552,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	woken := work
 	woken.WokeByTask = true
 	ft.sessions("mac", woken)
-	if !ft.s.justMeNow("mac", "s1") {
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the turn the work's report woke lost the mark")
 	}
 	finished := woken
@@ -563,12 +562,12 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
 		t.Fatalf("the Just me work's end was pushed: %+v", got)
 	}
-	if !ft.s.turnsBook().StartOf(key).IsZero() {
+	if !ft.s.fleet.done.StartOf(key).IsZero() {
 		t.Fatal("the Just me turn stays tracked: the next turn would take its start and its hold")
 	}
 	advance(time.Minute)
 	ft.sessions("mac", work) // the owner's next message
-	if ft.s.justMeNow("mac", "s1") {
+	if ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the next ordinary turn is still marked")
 	}
 }
@@ -766,14 +765,14 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 		State:     proto.StateWorking,
 	}
 
-	m := fleetMachine{ID: "server", Home: "/home/me", manager: ""}
+	m := fleetMachine{ID: "server", Home: "/home/me", Manager: ""}
 
 	// Path 1: isAssistantSession recognition.
-	if !m.isAssistant(roomSess) {
-		t.Errorf("m.isAssistant(roomSess) = false for meeting room cwd %s, want true", roomCwd)
+	if !fleetIsAssistant(m, roomSess) {
+		t.Errorf("fleetIsAssistant(m, roomSess) = false for meeting room cwd %s, want true", roomCwd)
 	}
-	if m.isAssistant(normalAgent) {
-		t.Errorf("m.isAssistant(normalAgent) = true for %s, want false", normalCwd)
+	if fleetIsAssistant(m, normalAgent) {
+		t.Errorf("fleetIsAssistant(m, normalAgent) = true for %s, want false", normalCwd)
 	}
 
 	// Path 2: Auto-naming must never run on meeting room sessions.
@@ -993,7 +992,7 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	machine, _ := ft.s.fleetMachine("mac")
 	sid := meetingSessionID(meetingRec, partRoom)
 	room := proto.Session{SessionID: sid, Agent: "claude", Status: proto.StatusIdle, Title: "The meeting is starting.",
-		Cwd: path.Join(path.Dir(machine.assistantCwd()), "guest-meeting", meetingRec)}
+		Cwd: path.Join(path.Dir(machine.AssistantCwd()), "guest-meeting", meetingRec)}
 	agent := proto.Session{SessionID: "agent", Agent: "claude", Cwd: "/home/u/src", PaneID: "p1", Status: proto.StatusIdle, Title: "Fix the build"}
 	ft.d.setSessions("mac", []proto.Session{room, agent})
 	ctx := context.Background()
@@ -1017,38 +1016,27 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	}
 }
 
-// The recording module present or absent (docs/architecture/core-and-modules.md "Recording"): left out of the build
-// (persona_without_recording, persona_core_only) or switched off (the modules row), the core serves none of its
-// routes (404 as an unknown route), announces none of its capabilities, offers no meeting room tool and has no
-// audio socket; in the build and on, all of them are there.
+// Recording follows build and runtime switches: routes, capabilities, room tools and audio socket.
 func TestRecordingFollowsItsModule(t *testing.T) {
 	for _, c := range []struct {
 		name string
 		off  []string
 		on   bool
-	}{{"build", nil, recordinghost.InBuild(moduleswitch.Set{})}, {"switched off", []string{recordinghost.ModuleID}, false}} {
+	}{{"build", nil, meetingbook.RecordingCompiled()}, {"switched off", []string{"recording"}, false}} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
-			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off}))
-			if s.recordingOn() != c.on {
-				t.Fatalf("recording layer %v, want %v", s.recordingOn(), c.on)
+			st := &memStore{}
+			mustDo(t, st.PutSetting(t.Context(), meetingbook.WriterSettingKey, meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}))
+			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return st }}))
+			if s.recordingModuleOn() != c.on || len(withRecording([]string{assistantwire.CapabilityRecordingDay}, s)) != 0 {
+				t.Fatalf("recording module on = %v, want %v", s.recordingModuleOn(), c.on)
 			}
-			for _, r := range []struct{ method, path string }{{"GET", "/api/v1/recordings"}, {"PUT", "/api/v1/recordings/" + meetingRec},
-				{"GET", "/api/v1/recordings/" + meetingRec + "/live"}, {"POST", "/api/v1/recordings/" + meetingRec + "/minutes"}} {
-				w := httptest.NewRecorder()
-				s.ServeHTTP(w, httptest.NewRequest(r.method, r.path, strings.NewReader("{}")))
-				if (w.Code == http.StatusNotFound && strings.Contains(w.Body.String(), "404 page not found")) == c.on {
-					t.Errorf("%s %s: %d %s (module on: %v)", r.method, r.path, w.Code, w.Body, c.on)
-				}
-			}
+			// In Wave C7 candidate mode, routes are served by the recording extension process; without a running
+			// candidate process the audio socket fails closed (503) when enabled and 404 when disabled.
 			w := httptest.NewRecorder()
 			s.ServeSocket(w, httptest.NewRequest("GET", "/api/v1/recordings/"+meetingRec+"/audio", nil))
-			if (w.Code == http.StatusNotFound) == c.on {
+			if c.on && w.Code != http.StatusServiceUnavailable || !c.on && w.Code != http.StatusNotFound {
 				t.Errorf("the audio socket: %d (module on: %v)", w.Code, c.on)
-			}
-			caps := withRecording(slices.Clone(recordingCapabilities), s)
-			if (len(caps) == len(recordingCapabilities)) != c.on || !c.on && len(caps) != 0 {
-				t.Errorf("capabilities %v (module on: %v)", caps, c.on)
 			}
 			if (len(s.meetingRoomTools()) > 0) != c.on || (len(s.meetingRoomToolNames()) > 0) != c.on {
 				t.Errorf("room tools %v (module on: %v)", s.meetingRoomToolNames(), c.on)

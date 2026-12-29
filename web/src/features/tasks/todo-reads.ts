@@ -16,15 +16,25 @@ import type { TaskDetailRow } from "./types";
 type Snapshot<T> = { data?: T; error?: unknown; loading: boolean };
 type Loader<T> = (signal: AbortSignal) => Promise<T>;
 type Entry<T> = {
+  key: string;
   load: Loader<T>;
   listeners: Set<() => void>;
   snapshot: Snapshot<T>;
   controller?: AbortController;
   target?: { id: string; manager?: string };
+  /** The version of the card this was last read for, and the readers that name none: with one of those, a page of the task
+   *  is open and the detail follows every push; without, the cards alone show it and it follows their version (#39368). */
+  version?: string;
+  live: number;
 };
 
+const subscribeAuthOwner = (listener: () => void) =>
+  typeof window !== "undefined" && typeof window.addEventListener === "function"
+    ? subscribeCredentialOwner(listener)
+    : onCredentialChange(listener);
+
 /** Share reads across open surfaces. Only settled results may outlive their last subscriber. */
-function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision = false) {
+function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision = false, stamp = (data: T, _version?: string) => data) {
   const entries = new Map<string, Entry<T>>();
   const pending: Snapshot<T> = { loading: true };
   const idle: Snapshot<T> = { loading: false };
@@ -34,15 +44,16 @@ function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision =
   }
   function start(entry: Entry<T>) {
     const controller = new AbortController();
+    const { version } = entry;
     entry.controller?.abort();
     entry.controller = controller;
     publish(entry, { data: entry.snapshot.data, loading: true });
     void entry.load(controller.signal).then(
-      (data) => settle({ data, loading: false }),
+      (data) => settle({ data: stamp(data, version), loading: false }),
       (error) => settle({ data: entry.snapshot.data, error, loading: false }),
     );
     function settle(snapshot: Snapshot<T>) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || entry.controller !== controller || entries.get(entry.key) !== entry) return;
       entry.controller = undefined;
       publish(entry, snapshot);
     }
@@ -58,15 +69,18 @@ function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision =
   onTodoReadsChanged((change) => {
     if (change === "detail" && !refreshOnUnchangedRevision) return;
     for (const [key, entry] of entries) {
+      if ((change === undefined || change === "detail") && entry.version && entry.listeners.size && !entry.live) continue;
       if (typeof change === "object" && entry.target && (entry.target.id !== change.id ||
         (change.manager && !sameManager(entry.target.manager, change.manager)))) continue;
       if (change === "reset" || !entry.listeners.size) {
         entry.controller?.abort();
+        entry.controller = undefined;
         dirty.delete(entry);
         if (!entry.listeners.size) entries.delete(key);
         else publish(entry, pending);
       } else {
         entry.controller?.abort();
+        entry.controller = undefined;
         dirty.add(entry);
       }
     }
@@ -75,35 +89,45 @@ function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision =
     // One write can publish a receipt and refresh the list in the same turn.
     queueMicrotask(() => {
       scheduled = false;
-      for (const entry of dirty) if (entry.listeners.size) start(entry);
+      for (const entry of dirty) if (entry.listeners.size && entries.get(entry.key) === entry) start(entry);
       dirty.clear();
     });
   });
   onCredentialChange(() => {
-    for (const entry of entries.values()) entry.controller?.abort();
+    for (const entry of entries.values()) {
+      entry.controller?.abort();
+      entry.controller = undefined;
+    }
     dirty.clear();
     entries.clear();
   });
-  return function useRead(key: string | undefined, load: Loader<T>, id?: string, manager?: string) {
+  return function useRead(key: string | undefined, load: Loader<T>, id?: string, manager?: string, version?: string) {
     const subscribe = useCallback((listener: () => void) => {
       if (!key) return () => {};
       const existing = entries.get(key);
-      const entry: Entry<T> = existing ?? { load, listeners: new Set<() => void>(), snapshot: pending, target: id ? { id, manager } : undefined };
+      const entry: Entry<T> = existing ?? { key, load, listeners: new Set<() => void>(), snapshot: pending, target: id ? { id, manager } : undefined, version, live: 0 };
+      entry.load = load;
       entry.listeners.add(listener);
+      if (!version) entry.live++;
+      const changed = !!existing && !!version && version !== existing.version;
+      const needsRestart = !!existing && entry.snapshot === pending && !entry.controller;
+      if (version) entry.version = version;
       entries.delete(key);
       entries.set(key, entry);
-      if (!existing) start(entry);
+      if (!existing || changed || needsRestart) start(entry);
       trim();
       return () => {
         entry.listeners.delete(listener);
+        if (!version) entry.live--;
         if (!entry.listeners.size && (entry.controller || entry.snapshot.data == null || entry.snapshot.error)) {
           entry.controller?.abort();
+          entry.controller = undefined;
           dirty.delete(entry);
           if (entries.get(key) === entry) entries.delete(key);
         }
         trim();
       };
-    }, [key, load, id, manager]);
+    }, [key, load, id, manager, version]);
     const snapshot = useCallback(() => key ? entries.get(key)?.snapshot ?? pending : idle, [key]);
     const state = useSyncExternalStore(subscribe, snapshot, snapshot);
     const retry = useCallback(() => {
@@ -115,7 +139,7 @@ function createTodoReadCache<T>(maxEntries: number, refreshOnUnchangedRevision =
 }
 
 function useTodoReadOwner() {
-  return useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
+  return useSyncExternalStore(subscribeAuthOwner, credentialOwner, credentialOwner);
 }
 
 async function fetchTodo(id: string, manager: string | undefined, owner: string, signal?: AbortSignal) {
@@ -153,7 +177,7 @@ async function fetchTodoByDomain(id: string, manager: string | undefined, owner:
     headers: stampedHeaders(manager),
     isAuthContextCurrent: () => owner === credentialOwner(),
   };
-  if (!taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel)) {
+  if (!taskDomainBackboneEnabled(getState().features)) {
     return fetchTodo(id, manager, owner, signal);
   }
   const known = getState().todos.find((t) => t.id === id && (!manager || sameManager(t.manager, manager)));
@@ -166,6 +190,7 @@ async function fetchTodoByDomain(id: string, manager: string | undefined, owner:
       if (!(error instanceof ApiError) || error.status !== 404) throw error;
     }
   }
+  if (signal?.aborted || owner !== credentialOwner()) return undefined;
   const body = await apiTaskTwin<unknown>(
     `/tasks/${enc(id)}`,
     `/todos/${enc(id)}`,
@@ -197,14 +222,15 @@ export async function readLegacyTaskDetail(target: TargetTasksCapability, id: st
   return { id, manager, title: todo.title, notes: todo.notes, done_at: todo.done_at };
 }
 
-const useDetailRead = createTodoReadCache<Todo | null>(64, true);
+const useDetailRead = createTodoReadCache<Todo | null>(64, true, (todo, version) => todo && version ? { ...todo, card_version: version } : todo);
 
-/** The API is relative to this document's hub. An unstamped link retains the hub's ownership routing. */
-export function useTodoDetail(id?: string, manager?: string) {
+/** The API is relative to this document's hub. An unstamped link retains the hub's ownership routing. `version`: a card's
+ *  own (`Todo.card_version`), which alone then says when the task is read again; a page of the task names none. */
+export function useTodoDetail(id?: string, manager?: string, version?: string) {
   const owner = useTodoReadOwner();
   const fallback = useKnownDefault() || defaultManager();
   const load = useCallback((signal: AbortSignal) => id ? readTodo(id, manager, owner, signal) : Promise.resolve(null), [id, manager, owner]);
-  return useDetailRead(id ? JSON.stringify([owner, manager ?? "", manager ? "" : fallback, id]) : undefined, load, id, manager);
+  return useDetailRead(id ? JSON.stringify([owner, manager ?? "", manager ? "" : fallback, id]) : undefined, load, id, manager, version);
 }
 
 /** Another task as it was just read, so that a link to it opens; undefined while it is being read, when it is gone and
@@ -268,8 +294,28 @@ export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | nu
   const full = detail.data;
   if (!row || !full) return full ?? row;
   const rowIsNewer = timeMs(row.updated_at) > timeMs(full.updated_at);
-  if (!detail.loading && !detail.error && !rowIsNewer) return full;
-  if (row.notes !== undefined) return rowIsNewer ? row : { ...row, supervision: full.supervision };
+  // a card whose version moved is about to be read again: until then the list's row is the newer one
+  const reread = !!row.card_version && row.card_version !== full.card_version;
+  if (!detail.loading && !detail.error && !rowIsNewer && !reread) return full;
+  const listCloseGuardAuthoritative = row.close_guard !== undefined || row.close_guard_known === true || row.view !== undefined;
+  const preservedCloseGuard = listCloseGuardAuthoritative ? {} : { close_guard: full.close_guard };
+  // Only a Core task summary (`taskSummaryToTodo` row) structurally omits the detail-only decision fields, so it
+  // inherits the detail's while a background refresh is in flight and the owner's card does not flicker away and back.
+  // A row that carries the fields (detail, card or legacy) states their absence itself: a legacy `/todos?fields=list`
+  // row can also hold a phase and no notes preview, but its omission is authoritative. An explicit own undefined is a
+  // confirmed clear (reconcileTodoAnswerRow, DecisionLater.saved), and the summary's ask_pending disproves an ask when
+  // absent.
+  const has = (key: "ask" | "decision_review" | "decision_later") => Object.prototype.hasOwnProperty.call(row, key);
+  const summaryOnly = row.core_summary === true && row.phase !== undefined && row.notes === undefined
+    && row.card_version === undefined && row.notes_preview === undefined;
+  const decision = summaryOnly
+    ? {
+        ask: has("ask") || row.ask_pending !== true ? row.ask : full.ask,
+        decision_review: has("decision_review") ? row.decision_review : full.decision_review,
+        decision_later: has("decision_later") ? row.decision_later : full.decision_later,
+      }
+    : { ask: row.ask, decision_review: row.decision_review, decision_later: row.decision_later };
+  if (row.notes !== undefined) return rowIsNewer ? row : { ...row, ...preservedCloseGuard, ...decision, supervision: full.supervision };
   return {
     ...row,
     manager: row.manager ?? full.manager,
@@ -277,6 +323,8 @@ export function todoWithDetail(row: Todo | undefined, detail: Snapshot<Todo | nu
     brief: full.brief ?? row.brief,
     lineage: full.lineage ?? row.lineage,
     planned_run: full.planned_run,
+    ...preservedCloseGuard,
+    ...decision,
     supervision: rowIsNewer ? mergeProjectedSupervision(row.supervision, full.supervision) : full.supervision,
   };
 }
@@ -302,7 +350,7 @@ export function useTodoSearchNotes(todos: readonly Todo[], searching: boolean) {
     // Strict domain backbone: the legacy bulk `fields=notes` projection has no `/tasks` summary twin (TaskSummary
     // carries no notes). Return an empty window so every projected row is resolved individually through the domain
     // detail reads below (`/tasks/{id}` or the personal item), which do carry full notes.
-    if (taskDomainBackboneEnabled(getState().features, getState().assistant?.tasks_kernel)) {
+    if (taskDomainBackboneEnabled(getState().features)) {
       return new Map<string, string>();
     }
     async function readWindow() {
@@ -310,14 +358,15 @@ export function useTodoSearchNotes(todos: readonly Todo[], searching: boolean) {
         try {
           return await api<TodoNotesAnswer>("/todos", { ...options, query: { ...query, fields: "notes" } });
         } catch (error) {
-          if (signal.aborted || !(error instanceof ApiError) || error.status !== 400 || error.code !== "invalid_todo_fields") throw error;
+          if (signal.aborted || owner !== credentialOwner() || !(error instanceof ApiError) || error.status !== 400 || error.code !== "invalid_todo_fields") throw error;
         }
       }
+      if (signal.aborted || owner !== credentialOwner()) throw new DOMException("aborted", "AbortError");
       return api<TodoNotesAnswer>("/todos", { ...options, query });
     }
     const answer = await readWindow();
     return new Map((answer.todos ?? []).map((todo) => [noteKey(todo, fallback), todo.notes ?? ""]));
-  }, [auth, fallback]);
+  }, [auth, fallback, owner]);
   const { data: windowNotes, error, loading } = useSearchRead(projected.length ? JSON.stringify([owner, fallback]) : undefined, load);
   const windowFailed = !windowNotes && !loading && error !== undefined;
   const missing = useMemo(() => {
@@ -327,10 +376,11 @@ export function useTodoSearchNotes(todos: readonly Todo[], searching: boolean) {
   }, [projected, windowNotes, fallback, windowFailed]);
   const loadOlder = useCallback(async (signal: AbortSignal) => {
     const notes = new Map<string, string>();
-    for (let offset = 0; offset < missing.length && !signal.aborted; offset += 4) {
+    for (let offset = 0; offset < missing.length && !signal.aborted && owner === credentialOwner(); offset += 4) {
       await Promise.all(missing.slice(offset, offset + 4).map(async ({ id, manager }) => {
+        if (signal.aborted || owner !== credentialOwner()) return;
         const todo = await readTodo(id, manager, owner, signal).catch(() => null);
-        if (todo) notes.set(noteKey({ id, manager }, fallback), todo.notes ?? "");
+        if (todo && !signal.aborted && owner === credentialOwner()) notes.set(noteKey({ id, manager }, fallback), todo.notes ?? "");
       }));
     }
     return notes;

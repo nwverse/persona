@@ -10,7 +10,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -237,41 +238,36 @@ func TestResolveOccurrenceConstraintRejectsAReplacementAfterNormalization(t *tes
 			preparedTestConversation(ft)
 			current := detachedTestCard("ix_normalized_then_replaced")
 			current.CreatedAt = time.Unix(2000, 0).UTC()
-			p := &pending{ix: current, done: make(chan proto.Resolution, 1)}
+			card := cardbooktest.Card{Ix: current}
 			applies := 0
 			if prepared {
-				current.CanClarify = true
-				p.ix = current
-				p.prepared = &approvaldurable.Prepared{Caller: context.Background(), Deliveries: map[string]approvaldurable.ClarifyDelivery{}, Op: approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+				card.Ix.CanClarify = true
+				card.Prepared = cardbook.NewPrepared(context.Background(), approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
 					applies++
 					return "must not run", nil
-				}}}
+				}}, false)
 			}
-			ft.s.fleet.mu.Lock()
-			ft.s.fleet.interactions = map[string]*pending{current.ID: p}
-			ft.s.fleet.mu.Unlock()
+			pendCard(ft.s, card)
 			normalizedAt := time.Unix(1000, 0).UTC()
 			allow := true
 			err := ft.s.resolveApprovedAt(context.Background(), current.ID, proto.Resolution{Allow: &allow}, nil, &normalizedAt)
 			if err == nil {
 				t.Fatal("the old normalized click claimed the replacement")
 			}
-			ft.s.fleet.mu.Lock()
-			claimed := p.claimed
-			ft.s.fleet.mu.Unlock()
+			claimed := cardbooktest.Claimed(&ft.s.fleet.cards, current.ID)
 			if claimed || applies != 0 || len(ft.s.pendingInteractions()) != 1 {
 				t.Fatalf("replacement changed after the stale click: claimed=%v applies=%d pending=%d", claimed, applies, len(ft.s.pendingInteractions()))
 			}
 			if prepared {
-				if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
+				if err := clarifyFlow.ClarifyAt(resolvePortFor(ft.s), context.Background(), current.ID, "stale question", "stale-question-1", nil, &normalizedAt); err == nil {
 					t.Fatal("the old normalized clarification reached the replacement")
 				}
-				ft.s.fleet.mu.Lock()
-				attempt := p.prepared.Attempt
-				ft.s.fleet.mu.Unlock()
-				if attempt != nil {
-					t.Fatal("the stale clarification claimed an attempt on the replacement")
+				// A question on its way, or one that was accepted, keeps the card from being withdrawn.
+				held := ft.s.fleet.cards.HoldToWithdraw(current.ID)
+				if held.Found() != cardbook.WithdrawHeld {
+					t.Fatalf("the stale clarification claimed an attempt on the replacement: %v", held.Found())
 				}
+				ft.s.fleet.cards.KeepAsked(held)
 			}
 		})
 	}
@@ -780,8 +776,8 @@ func TestJustMeCodexApprovalHasNoMainOrDirectChatCopy(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	needsLarkLayer(t)
 	ft := newMirrorFleetTest(t)
-	ft.s.justMeSent("mac", "side")
-	ft.s.justMeStarted("mac", "side", true, false)
+	ft.s.meetingHooks().JustMeSent("mac", "side")
+	ft.s.meetingHooks().JustMeStarted("mac", "side", true, false)
 	ft.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_a", PairedAt: time.Unix(100, 0),
 			Features: FeishuFeatures{Main: true, Cards: true, AllCards: false}}, nil
@@ -860,7 +856,7 @@ func TestFeishuSensitiveAssistantApprovalDoesNotUseDirectChat(t *testing.T) {
 	ft.f.mu.Lock()
 	ft.f.infoTag = `{"categories":["finance"]}`
 	ft.f.mu.Unlock()
-	if policy := ft.s.exitPolicy(ctx, interactionText(ix), ix.SessionID, ft.s.ixSpace(ctx, ix)); !policy.Redact {
+	if policy := ft.s.exitPolicy(ctx, interactionText(ix), ix.SessionID, ft.s.ixSpace(ctx, ix)); !policy.Redacts() {
 		t.Fatal("the fixture was not classified as sensitive")
 	}
 	if ft.s.feishuCardWanted(ctx, ix) {

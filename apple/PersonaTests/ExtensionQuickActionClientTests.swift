@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import PersonaWire
 @testable import Persona
@@ -29,6 +30,21 @@ import PersonaWire
         return Fixture(root: root, surfaces: surfaces, store: store, client: client)
     }
 
+    private func operation(_ id: String, updatedAt: Date, text: String? = nil) -> ExtensionQuickOperation {
+        let credential = ExtensionSurfaceCredential(url: URL(string: "https://hub.example.com")!,
+                                                    token: "fixture-token", deviceID: "watch-device", name: "Watch")
+        let receipt = ExtensionQuickReceipt(operationId: .init(id), receiptId: "receipt-\(id)",
+                                            status: ExtensionQuickReceiptStatus.executed,
+                                            confirmedAt: ISO8601DateFormatter().string(from: updatedAt))
+        return ExtensionQuickOperation(
+            operationID: id,
+            scope: ExtensionQuickScope(group: "", credential: credential, generation: UUID()),
+            extensionID: "health", shortcutID: "health_tell", source: "shortcut", occurrenceRef: nil,
+            input: text.map { .init(text: $0) }, declaration: "declaration",
+            createdAt: updatedAt, updatedAt: updatedAt, phase: .confirmed,
+            ticket: nil, ticketExpiresAt: nil, receipt: receipt, failure: nil, retriedNotFound: false)
+    }
+
     @Test func lostExecuteQueriesTheSameOperationAndOccurrenceWithoutANewPrepare() async throws {
         let hub = QuickHub(now: now)
         let fixture = try fixture(hub: hub)
@@ -45,8 +61,33 @@ import PersonaWire
         #expect(snapshot.tickets.compactMap { $0 }.count == 1)
         #expect(snapshot.valuesAreAbsent)
         let operationID = try #require(snapshot.operationIDs.first)
-        let saved = try #require(fixture.store.record(operationID))
+        let saved = try #require(fixture.store.savedOperation(operationID))
         #expect(saved.phase == .confirmed && saved.receipt?.receiptId == "receipt-1")
+    }
+
+    /// The store's file and its lock stay off the main thread even for a caller on it (a watch page, an intent), and what
+    /// an earlier run saved is still read: the same operation answers with its receipt and is not executed again.
+    @Test func anEarlierRunsOperationIsReadOffTheMainThread() async throws {
+        let hub = QuickHub(now: now)
+        let fixture = try fixture(hub: hub)
+        defer { try? FileManager.default.removeItem(at: fixture.root) }
+        let input = ExtensionQuickInput(text: "A sentence for Health")
+        let first = try await fixture.client.perform(extension: "health", shortcut: "health_tell", input: input, now: now)
+
+        let onMain = OSAllocatedUnfairLock(initialState: [Bool]())
+        var later = fixture.client
+        later.store = ExtensionQuickActionStore(root: fixture.root.appendingPathComponent("Quick"), lease: {
+            onMain.withLock { $0.append(Thread.isMainThread) }
+            return {}
+        })
+        let again = try await later.perform(extension: "health", shortcut: "health_tell", input: input,
+                                            operationID: first.operationId.rawValue, now: now)
+        #expect(again.receiptId == first.receiptId)
+        #expect(await hub.snapshot().executeCalls == 1)
+        _ = try await later.perform(extension: "health", shortcut: "health_tell",
+                                    input: .init(text: "Another sentence"), now: now) // reads, then saves
+        #expect(await hub.snapshot().executeCalls == 2)
+        #expect(onMain.withLock { $0.count > 2 && !$0.contains(true) })
     }
 
     @Test func missingReceiptAndValidAuthorizationRetryTheOriginalExecuteAndTicket() async throws {
@@ -78,7 +119,7 @@ import PersonaWire
         }
         let first = await hub.snapshot()
         let operationID = try #require(first.operationIDs.first)
-        let pending = try #require(fixture.store.record(operationID))
+        let pending = try #require(fixture.store.savedOperation(operationID))
         #expect(pending.phase == .uncertain && pending.input == input)
 
         let recovered = try await fixture.client.perform(extension: "health", shortcut: "health_tell",
@@ -104,7 +145,7 @@ import PersonaWire
         #expect(snapshot.modes == ["discovery", "prepare", "execute"])
         #expect(snapshot.receiptCalls == 0 && snapshot.prepareCalls == 1)
         let operationID = try #require(snapshot.operationIDs.first)
-        #expect(fixture.store.record(operationID)?.phase == .blocked)
+        #expect(fixture.store.savedOperation(operationID)?.phase == .blocked)
     }
 
     @Test func notFoundRetriesExecuteOnlyOnceForTheLifeOfTheOperation() async throws {
@@ -127,7 +168,7 @@ import PersonaWire
         let sent = await hub.snapshot()
         #expect(sent.executeCalls == 2)
         #expect(sent.receiptCalls == 3)
-        #expect(fixture.store.record(operationID)?.retriedNotFound == true)
+        #expect(fixture.store.savedOperation(operationID)?.retriedNotFound == true)
     }
 
     @Test func uncertainPrepareWithoutATicketCanNeverExecuteThroughReceiptRecovery() async throws {
@@ -141,7 +182,7 @@ import PersonaWire
                                                  input: input, now: now)
         }
         let operationID = try #require(await hub.snapshot().operationIDs.first)
-        var pending = try #require(fixture.store.record(operationID))
+        var pending = try #require(fixture.store.savedOperation(operationID))
         pending.phase = .uncertain
         pending.failure = nil
         try fixture.store.save(pending)
@@ -152,6 +193,25 @@ import PersonaWire
         }
         let sent = await hub.snapshot()
         #expect(sent.prepareCalls == 1 && sent.executeCalls == 0 && sent.receiptCalls == 0)
+    }
+
+    @Test func receiptBudgetEvictsTheOldestConfirmedOperationFirst() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = ExtensionQuickActionStore(root: root)
+        let old = operation("old-receipt", updatedAt: now.addingTimeInterval(-2_000),
+                            text: String(repeating: "o", count: 470_000))
+        let newest = operation("new-receipt", updatedAt: now.addingTimeInterval(-1_000),
+                               text: String(repeating: "n", count: 470_000))
+        let seed = ["old-receipt": old, "new-receipt": newest]
+        try JSONEncoder().encode(seed).write(to: root.appendingPathComponent("operations.json"))
+
+        try store.save(operation("trigger", updatedAt: now))
+
+        #expect(store.savedOperation("old-receipt") == nil)
+        let retained = try #require(store.savedOperation("new-receipt"))
+        #expect(retained.phase == .confirmed && retained.receipt?.receiptId == "receipt-new-receipt")
     }
 
     @Test func deterministicNotificationIDsAreStableOnlyForTheSameOccurrenceAndDevice() throws {

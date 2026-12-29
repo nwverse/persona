@@ -16,6 +16,7 @@ import { explicitLauncherModel } from "./compatibility";
 import { isExecutionProviderId } from "./execution-id";
 import { canonicalLauncher, followedModel, type AssistantSetup } from "./assistant-models";
 import { ALL_EFFORTS, defaultModel, effortOfModel, LAUNCHER_DEFAULT_MODEL_ID, modelName, typedModelOffered, type AgentModel, type LauncherDefault, type LauncherModels } from "./launcher-models";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn } from "./launcher-health";
 import { launcherSupervisionPolicy } from "./launcher-supervision";
 import { validModelId } from "./model-id";
 import { modelRowDescription } from "./model-copy";
@@ -94,6 +95,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     const { defaultRuns, rows } = followDefault(e.list, kind, l.name, configuredModel);
     const p: PanelProvider = { id: l.name, name: providerTitle(l), engine: kind, models: null, isDefault, defaultModel: defaultRuns || undefined };
     if (e.error) p.error = e.error;
+    if (e.errorCode) p.errorCode = e.errorCode;
     if (e.loading || (e.list === undefined && !e.error)) p.loading = true;
     if (e.list !== undefined) {
       let models = rows;
@@ -111,7 +113,10 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
-    if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
+    if (isLauncherNotLoggedIn(l)) {
+      p.notLoggedIn = true;
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
     // A conversation that needs supervision (a direction leader, the supervisor) may only move to a launcher that
     // attests the policy; the one it runs on is kept whatever the policy now says (a leader started on an older pick, or
     // on an extension launcher), so its own models and effort stay pickable. Every other launcher without the policy
@@ -128,7 +133,7 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     const models = e.list ? followDefault(e.list, engine, setup.provider).rows : setup.model ? [{ id: setup.model, name: modelLabel(setup.model), efforts: [] }] : [];
     providers.unshift({
       id: setup.provider, name: providerTitle({ name: setup.provider }), engine, models: claude && e.list === undefined && !e.error ? null : models,
-      ...(claude ? { loading: e.loading || (e.list === undefined && !e.error), error: e.error } : { unavailable: t("chat-modelpill.provider_gone") }),
+      ...(claude ? { loading: e.loading || (e.list === undefined && !e.error), error: e.error, ...(e.errorCode ? { errorCode: e.errorCode } : {}) } : { unavailable: t("chat-modelpill.provider_gone") }),
     });
   }
   // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142); a direct API
@@ -136,12 +141,34 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
     const direct = u.kind === "api";
+    const notLoggedIn = isUnavailableNotLoggedIn(u);
+    const eng = direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name));
+    let models: PanelModel[] | null = null;
+    let loading: boolean | undefined;
+    let error: string | undefined;
+    let errorCode: string | undefined;
+    if (notLoggedIn && u.name === setup.provider) {
+      const e = listOf(u.name);
+      const rows = e.list
+        ? followDefault(e.list, eng, u.name).rows
+        : setup.model
+          ? [{ id: setup.model, name: modelLabel(setup.model), efforts: eng === "claude" ? ALL_EFFORTS : [] }]
+          : [];
+      models = e.list === undefined && !e.error && !setup.model ? null : rows;
+      loading = e.loading;
+      error = e.error;
+      errorCode = e.errorCode;
+    }
     providers.push({
       id: u.name,
       name: providerTitle(u),
-      engine: direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name)),
-      models: null,
+      engine: eng,
+      models,
+      ...(loading ? { loading } : {}),
+      ...(error ? { error } : {}),
+      ...(errorCode ? { errorCode } : {}),
       unavailable: u.reason,
+      ...(notLoggedIn ? { notLoggedIn: true } : {}),
       ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}),
       ...(direct ? { direct: true } : {}),
     });

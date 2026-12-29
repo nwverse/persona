@@ -448,7 +448,7 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
   }, [highlights, filter, ticks]);
 
   const height = layout?.height ?? 0;
-  const trackBudget = highlights ? Math.max(NAV_RAIL_MIN_HEIGHT, height - 64) : height;
+  const trackBudget = !highlights || height <= 0 ? height : Math.max(NAV_RAIL_MIN_HEIGHT, height - 64);
   const slotResult = useMemo(() => {
     if (!highlights) {
       return {
@@ -695,8 +695,9 @@ export function NavRail({ ticks, total, scroller, onJump, onPreview, onPreviews,
     return () => document.removeEventListener("pointerdown", away);
   }, [holding]);
 
-  const hasVisibleContent = shownSlots.length > 0 || (highlights && filter !== "all" && layout !== null);
+  const hasVisibleContent = shownSlots.length > 0 || (highlights && filter !== "all");
   if (!enabled || !hasVisibleContent) return null;
+  if (layout === null) return null;
 
   const activeFilterOption = highlights && filter !== "all" ? FILTER_OPTIONS.find((o) => o.id === filter) : undefined;
   const hasAnyImportant = Boolean(counts && (filter === "all" ? counts.important > 0 : counts[filter] > 0));

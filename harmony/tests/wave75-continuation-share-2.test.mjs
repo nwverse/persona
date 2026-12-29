@@ -216,7 +216,8 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
         if (specifier === '../core/ContinuationState' || specifier === '../core/WireCompatibility' ||
           specifier === '../core/XiaoYiRoutes' || specifier === '../core/NativeShortcuts' ||
           specifier === '../core/HomeShortcuts' || specifier === '../core/ShareExtensionFlow' ||
-          specifier === '../core/MeetingGuard' || specifier === '../core/PushNotificationPolicy') {
+          specifier === '../core/MeetingGuard' || specifier === '../core/PushNotificationPolicy' ||
+          specifier === '../core/SessionRouteOwner' || specifier === '../core/NativeTemplates') {
           return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
         }
         if (specifier === '../models/Wire') return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
@@ -238,6 +239,8 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
           shortCircuit: true,
           source: `
             export const phoneTextSize={attach(){},refresh(){},detach(){}};
+            export const NavigationContext={flushPendingSaves(){}};
+            export const nativeTemplateStore={load(){},openPendingLink(){}};
             export const phonePasswordLogin={receive(){return false;}};
             export const AbilityConstant={OnContinueResult:{AGREE:0,REJECT:1},LaunchReason:{CONTINUATION:4},MemoryLevel:{}};
             export const ConfigurationConstant={ColorMode:{}};
@@ -281,8 +284,10 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
           source: `
             export const KeyCode={}; export const common={}; export const photoAccessHelper={}; export const util={};
             export const detectBarcode={}; export const scanBarcode={}; export const scanCore={};
+            export const hilog={info(){},warn(){},error(){},debug(){}};
             export const UIContext={}; export const BusinessError=Error;
             export const isPairingAddress=()=>false; export const Pairing={}; export const PairingTarget={}; export const PairingSsh=class{};
+            export const classifyUnrecognizedPairQr=()=>'phone_pair_qr_unrecognized'; export const phonePairScanner={scanWithSystemUI:async()=>''};
             export const phonePasswordLogin={}; export const ProjectCatalog=class{}; export const ProjectWorktree=class{};
             export const AgentReconnectRetryCoordinator=class{}; export const AgentStartBlocker={};
             export const resolveDefaultAgentFolder=()=>''; export const ClientModel={};
@@ -455,12 +460,13 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
     }));
     assert.deepEqual(autoSendHandoff.events, []);
 
-    const swappedEvents = [];
+    const swappedEvents = [], preparations = [];
     const ownerA = {
       profile: { id: 'hub-a', manager: 'mgr-1' },
       demo: false,
       connected: true,
-      prepareShareHandoffTarget: async () => true
+      composerPlacementTarget: () => 'origin',
+      prepareShareHandoffTarget: async () => { preparations.push('prepare'); return true; }
     };
     const ownerB = {
       profile: { id: 'hub-other', manager: 'mgr-9' },
@@ -487,6 +493,7 @@ test('3. Runtime EntryAbility.onContinue and IndexRouteHelpers enforce isolation
       todoDueAt: '', todoLocation: '', urls: [], emails: []
     }));
     assert.deepEqual(released, ['t-auto', 't-swap']);
+    assert.deepEqual(preparations, ['prepare'], 'the owner replacement occurs across target preparation');
     assert.deepEqual(swappedEvents, []);
   } finally {
     hooks.deregister();
@@ -619,7 +626,7 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
       return next(specifier, context);
     },
     load(url, context, next) {
-      if (url === 'share-file-stub:local') return { format: 'module', shortCircuit: true, source: 'export const validHandoffFiles = (uris, bundle, roots, outgoing) => outgoing && uris.length === 1;' };
+      if (url === 'share-file-stub:local') return { format: 'module', shortCircuit: true, source: 'export const validHandoffFiles = async (uris, bundle, roots, outgoing) => outgoing && uris.length === 1;' };
       if (url === 'w75-hs:@kit.ShareKit') {
         return {
           format: 'module',
@@ -671,12 +678,12 @@ test('4. HarmonyShare 2.0 validates decoded URLs, own-bundle file URIs, lifecycl
       'https://example.com/release',
       [{ uri: 'file://media/Photo/1/a.png', utd: 'general.png' }]
     );
-    assert.equal(mod.buildMultiRecordSharedData(validBundle).getRecords().length, 3);
+    assert.equal((await mod.buildMultiRecordSharedData(validBundle)).getRecords().length, 3);
     globalThis.__w75NoAddRecord = true;
-    assert.equal(mod.buildMultiRecordSharedData(validBundle), undefined);
+    assert.equal(await mod.buildMultiRecordSharedData(validBundle), undefined);
     globalThis.__w75NoAddRecord = false;
     globalThis.__w75ThrowAddRecord = true;
-    assert.equal(mod.buildMultiRecordSharedData(validBundle), undefined);
+    assert.equal(await mod.buildMultiRecordSharedData(validBundle), undefined);
     globalThis.__w75ThrowAddRecord = false;
 
     // Suspend -> resume mid-flight invalidates stale share result via generation counter

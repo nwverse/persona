@@ -489,6 +489,9 @@ internal fun SpatialTranscriptInspectorBody(
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         when (row) {
+                            is TranscriptRow.SupervisionRow -> SpatialSupervisionNotice(
+                                SpatialTranscriptActionsModel.redactForClipboard(row.line),
+                            )
                             is TranscriptRow.MessageRow -> {
                                 val author = if (row.isUser) {
                                     userLabel
@@ -772,7 +775,7 @@ internal fun SpatialTranscriptInspectorBody(
                             }
                             is TranscriptRow.ToolGroupRow -> {
                                 Text(
-                                    text = stringResource(R.string.spacepro_chat_export_tools_summary, row.steps.size),
+                                    text = stringResource(R.string.spacepro_chat_export_tools_summary, row.stepCount),
                                     style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
                                     color = palette.secondaryInk,
                                     maxLines = 1,

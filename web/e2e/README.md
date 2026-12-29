@@ -172,7 +172,8 @@ node web/e2e/sidebar-more.mjs <loopback-web-origin> <artifact-directory> [Chromi
 
 Against an exclusively owned mock-backed web server, in Simplified Chinese. More appears while it holds a page and hides
 when empty. A stored `more: false` choice from an older client is ignored, the page stays under More and opens from there,
-and a direct link still opens. Settings has no Show More switch. Light and dark screenshots of the wide sidebar, phone
+and a direct link still opens. Settings has no separate hide-More control; the unified Sidebar pages card only places
+each page in Sidebar, More or Hidden. Light and dark screenshots of the wide sidebar, phone
 drawer and setting, plus large text, and `results.json`, go to the artifact directory; a 180-second watchdog ends the run.
 
 ```sh
@@ -184,7 +185,7 @@ node web/e2e/sidebar-groups.mjs <loopback-web-origin> <artifact-directory> --old
 ```
 
 Against an exclusively owned mock-backed web server, in Simplified Chinese. Made-up extension pages name 工作台, 资产 and
-家里; the run checks that Today comes in under 工作台, then in Settings › General › Sidebar pages makes "Life" and renames
+家里; the run checks that Today comes in under 工作台, then in Settings › Appearance › Sidebar pages makes "Life" and renames
 it 生活, moves built-in and extension pages between groups (Calendar from its manifest's 工作台 to 生活), moves 生活 up and
 Pages to the end, and removes a group with Undo. It checks the sidebar's groups and their pages, that no page is lost, that
 the hub keeps the arrangement and that a second browser draws the same groups; `--old-hub` that the arrangement stays in
@@ -652,6 +653,21 @@ open, **Done** in an opened item's header leaves the list where it was (it used 
 opens the long Inbox and records how many rows were there at the first draw (at most 100), that all of them come in the
 end, the elements under `main` and the long tasks. Screenshots and `results.json` go to the artifact directory; a
 four-minute watchdog ends the run, and it prints a final pass / fail / timeout line.
+
+## Long tasks with chats side by side (#39416)
+
+```sh
+node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--plain] [--chromium <executable>]
+```
+
+Opens the split stage with `--panes` Agent chats (3) of `--items` items (2,500) each, as the check below does: invented
+data, no hub. For `--secs` seconds (600) each chat gets five tool calls a second for seven seconds and then an answer
+written over three, a large output now and then, and somebody types in the first one. It prints for every minute how
+many tasks took 50 ms or more, the longest and their sum, how long a key waited to be drawn, and the memory in use. It
+fails when one task takes over a second. What to look at is whether the minutes grow: a page that falls behind does so
+slowly. `--slow 6` stands for a slower computer. `--away 60` stops the page halfway for that long,
+as a computer that sleeps does while the hub goes on, and tells what its return cost. `--plain` leaves the subagents out of the history, so that the page cuts
+each chat to about its newest 128 items, as it does with most chats.
 
 ## Long tasks in a long conversation (#9795)
 

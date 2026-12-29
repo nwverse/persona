@@ -5,7 +5,8 @@ import { stampedHeaders } from "./manager-choice";
 import { apiTaskTwin } from "./task-twin";
 import { refreshTodos } from "./store";
 import { reviewState } from "./supervision";
-import { openAsk, personalVerificationAsk, type Todo } from "./todos";
+import { openAsk, type Todo } from "./todos";
+import { personalVerificationAsk } from "./todos-ask";
 
 /** The fewest plain verifications that show Accept all: one alone keeps its own Pass. */
 export const ACCEPT_ALL_MIN = 2;

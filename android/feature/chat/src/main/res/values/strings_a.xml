@@ -117,7 +117,7 @@
     <string name="chat_answered_labeled">%1$s: %2$s</string>
     <string name="chat_answered_mode_accept_edits">Auto accept edits</string>
     <string name="chat_answered_mode_bypass">Full access</string>
-    <string name="chat_answered_mode_default">Default permissions</string>
+    <string name="chat_answered_mode_default">Ask per request</string>
     <string name="chat_context_ai_edit">AI edit</string>
     <string name="chat_context_linked">Context</string>
     <string name="chat_context_web_selection">Web selection</string>
@@ -295,10 +295,18 @@
     <string name="chat_tasks_permission_plan">Plan mode</string>
     <string name="chat_tasks_permission_auto">Auto-review</string>
     <string name="chat_tasks_permission_bypass">Full access</string>
-    <string name="chat_tasks_permission_default">Default permissions</string>
+    <string name="chat_tasks_permission_default">Ask per request</string>
     <plurals name="chat_tasks_plan_started">
         <item quantity="one">✓ Started %1$d task</item>
         <item quantity="other">✓ Started %1$d tasks</item>
+    </plurals>
+    <plurals name="chat_tasks_plan_partly_started">
+        <item quantity="one">Started %1$d of %2$d task</item>
+        <item quantity="other">Started %1$d of %2$d tasks</item>
+    </plurals>
+    <plurals name="chat_tasks_plan_none_started">
+        <item quantity="one">Didn\'t start · %1$d task</item>
+        <item quantity="other">Didn\'t start · %1$d tasks</item>
     </plurals>
     <plurals name="chat_tasks_plan_dismissed">
         <item quantity="one">Not started · %1$d task</item>
@@ -354,7 +362,10 @@
     <string name="chat_pipeline_dock_round">Round %1$d/%2$d</string>
     <string name="chat_pipeline_dock_handoff">%1$s → %2$s</string>
     <string name="chat_pipeline_receipt">%1$s %2$d/%3$d · %4$s</string>
-    <string name="chat_pipeline_pulse">%1$d pipelines</string>
+    <plurals name="chat_pipeline_pulse">
+        <item quantity="one">%1$d pipeline</item>
+        <item quantity="other">%1$d pipelines</item>
+    </plurals>
     <string name="chat_tasks_plan_remember">Start directly here and in subfolders</string>
     <plurals name="chat_tasks_plan_start_count">
         <item quantity="one">Start %1$d task</item>
@@ -402,8 +413,14 @@
     <string name="chat_tasks_interrupt_cause_model_route">Unknown model</string>
     <string name="chat_tasks_interrupt_cause_no_output">Turns with no output</string>
     <string name="chat_tasks_interrupt_cause_stopped">Stopped with their conversation</string>
-    <string name="chat_tasks_interrupt_batch">%1$s: %2$d tasks interrupted</string>
-    <string name="chat_tasks_interrupt_batch_on">%1$s on %2$s: %3$d tasks interrupted</string>
+    <plurals name="chat_tasks_interrupt_batch">
+        <item quantity="one">%1$s: %2$d task interrupted</item>
+        <item quantity="other">%1$s: %2$d tasks interrupted</item>
+    </plurals>
+    <plurals name="chat_tasks_interrupt_batch_on">
+        <item quantity="one">%1$s on %2$s: %3$d task interrupted</item>
+        <item quantity="other">%1$s on %2$s: %3$d tasks interrupted</item>
+    </plurals>
     <string name="chat_tasks_interrupt_counts">→ %1$d handled / %2$d pending</string>
     <string name="chat_tasks_interrupt_all_handled">→ all handled</string>
     <string name="chat_tasks_quick_reminder">Reminder added</string>
@@ -441,7 +458,20 @@
     <string name="chat_today_review">Review</string>
     <string name="chat_today_review_prompt">Go through my Lark messages that mention me: which ones I need to reply to, and draft the ones you can</string>
     <string name="chat_today_title">Today at a glance</string>
-    <string name="chat_today_empty">Nothing needs you, and your calendar is clear.</string>
+    <string name="chat_today_empty">No items or upcoming meetings to show.</string>
+    <string name="chat_today_no_items">No items to show.</string>
+    <string name="chat_today_due">Due today</string>
+    <string name="chat_today_due_time">Due today at %1$s</string>
+    <string name="chat_today_calendar_reading">Checking your calendar…</string>
+    <string name="chat_today_calendar_unavailable">Couldn’t load your calendar.</string>
+    <plurals name="chat_today_more_due">
+        <item quantity="one">%1$d more to-do due today</item>
+        <item quantity="other">%1$d more to-dos due today</item>
+    </plurals>
+    <plurals name="chat_today_more_meetings">
+        <item quantity="one">%1$d more meeting</item>
+        <item quantity="other">%1$d more meetings</item>
+    </plurals>
     <string name="chat_tasks_message_replied">Replied as you</string>
     <string name="chat_tasks_message_drafted">Reply drafted from the task\'s progress</string>
     <string name="chat_tasks_message_blank">The draft still has “%1$s” to fill in. Change or delete it before sending.</string>
@@ -593,4 +623,45 @@
     <string name="chat_review_note">Supervisor: %1$s</string>
     <string name="chat_review_expect">About %1$d min</string>
     <string name="chat_review_criterion">%1$s: %2$s</string>
+    <string name="chat_pipeline_state_blocked">Blocked</string>
+    <string name="chat_pipeline_state_receipt_missing">Stopped without a receipt</string>
+    <string name="chat_pipeline_state_task_waiting">Waiting on an outside step</string>
+    <string name="chat_pipeline_state_closed">Closed</string>
+    <string name="chat_pipeline_state_parked">Parked</string>
+    <string name="chat_pipeline_attention_needs_owner">Needs your action</string>
+    <string name="chat_pipeline_attention_auto">Auto-processing</string>
+    <string name="chat_pipeline_handler_stage_agent">%1$s is working on it</string>
+    <string name="chat_pipeline_handler_stage_agent_plain">Stage Agent is working on it</string>
+    <string name="chat_pipeline_handler_supervisor">Supervisor is handling it</string>
+    <string name="chat_pipeline_handler_external_wait">Waiting on an outside step</string>
+    <string name="chat_pipeline_handler_owner">Waiting for you</string>
+    <string name="chat_pipeline_handler_retry">Auto retry %1$d/%2$d</string>
+    <string name="chat_pipeline_technical_details">Technical details</string>
+    <string name="chat_pipeline_recovery_title">Recovery actions</string>
+    <string name="chat_pipeline_recovery_retry_stage">Retry stage</string>
+    <string name="chat_pipeline_recovery_retry_start">Retry start</string>
+    <string name="chat_pipeline_recovery_nudge_receipt">Ask for progress</string>
+    <string name="chat_pipeline_recovery_unblock">Unblock</string>
+    <string name="chat_pipeline_recovery_skip_review">Skip review</string>
+    <string name="chat_pipeline_recovery_handoff_supervisor">Hand to supervisor</string>
+    <string name="chat_pipeline_recovery_archive">Archive pipeline</string>
+    <string name="chat_pipeline_recovery_skip_title">Skip the review?</string>
+    <string name="chat_pipeline_recovery_skip_message">Persona marks this pipeline complete without waiting for a review. The work and its reports stay.</string>
+    <string name="chat_pipeline_recovery_skip_confirm">Confirm skip review</string>
+    <string name="chat_pipeline_recovery_done">Action sent</string>
+    <string name="chat_pipeline_recovery_err_refresh">The pipeline changed, so it was refreshed. Try again.</string>
+    <string name="chat_pipeline_recovery_err_not_allowed">This action isn\'t available right now. The pipeline was refreshed.</string>
+    <string name="chat_pipeline_recovery_err_failed">The action couldn\'t be completed. Please try again.</string>
+    <string name="chat_pipeline_dock_multi_needs_suffix"> · %1$d needs you</string>
+    <string name="chat_pipeline_dock_multi_rework_suffix"> · %1$d rework</string>
+    <string name="chat_pipeline_dock_multi_auto_suffix"> · %1$d auto-processing</string>
+    <string name="chat_pipeline_dock_role_switched">Role switched %1$s → %2$s</string>
+    <string name="chat_pipeline_dock_pulse_queued">Queued to start</string>
+    <string name="chat_pipeline_dock_pulse_review">All stages done, ready for review</string>
+    <string name="chat_pipeline_dock_pulse_completed">All stages completed</string>
+    <string name="chat_pipeline_dock_pulse_waiting">Waiting for stage receipt</string>
+    <string name="chat_pipeline_dock_stage_of">Stage %1$d of %2$d</string>
+    <string name="chat_pipeline_cancel">Cancel</string>
+    <string name="chat_pipeline_resume_rework">Continue rework</string>
+    <string name="chat_pipeline_resume_stage">Retry stage</string>
 </resources>

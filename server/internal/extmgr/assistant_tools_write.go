@@ -23,14 +23,17 @@ import (
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
-// Extension write tools (contributes.mcp_tools items with access: write) are never run directly. Every call first
-// asks the program to describe the action (mcp_tools.describe), puts one owner approval card
-// (proto.IxPermission, DecisionOutward, 15 minutes) through the same prepared-approval path as subscription and
-// connector writes, and only after the owner approves runs mcp_tools.do once with a fresh hub request_id. There are
-// no connector_gate rules, no auto-confirm and no "always" for these tools; a denial, an expired card or a failed
-// do is reported and the call is never retried (docs/extensions/extensions.md "Assistant tools (`mcp_tools`,
-// #13401)", "Serving the write tools"). Write tools never reach coding Agents: offeredTools forces their effective
-// Agents flag off, so this path is reached from assistant main-space callers only.
+// Extension write tools (contributes.mcp_tools items with access: write) are never run directly by default. Every call
+// first asks the program to describe the action (mcp_tools.describe), puts one owner approval card (proto.IxPermission,
+// DecisionOutward, 15 minutes) through the same prepared-approval path as subscription and connector writes, and only
+// after the owner approves runs mcp_tools.do once with a fresh hub request_id. When the owner opts in per extension
+// (PUT /api/v1/extensions/{id}/-/write-approval, extension_write_approval.go), non-outward write tools run the same
+// describe → recheckMCPWriteOffer → payload-hash → one-shot mcp_tools.do path without an approval card; outward writes
+// (audience: human_external, mcpOutward) always remain owner-gated. Extensions cannot declare themselves auto-approved
+// in their manifest; a denial, an expired card or a failed do is reported and the call is never retried
+// (docs/extensions/extensions.md "Assistant tools (`mcp_tools`, #13401)", "Serving the write tools"). Write tools never
+// reach coding Agents: offeredTools forces their effective Agents flag off, so this path is reached from assistant
+// main-space callers only.
 
 // mcpWriteDescribeTimeout bounds one mcp_tools.describe call. The describe has no side effect and only returns the
 // card text; the approved mcp_tools.do keeps the full two-minute mcpToolCallTimeout. It is a variable like the host's
@@ -89,10 +92,11 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	if err := json.Unmarshal(describeRaw, &describe); err != nil {
 		return proto.TextResult(name+": invalid describe answer: "+err.Error(), true)
 	}
-	summary := strings.TrimSpace(describe.Summary)
-	if summary == "" {
+	fullSummary := strings.TrimSpace(describe.Summary)
+	if fullSummary == "" {
 		return proto.TextResult(name+": the extension did not say what this would do", true)
 	}
+	summary := fullSummary
 	if runes := []rune(summary); len(runes) > mcpWriteSummaryRunes {
 		summary = string(runes[:mcpWriteSummaryRunes])
 	}
@@ -128,6 +132,10 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	// An outward write (audience human_external) takes the owner's own answer with its text editable on the card
 	// (mcp_tools_outward.go).
 	outward, textField := mcpOutward(t.item), mcpOutwardCard(&ix, t.item, approvedArgs)
+	if outward {
+		ix.MessagePreview = mcpOutwardPreview(name, extName, fullSummary, summary, textField)
+		ix.EnforceMessagePreviewReviewFloor()
+	}
 	unansweredText := prompts.RenderSettingUnanswered()
 	// The replacement scope names the tool so a newer card for the same conversation/tool replaces a pending one,
 	// exactly as the subscription and connector prepared cards scope theirs.
@@ -224,7 +232,7 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 		op.InitialWait = mcpOutwardInitialWait
 	}
 	var outcome approval.Outcome
-	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) {
+	if mixedRead(ctx, t, approvedArgs, describeRaw, describe) || (!outward && ps.skipWriteApproval(ctx, t.ext)) {
 		outcome.Text, err = op.Apply(ctx, proto.Resolution{})
 	} else {
 		outcome, err = h.waitPrepared(ctx, ix, op)
@@ -319,7 +327,7 @@ func (h *Manager) recheckMCPWriteOffer(ctx context.Context, captured offeredTool
 	if !ok {
 		return nil, fmt.Errorf("%w: tool %s is no longer offered to the assistant", approval.ErrStale, name)
 	}
-	if !callScope.allows(fresh, true) {
+	if !h.scopeAllows(ctx, callScope, fresh, true) {
 		return nil, fmt.Errorf("%w: %s's space binding is no longer authorized", approval.ErrStale, name)
 	}
 	curRec, oldRec := fresh.ext.Record, captured.ext.Record

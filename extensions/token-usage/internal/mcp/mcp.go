@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/budget"
 	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/store"
+	"github.com/nwverse/persona-extensions/extensions/token-usage/internal/usage"
 )
 
 const (
@@ -36,21 +37,42 @@ type Tool struct {
 	Schema      map[string]any
 }
 
+// Summaries and rankings share dimensions. Changes compare groups across periods.
+func usageDimensions() []string {
+	return []string{"model", "machine", "launcher", "day"}
+}
+
+func usageRangeProp() map[string]any {
+	return enumProp("Use yesterday for the previous calendar day, month_to_date for this month through today and last_month for the previous month in the reporting time zone. 30d is a rolling window.",
+		[]string{"today", yesterday, "7d", "30d", monthToDate, lastMonth})
+}
+
+func usageFilterProp() map[string]any {
+	schema := object(usageFilterFields())
+	schema["minProperties"] = 1
+	schema["description"] = "Include only records matching every exact name before grouping or ranking. Omit for all records."
+	return schema
+}
+
 // Tools returns the tools in the order the server lists them.
 func Tools() []Tool {
 	return []Tool{
-		{Name: "usage_summary", Read: true, About: "汇总一段时间内的 token 用量：总量、与上一段相比的变化、按天的趋势，以及按模型、机器、启动器的分布。",
+		{Name: "usage_summary", Read: true, About: "Summarize recorded token usage, trends and rankings. Use group_by=model for totals and model leaders in one snapshot. Only rolling ranges and today include a previous period.",
 			Schema: object(map[string]any{
-				"range":    enumProp("时间范围", []string{"today", "7d", "30d"}),
-				"group_by": enumProp("可选，只返回其中一个维度的分布", []string{"model", "machine", "launcher", "day"}),
+				"range":    usageRangeProp(),
+				"filter":   usageFilterProp(),
+				"group_by": enumProp("Return just this breakdown", usageDimensions()),
 			}, "range")},
-		{Name: "usage_top", Read: true, About: "某段时间内用量最高的几项。",
+		{Name: "usage_top", Read: true, About: "Rank models, machines, launchers or days by recorded counts in the selected period. Day rankings include only dates with matching records in the reporting time zone. Use usage_summary for the full trend and usage_changes for differences between periods.",
 			Schema: object(map[string]any{
-				"range": enumProp("时间范围", []string{"today", "7d", "30d"}),
-				"dim":   enumProp("按什么排名", []string{"model", "machine", "launcher"}),
-				"n":     map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "返回几项，默认 8"},
+				"range":  usageRangeProp(),
+				"filter": usageFilterProp(),
+				"metric": enumProp("Rank by total tokens (default), input, output, cache writes, cache reads or request count. Equal counts sort by name.", usage.ChangeMetrics()),
+				"dim":    enumProp("Rank by this dimension", usageDimensions()),
+				"n":      map[string]any{"type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum entries to return (default 8)"},
 			}, "range", "dim")},
-		{Name: "budget_status", Read: true, About: "每个预算目前用了多少、占上限的比例。",
+		changeTool(),
+		{Name: "budget_status", Read: true, About: "Report each local token budget, recorded usage, tokens remaining or over the limit, its next reset date, and a pace forecast for the elapsed calendar period in the reporting time zone. pace_status is on_track, at_risk, exceeded or insufficient_data. period_elapsed_ratio is reported for every valid budget, tokens_per_hour and projected_total when the period is far enough along to forecast, and projected_exhaustion_at when at risk; fields that do not apply are omitted. These are user-defined budgets, not provider quotas.",
 			Schema: object(map[string]any{})},
 		{Name: "budget_set", About: "设置一个预算：某个模型或全部模型的每日或每周上限。已有同一范围和周期的预算会被替换。",
 			Schema: object(map[string]any{
@@ -215,8 +237,9 @@ func (s *server) list() any {
 		Description string         `json:"description"`
 		InputSchema map[string]any `json:"inputSchema"`
 	}
-	out := make([]listed, 0, 5)
-	for _, t := range Tools() {
+	tools := Tools()
+	out := make([]listed, 0, len(tools))
+	for _, t := range tools {
 		out = append(out, listed{Name: t.Name, Description: t.About, InputSchema: t.Schema})
 	}
 	return map[string]any{"tools": out}
@@ -237,13 +260,47 @@ func (s *server) call(params json.RawMessage) (any, *rpcError) {
 	return toolResult(res), nil
 }
 
+// checkFields enforces the exact property names advertised by tools/list. Decoding
+// straight into a Go struct can silently turn a misspelled or null model into
+// an omitted model, which targets the global budget.
+func checkFields(name string, args json.RawMessage) error {
+	if len(args) == 0 {
+		return nil // The tool handles missing required arguments.
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(args, &fields); err != nil || fields == nil {
+		return errors.New("tool arguments must be an object")
+	}
+	for _, tool := range Tools() {
+		if tool.Name != name {
+			continue
+		}
+		props := tool.Schema["properties"].(map[string]any)
+		for key, value := range fields {
+			if _, ok := props[key]; !ok {
+				return fmt.Errorf("%s has no argument %q", name, key)
+			}
+			if bytes.Equal(value, []byte("null")) {
+				return fmt.Errorf("%s argument %q cannot be null", name, key)
+			}
+		}
+		break
+	}
+	return nil
+}
+
 // run does one tool's work.
 func (s *server) run(name string, args json.RawMessage) (any, error) {
+	if err := checkFields(name, args); err != nil {
+		return nil, err
+	}
 	switch name {
 	case "usage_summary":
 		return s.summary(args)
 	case "usage_top":
 		return s.top(args)
+	case "usage_changes":
+		return s.changes(args)
 	case "budget_status":
 		return s.status()
 	case "budget_set":

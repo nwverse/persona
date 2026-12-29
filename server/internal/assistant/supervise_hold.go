@@ -442,7 +442,6 @@ func (s *Service) holdPushesForLease(ctx context.Context, id string, hold superv
 		b.mu.Unlock()
 		return supervisionHoldLease{}, err
 	}
-	delete(b.sideLinks, id)
 	if byRelay := b.pendingHolds[id]; len(byRelay) > 0 && hold.RelayID != "" {
 		delete(byRelay, hold.RelayID)
 		if len(byRelay) == 0 {
@@ -552,11 +551,10 @@ func (s *Service) releasePushes(ctx context.Context, id string) error {
 			delete(b.pendingHolds, key)
 		}
 	}
-	delete(b.sideLinks, key)
 	err := s.saveSupervisionHoldsLocked(ctx)
 	b.mu.Unlock()
 	if changed {
-		s.publish(ctx)
+		s.publishSoon() // never waits on pubMu.build: a send must not wait behind another publish (#42478)
 	}
 	return err
 }
@@ -568,11 +566,6 @@ func (s *Service) noteOrdinaryTurnStarted(ctx context.Context, id string) {
 	b.mu.Lock()
 	delete(b.endedUncertainHolds, key)
 	b.mu.Unlock()
-}
-
-func (s *Service) discardSupervisionHold(ctx context.Context, id string) error {
-	_, err := s.clearSupervisionHold(ctx, s.supervisionHoldKey(ctx, id), time.Time{})
-	return err
 }
 
 // clearSupervisionHold takes the ended turn's hold, leaving any hold installed after its end.
@@ -616,7 +609,6 @@ func (s *Service) clearSupervisionHold(ctx context.Context, id string, endedAt t
 	}
 	changed := false
 	if endedAt.IsZero() {
-		delete(b.sideLinks, id)
 		delete(b.activeHolds, id)
 		if held {
 			delete(b.holds, id)

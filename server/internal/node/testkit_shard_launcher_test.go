@@ -124,8 +124,8 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 	resetExtraPath(origPath)
 
 	launcherCache.Lock()
-	oldAt, oldList, oldGen, oldInv := launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated
-	oldCodex, oldAliases, oldSettings, oldScripts := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts
+	oldAt, oldList, oldGen, oldInv, oldGate := launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate
+	oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
 	oldFailed, oldRC, oldRCAt, oldRCChecked := launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked
 	launcherCache.Unlock()
 	lastPathScan.Lock()
@@ -140,14 +140,23 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 		extraPath.base, extraPath.dirs = nil, nil
 		extraPath.mu.Unlock()
 		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated = oldAt, oldList, oldGen, oldInv
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts = oldCodex, oldAliases, oldSettings, oldScripts
+		launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate = oldAt, oldList, oldGen, oldInv, oldGate
+		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath
 		launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked = oldFailed, oldRC, oldRCAt, oldRCChecked
 		launcherCache.Unlock()
 		lastPathScan.Lock()
 		lastPathScan.got = oldScan
 		lastPathScan.Unlock()
 	})
+}
+
+// emptyLauncherCache starts the test with no launcher list read yet; the cache comes back after it.
+func emptyLauncherCache(t *testing.T) {
+	t.Helper()
+	saveAndRestoreNodeLauncherState(t)
+	launcherCache.Lock()
+	launcherCache.at, launcherCache.list = time.Time{}, nil
+	launcherCache.Unlock()
 }
 
 func confirmedMissingFlag(err error) bool {

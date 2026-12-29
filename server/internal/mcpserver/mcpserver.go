@@ -38,7 +38,6 @@ type request struct {
 
 	seen           schemaViews
 	compactSurface bool // shape of the last tools/list reply sent to this caller
-	promoted       []string
 }
 
 type response struct {
@@ -151,10 +150,7 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 		call := &inflightCall{cancel: cancel}
 		mu.Lock()
 		req.seen = seen
-		req.compactSurface = advertised.SOTA != nil
-		if len(advertised.Promoted) > 0 {
-			req.promoted = directory.advertisedPromotions(advertised)
-		}
+		req.compactSurface = advertised.compactSurface()
 		inflight[key] = append(inflight[key], call)
 		mu.Unlock()
 		wg.Add(1)
@@ -170,8 +166,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 			rctx = context.WithValue(rctx, toolsListedKey{}, func(snapshot toolSnapshot) {
 				listed = &snapshot
 			})
-			var promotion *sotaPromotion
-			rctx = context.WithValue(rctx, sotaPromotionKey{}, func(staged sotaPromotion) { promotion = &staged })
 			staged := schemaViews{}
 			rctx = context.WithValue(rctx, stagedSchemasKey{}, staged)
 			res, rerr := handle(rctx, version, req)
@@ -208,10 +202,6 @@ func Serve(ctx context.Context, version string, in io.Reader, out io.Writer) err
 				return ok
 			}
 			switch {
-			case promotion != nil:
-				if directory.finishPromotion(*promotion, reply) {
-					updateTools()
-				}
 			case listed != nil:
 				latest := directory.current()
 				listed = &latest
@@ -436,10 +426,12 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			p.ProtocolVersion = "2025-06-18"
 		}
 		var instructions string
-		if mcpScope() == nodeclient.MCPScopeDesktop {
+		switch {
+		case plain(): // the program tells its conversation what it needs to know
+		case mcpScope() == nodeclient.MCPScopeDesktop:
 			instructions = "Persona Desktop tools let this Antigravity Desktop conversation publish web pages (web_publish) " +
 				"through the user's Persona hub. First publishes create a draft that waits for the owner's confirmation before going live."
-		} else {
+		default:
 			instructions = "Persona tools reach the user's iPhone (phone_* tools: contacts, calendar, reminders, location, health, photos, " +
 				"clipboard, notifications) and email accounts (mail_* tools). phone_* tools need the Persona app to be open on the iPhone. " +
 				"mail_send asks the user to approve on the phone before sending. " +
@@ -450,7 +442,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			"protocolVersion": p.ProtocolVersion,
 			"capabilities":    map[string]any{"tools": map[string]any{"listChanged": true}},
 			"serverInfo":      map[string]any{"name": "persona", "version": version},
-			"instructions":    instructions,
+			"instructions":    sotaState(ctx).openingInstructions(instructions),
 		}, nil
 	case "ping":
 		return map[string]any{}, nil
@@ -464,6 +456,8 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 		if flag, ok := ctx.Value(opIDDedupKey{}).(*atomic.Bool); ok && flag != nil {
 			flag.Store(snapshot.OpIDDedup)
 		}
+		snapshot = offerOpeningList(ctx, snapshot)
+		sayListed()
 		if listed, ok := ctx.Value(toolsListedKey{}).(func(toolSnapshot)); ok {
 			listed(snapshot)
 		}
@@ -504,7 +498,7 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if route.rpcErr != nil {
 				return nil, route.rpcErr
 			}
-			if route.answer != nil || route.deferredAnswer {
+			if route.answer != nil {
 				return route.answer, nil
 			}
 			// Validated persona_tool_call / persona_call dispatch: unpack to the original tool name and continue
@@ -519,8 +513,6 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			if result := searchWorkTools(ctx, p.Arguments); result != nil {
 				return result, nil
 			}
-		} else if slices.Contains(req.promoted, p.Name) {
-			via = assistantwire.MCPCallViaDiscovered
 		}
 		if compactSurface {
 			if err := toolfold.ValidateCompactCall(p.Name, p.Arguments); err != nil {
@@ -553,9 +545,12 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			}
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
 		}
-		appendFoldParams(&res, foldSchema)
+		if state := sotaState(ctx); state != nil && res.IsError && state.current().gone(p.Name) {
+			res.Content = append(res.Content, proto.Content{Type: "text", Text: prompts.MCPToolGone(p.Name)})
+		}
+		appendFoldParams(&res, p.Name, p.Arguments, foldSchema)
 		appendCurrentSchema(ctx, p.Name, &res)
-		guardToolResult(p.Name, &res)
+		guardToolResult(p.Name, &res, p.Arguments)
 		return toolResult(res), nil
 	}
 	return nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method}
@@ -566,6 +561,7 @@ type toolInvokeParams struct {
 	Arguments      json.RawMessage
 	ConversationID string
 	Via            assistantwire.MCPCallVia
+	CodeWriteHash  string
 	CompactSurface bool
 	Seen           schemaViews
 }
@@ -590,9 +586,19 @@ func resolveMetaConversationID(candidates ...string) string {
 // this exact path so every manager gate, visibility check, approval card and op_id
 // idempotency receipt applies identically with zero gate duplication.
 func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, bool, error) {
+	if in.CodeWriteHash != "" && (in.Name == clipboardSetTool || in.Name == fileTransferTool) {
+		return proto.ErrorResult("write_not_allowed", "This local tool is unavailable inside Code Mode.", 0), false, nil
+	}
 	args := in.Arguments
 	if in.Name == fileTransferTool { // a path on this computer relative to the agent's directory (file_transfer.go)
 		args = fileTransferArgs(args, workingDir())
+	}
+	if in.Name == reportToSupervisorTool {
+		a, err := reportArtifactArgs(args, workingDir())
+		if err != nil {
+			return proto.TextResult(err.Error(), true), false, nil
+		}
+		args = a
 	}
 	var copied *clipboardCopy // phone_clipboard_set with file: read here, on the agent's machine (clipboard_file.go)
 	if in.Name == clipboardSetTool {
@@ -619,6 +625,9 @@ func invokeTool(ctx context.Context, in toolInvokeParams) (proto.ToolResult, boo
 	}
 	if in.Via != "" {
 		call["via"] = string(in.Via)
+	}
+	if in.CodeWriteHash != "" {
+		call["code_write_hash"] = in.CodeWriteHash
 	}
 	if thread := os.Getenv("CODEX_THREAD_ID"); thread != "" {
 		call["codex_thread_id"] = thread
@@ -716,7 +725,9 @@ func callNode(ctx context.Context, req any) ([]byte, error) {
 	var redialUntil time.Time
 	hasOpID := hasCallOpID(req)
 	hotHandover := assistantwire.HotHandoverEnabled() && hasOpID
-	canResend := opIDDedupEnabled(ctx) && hasOpID
+	call, _ := req.(map[string]any)
+	_, codeWrite := call["code_write_hash"]
+	canResend := opIDDedupEnabled(ctx) && hasOpID && !codeWrite
 	for attempt := 0; ; attempt++ {
 		line, err := dialNode(ctx, req)
 		if ctx.Err() != nil {
@@ -904,15 +915,15 @@ func describeDiscoveryError(err error) error {
 }
 
 func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSnapshot, err error) {
-	space := previous.Space
+	space, openingList := previous.Space, ""
 	defer func() {
 		if err == nil {
-			snap.Space = space
+			snap.Space, snap.openingList = space, openingList
 		}
 	}()
 	req := map[string]any{"kind": "mcp.tools", "away_ok": true, "assistant": isAssistant(), "session_id": sessionID(), "guest": isGuest(),
 		"pane": nodeclient.HookPane(os.Getenv), "input": map[string]string{"revision": previous.Revision, "session": previous.Session}}
-	if !foldAliasMode() && isAssistant() {
+	if !foldAliasMode() && isAssistant() && !plain() {
 		req["with_sota_surface"] = true
 		req["with_sota_surface_scene"] = true
 		if budget := sotaState(ctx).clientBudget(); budget != nil {
@@ -949,7 +960,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	if err := json.Unmarshal(line, &res); err != nil {
 		return toolSnapshot{}, fmt.Errorf("bad response from Persona node: %w", err)
 	}
-	space = res.Space
+	space, openingList = res.Space, res.OpeningList
 	if res.Error != "" { // the node could not reach the hub (node/hooks.go)
 		return toolSnapshot{}, fmt.Errorf("Persona node could not list tools: %s", res.Error)
 	}
@@ -968,6 +979,9 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 		res.SOTALoading = nil
 		res.ReadHints = nil
 	}
+	if plain() {
+		res.Folding, res.HideWorkSearch, res.CodeMode, res.CodeModeLevel = false, true, false, ""
+	}
 	routine := codexReadonlyRoutine()
 	if routine {
 		narrowRoutineCatalog(&res)
@@ -983,8 +997,24 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	// Read-only routine grants and reporting helpers use only direct names, including on the
 	// compatibility registration. An alias-only dispatcher cannot run them.
 	aliasMode := foldAliasMode() && !routine && !readonlyReports
-	codeMode := codeModeAllowed(res.CodeMode, routine, readonlyReports)
-	compact := res.Folding && res.SOTASurface && !aliasMode
+	codeLevel := codemode.Resolve(string(res.CodeModeLevel), &res.CodeMode)
+	worker := !isAssistant()
+	if !codeModeAllowed(res.CodeMode && codeLevel.AllowsRead(), routine, readonlyReports) || worker && !workerCodeModeAllowed(res) {
+		codeLevel = codemode.LevelOff
+	} else if worker {
+		codeLevel = codemode.LevelRead
+	}
+	codeMode := codeLevel.AllowsRead()
+	primary := codeLevel == codemode.LevelPrimary
+	var codeWriteTargets, codePlanTargets []string
+	if res.CodeModeWriteTools != nil {
+		codeWriteTargets = *res.CodeModeWriteTools
+	}
+	if res.CodeModePlanTools != nil {
+		codePlanTargets = *res.CodeModePlanTools
+	}
+	folding := res.Folding || primary
+	compact := res.Folding && res.SOTASurface && !aliasMode && !primary
 	scene := toolfold.SceneMain // Compact replies from older managers were main-only.
 	if res.SOTAScene != "" {
 		scene, _ = toolfold.ParseScene(res.SOTAScene)
@@ -1001,7 +1031,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 		if os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(t.Name) {
 			continue
 		}
-		if !aliasMode && t.WorkGuideTool && !res.HideWorkSearch && isAssistant() && !isGuest() && toolSet() == "" {
+		if !primary && !aliasMode && t.WorkGuideTool && !res.HideWorkSearch && isAssistant() && !isGuest() && toolSet() == "" {
 			if work == nil {
 				work = make(map[string]bool)
 			}
@@ -1018,11 +1048,11 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			}
 			// Gemini rejects nonstring or empty enum values.
 			schema = toolschema.Portable(schema)
-			if t.Name == clipboardSetTool && !isGuest() {
+			if t.Name == clipboardSetTool && !isGuest() && !plain() {
 				schema, description = withClipboardFile(schema, description)
 			}
 		}
-		if codeMode && !foldMetaNames[t.Name] && !codemode.IsMetaTool(t.Name) {
+		if codeMode && !foldMetaNames[t.Name] && !codemode.IsMetaTool(t.Name) && (!worker || t.Access == proto.ToolAccessRead) {
 			codeCatalog = append(codeCatalog, codemode.NewToolSpec(t.Name, string(t.Access), description).
 				WithGroup(foldGroup(t.Name)).
 				WithInputSchema(schema))
@@ -1039,7 +1069,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			}
 			foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
 			continue
-		case res.Folding:
+		case folding:
 			// Protocol-layer folding (#23568): the manager plan marks the fixed scene
 			// core eager and every other permitted tool deferred. The advertisement is
 			// the eager core (sorted below) plus the two synthesized meta-tools;
@@ -1049,7 +1079,11 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			if foldMetaNames[t.Name] {
 				continue
 			}
-			if (t.DeferLoading || routine) && !compact {
+			deferLoading := t.DeferLoading || routine
+			if primary {
+				deferLoading = !toolfold.CodePrimaryDirect(t.Name)
+			}
+			if deferLoading && !compact {
 				foldEntries = append(foldEntries, toolfold.NewEntry(t.Name, foldGroup(t.Name), description, schema))
 				if !routine {
 					continue
@@ -1058,11 +1092,12 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldCore[t.Name] = true
 		}
 		tool := map[string]any{"name": t.Name, "description": description, "inputSchema": schema}
-		if isAssistant() && !t.DeferLoading && !compact {
+		if !compact && (isAssistant() && (primary || !t.DeferLoading) || !t.DeferLoading && t.Name == "report_to_supervisor") {
 			// Claude Code keeps these loaded up front (#5838); the tools the manager deferred and other MCP servers'
-			// stay behind ToolSearch (#7317).
+			// stay behind ToolSearch (#7317). Agent sessions also keep report_to_supervisor loaded up front so
+			// read-only/plan Claude Code workers never lose the reporting channel behind ToolSearch (#39513).
 			meta := map[string]any{"anthropic/alwaysLoad": true}
-			if t.PinnedLoading {
+			if isAssistant() && t.PinnedLoading && !primary {
 				meta[pinnedLoadingMeta] = true
 			}
 			tool["_meta"] = meta
@@ -1079,7 +1114,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: aliasTools,
-			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeCatalog: codeCatalog,
+			Revision: res.Revision, Session: res.Session.String(), OpIDDedup: res.OpIDDedup, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets,
 			Fold: newFoldState(foldEntries, map[string]bool{}, res.ReadHints...)}, nil
 	}
 	// The advertised prefix has the same order after a reconnect. Folding adds its meta-tools after the sorted core.
@@ -1088,13 +1123,13 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			return strings.Compare(a["name"].(string), b["name"].(string))
 		})
 	}
-	if res.Folding && (len(tools) > 0 || len(foldEntries) > 0) {
+	if folding && (primary || len(tools) > 0 || len(foldEntries) > 0) {
 		if compact {
 			if state := sotaState(ctx); state != nil {
 				state.setBudgets(res.SOTABudgets)
 			}
 			return sotaCatalog(ctx, toolSnapshot{Revision: res.Revision, Session: res.Session.String(),
-				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog}, scene, tools, res.SOTALoading), nil
+				OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets}, scene, tools, res.SOTALoading), nil
 		}
 		sortTools()
 		if routine {
@@ -1109,7 +1144,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 			foldEntries = append(foldEntries, codeExecEntry())
 		}
 		return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
+			OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets, Fold: newFoldState(foldEntries, foldCore, res.ReadHints...)}, nil
 	}
 	if len(work) > 0 {
 		cwd, err := os.Getwd()
@@ -1125,7 +1160,7 @@ func fetchToolDirectory(ctx context.Context, previous toolSnapshot) (snap toolSn
 	}
 	sortTools()
 	return toolSnapshot{Tools: tools, WorkGuide: work, Revision: res.Revision, Session: res.Session.String(),
-		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeCatalog: codeCatalog}, nil
+		OpIDDedup: res.OpIDDedup, ToolLanguage: res.ToolLanguage, CodeMode: codeMode, CodeModeLevel: codeLevel, CodeCatalog: codeCatalog, CodeWriteTargets: codeWriteTargets, CodePlanTargets: codePlanTargets}, nil
 }
 
 // The assistant's processes start this server with PERSONA_ASSISTANT / PERSONA_SESSION_ID (node/assistant.go): it
@@ -1140,6 +1175,19 @@ func isGuest() bool { return identity.Getenv("PERSONA_GUEST") == "1" }
 // toolSet is the narrower tool set the process was started with (PERSONA_TOOL_SET: "supervise", a background
 // supervisor's round, node/assistant_round.go); "" for the whole list.
 func toolSet() string { return identity.Getenv("PERSONA_TOOL_SET") }
+
+// plain: the program that started this server takes the tools as the node lists them, each under its own name, and results
+// whole (PERSONA_MCP_PLAIN, OpenCode's conversations): nothing is folded, added or cut here.
+func plain() bool { return identity.Getenv("PERSONA_MCP_PLAIN") != "" }
+
+// sayListed leaves this process's id and a newline in the file PERSONA_MCP_PLAIN names, while that file is there: whoever
+// made it reads that the tools are listed, plain, and by which process. It makes no file: nobody would read it.
+func sayListed() {
+	if f, err := os.OpenFile(identity.Getenv("PERSONA_MCP_PLAIN"), os.O_WRONLY|os.O_TRUNC, 0); err == nil {
+		_, _ = fmt.Fprintln(f, os.Getpid())
+		_ = f.Close()
+	}
+}
 
 // mcpScope names a scoped MCP server registration (PERSONA_MCP_SCOPE: "desktop" for Antigravity Desktop).
 func mcpScope() string { return strings.TrimSpace(identity.Getenv("PERSONA_MCP_SCOPE")) }

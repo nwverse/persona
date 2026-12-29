@@ -26,7 +26,7 @@ func TestRetryLaunchersPriorityAndTaskTypeGuard(t *testing.T) {
 			{Name: "cx", Agent: "codex", Source: "zshrc"},
 			{Name: "work", Agent: "claude", Source: "zshrc"},
 			{Name: "work2", Agent: "claude", Source: "zshrc"},
-			{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 		}
 		f.hello.Agents.LauncherHealth.Enabled = new(true)
 		// What agy runs when a start names no model, as a retry's alternative does: its quota failures name it (#19402).
@@ -126,7 +126,7 @@ func TestTierPickAutoSwitchAndMetadataAlignment(t *testing.T) {
 		f.launcherList = []proto.Launcher{
 			{Name: "codex", Agent: "codex", Source: "zshrc"},
 			{Name: "claude", Agent: "claude", Source: "zshrc"},
-			{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+			{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 		}
 		s := newTestService(t, f)
 		d := newFleetDevs()
@@ -317,7 +317,7 @@ func TestExplicitUserConfigurationsPreserved(t *testing.T) {
 	f.launcherList = []proto.Launcher{
 		{Name: "codex", Agent: "codex", Source: "zshrc"},
 		{Name: "claude", Agent: "claude", Source: "zshrc"},
-		{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+		{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 	}
 	s := newTestService(t, f)
 	ctx := context.Background()
@@ -411,20 +411,20 @@ func TestMachineFallbackLauncherOrder(t *testing.T) {
 	ctx := context.Background()
 
 	// When the primary launcher is unavailable on backup, auto-discovered candidates pick agy first.
-	got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", Settings{})
+	got, _ := s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
 	if got != "agy" {
 		t.Fatalf("auto-discovered machineFallbackLauncher = %q, want agy", got)
 	}
 
 	// With agy unhealthy, falls back to claude (not codex even though codex is listed first).
 	s.models().RecordHealth(ctx, "backup", "agy", models.HealthResult{Err: "API Error: Individual quota reached. Resets in 12h.", Source: models.HealthSourceCheck})
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{})
+	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{}, nil)
 	if got != "claude" {
 		t.Fatalf("agy-unhealthy machineFallbackLauncher = %q, want claude", got)
 	}
 
 	// Explicit user limit_fallbacks remain respected ahead of auto-discovered launchers.
-	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{LimitFallbacks: []string{"codex"}})
+	got, _ = s.machineFallbackLauncher(ctx, "backup", "primary", Settings{LimitFallbacks: []string{"codex"}}, nil)
 	if got != "codex" {
 		t.Fatalf("explicit limit_fallbacks machineFallbackLauncher = %q, want codex", got)
 	}
@@ -442,7 +442,7 @@ func TestReadonlyLaunchersOnIncludesAgyCompanionAndOrdersPriority(t *testing.T) 
 		{Name: "pi", Agent: "pi", Source: "zshrc"},
 		{Name: "agy-term", Agent: "agy", Source: "zshrc"},
 		{Name: "work", Agent: "claude", Source: "zshrc"},
-		{Name: "agy", Agent: "agy", Source: proto.HostAgy},
+		{Name: "agy", Agent: "agy", Source: proto.HostAgy, EnforceReadonly: true},
 	}
 	s := newStorelessService(t, f)
 	got := s.readonlyLaunchersOn(context.Background(), f.devices[1])

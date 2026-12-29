@@ -1,19 +1,23 @@
 // A task's collaboration-role stage pipeline (Labs: collaboration_roles): one calm stepper line in the chat header,
 // with progressive disclosure for the contracts, receipts, rework and hot-swap history. Loaded only when the Labs
 // switch is on; off, this component renders nothing and makes no request.
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
-import { errorText } from "../../lib/api";
+import { credentialOwner, errorText, isAbort, subscribeCredentialOwner } from "../../lib/api";
 import { announceRolePipelineChange, ROLE_PIPELINE_CHANGED_EVENT } from "../../lib/role-pipeline";
-import { useStore } from "../../lib/store";
+import { refreshTodos, useStore } from "../../lib/store";
 import {
-  cancelRolePipeline, dispatchRoleAgent, hotSwapRole, readCollaborationRoles, readRolePipeline, shortHead,
+  cancelRolePipeline, dispatchRoleAgent, hotSwapRole, newRolePipelineKey, readCollaborationRoles, readRolePipeline, resumeRolePipeline, shortHead,
   type CollaborationRole, type RolePipeline, type RolePipelineEffectiveState, type RolePipelineStage,
 } from "../../lib/role-pipeline";
 import { Button, Loading, Menu, useMenu, toast } from "../../ui/atoms";
 import { DisclosureButton } from "../../ui/Disclosure";
 import { Icon } from "../../ui/icons";
-import { matchingRolePipelineSummary, rolePipelineEffectiveState, rolePipelineStateWord, rolePipelineTone, useStoppedStage, type StoppedStage } from "./role-pipeline-status";
+import {
+  matchingRolePipelineSummary, rolePipelineAttention, rolePipelineEffectiveState, rolePipelineResumeLabelKey,
+  rolePipelineStateWord, rolePipelineTone, useStoppedStage, type StoppedStage,
+} from "./role-pipeline-status";
+import { PipelineAttentionSummary, PipelineRecoveryActions, PipelineTechnicalDetails, rolePipelineRecoveryError } from "./role-pipeline-recovery";
 import { VerifySeatPills } from "./role-pipeline-seats";
 import RolePipelineWorkflow, { WorkflowHeading, type TaskWorkflow } from "./RolePipelineWorkflow";
 
@@ -58,50 +62,104 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
     : mid && sid
       ? s.todos.find((todo) => !todo.done_at && todo.agents?.some((agent) => agent.machine_id === mid && agent.session_id === sid && !agent.released_at && !agent.dismissed_at))
       : undefined);
+  const owner = useSyncExternalStore(subscribeCredentialOwner, credentialOwner, credentialOwner);
   const taskId = todoId ?? storeTodo?.id ?? "";
   const taskManager = manager ?? storeTodo?.manager;
+  const scopeKey = JSON.stringify([owner, taskId, taskManager ?? ""]);
   // The Tasks detail can receive approval before the chat store. Re-read once when
   // its projection changes, including pending_review where polling has stopped.
   // The detail can receive fresh objects with the same projection. Only a change
   // to its bounded contents (including a seat or round change) needs a new GET.
   const summaryKey = JSON.stringify([workflow?.summary, storeTodo?.role_pipeline]);
   const knownNoPipeline = !workflow && storeTodo !== undefined && !storeTodo.role_pipeline;
-  const [pipeline, setPipeline] = useState<RolePipeline | null>(null);
-  const [loaded, setLoaded] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [roles, setRoles] = useState<CollaborationRole[]>([]);
-  const [details, setDetails] = useState(false);
+  const [pipelineState, setPipelineState] = useState<{ scope: string; value: RolePipeline | null }>({ scope: scopeKey, value: null });
+  const [loadedState, setLoadedState] = useState<{ scope: string; value: boolean }>({ scope: scopeKey, value: knownNoPipeline });
+  const [busyState, setBusyState] = useState<{ scope: string; value: boolean }>({ scope: scopeKey, value: false });
+  const [errorState, setErrorState] = useState<{ scope: string; value: string }>({ scope: scopeKey, value: "" });
+  const [rolesState, setRolesState] = useState<{ scope: string; value: CollaborationRole[] }>({ scope: scopeKey, value: [] });
+  const [detailsState, setDetailsState] = useState<{ scope: string; value: boolean }>({ scope: scopeKey, value: false });
+  const pipeline = pipelineState.scope === scopeKey ? pipelineState.value : null;
+  const loaded = loadedState.scope === scopeKey ? loadedState.value : knownNoPipeline;
+  const busy = busyState.scope === scopeKey ? busyState.value : false;
+  const error = errorState.scope === scopeKey ? errorState.value : "";
+  const roles = rolesState.scope === scopeKey ? rolesState.value : [];
+  const details = detailsState.scope === scopeKey ? detailsState.value : false;
   const swap = useMenu();
+  const swapRef = useRef(swap);
+  swapRef.current = swap;
   const reading = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const scopeEpochRef = useRef(0);
+  const readSeqRef = useRef(0);
+  const rolesSeqRef = useRef(0);
+  const mutSeqRef = useRef(0);
+  const busyRef = useRef(false);
+
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      readSeqRef.current += 1;
+      rolesSeqRef.current += 1;
+      busyRef.current = false;
+      reading.current?.abort();
+      reading.current = null;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    scopeEpochRef.current += 1;
+    readSeqRef.current += 1;
+    rolesSeqRef.current += 1;
+    busyRef.current = false;
+    reading.current?.abort();
+    reading.current = null;
+    swapRef.current.close();
+  }, [scopeKey]);
 
   const refresh = useCallback(async (poll = false) => {
+    const reqOwner = credentialOwner();
+    if (reqOwner !== owner) return;
     // A poll can wait for a slow read. A fresh task projection or a local write
     // supersedes it, including late responses from transports that ignore abort.
     if (poll && reading.current) return;
     reading.current?.abort();
     const request = new AbortController();
     reading.current = request;
+    const reqEpoch = scopeEpochRef.current;
+    const reqSeq = ++readSeqRef.current;
+    const reqScope = scopeKey;
+    const isCurrent = () =>
+      mountedRef.current &&
+      !request.signal.aborted &&
+      scopeEpochRef.current === reqEpoch &&
+      readSeqRef.current === reqSeq &&
+      credentialOwner() === reqOwner;
     try {
       const p = await readRolePipeline(taskId, taskManager, request.signal);
-      if (request.signal.aborted || (p && p.todo_id !== taskId)) return;
-      setPipeline((previous) => previous?.revision && p?.revision && previous.created_at === p.created_at &&
-        previous.revision > p.revision ? previous : p);
-      setLoaded(true);
-      setError("");
+      if (!isCurrent() || (p && p.todo_id !== taskId)) return;
+      setPipelineState((prev) => {
+        const previous = prev.scope === reqScope ? prev.value : null;
+        const next = previous?.revision && p?.revision && previous.created_at === p.created_at &&
+          previous.revision > p.revision ? previous : p;
+        return { scope: reqScope, value: next };
+      });
+      setLoadedState({ scope: reqScope, value: true });
+      setErrorState({ scope: reqScope, value: "" });
     } catch (e) {
-      if (!request.signal.aborted) setError(errorText(e));
+      if (!isCurrent() || isAbort(e)) return;
+      setErrorState({ scope: reqScope, value: errorText(e) });
     } finally {
       if (reading.current === request) reading.current = null;
     }
-  }, [taskId, taskManager]);
+  }, [owner, scopeKey, taskId, taskManager]);
 
   useEffect(() => {
-    setPipeline(null);
-    setError("");
-    setLoaded(knownNoPipeline);
+    setPipelineState({ scope: scopeKey, value: null });
+    setErrorState({ scope: scopeKey, value: "" });
+    setLoadedState({ scope: scopeKey, value: knownNoPipeline });
     return () => { reading.current?.abort(); };
-  }, [on, refresh, knownNoPipeline]);
+  }, [on, refresh, scopeKey, knownNoPipeline]);
 
   // Preserve the open receipt and keyboard focus during the approval refresh.
   useEffect(() => {
@@ -121,45 +179,105 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   useEffect(() => {
     if (!on || !taskId) return;
     const sync = (e: Event) => {
+      if (credentialOwner() !== owner) return;
       if ((e as CustomEvent<{ todoId?: string }>).detail?.todoId === taskId) void refresh();
     };
     window.addEventListener(ROLE_PIPELINE_CHANGED_EVENT, sync);
     return () => window.removeEventListener(ROLE_PIPELINE_CHANGED_EVENT, sync);
-  }, [on, taskId, refresh]);
+  }, [on, owner, taskId, refresh]);
 
   // The hot-swap menu is the only reader of the role catalog, and it exists only while a pipeline runs.
   useEffect(() => {
     if (!on || !pipeline || (pipeline.state !== "running" && pipeline.state !== "rework" && pipeline.state !== "ready")) return;
+    const reqOwner = credentialOwner();
+    if (reqOwner !== owner) return;
+    const reqEpoch = scopeEpochRef.current;
+    const reqSeq = ++rolesSeqRef.current;
+    const reqScope = scopeKey;
     let cancelled = false;
-    void readCollaborationRoles(taskManager).then((list) => { if (!cancelled) setRoles(list); }).catch(() => {});
-    return () => { cancelled = true; };
-  }, [on, pipeline, taskManager]);
+    void readCollaborationRoles(taskManager).then((list) => {
+      if (
+        cancelled ||
+        !mountedRef.current ||
+        scopeEpochRef.current !== reqEpoch ||
+        rolesSeqRef.current !== reqSeq ||
+        credentialOwner() !== reqOwner
+      ) return;
+      setRolesState({ scope: reqScope, value: list });
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+      if (rolesSeqRef.current === reqSeq) rolesSeqRef.current += 1;
+    };
+  }, [on, owner, scopeKey, pipeline, taskManager]);
 
-  const swapTo = useCallback(async (role: string) => {
-    swap.close();
-    setBusy(true);
+  const runMutation = useCallback(async (
+    work: () => Promise<RolePipeline>,
+    opts: { refreshTodos?: boolean; successToast?: string; recovery?: boolean; refreshOnError?: boolean },
+  ) => {
+    const reqOwner = credentialOwner();
+    if (!mountedRef.current || busyRef.current || reqOwner !== owner) return;
+    const reqEpoch = scopeEpochRef.current;
+    const reqMutSeq = ++mutSeqRef.current;
+    const reqScope = scopeKey;
+    const reqTaskId = taskId;
+    busyRef.current = true;
+    setBusyState({ scope: reqScope, value: true });
     try {
-      setPipeline(await hotSwapRole(taskId, taskManager, role, t("role-pipeline.hot_swap_reason")));
-      announceRolePipelineChange(taskId);
-      toast(t("role-pipeline.hot_swapped", { role }), "ok");
+      const next = await work();
+      if (credentialOwner() !== reqOwner) return;
+      // Same-owner reconciliation survives local unmounts or task switches; only local UI state is fenced by mount/epoch.
+      announceRolePipelineChange(reqTaskId);
+      if (opts.refreshTodos) void refreshTodos();
+      if (mountedRef.current && scopeEpochRef.current === reqEpoch) {
+        if (!next || next.todo_id === reqTaskId) setPipelineState({ scope: reqScope, value: next });
+        if (opts.successToast) toast(opts.successToast, "ok");
+      }
     } catch (e) {
-      toast(errorText(e), "error");
+      if (credentialOwner() !== reqOwner) return;
+      if (opts.recovery) {
+        const { text, refresh: shouldRefresh } = rolePipelineRecoveryError(e);
+        if (shouldRefresh) {
+          announceRolePipelineChange(reqTaskId);
+          void refreshTodos();
+        }
+        if (mountedRef.current && scopeEpochRef.current === reqEpoch) toast(text, "error");
+      } else if (mountedRef.current && scopeEpochRef.current === reqEpoch) {
+        toast(errorText(e), "error");
+        if (opts.refreshOnError) void refresh();
+      }
     } finally {
-      setBusy(false);
+      if (mutSeqRef.current === reqMutSeq && scopeEpochRef.current === reqEpoch) {
+        busyRef.current = false;
+        if (mountedRef.current) setBusyState({ scope: reqScope, value: false });
+      }
     }
-  }, [taskId, taskManager, swap]);
+  }, [owner, scopeKey, taskId, refresh]);
+
+  const swapTo = useCallback(async (role: CollaborationRole) => {
+    swapRef.current.close();
+    await runMutation(
+      () => hotSwapRole(taskId, taskManager, role.role, t("role-pipeline.hot_swap_reason"), {
+        runtime: role.runtime, model: role.model, launcher: role.launcher,
+        expectedRevision: pipeline?.revision, idempotencyKey: newRolePipelineKey(),
+      }),
+      { recovery: true, successToast: t("role-pipeline.hot_swapped", { role: role.role }) },
+    );
+  }, [runMutation, taskId, taskManager, pipeline?.revision]);
 
   const cancel = useCallback(async () => {
-    setBusy(true);
-    try {
-      setPipeline(await cancelRolePipeline(taskId, taskManager));
-      announceRolePipelineChange(taskId);
-    } catch (e) {
-      toast(errorText(e), "error");
-    } finally {
-      setBusy(false);
-    }
-  }, [taskId, taskManager]);
+    await runMutation(
+      () => cancelRolePipeline(taskId, taskManager, { expectedRevision: pipeline?.revision, idempotencyKey: newRolePipelineKey() }),
+      { recovery: true, refreshTodos: true },
+    );
+  }, [runMutation, taskId, taskManager, pipeline?.revision]);
+
+  const resume = useCallback(async () => {
+    await runMutation(
+      () => resumeRolePipeline(taskId, taskManager),
+      { recovery: true, refreshTodos: true },
+    );
+  }, [runMutation, taskId, taskManager]);
 
   const attempts = useMemo(() => pipeline?.attempts ?? [], [pipeline]);
   const lastRework = pipeline?.reworks?.at(-1);
@@ -184,10 +302,20 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
 
   const state = rolePipelineEffectiveState(matchedSummary ?? pipeline)!;
   const stoppedState = state === "receipt_missing" || state === "interrupted" || state === "usage_limit" || state === "failed";
+  // Gate writes on the server's effective projection, as the dock does: a stored running document can still be
+  // externally waiting or closed, which the hot-swap and cancel routes refuse.
+  const storedActive = pipeline.state === "ready" || pipeline.state === "running" || pipeline.state === "rework";
+  const canHotSwap = state !== "task_waiting" && state !== "closed" &&
+    (state === "ready" || state === "running" || state === "rework" || (stoppedState && storedActive));
+  const canCancel = state !== "pending_review" && state !== "completed" && state !== "cancelled" && state !== "task_waiting" && state !== "closed";
   const active = state === "running" || state === "rework" || state === "ready" || stoppedState;
   const rework = state === "rework" || state === "needs_user";
   const blocked = state === "blocked";
-  const attention = rework || blocked;
+  const attentionState = rolePipelineAttention(matchedSummary ?? pipeline);
+  const ownerAction = attentionState === "owner_action_required";
+  const hasSuggested = (matchedSummary?.suggested_actions?.length ?? 0) > 0;
+  const canResume = blocked && pipeline.state === "needs_user" && !hasSuggested;
+  const attention = ownerAction || rework || blocked;
   const showStageMarker = active || attention;
   const currentStage = pipeline.stages[pipeline.current];
   const parallelCurrent = (currentStage?.parallel_roles?.length ?? 0) > 1 || (currentStage?.verify_seats?.length ?? 0) > 1;
@@ -201,24 +329,19 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
   const assigned = pipeline.stages[pipeline.current]?.personal_agent;
   const turn = pipeline.personal_turn;
   const send = async () => {
-    if (!pipeline.revision || busy) return;
-    setBusy(true);
-    try {
-      setPipeline(await dispatchRoleAgent(taskId, taskManager, pipeline.revision));
-      announceRolePipelineChange(taskId);
-    } catch (e) {
-      toast(errorText(e), "error");
-      void refresh();
-    } finally {
-      setBusy(false);
-    }
+    if (!pipeline.revision || busyRef.current) return;
+    const rev = pipeline.revision;
+    await runMutation(() => dispatchRoleAgent(taskId, taskManager, rev), { refreshOnError: true });
   };
-  const attentionFinding = attention ? (matchedSummary?.last_finding || lastRework?.findings[0] || currentAttempt?.summary || "") : "";
-  const attentionHead = matchedSummary?.last_head || lastRework?.head || currentAttempt?.head || "";
+  // Older managers put unrestricted diagnostic text in last_finding.
+  const attentionFinding = attention ? matchedSummary?.human_reason : undefined;
+  const attentionHead = attention ? shortHead(matchedSummary?.last_head || lastRework?.head || currentAttempt?.head) : "";
   const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
     (state === "pending_review" && workflow.userCheck));
   return (
-    <section data-role-pipeline={state} aria-label={title || t("role-pipeline.title")}
+    <section data-role-pipeline={state} data-role-pipeline-attention={attentionState}
+      data-role-pipeline-handler={matchedSummary?.handler?.kind}
+      aria-label={title || t("role-pipeline.title")}
       className={workflow ? "min-w-0 rounded-control border border-line bg-surface" : "shrink-0 border-b border-line bg-surface"}>
       <div className="flex min-h-12 min-w-0 items-center gap-1.5 px-3 py-1.5 sm:gap-2 sm:px-4">
         {workflow ? <WorkflowHeading workflow={workflow} pipeline={pipeline} /> : <>
@@ -254,16 +377,42 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           <span role="status" className="truncate">{needsInput ? t("role-pipeline.awaiting_agent") : stateLabel(pipeline, state, stopped)}</span>
           {!workflow && stateHead(pipeline, state) && <span className="hidden sm:inline"> · {stateHead(pipeline, state)}</span>}
         </span>
-        {active && (
+        {canHotSwap && (
           <button type="button" data-testid="role-pipeline-hotswap" disabled={busy || parallelCurrent || Boolean(assigned && (!turn || (turn.id && !turn.session_key))) || roles.length === 0 || Boolean(swap.anchor)}
             onClick={swap.open} aria-label={t("role-pipeline.hot_swap")}
             className="touch-hit shrink-0 rounded-full bg-field px-1.5 py-0.5 text-xs text-ink-2 hover:bg-hover disabled:opacity-50">
             <Icon name="arrowLeftRight" size={11} />
           </button>
         )}
-        <DisclosureButton kind="details" open={details} onToggle={() => setDetails((v) => !v)}
+        <DisclosureButton kind="details" open={details} onToggle={() => setDetailsState((cur) => ({ scope: scopeKey, value: cur.scope === scopeKey ? !cur.value : true }))}
           data-role-pipeline-details-toggle className="shrink-0" />
       </div>
+      {!workflow && matchedSummary && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2 px-3 pb-1.5 sm:px-4">
+          <PipelineAttentionSummary summary={matchedSummary} className="text-xs" />
+        </div>
+      )}
+      {(canResume || (hasSuggested && canCancel)) && (
+        <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2 sm:px-4" data-role-pipeline-blocked-actions>
+          {canCancel && (
+            <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()} testId="role-pipeline-cancel">
+              {t("role-pipeline.cancel")}
+            </Button>
+          )}
+          {canResume && (
+            <Button size="sm" tone="secondary" busy={busy} onClick={() => void resume()} testId="role-pipeline-resume">
+              {t(rolePipelineResumeLabelKey(pipeline))}
+            </Button>
+          )}
+        </div>
+      )}
+      {!workflow && matchedSummary && (
+        <div className="px-3 pb-2 sm:px-4">
+          <PipelineRecoveryActions todoId={taskId} manager={taskManager} summary={matchedSummary}
+            revision={pipeline.revision ?? matchedSummary.revision} onChanged={() => void refresh()} />
+          <PipelineTechnicalDetails summary={matchedSummary} className="mt-1" />
+        </div>
+      )}
       {active && assigned && turn && (
         <div className="flex min-w-0 items-center gap-2 px-4 pb-1.5 text-xs text-ink-2" data-personal-stage>
           <span className="min-w-0 truncate">{assigned.name}</span>
@@ -272,6 +421,8 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       )}
       {workflow ? <RolePipelineWorkflow pipeline={pipeline}
         workflow={matchedSummary ? { ...workflow, summary: matchedSummary } : workflow} stopped={stopped}
+        todoId={taskId} manager={taskManager} revision={pipeline.revision ?? matchedSummary?.revision}
+        onChanged={() => void refresh()}
         currentLabel={state === "running" && !turn ? t("role-pipeline.current_stage") : stateLabel(pipeline, state)} />
         : pipeline.stages.map((stage, i) => {
           const seats = matchedSummary?.stages[i]?.verify_seats ?? stage.verify_seats;
@@ -290,13 +441,13 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
           label: `${r.role} · ${r.name}`,
           detail: r.purpose,
           checked: pipeline.stages[pipeline.current]?.role === r.role,
-          onSelect: () => void swapTo(r.role),
+          onSelect: () => void swapTo(r),
         }))} />
       )}
-      {!workflow && ((rework && lastRework && (lastRework.findings.length > 0 || lastRework.head)) || attentionFinding) && (
+      {!workflow && (attentionFinding || attentionHead) && (
         <div data-role-pipeline-findings className="flex min-w-0 items-center gap-1.5 px-4 pb-1.5 text-xs text-orange">
-          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{shortHead(attentionHead)}</span>}
-          {attentionFinding && <span className="min-w-0 truncate">{attentionFinding}</span>}
+          {attentionHead && <span className="shrink-0 font-mono text-ink-3">{attentionHead}</span>}
+          {attentionFinding && <span className="min-w-0 [overflow-wrap:anywhere]">{attentionFinding}</span>}
         </div>
       )}
       {details && (
@@ -344,9 +495,9 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
               ))}
             </div>
           ) : null}
-          {active && (
+          {canCancel && !canResume && (
             <div className="mt-2 flex justify-end">
-              <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()}>{t("role-pipeline.cancel")}</Button>
+              <Button size="sm" tone="quiet" disabled={busy} onClick={() => void cancel()} testId="role-pipeline-details-cancel">{t("role-pipeline.cancel")}</Button>
             </div>
           )}
         </div>

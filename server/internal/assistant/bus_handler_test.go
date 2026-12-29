@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -61,8 +62,7 @@ func TestRelayedRequestsShareTheHandler(t *testing.T) {
 	b.helloOnce.Do(func() { close(b.helloed) })
 	service := func(title string) *Service {
 		s := New(Options{Hub: newFakeHub()})
-		s.inbox.init()
-		s.inbox.items["x"] = &InboxItem{ID: "x", Title: title, UpdatedAt: time.Now()}
+		s.inbox.look().Items()["x"] = &InboxItem{ID: "x", Title: title, UpdatedAt: time.Now()}
 		return s
 	}
 	get := func(s *Service) string {
@@ -82,12 +82,13 @@ func TestRelayedRequestsShareTheHandler(t *testing.T) {
 	if body := get(first); !strings.Contains(body, `"title":"first"`) {
 		t.Fatalf("first service: %s", body)
 	}
-	kept := b.httpH
+	kept := &struct{ http.Handler }{b.httpH} // stands in for the handler: a func value cannot be compared
+	b.httpH = kept
 	get(first)
-	if b.httpH != kept {
+	if b.httpH != http.Handler(kept) {
 		t.Fatal("the handler was built again for the same service")
 	}
-	if body := get(second); !strings.Contains(body, `"title":"second"`) || b.httpH == kept {
+	if body := get(second); !strings.Contains(body, `"title":"second"`) || b.httpH == http.Handler(kept) {
 		t.Fatalf("the new service is not the one answering: %s", body)
 	}
 }

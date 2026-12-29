@@ -155,11 +155,11 @@ func TestRecoverTaskStartsUsesWorkspaceBudgetAndKeepsLiveStart(t *testing.T) {
 	if err := s.savePlan(ctx, p); err != nil {
 		t.Fatal(err)
 	}
-	claim, ok := s.claimTaskStart(live.TodoID)
+	claim, ok := s.tasks.starts.Claim(live.TodoID)
 	if !ok {
 		t.Fatal("could not claim the live start")
 	}
-	t.Cleanup(func() { s.endTaskStart(live.TodoID, claim, proto.Session{}) })
+	t.Cleanup(func() { s.tasks.starts.Finish(claim, proto.Session{}, false) })
 
 	if err := s.recoverTaskStarts(ctx, before); err != nil {
 		t.Fatal(err)
@@ -288,13 +288,13 @@ func (st *pausingRecoveryCompletionStore) EditTodo(ctx context.Context, id strin
 	return row, err
 }
 
-func (st *pausingRecoveryCompletionStore) TaskPlan(ctx context.Context, id string) (*db.TaskPlanRow, error) {
-	row, err := st.DB.TaskPlan(ctx, id)
+func (st *pausingRecoveryCompletionStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
+	rows, err := st.DB.TaskPlansByID(ctx, ids)
 	select {
 	case st.planRead <- struct{}{}:
 	default:
 	}
-	return row, err
+	return rows, err
 }
 
 func TestRecoverTaskStartsKeepsConcurrentCompletion(t *testing.T) {

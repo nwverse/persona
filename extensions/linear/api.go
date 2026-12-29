@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -19,7 +21,23 @@ var (
 	errUnavailable = errors.New("Linear could not be reached; try again later")
 	errNotFound    = errors.New("Linear could not find that item")
 	errRateLimited = errors.New("Linear rate limit reached; try again later")
+	// errRejected is a definite refusal: Linear answered and did not apply the operation.
+	errRejected = errors.New("Linear rejected the operation")
+
+	authTokenSecretRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"'` + "`" + `,;)\]]+`)
 )
+
+// notApplied reports that Linear certainly did not carry out a write: it answered and refused.
+// Any other error (a timeout, a lost or unreadable answer, a server error) leaves the outcome
+// unknown.
+func notApplied(err error) bool {
+	for _, e := range []error{errToken, errNotFound, errRateLimited, errRejected} {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
+}
 
 type client struct {
 	url, key string
@@ -32,9 +50,57 @@ func newClient(url, key string) *client {
 	}}
 }
 
+func scrubURLUserinfo(text string) string {
+	if !strings.Contains(text, "://") || !strings.Contains(text, "@") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	for i := 0; i < len(text); {
+		idx := strings.Index(text[i:], "://")
+		if idx < 0 {
+			out.WriteString(text[i:])
+			break
+		}
+		authStart := i + idx + 3
+		out.WriteString(text[i:authStart])
+		rest := text[authStart:]
+		end := strings.IndexAny(rest, "/?# \t\r\n\"'<>()[]")
+		if end < 0 {
+			end = len(rest)
+		}
+		authority := rest[:end]
+		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+			out.WriteString("[redacted]@")
+			out.WriteString(authority[at+1:])
+		} else {
+			out.WriteString(authority)
+		}
+		i = authStart + end
+	}
+	return out.String()
+}
+
+func sanitizeSecret(text, secret string) string {
+	if text == "" {
+		return ""
+	}
+	text = scrubURLUserinfo(text)
+	if secret != "" {
+		text = strings.ReplaceAll(text, secret, "[redacted]")
+		if escaped := url.QueryEscape(secret); escaped != "" && escaped != secret {
+			text = strings.ReplaceAll(text, escaped, "[redacted]")
+		}
+	}
+	return authTokenSecretRe.ReplaceAllString(text, "${1} [redacted]")
+}
+
 func (c *client) call(ctx context.Context, query string, variables map[string]any, out any) error {
 	if c.key == "" {
 		return errors.New("Linear personal API key is not configured")
+	}
+	if strings.ContainsAny(c.key, "\x00\r\n") {
+		return errToken
 	}
 	data, err := json.Marshal(graphRequest{Query: query, Variables: variables})
 	if err != nil {
@@ -49,11 +115,20 @@ func (c *client) call(ctx context.Context, query string, variables map[string]an
 	req.Header.Set("Accept", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errUnavailable, err)
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		if ce := ctx.Err(); ce != nil {
+			return fmt.Errorf("%w: %w", errUnavailable, ce)
+		}
+		return fmt.Errorf("%w: %s", errUnavailable, sanitizeSecret(err.Error(), c.key))
 	}
 	defer res.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
 	if err != nil {
+		if ce := ctx.Err(); ce != nil {
+			return fmt.Errorf("%w: %w", errUnavailable, ce)
+		}
 		return errUnavailable
 	}
 	if len(body) > 4<<20 {
@@ -64,8 +139,18 @@ func (c *client) call(ctx context.Context, query string, variables map[string]an
 		return errToken
 	case http.StatusNotFound:
 		return errNotFound
+	case http.StatusRequestTimeout:
+		return errUnavailable
 	case http.StatusTooManyRequests:
 		return errRateLimited
+	}
+	if res.StatusCode >= 400 && res.StatusCode < 500 {
+		// Linear reports a rate limit and invalid input as HTTP 400 with the usual error envelope.
+		var envelope graphResponse
+		if json.Unmarshal(body, &envelope) == nil && len(envelope.Errors) > 0 {
+			return graphError(envelope, c.key)
+		}
+		return fmt.Errorf("%w: HTTP %d", errRejected, res.StatusCode)
 	}
 	if res.StatusCode != http.StatusOK {
 		return fmt.Errorf("Linear returned HTTP %d", res.StatusCode)
@@ -75,12 +160,16 @@ func (c *client) call(ctx context.Context, query string, variables map[string]an
 		return errors.New("Linear returned invalid JSON")
 	}
 	if len(envelope.Errors) > 0 {
-		return graphError(envelope)
+		return graphError(envelope, c.key)
 	}
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(envelope.Data, out); err != nil {
+	trimmed := bytes.TrimSpace(envelope.Data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return errors.New("Linear returned an unexpected response shape")
+	}
+	if err := json.Unmarshal(trimmed, out); err != nil {
 		return errors.New("Linear returned an unexpected response shape")
 	}
 	return nil
@@ -108,7 +197,7 @@ const issueQuery = `query Issue($id: String!) {
     id identifier title description priority estimate url branchName dueDate createdAt updatedAt
     state { id name type color } team { id key name } assignee { id name displayName } project { id name }
     cycle { id number name startsAt endsAt } projectMilestone { id name } parent { id identifier title }
-    labels(first: 20) { nodes { id name color } }
+    labels(first: 20) { nodes { id name color } pageInfo { hasNextPage } }
     children(first: 50) { nodes { id identifier title priority state { id name type color } assignee { id name displayName } } }
     attachments(first: 20) { nodes { id title subtitle url sourceType } }
     comments(first: 50) { nodes { id body createdAt user { id name displayName } } }
@@ -159,10 +248,12 @@ func (c *client) teams(ctx context.Context) ([]team, error) {
 // listings see every state.
 func (c *client) restStates(ctx context.Context, t *team) error {
 	page := t.States.PageInfo
+	seen := map[string]bool{}
 	for n := 0; page.HasNextPage; n++ {
-		if n == maxStatePages || page.EndCursor == "" {
+		if n == maxStatePages || page.EndCursor == "" || seen[page.EndCursor] {
 			return errors.New("Linear returned too many workflow state pages")
 		}
+		seen[page.EndCursor] = true
 		var out struct {
 			Team *struct {
 				States connection[state] `json:"states"`

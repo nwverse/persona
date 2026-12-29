@@ -1,4 +1,5 @@
 import SwiftUI
+import PersonaWire
 import Testing
 import UIKit
 @testable import Persona
@@ -57,5 +58,578 @@ import UIKit
         if let list = view as? UICollectionView { return list }
         for sub in view.subviews { if let list = collectionView(in: sub) { return list } }
         return nil
+    }
+
+    /// Out-of-range `List` cell geometry spikes (e.g. 60–80 pt global safe-area fallback during page switches) are
+    /// rejected before reaching `LayoutEchoGuard`, preventing the top-left Assistant header from jumping right or
+    /// locking out subsequent genuine insets. Expanded Duo regular sidebars always keep a deterministic leading inset.
+    @Test func rowsLeadingRejectsGlobalSafeAreaSpikesAndKeepsDuoHeaderAligned() {
+        let ui = AssistantSidebarUI()
+        ui.placeRows(at: Theme.Space.s) // 8 pt nominal plain-list row inset
+        #expect(ui.rowsLeading == Theme.Space.s)
+
+        // Transient safe-area / global coordinate spikes must never overwrite `rowsLeading` or poison echo guard.
+        for bogus: CGFloat in [-16, 60, 76, 84, 400, .nan, .infinity] {
+            ui.placeRows(at: bogus)
+            #expect(ui.rowsLeading == Theme.Space.s, "bogus inset \(bogus) must be rejected")
+        }
+
+        // A genuine in-range change immediately after rejected spikes is still accepted.
+        ui.placeRows(at: Theme.Space.l)
+        #expect(ui.rowsLeading == Theme.Space.l)
+
+        // Expanded Duo regular sidebar ignores dynamic `rowsLeading` and stays locked to the Main Chat tile alignment.
+        let expectedDuoLeading = Theme.Space.s + AssistantSidebar.headShift
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: nil, duoRegular: true) == expectedDuoLeading)
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: 76, duoRegular: true) == expectedDuoLeading)
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: Theme.Space.l, duoRegular: true) == expectedDuoLeading)
+
+        // Non-Duo layouts still accept valid in-range measurements and fall back safely on out-of-range values.
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: Theme.Space.s, duoRegular: false) == Theme.Space.s + AssistantSidebar.headShift)
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: 76, duoRegular: false) == Theme.Space.xl)
+        #expect(AssistantSidebar.unifiedHeaderLeading(rowsLeading: -4, duoRegular: false) == Theme.Space.xl)
+    }
+
+    /// The sidebar top-left fold button stays borderless (no circular glass/fill frame) with a 44 pt tap target.
+    @Test func sidebarFoldButtonIsBorderlessWithComfortableTapTarget() throws {
+        let appleRoot = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: appleRoot.appending(path: "Persona/Views/Assistant/AssistantSidebar.swift"), encoding: .utf8)
+        let marker = try #require(source.range(of: "if part == .header {"))
+        let end = try #require(source.range(of: "} else if besideBar {", range: marker.upperBound..<source.endIndex))
+        let snippet = String(source[marker.lowerBound..<end.lowerBound])
+        #expect(!snippet.contains("AssistantTopBar.circle("), "fold button must not wrap in circular glass surface")
+        #expect(snippet.contains("Theme.Size.tapTarget"))
+        #expect(snippet.contains(".contentShape(.rect)"))
+        #expect(snippet.contains("sidebar-fold-column"))
+    }
+
+    /// Coordinated sidebar ↔ `DuoLeadingIconRail` transition moves the divider monotonically (`320 ↔ 56`),
+    /// never shows the rail alongside a half-collapsed sidebar, and keeps portrait overlay detail stationary.
+    @Test func coordinatedSidebarRailTransitionIsMonotonicWithoutOverlap() {
+        #expect(SplitColumnState.shouldUseCoordinatedToggle(hasLeadingRail: true, reduceMotion: false, hasSplit: true))
+        #expect(!SplitColumnState.shouldUseCoordinatedToggle(hasLeadingRail: false, reduceMotion: false, hasSplit: true))
+        #expect(!SplitColumnState.shouldUseCoordinatedToggle(hasLeadingRail: true, reduceMotion: true, hasSplit: true))
+        #expect(!SplitColumnState.shouldUseCoordinatedToggle(hasLeadingRail: true, reduceMotion: false, hasSplit: false))
+
+        let landscape = SplitRailTransitionGeometry(totalWidth: 951, sidebarWidth: 320, railWidth: 56, beside: true)
+        let start = landscape.frame(progress: 0, expanding: false)
+        let mid = landscape.frame(progress: 0.5, expanding: false)
+        let end = landscape.frame(progress: 1, expanding: false)
+
+        // Collapse start: full sidebar open, rail completely hidden, detail at 320.
+        #expect(start.dividerX == 320)
+        #expect(start.sidebarAlpha == 1)
+        #expect(start.railAlpha == 0)
+        #expect(start.detailLeadingX == 320)
+
+        // Mid-collapse: rail is still hidden (zero rail + half-sidebar overlap) and detail has monotonically expanded.
+        #expect(mid.dividerX == 188)
+        #expect(mid.railAlpha == 0)
+        #expect(mid.sidebarAlpha == 1)
+        #expect(mid.detailLeadingX == 188)
+        #expect(mid.detailLeadingX < start.detailLeadingX)
+
+        // Collapse end: exact rail landing at 56 pt, sidebar gone, rail fully visible.
+        #expect(end.dividerX == 56)
+        #expect(end.sidebarAlpha == 0)
+        #expect(end.railAlpha == 1)
+        #expect(end.detailLeadingX == 56)
+
+        // Monotonic sweep across 20 steps: divider and detail leading edge never reverse or jump.
+        var lastDivider = CGFloat.infinity
+        for step in 0...20 {
+            let f = landscape.frame(progress: CGFloat(step) / 20, expanding: false)
+            #expect(f.dividerX <= lastDivider + 0.001)
+            #expect(f.detailLeadingX == f.dividerX)
+            lastDivider = f.dividerX
+        }
+
+        // Expand is the clean mirror from 56 → 320.
+        let expStart = landscape.frame(progress: 0, expanding: true)
+        let expMid = landscape.frame(progress: 0.5, expanding: true)
+        let expEnd = landscape.frame(progress: 1, expanding: true)
+        #expect(expStart.dividerX == 56 && expStart.railAlpha == 1 && expStart.sidebarAlpha == 0)
+        #expect(expMid.dividerX == 188 && expMid.railAlpha == 0 && expMid.sidebarAlpha == 1)
+        #expect(expEnd.dividerX == 320 && expEnd.railAlpha == 0 && expEnd.sidebarAlpha == 1)
+
+        // Portrait overlay (`beside == false`): detail leading edge stays fixed at 56 pt across the entire fold (zero reflow).
+        let portrait = SplitRailTransitionGeometry(totalWidth: 669, sidebarWidth: 264, railWidth: 56, beside: false)
+        for step in 0...10 {
+            let f = portrait.frame(progress: CGFloat(step) / 10, expanding: false)
+            #expect(f.detailLeadingX == 56)
+        }
+        #expect(portrait.frame(progress: 0, expanding: false).overlayDimAlpha == Theme.Split.overDim)
+        #expect(portrait.frame(progress: 1, expanding: false).overlayDimAlpha == 0)
+    }
+
+    /// Duo expanded sidebar density: compact default width (~264 pt), portrait overlay preserved, adaptive 1-row grid
+    /// for ≤ 5 nav entries (eliminating an orphan 2nd-row "More"), and Moshi-style divider resize + threshold collapse.
+    @Test func duoSidebarDensityAdaptiveGridAndThresholdCollapse() {
+        #expect(Theme.Size.sidebarPhone >= 256 && Theme.Size.sidebarPhone <= 268)
+        #expect(Theme.Size.sidebarPhone == 264)
+        #expect(669 - Theme.Size.sidebarPhone < Theme.Size.splitPageMinPhone, "Duo portrait keeps overlay posture")
+        #expect(951 - Theme.Size.sidebarPhone >= Theme.Size.splitPageMinPhone, "Duo landscape keeps side-by-side posture")
+
+        // Adaptive nav grid fits 1..5 entries on a single compact row and wraps to 4 columns for 6+.
+        #expect(AssistantSidebar.duoGridColumnCount(for: 1) == 1)
+        #expect(AssistantSidebar.duoGridColumnCount(for: 4) == 4)
+        #expect(AssistantSidebar.duoGridColumnCount(for: 5) == 5)
+        #expect(AssistantSidebar.duoGridColumnCount(for: 6) == 4)
+        #expect(AssistantSidebar.duoGridColumnCount(for: 8) == 4)
+
+        // Moshi-style divider drag resize & threshold collapse model.
+        let model = SidebarDragResizeModel(
+            minWidth: Theme.Split.phoneWidthMin,
+            maxWidth: Theme.Split.phoneWidthMax,
+            collapseThreshold: Theme.Split.phoneCollapseThreshold,
+            defaultWidth: Theme.Size.sidebarPhone,
+            railWidth: Theme.Shell.tabBarItemWidth
+        )
+        // Normal resize right stays unarmed and clamps within [220, 340].
+        let wider = model.sample(startWidth: 264, dx: 40, opening: false)
+        #expect(wider.line == 304 && !wider.collapseArmed && wider.scrimAlpha == 0)
+        #expect(model.outcome(line: wider.line, velocity: 0, opening: false, beside: true) == .resize(width: 304))
+
+        // Dragging right past maxWidth clamps cleanly.
+        let overMax = model.sample(startWidth: 264, dx: 200, opening: false)
+        #expect(overMax.line == 340 && !overMax.collapseArmed)
+
+        // Narrowing between threshold (180) and minWidth (220) stays unarmed and snaps back to minWidth on release.
+        let nearMin = model.sample(startWidth: 264, dx: -70, opening: false)
+        #expect(nearMin.line == 194 && !nearMin.collapseArmed && nearMin.scrimAlpha == 0)
+        #expect(model.outcome(line: nearMin.line, velocity: 0, opening: false, beside: true) == .resize(width: 220))
+
+        // Crossing below collapse threshold (180) arms collapse with dark scrim + centered ×, collapsing on release.
+        let armed = model.sample(startWidth: 264, dx: -100, opening: false)
+        #expect(armed.line == 164 && armed.collapseArmed && armed.scrimAlpha == Theme.Split.collapseScrim)
+        #expect(model.outcome(line: armed.line, velocity: 0, opening: false, beside: true) == .collapse(landingLine: 56))
+
+        // Pulling back above threshold before release disarms collapse and restores normal appearance.
+        let disarmed = model.sample(startWidth: 264, dx: -40, opening: false)
+        #expect(disarmed.line == 224 && !disarmed.collapseArmed && disarmed.scrimAlpha == 0)
+        #expect(model.outcome(line: disarmed.line, velocity: 0, opening: false, beside: true) == .resize(width: 224))
+
+        // Fast leftward fling collapses immediately even above threshold.
+        #expect(model.outcome(line: 240, velocity: -700, opening: false, beside: true) == .collapse(landingLine: 56))
+
+        // Dragging right from collapsed rail past halfway reopens to defaultWidth.
+        #expect(model.outcome(line: 200, velocity: 0, opening: true, beside: true) == .resize(width: 264))
+        #expect(model.outcome(line: 90, velocity: 0, opening: true, beside: true) == .collapse(landingLine: 56))
+    }
+}
+
+/// The regular Duo header has only the whole-section fold and New Chat. Group folds stay in the list;
+/// pin capability, an empty list and a saved fold must never introduce another header control.
+@MainActor @Suite(.serialized)
+struct DuoChatsHeadingTests {
+    enum Content: CaseIterable { case pinned, legacy, empty }
+
+    @Test(arguments: Content.allCases, [(false, false), (false, true), (true, false), (true, true)])
+    func headingAndGroupFolds(content: Content, presentation: (Bool, Bool)) async throws {
+        let (regular, folded) = presentation
+        try automation(true)
+        defer { try? automation(false) }
+        let keys = ["sidebar.fold.chats", "sidebar.fold.directions", "assistant.sidebar.recent.folded"]
+        let saved = keys.map { UserDefaults.standard.object(forKey: $0) }
+        defer {
+            for (key, value) in zip(keys, saved) {
+                if let value { UserDefaults.standard.set(value, forKey: key) }
+                else { UserDefaults.standard.removeObject(forKey: key) }
+            }
+        }
+        let chatsFold = StoredValue(wrappedValue: false, keys[0])
+        let directionsFold = StoredValue(wrappedValue: false, keys[1])
+        let recentFold = StoredValue(wrappedValue: false, keys[2])
+        chatsFold.wrappedValue = folded
+        directionsFold.wrappedValue = false
+        recentFold.wrappedValue = false
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "duo-heading-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.forgetRestoredForTests()
+        model.apiForTests = FakeHub().client
+        let pins = content == .pinned
+        let leaders = content == .empty ? "[]" : #"["direction"]"#
+        let settings = """
+        {"machine_id":"hub","launcher":"claude","cwd":"/work","conversations":[],
+         "leaders":\(leaders),"conversation_pins_supported":\(pins),"conversation_pins_orthogonal":\(pins),
+         "pinned_conversations":[{"conversation_id":"direction","machine_id":"hub"}]}
+        """
+        model.assistantSettingsSaved(try JSON.decoder.decode(APIClient.AssistantState.self, from: Data(settings.utf8)))
+        if content != .empty {
+            let sessions = try ["direction", "recent"].map { id in
+                try JSON.decoder.decode(Session.self, from: Data("""
+                {"machine_id":"hub","session_id":"\(id)","title":"\(id)","assistant":true,
+                 "status":"idle","state":"idle","updated_at":"2026-12-27T00:00:00Z"}
+                """.utf8))
+            }
+            model.applySessions([MachineRef(group: "", id: "hub"): sessions])
+            #expect(model.assistantConversations.count == 2)
+        }
+        var created = 0
+        let sidebar = AssistantSidebar(current: nil, open: { _ in }, openDirectionAgent: { _ in },
+                                       newConversation: { created += 1 }, openProfile: {}, openRoutines: {},
+                                       openKnowledge: {}, openSettings: nil, drawer: nil, part: .rows)
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.rootViewController = UIHostingController(rootView:
+            List { sidebar }.listStyle(.plain).frame(width: 360)
+                .environment(model).environment(\.duoRegularWindow, regular))
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        func elements() -> [RuntimeCLI.Element] {
+            window.layoutIfNeeded()
+            return RuntimeCLI.elements(matching: [:]).filter { RuntimeCLI.view(of: $0.object)?.window === window }
+        }
+        func find(_ id: String) -> RuntimeCLI.Element? { elements().first { $0.id == id } }
+        func settle() async throws { try await Task.sleep(for: .milliseconds(300)); window.layoutIfNeeded() }
+        try await settle()
+        let heading = try #require(find("sidebar-fold-chats"))
+        #expect(heading.value == String(localized: folded ? "Collapsed" : "Expanded"))
+        #expect(find("sidebar-chats-filter-toggle") == nil, "the redundant header control stays removed")
+        #expect((find("sidebar-chats-add") != nil) == regular, "compact keeps its existing header")
+        if regular {
+            try #require(find("sidebar-chats-add")?.object.accessibilityActivate() == true)
+            #expect(created == 1)
+        }
+        if folded {
+            #expect(find("sidebar-conversation") == nil)
+            #expect(find("sidebar-directions-fold") == nil)
+            #expect(find("sidebar-recent-fold") == nil)
+            try #require(heading.object.accessibilityActivate())
+            try await settle()
+            #expect(!chatsFold.wrappedValue)
+        }
+        if content != .empty {
+            #expect(find("sidebar-conversation") != nil, "opening the heading restores its chats")
+            #expect((find("sidebar-directions-fold") != nil) == (regular && content == .legacy))
+            if regular && content == .legacy {
+                try #require(find("sidebar-directions-fold")?.object.accessibilityActivate() == true)
+                try await settle()
+                #expect(directionsFold.wrappedValue)
+                #expect(find("sidebar-recent-fold") != nil, "folding directions leaves Recent available")
+                try #require(find("sidebar-directions-fold")?.object.accessibilityActivate() == true)
+                try await settle()
+                #expect(!directionsFold.wrappedValue)
+            }
+            let recent = try #require(find("sidebar-recent-fold"))
+            let collapse = try #require(recent.object.accessibilityCustomActions?.first {
+                $0.name == String(localized: "Collapse")
+            })
+            try #require(collapse.actionHandler?(collapse) == true)
+            try await settle()
+            #expect(recentFold.wrappedValue, "Recent keeps its own fold")
+        } else {
+            #expect(find("sidebar-conversation") == nil)
+            #expect(find("sidebar-directions-fold") == nil)
+        }
+        try #require(find("sidebar-fold-chats")?.object.accessibilityActivate() == true)
+        try await settle()
+        #expect(chatsFold.wrappedValue)
+        #expect(find("sidebar-conversation") == nil)
+        #expect(find("sidebar-directions-fold") == nil)
+        #expect(find("sidebar-recent-fold") == nil)
+    }
+
+    /// Unfolded iPhone Duo landscape (`isPhone`, regular width, `sideBars`, not drawer) shares one tight bottom
+    /// baseline across the left sidebar footer and right chat composer, while compact iPhones, folded Duo outer
+    /// cover displays, unfolded Duo portrait, and iPads remain completely untouched.
+    @Test func duoExpandedLandscapeBottomLayoutAlignsColumnsAndLeavesOtherPosturesUntouched() {
+        // Active ONLY on unfolded iPhone Duo landscape.
+        #expect(DuoExpandedBottomLayout.isActive(isPhone: true, isRegularWidth: true, sideBars: true, inDrawer: false))
+        // Zero regression on all other postures.
+        #expect(!DuoExpandedBottomLayout.isActive(isPhone: true, isRegularWidth: false, sideBars: false, inDrawer: false), "compact iPhone")
+        #expect(!DuoExpandedBottomLayout.isActive(isPhone: true, isRegularWidth: false, sideBars: true, inDrawer: false), "folded Duo outer screen")
+        #expect(!DuoExpandedBottomLayout.isActive(isPhone: true, isRegularWidth: true, sideBars: false, inDrawer: false), "unfolded Duo portrait")
+        #expect(!DuoExpandedBottomLayout.isActive(isPhone: false, isRegularWidth: true, sideBars: true, inDrawer: false), "iPad")
+        #expect(!DuoExpandedBottomLayout.isActive(isPhone: true, isRegularWidth: true, sideBars: true, inDrawer: true), "drawer")
+
+        // Tightened resting bottom clearance clears the Home Indicator and display corners without stacking 34 + 8 pt.
+        let withIndicator = DuoExpandedBottomLayout.restingBottomClearance(windowSafeBottom: 34)
+        let withoutIndicator = DuoExpandedBottomLayout.restingBottomClearance(windowSafeBottom: 0)
+        #expect(withIndicator == Theme.Space.l + Theme.Space.xs)
+        #expect(withoutIndicator == Theme.Space.l)
+
+        // Chat composer bottom padding: tightened on Duo landscape at rest, compact above docked keyboard, unchanged elsewhere.
+        #expect(DuoExpandedBottomLayout.chatFooterBottomPadding(duoLandscapeClearance: withIndicator, composerTyping: false) == withIndicator)
+        #expect(DuoExpandedBottomLayout.chatFooterBottomPadding(duoLandscapeClearance: nil, composerTyping: true) == Theme.Space.xs)
+        #expect(DuoExpandedBottomLayout.chatFooterBottomPadding(duoLandscapeClearance: nil, composerTyping: false) == Theme.Space.s)
+
+        // Left sidebar footer aligns optically on the composer midline (44 pt pills + 2 pt = 48 pt composer) and never clips at 0 safe area.
+        let sidebarLandscape = DuoExpandedBottomLayout.sidebarFooterBottomPadding(duoLandscapeSafeBottom: 34, isDuoRegularSidebar: true)
+        #expect(sidebarLandscape == withIndicator + Theme.Space.xxs)
+        let sidebarZeroSafe = DuoExpandedBottomLayout.sidebarFooterBottomPadding(duoLandscapeSafeBottom: 0, isDuoRegularSidebar: true)
+        #expect(sidebarZeroSafe == withoutIndicator + Theme.Space.xxs)
+        // Duo portrait / iPad and compact keep existing paddings.
+        #expect(DuoExpandedBottomLayout.sidebarFooterBottomPadding(duoLandscapeSafeBottom: nil, isDuoRegularSidebar: true) == Theme.Space.s)
+        #expect(DuoExpandedBottomLayout.sidebarFooterBottomPadding(duoLandscapeSafeBottom: nil, isDuoRegularSidebar: false) == Theme.Space.m)
+
+        // Floating transcript overlap avoids double-counting `paneSafeBottom` when container bottom safe area is ignored.
+        #expect(DuoExpandedBottomLayout.floatingUnderFooter(footerHeight: 80, paneSafeBottom: 34, ignoresContainerBottomSafeArea: true) == 80)
+        #expect(DuoExpandedBottomLayout.floatingUnderFooter(footerHeight: 80, paneSafeBottom: 34, ignoresContainerBottomSafeArea: false) == 114)
+
+        // Left sidebar bottom clearance when the footer is relocated to `DuoTrailingActionRail` (#48627).
+        #expect(DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(duoLandscapeSafeBottom: 34) == withIndicator)
+        #expect(DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(duoLandscapeSafeBottom: 0) == withoutIndicator)
+        #expect(DuoExpandedBottomLayout.sidebarBottomPaddingWithoutFooter(duoLandscapeSafeBottom: nil) == Theme.Space.flush)
+    }
+
+    /// `DuoTrailingActionRailLayout` is opt-in (default OFF) and activates strictly when enabled on unfolded iPhone Duo
+    /// landscape Merged layout (`SidebarRoot`) where iOS reserves a vertical edge column under the clock/battery ring,
+    /// hiding the left sidebar footer there while preserving 100% existing behavior when disabled or on unfolded Duo
+    /// portrait, folded outer Duo, compact iPhones, Separate (`RootTabs`), and iPad (#48627).
+    @Test func duoTrailingActionRailGatingGeometryAndZeroRegressionPostures() {
+        // Preference defaults to OFF so existing unfolded Duo behavior is untouched until the user opts in.
+        #expect(DuoTrailingActionRailPrefs.enabledKey == "duo.trailingActionRail")
+        #expect(DuoTrailingActionRailPrefs.enabledByDefault == false)
+
+        // Disabled (default): returns nil even on unfolded iPhone Duo landscape Merged layout.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: false, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: false, isPhone: true, isRegularWidth: true, sideBarEdge: .leading, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+        #expect(!DuoTrailingActionRailLayout.isActive(
+            isEnabled: false, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ))
+
+        // Enabled: active ONLY on unfolded iPhone Duo landscape in Merged layout (`rootsSwap == true`, `.whole`).
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == .trailing)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .leading, rootsSwap: true, sidebarPart: .whole
+        ) == .leading)
+        #expect(DuoTrailingActionRailLayout.isActive(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ))
+
+        // Unfolded Duo portrait (no vertical status-bar strip): rail stays off so portrait uses DuoLeadingIconRail / overlay footer.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: nil, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+        // Folded Duo outer screen & ordinary compact iPhone: rail stays off even when enabled.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: false, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: false, sideBarEdge: nil, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+        // Separate (`RootTabs`) layout on unfolded Duo landscape: system TabView owns the trailing side column.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .persona
+        ) == nil)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .agents
+        ) == nil)
+        // Non-root splits (Settings, Inbox, AgentConsole): rail stays off.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: false, sidebarPart: .whole
+        ) == nil)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: nil
+        ) == nil)
+        // iPad (regular width): rail stays off even if enabled and a side edge were ever reported.
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: true, isPhone: false, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+
+        // Left sidebar footer hides ONLY for regular columns when the trailing rail is active.
+        #expect(DuoTrailingActionRailLayout.hidesSidebarFooter(isRegularColumn: true, trailingActionRailShown: true))
+        #expect(!DuoTrailingActionRailLayout.hidesSidebarFooter(isRegularColumn: true, trailingActionRailShown: false))
+        #expect(!DuoTrailingActionRailLayout.hidesSidebarFooter(isRegularColumn: false, trailingActionRailShown: true))
+        #expect(!DuoTrailingActionRailLayout.hidesSidebarFooter(isRegularColumn: false, trailingActionRailShown: false))
+
+        // Geometry matches the 84 pt iPhone Duo trailing system column (`70 pt` centered column, `14 pt` edge strip, `124 pt` top clearance).
+        #expect(DuoTrailingActionRailLayout.columnWidth(inset: 84) == 70)
+        #expect(DuoTrailingActionRailLayout.outerEdgePadding(inset: 84) == Theme.Shell.sideColumnEdge)
+        #expect(DuoTrailingActionRailLayout.topClearance(windowWidth: 951) == Theme.Shell.systemBarTopInner)
+    }
+
+    /// The persisted `duo.trailingActionRail` preference defaults to `false`, persists toggle writes across readers,
+    /// and cleanly switches `DuoTrailingActionRailLayout` between OFF (default left sidebar footer) and ON (right edge rail).
+    @Test func duoTrailingActionRailPreferenceDefaultsOffAndPersistsToggle() throws {
+        let suiteName = "duo.trailingActionRail.test.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defaults.removePersistentDomain(forName: suiteName)
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let pref = StoredValue(
+            wrappedValue: DuoTrailingActionRailPrefs.enabledByDefault,
+            DuoTrailingActionRailPrefs.enabledKey,
+            store: defaults
+        )
+        #expect(pref.wrappedValue == false, "fresh install must default to OFF")
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: pref.wrappedValue,
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+
+        // Toggle ON persists to UserDefaults and activates the trailing edge rail on unfolded Duo landscape.
+        pref.wrappedValue = true
+        #expect(defaults.bool(forKey: DuoTrailingActionRailPrefs.enabledKey) == true)
+        let secondReader = StoredValue(
+            wrappedValue: DuoTrailingActionRailPrefs.enabledByDefault,
+            DuoTrailingActionRailPrefs.enabledKey,
+            store: defaults
+        )
+        #expect(secondReader.wrappedValue == true)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: secondReader.wrappedValue,
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == .trailing)
+
+        // Toggle OFF reverts cleanly to the default left sidebar footer.
+        secondReader.wrappedValue = false
+        #expect(defaults.bool(forKey: DuoTrailingActionRailPrefs.enabledKey) == false)
+        #expect(pref.wrappedValue == false)
+        #expect(DuoTrailingActionRailLayout.edge(
+            isEnabled: pref.wrappedValue,
+            isPhone: true, isRegularWidth: true, sideBarEdge: .trailing, rootsSwap: true, sidebarPart: .whole
+        ) == nil)
+    }
+
+    /// Mounted `UnifiedSidebarColumn` omits the bottom `sidebar-new` / `sidebar-search` / `sidebar-settings` footer when
+    /// `duoTrailingActionRailShown` is true in a regular column, and preserves all three in the footer when false (portrait / iPad / compact).
+    @Test func unifiedSidebarColumnHidesFooterOnlyWhenDuoTrailingActionRailIsShown() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "duo-trailing-footer-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.forgetRestoredForTests()
+        model.apiForTests = FakeHub().client
+
+        func footerIdentifiers(regularWindow: Bool, trailingRailShown: Bool) async throws -> Set<String> {
+            let state = UnifiedSidebar()
+            let column = UnifiedSidebarColumn(state: state) { rows in
+                List { if let rows { rows } }.listStyle(.plain)
+            }
+            .environment(model)
+            .environment(\.duoRegularWindow, regularWindow)
+            .environment(\.duoTrailingActionRailShown, trailingRailShown)
+            .environment(\.duoExpandedSafeBottom, trailingRailShown ? 34 : nil)
+
+            let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 264, height: 669)
+            window.rootViewController = UIHostingController(rootView: column)
+            window.makeKeyAndVisible()
+            defer { window.isHidden = true }
+            try await Task.sleep(for: .milliseconds(250))
+            window.layoutIfNeeded()
+            let ids = RuntimeCLI.elements(matching: [:])
+                .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+                .map(\.id)
+            return Set(ids).intersection(["sidebar-new", "sidebar-search", "sidebar-settings"])
+        }
+
+        let withTrailingRail = try await footerIdentifiers(regularWindow: true, trailingRailShown: true)
+        #expect(withTrailingRail.isEmpty, "left sidebar must omit New Chat / Search / Settings when DuoTrailingActionRail is active: \(withTrailingRail)")
+
+        let withoutTrailingRail = try await footerIdentifiers(regularWindow: true, trailingRailShown: false)
+        #expect(withoutTrailingRail == ["sidebar-new", "sidebar-search", "sidebar-settings"],
+                "left sidebar must retain New Chat / Search / Settings on Duo portrait and iPad: \(withoutTrailingRail)")
+    }
+
+    /// Mounted `DuoTrailingActionRail` renders New Chat, Search, and Settings inside the 84 pt trailing system edge
+    /// column below the status bar clock/battery ring, reports its top edge to `SideColumn`, and wires all three actions
+    /// without overlapping the main 867 pt content area (#48627).
+    @Test func duoTrailingActionRailPlacesAndWiresAllThreeActionsInsideTrailingColumn() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        let folder = FileManager.default.temporaryDirectory.appending(path: "duo-trailing-rail-" + UUID().uuidString)
+        let model = AppModel(stateFolder: folder, readHubRegistry: { .registry(HubRegistry()) })
+        defer { try? FileManager.default.removeItem(at: folder) }
+        model.forgetRestoredForTests()
+        model.apiForTests = FakeHub().client
+        model.shellSettings = false
+
+        let state = UnifiedSidebar()
+        let router = PadRouter(unified: true)
+        let sideColumn = SideColumn()
+
+        let content = Color.clear
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay {
+                DuoTrailingActionRail(
+                    edge: .trailing,
+                    state: state,
+                    bottomClearance: DuoExpandedBottomLayout.restingBottomClearance(windowSafeBottom: 34)
+                )
+            }
+            .environment(model)
+            .environment(\.padRouter, router)
+            .environment(\.sideColumn, sideColumn)
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 951, height: 669)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        let host = UIHostingController(rootView: content)
+        root.addChild(host)
+        root.view.addSubview(host.view)
+        host.view.frame = CGRect(x: 0, y: 0, width: 951, height: 669)
+        host.didMove(toParent: root)
+        window.layoutIfNeeded()
+        let own = host.view.safeAreaInsets
+        host.additionalSafeAreaInsets = UIEdgeInsets(
+            top: 0,
+            left: 0,
+            bottom: max(0, 34 - own.bottom),
+            right: max(0, 84 - own.right)
+        )
+        for _ in 0..<8 {
+            try await Task.sleep(for: .milliseconds(60))
+            window.layoutIfNeeded()
+        }
+
+        let elements = RuntimeCLI.elements(matching: [:])
+            .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+        let byID = Dictionary(elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let newBtn = try #require(byID["sidebar-new"], "missing sidebar-new in trailing rail")
+        let searchBtn = try #require(byID["sidebar-search"], "missing sidebar-search in trailing rail")
+        let settingsBtn = try #require(byID["sidebar-settings"], "missing sidebar-settings in trailing rail")
+
+        let contentRightEdge: CGFloat = 951 - 84
+        for (name, el) in [("sidebar-new", newBtn), ("sidebar-search", searchBtn), ("sidebar-settings", settingsBtn)] {
+            #expect(el.frame.minX >= contentRightEdge - 1, "\(name) crosses into chat content area: \(el.frame)")
+            #expect(el.frame.maxX <= 951 + 1, "\(name) overflows screen trailing edge: \(el.frame)")
+            #expect(el.frame.minY >= Theme.Shell.systemBarTopInner, "\(name) overlaps status bar clock/battery: \(el.frame)")
+            #expect(el.frame.width >= Theme.Size.tapTarget - 0.5 && el.frame.height >= Theme.Size.tapTarget - 0.5,
+                    "\(name) hit target below 44 pt: \(el.frame)")
+        }
+        // Vertical order top-to-bottom: New Chat -> Search -> Settings, with zero overlap.
+        #expect(newBtn.frame.maxY <= searchBtn.frame.minY + 0.5)
+        #expect(searchBtn.frame.maxY <= settingsBtn.frame.minY + 0.5)
+        // SideColumn room is reported so Agent chat system toolbar items stay clear above the rail.
+        let reportedRoom = try #require(sideColumn.room)
+        #expect(reportedRoom > 0, "expected positive SideColumn room above DuoTrailingActionRail, got \(reportedRoom)")
+
+        // Verify all three actions fire cleanly.
+        try #require(newBtn.object.accessibilityActivate())
+        #expect(router.request?.page == .newConversation)
+
+        try #require(searchBtn.object.accessibilityActivate())
+        #expect(state.ui.fullSearch)
+
+        try #require(settingsBtn.object.accessibilityActivate())
+        #expect(model.shellSettings)
+    }
+
+    private func automation(_ enabled: Bool) throws {
+        let library = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
+        defer { dlclose(library) }
+        let set = try #require(dlsym(library, "_AXSSetAutomationEnabled"))
+        typealias SetEnabled = @convention(c) (Int32) -> Void
+        unsafeBitCast(set, to: SetEnabled.self)(enabled ? 1 : 0)
     }
 }

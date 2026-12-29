@@ -10,17 +10,15 @@ import (
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
 )
 
-// LoadUI binds the existing assistant tools and selection routes to the
-// trusted driver once. The active installation is resolved per operation.
+// LoadUI binds the optional controls and execution once, before the loops start.
 func (c *Component) LoadUI() {
-	if ui, ok := knowledgeuihost.New(c.host.ModuleSwitch(), knowledgeUIHost{c}); ok {
-		c.ui = ui
-	}
+	c.controls, c.runner = knowledgeuihost.New(c.host.ModuleSwitch(), knowledgeUIHost{c})
 }
 
 // HistoryTool keeps the original tool wire and the host's owner checks.
@@ -30,7 +28,7 @@ func (c *Component) HistoryTool(ctx context.Context, name string, args json.RawM
 		return "", errors.New("unknown tool " + name)
 	}
 	defer done()
-	return c.ui.Call(ctx, name, args)
+	return c.controls.Call(ctx, name, args)
 }
 
 // knowledgeUIHost is the component as the module reaches it (knowledgeuihost.Host).
@@ -203,12 +201,26 @@ func (h knowledgeUIHost) HostPressure(_ context.Context) (fgWaiting int64, fgUti
 	}
 	return fgWaiting, fgUtil, saturatedTotal, lockNotAvailTotal, fgActive
 }
+
+// hostPressureForeground is the same reading for the process's host pressure sampler, which grades it for
+// host.pressure and the local snapshot file (extension/hostpressure).
+func (c *Component) hostPressureForeground() pressurewire.Foreground {
+	waiting, util, saturated, lockRefused, active := knowledgeUIHost{c: c}.HostPressure(context.Background())
+	return pressurewire.Foreground{Active: active, DBWaiting: waiting, DBUtilizationPercent: util, DBSaturatedTotal: saturated,
+		DBLockNotAvailableTotal: lockRefused}
+}
 func (c *Component) JobWakes() <-chan string { return c.kb.history.jobWake }
+func (c *Component) JobIdentity() (string, string) {
+	return knowledgeuihost.SupervisedJobKind, knowledgeuihost.SupervisedJobTarget
+}
+func (c *Component) JobTitle(source string) string {
+	return knowledgeuihost.SupervisedJobTitle(source)
+}
 func (c *Component) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {
 	ctx, done, _, ok := c.historyRun(ctx)
 	if !ok {
 		return []bgjobwire.JobSnapshot{{State: bgjobwire.StateUnavailable}}
 	}
 	defer done()
-	return c.ui.JobSnapshots(ctx)
+	return c.runner.JobSnapshots(ctx)
 }

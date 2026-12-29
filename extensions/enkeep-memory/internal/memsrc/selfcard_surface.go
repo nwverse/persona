@@ -146,24 +146,26 @@ func CompileSelfCardSurface(in SurfaceCompileInput) *SelfCardSurface {
 	selfEntries := make([]Entry, 0, len(card.Lines))
 	for _, l := range card.Lines {
 		selfEntries = append(selfEntries, Entry{
-			ID:       "w2:selfcard:" + l.Slot,
-			Text:     l.Text,
-			Facet:    string(entry.Persona),
-			Status:   "active",
-			Standing: true,
-			Rank:     l.Rank,
+			ID:          "w2:selfcard:" + l.Slot,
+			Text:        l.Text,
+			Facet:       string(entry.Persona),
+			Status:      "active",
+			Standing:    true,
+			Rank:        l.Rank,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
 	atlasEntries := make([]Entry, 0, len(atlas.Lines))
 	for i, l := range atlas.Lines {
 		atlasEntries = append(atlasEntries, Entry{
-			ID:       fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
-			Text:     l.Text,
-			Facet:    "overview",
-			Status:   "active",
-			Standing: true,
-			Rank:     AtlasRankBase - i,
+			ID:          fmt.Sprintf("w2:atlas:%s:%02d", l.Section, i),
+			Text:        l.Text,
+			Facet:       "overview",
+			Status:      "active",
+			Standing:    true,
+			Rank:        AtlasRankBase - i,
+			PrivacyTier: entry.PrivacyWorkOrGeneral,
 		})
 	}
 
@@ -465,6 +467,9 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 	selfCardItems := make([]item, 0, len(selfCardSurface.Entries))
 	selfCardIDs := make(map[string]bool, len(selfCardSurface.Entries))
 	for _, e := range selfCardSurface.Entries {
+		if p.ExitQuarantine.Has(e.ID) {
+			continue
+		}
 		ee := e
 		ee.Standing = true
 		selfCardIDs[ee.ID] = true
@@ -512,7 +517,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 		if selfCardWireKey != "" {
 			ck := selfCardWireCacheKey{selfCardHash: selfCardSurfaceFingerprint(selfCardSurface), wireAppKey: selfCardWireKey}
 			var err error
-			wireState, err = view.getOrBuildSelfCardWireStateCtx(ctx, ck, buildWire)
+			wireState, err = view.getOrBuildSelfCardWireStateCtx(ctx, ck, wireOpts.PlaceIndex, buildWire)
 			if err != nil {
 				return Result{}, Counts{}, err
 			}
@@ -553,7 +558,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				}
 			}
 			ci := base.items[i]
-			if skipBase(ci.id()) {
+			if skipBase(ci.id()) || p.ExitQuarantine.Has(ci.id()) {
 				continue
 			}
 			ent := entryOfCompactWithCtx(st, ci, &renderCtx)
@@ -577,7 +582,7 @@ func pageWithSelfCardSurface(ctx context.Context, st *store.State, base *poolBas
 				}
 			}
 			ci := base.items[i]
-			if skipBase(ci.id()) {
+			if skipBase(ci.id()) || p.ExitQuarantine.Has(ci.id()) {
 				continue
 			}
 			ent := entryOfCompactWithCtx(st, ci, &renderCtx)

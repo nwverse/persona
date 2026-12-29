@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -120,6 +121,11 @@ type WriteRequest struct {
 	args   json.RawMessage
 	reason string
 	access string
+}
+
+// NewWriteRequest constructs a validated host-facing write intent.
+func NewWriteRequest(tool string, args json.RawMessage, reason, access string) WriteRequest {
+	return WriteRequest{tool: strings.TrimSpace(tool), args: cloneRaw(args), reason: strings.TrimSpace(reason), access: strings.ToLower(strings.TrimSpace(access))}
 }
 
 // Tool returns the target tool name.
@@ -324,9 +330,13 @@ func (o Outcome) Truncated() bool { return o.truncated }
 
 type config struct {
 	writeHook       WriteHook
+	planHook        PlanHook
 	maxWrites       int
+	maxWritesSet    bool
 	maxInputBytes   int
 	extraBlocked    map[string]struct{}
+	writeTargets    targetSet
+	planTargets     targetSet
 	defaultMaxCalls int
 }
 
@@ -334,18 +344,21 @@ type config struct {
 type Option func(*config)
 
 // WithWriteHook installs a single-write interception hook (P2 approval passthrough).
-// By default maxWrites is 1 when a non-nil hook is installed; use WithMaxWrites to override.
+// By default maxWrites is 1 when a non-nil write or plan hook is installed; use WithMaxWrites to override.
 func WithWriteHook(hook WriteHook) Option {
 	return func(c *config) {
 		c.writeHook = hook
-		if hook != nil && c.maxWrites <= 0 {
-			c.maxWrites = 1
-		}
 	}
 }
 
-// WithMaxWrites overrides the maximum number of write requests allowed per Execute call
-// when a WriteHook is installed (clamped to [0, MaxWritesCap]).
+// WithPlanHook installs the host's exact-card plan preparation boundary.
+// By default maxWrites is 1 when a non-nil write or plan hook is installed; use WithMaxWrites to override.
+func WithPlanHook(hook PlanHook) Option {
+	return func(c *config) { c.planHook = hook }
+}
+
+// WithMaxWrites overrides the maximum number of write/plan requests allowed per Execute call
+// when a WriteHook or PlanHook is installed (clamped to [0, MaxWritesCap]).
 func WithMaxWrites(n int) Option {
 	return func(c *config) {
 		if n < 0 {
@@ -355,6 +368,7 @@ func WithMaxWrites(n int) Option {
 			n = MaxWritesCap
 		}
 		c.maxWrites = n
+		c.maxWritesSet = true
 	}
 }
 
@@ -364,6 +378,43 @@ func WithMaxInputResultBytes(n int) Option {
 	return func(c *config) {
 		c.maxInputBytes = normalizeInt(n, DefaultMaxInputResultBytes, MinInputResultBytes, MaxInputResultBytesCap)
 	}
+}
+
+// WithWriteTargets sets the closed set of tools the host supports through
+// requestWrite. Static write intents outside this set fail before the script
+// runs. Without it, the host keeps the runtime-only hook check.
+func WithWriteTargets(names ...string) Option {
+	return func(c *config) { c.writeTargets = newTargetSet(names) }
+}
+
+// WithPlanTargets sets the closed set of tools the host can put in a plan. It is
+// separate from WithWriteTargets because a host may accept a tool as a single
+// write and still be unable to prepare it as a plan item.
+func WithPlanTargets(names ...string) Option {
+	return func(c *config) { c.planTargets = newTargetSet(names) }
+}
+
+// targetSet is a list of tool names a host announced. The zero value means the
+// host announced nothing, which differs from announcing an empty list.
+type targetSet struct {
+	known bool
+	names []string
+}
+
+func newTargetSet(names []string) targetSet {
+	clean := make([]string, 0, len(names))
+	for _, name := range names {
+		if name = strings.TrimSpace(name); name != "" {
+			clean = append(clean, name)
+		}
+	}
+	slices.Sort(clean)
+	return targetSet{known: true, names: slices.Compact(clean)}
+}
+
+func (t targetSet) has(name string) bool {
+	_, found := slices.BinarySearch(t.names, name)
+	return found
 }
 
 // WithBlockedTools adds extra tool names that must never be invoked from inside the sandbox.
@@ -397,6 +448,8 @@ var builtinMetaTools = map[string]struct{}{
 	"persona_tools_search": {},
 	"persona_call":         {},
 	"persona_work_search":  {},
+	"owner_action_prepare": {},
+	"owner_action_batch":   {},
 }
 
 func normalizeToolName(name string) string {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type reviewShareSummary struct {
@@ -30,19 +31,21 @@ type reviewShareSummary struct {
 }
 
 type reviewShareComment struct {
-	ID               string  `json:"id"`
-	ParentID         *string `json:"parent_id,omitempty"`
-	SectionKey       string  `json:"section_key"`
-	SectionLabel     string  `json:"section_label,omitempty"`
-	AuthorName       string  `json:"author_name"`
-	AuthorRole       string  `json:"author_role,omitempty"`
-	Visibility       string  `json:"visibility,omitempty"`
-	InviteLabel      string  `json:"invite_label,omitempty"`
-	QuoteText        string  `json:"quote_text,omitempty"`
-	QuoteStart       *int    `json:"quote_start,omitempty"`
-	QuoteEnd         *int    `json:"quote_end,omitempty"`
-	ResolutionStatus string  `json:"resolution_status,omitempty"`
-	ResolutionNote   string  `json:"resolution_note,omitempty"`
+	ID               string    `json:"id"`
+	ParentID         *string   `json:"parent_id,omitempty"`
+	SectionKey       string    `json:"section_key"`
+	SectionLabel     string    `json:"section_label,omitempty"`
+	AuthorName       string    `json:"author_name"`
+	AuthorRole       string    `json:"author_role,omitempty"`
+	Visibility       string    `json:"visibility,omitempty"`
+	InviteLabel      string    `json:"invite_label,omitempty"`
+	QuoteText        string    `json:"quote_text,omitempty"`
+	QuoteStart       *int      `json:"quote_start,omitempty"`
+	QuoteEnd         *int      `json:"quote_end,omitempty"`
+	ResolutionStatus string    `json:"resolution_status,omitempty"`
+	ResolutionNote   string    `json:"resolution_note,omitempty"`
+	ResolvedBy       string    `json:"resolved_by,omitempty"`
+	ResolvedAt       time.Time `json:"resolved_at,omitzero"`
 
 	ResolvedInSnapshotID string    `json:"resolved_in_snapshot_id,omitempty"`
 	Body                 string    `json:"body"`
@@ -52,6 +55,7 @@ type reviewShareComment struct {
 type reviewShareCommentEvent struct {
 	ID        string `json:"id"`
 	CommentID string `json:"comment_id"`
+	ActorRole string `json:"actor_role,omitempty"`
 
 	ActorName     string    `json:"actor_name"`
 	EventKind     string    `json:"event_kind"`
@@ -74,19 +78,56 @@ type reviewsGetResult struct {
 	SectionTitles map[string]string         `json:"section_titles,omitempty"`
 }
 
+func isUnsafeReviewRune(r rune) bool {
+	switch {
+	case r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f):
+		return true
+	case r == '\u2028' || r == '\u2029' || r == '\ufeff':
+		return true
+	case r == '\u061c' || r == '\u200e' || r == '\u200f':
+		return true
+	case r >= '\u202a' && r <= '\u202e':
+		return true
+	case r >= '\u2066' && r <= '\u2069':
+		return true
+	default:
+		return false
+	}
+}
+
 func quoteUntrusted(value string) string {
-	var out strings.Builder
-	enc := json.NewEncoder(&out)
+	var encoded strings.Builder
+	enc := json.NewEncoder(&encoded)
 	enc.SetEscapeHTML(false)
 	_ = enc.Encode(value)
-	return strings.NewReplacer("<", `\u003c`, ">", `\u003e`).Replace(strings.TrimSuffix(out.String(), "\n"))
+	raw := strings.TrimSuffix(encoded.String(), "\n")
+	var out strings.Builder
+	out.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '<':
+			out.WriteString(`\u003c`)
+		case r == '>':
+			out.WriteString(`\u003e`)
+		case isUnsafeReviewRune(r):
+			fmt.Fprintf(&out, `\u%04x`, r)
+		default:
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }
 
 func safeReviewScalar(s string) string {
-	for _, r := range s {
-		if r == '<' || r == '>' || r < 0x20 || r == 0x7f || r == '\u2028' || r == '\u2029' {
+	if strings.Contains(s, "->") {
+		return quoteUntrusted(s)
+	}
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || r == '<' || r == '>' || r == '|' || r == '"' || r == '\\' || isUnsafeReviewRune(r) {
 			return quoteUntrusted(s)
 		}
+		i += size
 	}
 	return s
 }
@@ -183,8 +224,14 @@ func formatReviewCommentsGet(res reviewsGetResult, includeComments bool) string 
 			b.WriteByte('\n')
 		}
 		fmt.Fprintf(&b, "    body: %s\n", quoteUntrusted(c.Body))
-		if c.ResolutionNote != "" || c.ResolvedInSnapshotID != "" {
+		if c.ResolutionNote != "" || c.ResolvedInSnapshotID != "" || c.ResolvedBy != "" || !c.ResolvedAt.IsZero() {
 			fmt.Fprintf(&b, "    resolution_note: %s", quoteUntrusted(c.ResolutionNote))
+			if c.ResolvedBy != "" {
+				fmt.Fprintf(&b, " | resolved_by: %s", quoteUntrusted(c.ResolvedBy))
+			}
+			if !c.ResolvedAt.IsZero() {
+				fmt.Fprintf(&b, " | resolved_at: %s", c.ResolvedAt.UTC().Format(time.RFC3339))
+			}
 			if c.ResolvedInSnapshotID != "" {
 				fmt.Fprintf(&b, " | resolved_in_snapshot: %s", safeReviewScalar(c.ResolvedInSnapshotID))
 			}
@@ -194,11 +241,11 @@ func formatReviewCommentsGet(res reviewsGetResult, includeComments bool) string 
 	if len(res.Events) > 0 {
 		fmt.Fprintf(&b, "events (%d):\n", len(res.Events))
 		for _, ev := range res.Events {
-			fmt.Fprintf(&b, "  - comment_id: %s | kind: %s | actor: %s",
-				safeReviewScalar(ev.CommentID),
-				safeReviewScalar(ev.EventKind),
-				quoteUntrusted(ev.ActorName),
-			)
+			fmt.Fprintf(&b, "  - comment_id: %s | kind: %s", safeReviewScalar(ev.CommentID), safeReviewScalar(ev.EventKind))
+			if ev.ActorRole != "" {
+				fmt.Fprintf(&b, " | actor_role: %s", safeReviewScalar(ev.ActorRole))
+			}
+			fmt.Fprintf(&b, " | actor: %s", quoteUntrusted(ev.ActorName))
 			if ev.FromStatus != "" || ev.ToStatus != "" {
 				fmt.Fprintf(&b, " | transition: %s -> %s", safeReviewScalar(ev.FromStatus), safeReviewScalar(ev.ToStatus))
 			}

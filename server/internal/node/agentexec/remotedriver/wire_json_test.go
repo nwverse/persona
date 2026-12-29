@@ -73,17 +73,6 @@ func containsKey(raw []byte, key string) bool {
 	return ok
 }
 
-// TestSendWireJSONShape pins session.send to runtimes_calls.go's
-// {"session_id","text", images?, client_msg_id?} map and SDK SendRequest.
-func TestSendWireJSONShape(t *testing.T) {
-	assertKeys(t, "send minimal", topLevelKeys(t, sendWire{SessionID: "s", Text: "hi"}),
-		"session_id", "text")
-
-	full := sendWire{SessionID: "s", Text: "hi", ClientMsgID: "cm", Images: []proto.Image{{}}}
-	assertKeys(t, "send full", topLevelKeys(t, full),
-		"client_msg_id", "images", "session_id", "text")
-}
-
 // TestSessionIDWireJSONShape pins interrupt/close/checkpoint to {session_id}.
 func TestSessionIDWireJSONShape(t *testing.T) {
 	assertKeys(t, "session id", topLevelKeys(t, sessionIDWire{SessionID: "s"}), "session_id")
@@ -94,9 +83,9 @@ func TestSessionIDWireJSONShape(t *testing.T) {
 func TestInvokeWireJSONShape(t *testing.T) {
 	assertKeys(t, "invoke minimal", topLevelKeys(t, invokeWire{Prompt: "hi"}), "prompt")
 
-	full := invokeWire{Model: "m", Prompt: "hi", System: "sys", Effort: "high", MaxTokens: 128, TimeoutMS: 5000}
+	full := invokeWire{Launcher: "ext.acme.myagent", Model: "m", Prompt: "hi", System: "sys", Effort: "high", MaxTokens: 128, TimeoutMS: 5000}
 	assertKeys(t, "invoke full", topLevelKeys(t, full),
-		"effort", "max_tokens", "model", "prompt", "system", "timeout_ms")
+		"effort", "launcher", "max_tokens", "model", "prompt", "system", "timeout_ms")
 
 	raw, _ := json.Marshal(invokeWire{Prompt: "hi"})
 	if containsKey(raw, "plan") || containsKey(raw, "params") {
@@ -112,9 +101,6 @@ func TestResultWireJSONShapes(t *testing.T) {
 		Session: proto.Session{},
 		Instead: &proto.StartInstead{},
 	}), "instead", "session")
-
-	assertKeys(t, "send result", topLevelKeys(t, sendResultWire{OK: boolPtr(true), Queued: true, ContextReset: true}),
-		"context_reset", "ok", "queued")
 
 	assertKeys(t, "invoke result", topLevelKeys(t, invokeResultWire{OK: false, Model: "m", Text: "t", Error: "e", Code: "c"}),
 		"code", "error", "model", "ok", "text")

@@ -10,23 +10,30 @@ import (
 	"github.com/nwverse/persona/server/internal/testkit"
 )
 
-// fastEffortPicker shortens the picker's settle and the stale-block retry for a test.
+// effortSlider330 is Claude Code 2.1.330's /effort slider with `footer` as its key hints.
+func effortSlider330(footer string) string {
+	return "❯ /effort\n\n  Effort\n  ──────────▲\n  low     medium     high     xhigh      max     ultracode\n  " + modelpool.EffortPickerDefaultHint +
+		"\n\n" + footer + "\n"
+}
+
+// fastEffortPicker shortens the picker's settle for a test.
 func fastEffortPicker(t *testing.T) {
 	t.Helper()
-	settle, poll, blockSettle, blockPoll := effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll
-	effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll = 100*time.Millisecond, 20*time.Millisecond, time.Second, 20*time.Millisecond
+	settle, poll := effortPickerSettle, effortPickerPoll
+	effortPickerSettle, effortPickerPoll = 100*time.Millisecond, 20*time.Millisecond
 	t.Cleanup(func() {
-		effortPickerSettle, effortPickerPoll, staleBlockSettle, staleBlockPoll = settle, poll, blockSettle, blockPoll
+		effortPickerSettle, effortPickerPoll = settle, poll
 	})
 }
 
-func effortPickerSession(t *testing.T, submitGrace time.Duration) testkit.EffortPicker {
+func effortPickerSession(t *testing.T, grace time.Duration) testkit.EffortPicker {
 	t.Helper()
 	fastEffortPicker(t)
-	if submitGrace != 0 {
-		withSubmitGrace(t, submitGrace)
-	}
 	n, hc := hcSession(t)
+	n.claudeTiming.StaleSettle, n.claudeTiming.StalePoll = time.Second, 20*time.Millisecond
+	if grace != 0 {
+		n.claudeTiming.Grace = grace
+	}
 	return testkit.EffortPicker{
 		SessionID:    sidA,
 		Handle:       hc.handle,
@@ -46,7 +53,7 @@ func effortPickerSession(t *testing.T, submitGrace time.Duration) testkit.Effort
 		},
 		Slider:     effortSlider330,
 		PickerKeys: modelpool.EffortPickerKeys,
-		NotOpen:    errEffortPickerNotOpen,
+		NotOpen:    modelpool.ErrEffortPickerNotOpen,
 		DialogOpen: screen.DialogOpen,
 		Blocked:    hcFail{"blocked"},
 	}
@@ -54,7 +61,7 @@ func effortPickerSession(t *testing.T, submitGrace time.Duration) testkit.Effort
 
 func TestEffortPickerShown(t *testing.T) {
 	testkit.CheckEffortPickerShown(t, effortSlider330, func(text string) bool {
-		return effortPickerShown(screen.Plain(text))
+		return modelpool.EffortPickerShown(screen.Plain(text))
 	})
 }
 

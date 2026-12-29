@@ -9,9 +9,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
-
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/codexapptest"
+	"github.com/nwverse/persona/server/internal/node/usagezst/zsttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -97,7 +97,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			check(true)
 			if ext == "" {
 				_, err := n.sessionInfo(t.Context(), remoteRaw)
-				if rpcNotFoundReason(err) != proto.NotFoundNoTranscript {
+				if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundNoTranscript {
 					t.Fatalf("ordinary session.info: %v", err)
 				}
 			}
@@ -110,7 +110,7 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			n.sessionProbeAt = time.Now().Add(-sessionProbeInventoryMaxAge - time.Second)
 			n.mu.Unlock()
 			check(false)
-			n.rememberSessionProbeList(nil, false)
+			codexapptest.CheckPartialStopVeto(alias, n.rememberSessionProbeList, check)
 			n.state.beginLoad()
 			check(false)
 			n.state.endLoad()
@@ -123,15 +123,15 @@ func TestSessionInfoCheckStopped(t *testing.T) {
 			drop := n.startsBegun.begin(remoteRaw, n.startWait())
 			check(false)
 			drop()
-			n.agents[remoteRaw] = host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle}
+			seedLiveAgent(n, remoteRaw, host.Agent{Agent: "codex", PaneID: "live", AgentStatus: proto.StatusIdle})
 			check(false)
-			delete(n.agents, remoteRaw)
-			n.panes["unmapped"] = remoteRaw
+			deleteLiveAgent(n, remoteRaw)
+			n.panes.Bind(n.paneGrants(), "unmapped", remoteRaw)
 			check(false)
-			delete(n.panes, "unmapped")
-			n.codexClaims = map[string]string{remoteRaw: "binding"}
+			n.panes.ReleaseIf(n.paneGrants(), "unmapped", remoteRaw)
+			n.panes.Claim("binding", remoteRaw)
 			check(false)
-			n.codexClaims = nil
+			n.panes.Unclaim(remoteRaw)
 			n.takeovers.lockHeld = func(codexSource) bool { return true }
 			check(false)
 			n.takeovers.lockHeld = nil

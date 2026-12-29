@@ -117,6 +117,8 @@ func (s *Service) nodeOfflineSince(machine string) (time.Time, bool) {
 // After a reboot or a long outage it also sweeps affected tasks.
 func (s *Service) NodeConnected(ctx context.Context, machine string) {
 	if machine != "" {
+		s.chans.recovery.NodeRecovered(machine, s.canonical(machine))
+		s.keptMessages().WakeForMachine(ctx, machine, s.canonical(machine))
 		s.models().InvalidateLauncherListCache(machine)
 		s.models().HealthMachineConnected(ctx, machine)
 		s.startNodeReachable(ctx, machine)
@@ -435,7 +437,7 @@ func (s *Service) runNodeRecoverySweep(ctx context.Context, ev nodeRecoveryEvent
 			freezeErr := freezeErrs[k]
 			if item.listed && sessionResumableAfterOutage(item.session) && freezeErr == nil {
 				wakeText := taskapp.FormatRecoveryWakeMessage(ev.machineName, ev.rebooted, outageMin, item.step, item.isWaiter)
-				sctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+				sctx, cancel := context.WithTimeout(ctx, s.workSendWait(item.agent.MachineID, item.agent.SessionID))
 				err := s.call(sctx, item.agent.MachineID, DeviceSessionSend, sendParams(item.agent.SessionID, wakeText, false), nil)
 				cancel()
 				if err == nil {

@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 )
 
 func TestMain(m *testing.M) {
@@ -56,13 +57,15 @@ type testNotify struct {
 }
 
 type standaloneOpts struct {
-	home          string
-	dir           string
-	stateSessions map[string]any
-	onInteraction func(proto.Interaction) proto.Resolution
-	isAssistant   func(sessionID string) bool
-	cursorHistory bool
-	cursorACP     *bool
+	home              string
+	dir               string
+	stateSessions     map[string]any
+	onInteraction     func(proto.Interaction) proto.Resolution
+	isAssistant       func(sessionID string) bool
+	cursorHistory     bool
+	cursorACP         *bool
+	claudeDirsBlocked []string
+	beforeConfigure   func(*standaloneHarness)
 }
 
 type standaloneHarness struct {
@@ -89,6 +92,28 @@ func shortTempDir(t *testing.T, prefix string) string {
 	return d
 }
 
+// SetACPCommandForTest replaces the session worker, but launcher discovery
+// still looks for cursor-agent in the shell's PATH.
+func installFakeCursorAgent(t *testing.T) {
+	t.Helper()
+	if os.Getenv("PERSONA_TEST_CURSOR_USAGE_TRACE") != "" {
+		return // The usage tests install their own instrumented cursor-agent.
+	}
+	bin := t.TempDir()
+	agent := fakeexe.Write(t, filepath.Join(bin, "cursor-agent"), `#!/bin/sh
+if [ "$1" = --model ]; then shift 2; fi
+case "$1" in
+  status) echo 'Logged in as test' ;;
+  models) echo 'auto - Auto (default)' ;;
+  acp) GO_WANT_FAKE_CURSOR_ACP=1 exec "$PERSONA_TEST_CURSOR_EXE" acp ;;
+  *) exit 2 ;;
+esac
+`)
+	t.Setenv("PERSONA_TEST_CURSOR_EXE", os.Args[0])
+	t.Setenv("PERSONA_CURSOR_BIN", agent)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
 func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHarness {
 	t.Helper()
 	home := opts.home
@@ -110,6 +135,7 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 	t.Setenv("PERSONA_HOME", dir)
 	t.Setenv("PERSONA_CURSOR_HOME", cursorHome)
 	t.Setenv("PERSONA_CURSOR_ACP", "")
+	installFakeCursorAgent(t)
 
 	host, err := node.New("test")
 	if err != nil {
@@ -269,16 +295,21 @@ func startStandaloneCursorNode(t *testing.T, opts standaloneOpts) *standaloneHar
 	waitUntil(t, 5*time.Second, "node RPC ready", func() bool {
 		return h.call("node.info", struct{}{}, nil) == nil
 	})
+	if opts.beforeConfigure != nil {
+		opts.beforeConfigure(h)
+	}
 	cursorACP := true
 	if opts.cursorACP != nil {
 		cursorACP = *opts.cursorACP
 	}
 	h.mustCall("node.configure", map[string]any{
-		"machine_id":        "server",
-		"herdr_autostart":   false,
-		"herdr_autoinstall": false,
-		"cursor_acp":        cursorACP,
-		"cursor_history":    opts.cursorHistory,
+		"machine_id":                       "server",
+		"herdr_autostart":                  false,
+		"herdr_autoinstall":                false,
+		"cursor_acp":                       cursorACP,
+		"cursor_history":                   opts.cursorHistory,
+		"claude_dirs_blocked":              opts.claudeDirsBlocked,
+		"usage_windows_disabled_providers": []string{},
 	}, nil)
 	h.mustCall("engine.use", map[string]any{"hosts": []string{}}, nil)
 	select {
@@ -604,6 +635,13 @@ func runFakeCursorACPServer() {
 			send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": code, "message": text}})
 		}
 
+		// The sign-in ends when the test writes this file.
+		if strings.HasPrefix(msg.Method, "session/") {
+			if _, err := os.Stat(filepath.Join(cursorHome, "signed-out")); err == nil {
+				replyErr(-32000, "Authentication required. Please run 'cursor-agent login' first.")
+				return
+			}
+		}
 		switch msg.Method {
 		case "initialize":
 			replyOK(map[string]any{
@@ -675,6 +713,19 @@ func runFakeCursorACPServer() {
 			sessionMu.Lock()
 			if curSession != nil {
 				curSession.Mode = p.ModeID
+				saveSession(curSession)
+			}
+			sessionMu.Unlock()
+			replyOK(map[string]any{})
+		case "session/set_model":
+			var p struct {
+				ModelID string `json:"modelId"`
+			}
+			_ = json.Unmarshal(msg.Params, &p)
+			appendTrace(traceFile, map[string]any{"event": "session/set_model", "modelId": p.ModelID})
+			sessionMu.Lock()
+			if curSession != nil {
+				curSession.Model = p.ModelID
 				saveSession(curSession)
 			}
 			sessionMu.Unlock()
@@ -828,6 +879,48 @@ func runFakeCursorACPServer() {
 					st.History = st.History[:prevHistoryLen]
 				}
 				replyOK(map[string]any{"stopReason": "cancelled"})
+				return
+
+			case strings.Contains(triggerText, "WRITE_FILE "):
+				// As cursor-agent: the file is written only once the client selected an allow option.
+				_, path, _ := strings.Cut(triggerText, "WRITE_FILE ")
+				path = strings.TrimSpace(path)
+				call := map[string]any{
+					"sessionUpdate": "tool_call", "toolCallId": "call-write", "title": "Write " + path,
+					"kind": "edit", "status": "pending", "rawInput": map[string]any{"path": path, "content": "x"},
+				}
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": p.SessionID, "update": call}})
+				resp := callClient("session/request_permission", map[string]any{
+					"sessionId": p.SessionID,
+					"toolCall":  map[string]any{"toolCallId": "call-write", "title": "Write " + path, "kind": "edit", "status": "pending"},
+					"options": []map[string]any{
+						{"optionId": "allow-once", "name": "Allow Once", "kind": "allow_once"},
+						{"optionId": "allow-always", "name": "Allow Always", "kind": "allow_always"},
+						{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+					},
+				})
+				var picked struct {
+					Outcome struct {
+						Outcome  string `json:"outcome"`
+						OptionID string `json:"optionId"`
+					} `json:"outcome"`
+				}
+				_ = json.Unmarshal(resp.Result, &picked)
+				reply, status := "write refused", "failed"
+				if picked.Outcome.Outcome == "selected" && strings.HasPrefix(picked.Outcome.OptionID, "allow") {
+					reply, status = "write done", "completed"
+					_ = os.WriteFile(path, []byte("x"), 0o600)
+				}
+				appendTrace(traceFile, map[string]any{"event": "write_outcome", "option": picked.Outcome.OptionID, "status": status})
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": p.SessionID,
+					"update": map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "call-write", "status": status}}})
+				chunk := map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": reply}}
+				send(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": p.SessionID, "update": chunk}})
+				if st != nil {
+					st.History = append(st.History, chunk)
+					saveSession(st)
+				}
+				replyOK(map[string]any{"stopReason": "end_turn"})
 				return
 
 			case strings.Contains(triggerText, "LARGE_CONTEXT_REPLY"):

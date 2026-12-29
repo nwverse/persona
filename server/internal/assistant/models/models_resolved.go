@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
+	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -69,6 +71,7 @@ type resolvedPermission struct {
 
 const (
 	localDefaultTTL          = 30 * time.Second
+	localDefaultNegativeTTL  = 15 * time.Second
 	localDefaultProbeTimeout = 1500 * time.Millisecond
 )
 
@@ -99,7 +102,7 @@ func cloneLocalDefault(d *proto.LocalCLIDefault) *proto.LocalCLIDefault {
 	return &copied
 }
 
-func (s *Component) cacheLauncherLocalDefault(ctx context.Context, machine, launcher, agent string, d *proto.LocalCLIDefault) {
+func (s *Component) cacheLauncherLocalDefault(_ context.Context, machine, launcher, agent string, d *proto.LocalCLIDefault) {
 	if machine == "" || d == nil {
 		return
 	}
@@ -107,19 +110,89 @@ func (s *Component) cacheLauncherLocalDefault(ctx context.Context, machine, laun
 	c := &s.models
 	c.CacheMu.Lock()
 	defer c.CacheMu.Unlock()
-	if c.LocalDefaults == nil {
-		c.LocalDefaults, c.LocalDefaultsAt = map[string]*proto.LocalCLIDefault{}, map[string]time.Time{}
+	if c.LocalDefaults == nil || len(c.LocalDefaults) > 128 {
+		c.LocalDefaults = map[string]*proto.LocalCLIDefault{}
+		c.LocalDefaultsAt = map[string]time.Time{}
+		c.localDefaultsAgent = map[string]string{}
 	}
-	if len(c.LocalDefaults) > 128 {
-		c.LocalDefaults, c.LocalDefaultsAt = map[string]*proto.LocalCLIDefault{}, map[string]time.Time{}
+	if c.localDefaultsAgent == nil {
+		c.localDefaultsAgent = map[string]string{}
 	}
+	resolvedAgent := cmp.Or(agent, InferAgentFromLauncherName(launcher))
 	if launcher != "" {
 		k := machine + "\x00" + launcher
 		c.LocalDefaults[k], c.LocalDefaultsAt[k] = cloneLocalDefault(d), now
+		if resolvedAgent != "" {
+			c.localDefaultsAgent[k] = resolvedAgent
+		}
 	}
-	if agent != "" {
-		k := machine + "\x00agent:" + agent
+	if resolvedAgent != "" {
+		k := machine + "\x00agent:" + resolvedAgent
 		c.LocalDefaults[k], c.LocalDefaultsAt[k] = cloneLocalDefault(d), now
+		c.localDefaultsAgent[k] = resolvedAgent
+	}
+}
+
+func (s *Component) cacheLauncherLocalDefaultNegative(machine, agent string) {
+	if machine == "" || agent == "" {
+		return
+	}
+	now := time.Now()
+	c := &s.models
+	c.CacheMu.Lock()
+	defer c.CacheMu.Unlock()
+	if c.LocalDefaults == nil || len(c.LocalDefaults) > 128 {
+		c.LocalDefaults = map[string]*proto.LocalCLIDefault{}
+		c.LocalDefaultsAt = map[string]time.Time{}
+		c.localDefaultsAgent = map[string]string{}
+	}
+	if c.localDefaultsAgent == nil {
+		c.localDefaultsAgent = map[string]string{}
+	}
+	k := machine + "\x00agent:" + agent
+	c.LocalDefaults[k], c.LocalDefaultsAt[k] = nil, now
+	c.localDefaultsAgent[k] = agent
+}
+
+// InvalidateLocalDefault clears cached local CLI defaults (positive and negative) for machine and agent.
+// An empty agent clears all entries for machine; an empty machine clears the entire cache.
+func (s *Component) InvalidateLocalDefault(machine, agent string) {
+	c := &s.models
+	c.CacheMu.Lock()
+	defer c.CacheMu.Unlock()
+	if c.LocalDefaults == nil || c.LocalDefaultsAt == nil {
+		return
+	}
+	if machine == "" {
+		c.LocalDefaults, c.LocalDefaultsAt, c.localDefaultsAgent = nil, nil, nil
+		return
+	}
+	if agent == "" {
+		prefix := machine + "\x00"
+		for k := range c.LocalDefaultsAt {
+			if strings.HasPrefix(k, prefix) {
+				delete(c.LocalDefaults, k)
+				delete(c.LocalDefaultsAt, k)
+				delete(c.localDefaultsAgent, k)
+			}
+		}
+		return
+	}
+	agentKey := machine + "\x00agent:" + agent
+	delete(c.LocalDefaults, agentKey)
+	delete(c.LocalDefaultsAt, agentKey)
+	delete(c.localDefaultsAgent, agentKey)
+	prefix := machine + "\x00"
+	for k := range c.LocalDefaultsAt {
+		if !strings.HasPrefix(k, prefix) || strings.HasPrefix(k, prefix+"agent:") {
+			continue
+		}
+		launcher := strings.TrimPrefix(k, prefix)
+		if c.localDefaultsAgent[k] == agent || launcher == agent || InferAgentFromLauncherName(launcher) == agent {
+			delete(c.LocalDefaults, k)
+			delete(c.LocalDefaultsAt, k)
+			delete(c.localDefaultsAgent, k)
+		}
 	}
 }
 
@@ -140,10 +213,32 @@ func (s *Component) cachedLocalDefault(machine, launcher, agent string) (*proto.
 	if agent != "" {
 		keys = append(keys, machine+"\x00agent:"+agent)
 	}
+	var (
+		found   bool
+		bestAt  time.Time
+		bestVal *proto.LocalCLIDefault
+	)
 	for _, k := range keys {
-		if at, ok := c.LocalDefaultsAt[k]; ok && time.Since(at) < localDefaultTTL {
-			return cloneLocalDefault(c.LocalDefaults[k]), true
+		at, ok := c.LocalDefaultsAt[k]
+		if !ok {
+			continue
 		}
+		val := c.LocalDefaults[k]
+		ttl := localDefaultTTL
+		if val == nil {
+			ttl = localDefaultNegativeTTL
+		}
+		if time.Since(at) >= ttl {
+			continue
+		}
+		if !found || at.After(bestAt) || (at.Equal(bestAt) && bestVal == nil && val != nil) {
+			found = true
+			bestAt = at
+			bestVal = val
+		}
+	}
+	if found {
+		return cloneLocalDefault(bestVal), true
 	}
 	return nil, false
 }
@@ -240,6 +335,8 @@ func (c *Component) launcherLocalDefault(ctx context.Context, machine, launcherN
 	memo.mu.Unlock()
 	if probed != nil {
 		c.cacheLauncherLocalDefault(ctx, machine, launcherName, agent, probed)
+	} else if ctx.Err() == nil {
+		c.cacheLauncherLocalDefaultNegative(machine, agent)
 	}
 	return probed
 }
@@ -451,6 +548,11 @@ func (c *Component) resolveBindingFacts(
 			effProvider = &providers[i]
 			break
 		}
+	}
+	// New Agents on a runtime's launcher the provider list leaves out (agentNewProvider, #44338): its agent and the
+	// computers offering it, for the model rows and the label.
+	if effProvider == nil && id == "agent.new" {
+		effProvider = c.agentNewProvider(ctx, effective.Provider, machineID)
 	}
 	providerName := effective.Provider
 	if effProvider != nil {
@@ -739,11 +841,20 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 	var agent string
 	var listed proto.PermissionModeSet
 	if isLauncher && name != "" {
+		found := false
 		for i := range providers {
 			if providers[i].ID == p.Effective.Provider {
 				agent = providers[i].Agent
 				listed = providers[i].PermissionModes
+				found = true
 				break
+			}
+		}
+		// New Agents on a runtime's launcher the provider list leaves out: the same provider ValidateModel checks
+		// against, from the offering computers' pickers (agentNewProvider, #44338).
+		if !found && p.ID == "agent.new" {
+			if v := s.agentNewProvider(ctx, p.Effective.Provider, p.MachineID); v != nil {
+				agent, listed = v.Agent, v.PermissionModes
 			}
 		}
 		for _, st := range stored {
@@ -788,9 +899,19 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 				SourceLabel: Mc(l, "perm_source_safety_boundary"),
 			}
 		}
-		// Human New Agent starts (agents_start.go) do not read Settings.DefaultPermissionMode; when agent.new has no
-		// explicit mode override, the chosen launcher/CLI default governs.
+		// When the unified global permission_tier is configured, agent.new inherits it deterministically
+		// via dispatchcap.MapTierForAgent; pre-unification profiles without permission_tier keep the
+		// legacy launcher_default behavior for rolling-upgrade compatibility.
 		if p.ID == "agent.new" {
+			if tier, ok := dispatchcap.ParsePermissionTier(s.host.Settings(ctx).permissionTier); ok {
+				if mapped := dispatchcap.MapTierForAgent(p.ID, agent, listed, tier); mapped.Mode() != "" {
+					return resolvedPermission{
+						Mode:        mapped.Mode(),
+						SourceKind:  "global_default",
+						SourceLabel: Mc(l, "perm_source_global_default"),
+					}
+				}
+			}
 			return resolvedPermission{
 				SourceKind:  "launcher_default",
 				SourceLabel: Mc(l, "perm_source_launcher_default"),
@@ -808,6 +929,25 @@ func (s *Component) resolvePurposePermission(ctx context.Context, l i18n.Lang, p
 			}
 		}
 		if len(permissionModesForAgent(agent, listed)) == 0 {
+			return resolvedPermission{
+				SourceKind:       "launcher_default",
+				SourceLabel:      Mc(l, "perm_source_launcher_default"),
+				ParentBroken:     parentBroken,
+				BrokenParentID:   brokenParentID,
+				BrokenParentName: brokenParentName,
+			}
+		}
+		if tier, ok := dispatchcap.ParsePermissionTier(s.host.Settings(ctx).permissionTier); ok {
+			if mapped := dispatchcap.MapTierForAgent(p.ID, agent, listed, tier); mapped.Mode() != "" {
+				return resolvedPermission{
+					Mode:             mapped.Mode(),
+					SourceKind:       "global_default",
+					SourceLabel:      Mc(l, "perm_source_global_default"),
+					ParentBroken:     parentBroken,
+					BrokenParentID:   brokenParentID,
+					BrokenParentName: brokenParentName,
+				}
+			}
 			return resolvedPermission{
 				SourceKind:       "launcher_default",
 				SourceLabel:      Mc(l, "perm_source_launcher_default"),
@@ -983,7 +1123,8 @@ func (c *Component) resolveProfileTierBinding(
 
 // ActiveModelProfileResolved returns the active model profile cloned with each tier candidate's
 // concrete resolved model and effort filled from managed launcher config and cached defaults
-// (never probing nodes). Stored profile bindings are never mutated.
+// (never probing nodes). Stored profile bindings are never mutated. It is for a message's context, which only shows
+// it: the computers may be a few seconds old.
 func (c *Component) ActiveModelProfileResolved(ctx context.Context) (*ModelProfile, string, error) {
 	c.models.Mu.Lock()
 	p, active, err := c.ActiveModelProfile(ctx)
@@ -996,12 +1137,21 @@ func (c *Component) ActiveModelProfileResolved(ctx context.Context) (*ModelProfi
 	if err != nil || cloned == nil {
 		return cloned, active, err
 	}
-	stored := c.StoredLaunchers(ctx)
-	decl := c.ExecDecl(ctx)
-	for name, tier := range cloned.Tiers {
-		cloned.Tiers[name] = c.resolveTierCandidatesDisplay(ctx, "", tier, stored, decl)
-	}
+	c.resolveTiersDisplay(ctx, cloned.Tiers, true)
 	return cloned, active, nil
+}
+
+// resolveTiersDisplay fills in the model and effort each of tiers runs on. recent: they are only shown, so the
+// computers may be a few seconds old (buildExecDecl).
+func (c *Component) resolveTiersDisplay(ctx context.Context, tiers map[string]ModelTier, recent bool) {
+	stored := c.StoredLaunchers(ctx)
+	decl := c.buildExecDecl(ctx, true, recent, "", nil)
+	if recent && len(decl.Machines) > 0 {
+		ctx = devicelist.WithCachedDevices(ctx) // with no default computer, each candidate looks for one that is online
+	}
+	for name, tier := range tiers {
+		tiers[name] = c.resolveTierCandidatesDisplay(ctx, "", tier, stored, decl)
+	}
 }
 
 func (c *Component) resolveTierCandidatesDisplay(ctx context.Context, machine string, tier ModelTier, stored []StoredLauncher, decl ExecDecl) ModelTier {
@@ -1191,10 +1341,10 @@ func localEffortAppliesToModel(agent, model string, local *proto.LocalCLIDefault
 	return effortAllowedForModel(local.Effort, allowed)
 }
 
-// DefaultCodingAgentSummary describes the configured Coding (agent.new) default for the snapshot line using stored
+// DefaultCodingAgentSummary describes this conversation's default for new Agents for the snapshot line using stored
 // bindings and managed metadata only (never RPCs), so main chat and orchestrators honor it instead of guessing.
 func (c *Component) DefaultCodingAgentSummary(ctx context.Context) string {
-	b, err := c.ResolveModel(ctx, "agent.new")
+	b, err := c.ResolveModel(ctx, AgentDefaultPurpose(ctx))
 	if err != nil || b.Provider == "" {
 		return ""
 	}

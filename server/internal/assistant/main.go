@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -408,8 +409,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			}
 			return calls
 		},
-		DialRelay: dialRelay,
-		Connected: func() bool { return bh.Client().Peer() != nil },
+		LocalLaunchers: func(ctx context.Context, machine string) bool { return svc.models().HasLocalLauncher(ctx, machine) },
+		DialRelay:      dialRelay,
+		Connected:      func() bool { return bh.Client().Peer() != nil },
 		// The official DeepSeek launchers' prepaid balances (#11825): the manager holds their sealed keys.
 		LauncherBalances:    func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
 		WriterEpoch:         leaseSession.Epoch,
@@ -421,7 +423,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		peers.SetStartGate(stageBReady)
 	}
 	assistantStore := repositorystore.New(database)
-	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
+	modulesOff := ReadStartupModules(ctx, assistantStore, o.KBDir, logf)
 	var stopForRestart func()
 	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
 		stopForRestart = stop
@@ -432,7 +434,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	var onFirstHello func(context.Context)
 	if inProbation {
 		onProbationReady = func(cctx context.Context) error {
-			return dbpools.ConfirmMainProbation(cctx, database, leaseSession, handoverGen, restoredHandoverGen.Load(),
+			return dbpools.ConfirmMainProbationWithHealth(cctx, database, leaseSession, handoverGen, restoredHandoverGen.Load(),
 				func(sctx context.Context, g int64) error { return ConfirmHandoverSnapshot(sctx, svc, g) },
 				bh.SendManagerHandover, bh.CloseConn, devs.BroadcastHandover, logf)
 		}
@@ -466,13 +468,13 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
-		// Composition root wires the concrete visitor-DM component behind the
-		// neutral extmgr/guestdm port; the manager root never imports larkxdm.
-		GuestDM:              &larkxdm.Service{},
+		// The larkx component assembles its own channel policy behind the neutral guestdm port.
+		GuestDM:              larkxdm.NewService(),
 		ScopedReview:         svc.sessionReviews.scoped,
 		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
 		ModuleAliasesChanged: bh.PublishManagerStatus,
+		EnableModule:         func(ctx context.Context, id string) error { return svc.moduleChanges.Enable(ctx, svc.store(), id) },
 		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
 		WorkspaceTurns: func() extmgr.WorkspaceTurns {
 			return svc.workspaceTurns()
@@ -483,6 +485,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		TracksChanged:        svc.tracksChanged,
 		MCPToolsChanged:      svc.extensionToolsChanged,
 		AssistantTools:       svc.toolsNow,
+		AnswerableCalls:      urgentcall.AnswerableCalls(svc.urgentcall(), database, time.Now, svc.extensionReadableSpaces),
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: svc.models().LauncherReferences,
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
@@ -496,8 +499,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
 		OnSendFact:   svc.approvalDurable().NotifySentRow,
-		DRQuarantine: bh.drQuarantined,
-		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
+		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)
@@ -530,7 +534,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			return out.RolledBack(), out.RolledBack() || !errors.Is(herr, dbpools.ErrHandoverTakeBackFailed), herr
 		})
 	}
-	restoredGen, err := dbpools.SettleMainHandoverRestore(ctx, database, database, leaseSession, leaseStart,
+	restoredGen, err := dbpools.SettleMainHandoverRestoreWithHealth(ctx, database, database, leaseSession, leaseStart,
 		func(rctx context.Context) (int64, error) { return RestoreHandoverSnapshot(rctx, svc) },
 		func(cctx context.Context, g int64) error { return ConfirmHandoverSnapshot(cctx, svc, g) }, logf)
 	if err != nil {

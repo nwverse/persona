@@ -12,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 )
@@ -162,10 +163,13 @@ func (c *Client) Interrupt(ctx context.Context, ref SessionRef) error {
 
 // SessionInfo describes the live status of a Persona conversation.
 type SessionInfo struct {
-	ID       string `json:"id"`
-	Status   string `json:"status"`
-	State    string `json:"state"`
-	LastText string `json:"last_text"`
+	ID        string `json:"id"`
+	SessionID string `json:"session_id"`
+	MachineID string `json:"machine_id"`
+	Status    string `json:"status"`
+	State     string `json:"state"`
+	Starting  bool   `json:"starting"`
+	LastText  string `json:"last_text"`
 }
 
 // TranscriptItem is a subset of proto.Item returned by GET /api/v1/sessions/{mid}/{sid}/items.
@@ -179,22 +183,69 @@ type TranscriptItem struct {
 	IsError     bool   `json:"is_error"`
 }
 
-// GetSessionInfo reads session status via GET /api/v1/sessions/{mid}/{sid}/info.
+// GetSessionInfo reads session status via GET /api/v1/sessions/{mid}/{sid}/info,
+// falling back to GET /api/v1/sessions?machine_id=...&session_id=... when /info
+// omits live lifecycle status/state (as Persona Hub's node-backed /info does).
 func (c *Client) GetSessionInfo(ctx context.Context, ref SessionRef) (SessionInfo, error) {
 	path := fmt.Sprintf("/api/v1/sessions/%s/%s/info", url.PathEscape(ref.MachineID), url.PathEscape(ref.SessionID))
 	var out struct {
-		Session *SessionInfo `json:"session"`
-		ID      string       `json:"id"`
-		Status  string       `json:"status"`
-		State   string       `json:"state"`
+		Session   *SessionInfo `json:"session"`
+		ID        string       `json:"id"`
+		SessionID string       `json:"session_id"`
+		Status    string       `json:"status"`
+		State     string       `json:"state"`
+		Starting  bool         `json:"starting"`
+		LastText  string       `json:"last_text"`
+	}
+	infoErr := c.doJSON(ctx, http.MethodGet, path, nil, &out)
+	var info SessionInfo
+	if infoErr == nil {
+		if out.Session != nil {
+			info = *out.Session
+		} else {
+			info = SessionInfo{
+				ID:        out.ID,
+				SessionID: out.SessionID,
+				Status:    out.Status,
+				State:     out.State,
+				Starting:  out.Starting,
+				LastText:  out.LastText,
+			}
+		}
+		if strings.TrimSpace(info.Status) != "" || strings.TrimSpace(info.State) != "" {
+			return info, nil
+		}
+	}
+	if listed, ok := c.lookupSessionFromList(ctx, ref); ok {
+		return listed, nil
+	}
+	if infoErr != nil {
+		return SessionInfo{}, infoErr
+	}
+	return info, nil
+}
+
+func (c *Client) lookupSessionFromList(ctx context.Context, ref SessionRef) (SessionInfo, bool) {
+	if strings.TrimSpace(ref.MachineID) == "" || strings.TrimSpace(ref.SessionID) == "" {
+		return SessionInfo{}, false
+	}
+	path := fmt.Sprintf("/api/v1/sessions?machine_id=%s&session_id=%s",
+		url.QueryEscape(ref.MachineID), url.QueryEscape(ref.SessionID))
+	var out struct {
+		Sessions []SessionInfo `json:"sessions"`
 	}
 	if err := c.doJSON(ctx, http.MethodGet, path, nil, &out); err != nil {
-		return SessionInfo{}, err
+		return SessionInfo{}, false
 	}
-	if out.Session != nil {
-		return *out.Session, nil
+	for _, s := range out.Sessions {
+		if s.MachineID != "" && s.MachineID != ref.MachineID {
+			continue
+		}
+		if s.SessionID == ref.SessionID || s.ID == ref.SessionID {
+			return s, true
+		}
 	}
-	return SessionInfo{ID: out.ID, Status: out.Status, State: out.State}, nil
+	return SessionInfo{}, false
 }
 
 // GetSessionItems reads transcript items after afterSeq.
@@ -230,11 +281,11 @@ func (c *Client) WaitForAnswer(ctx context.Context, ref SessionRef, clientMsgID 
 			if st == "" {
 				st = strings.ToLower(strings.TrimSpace(info.State))
 			}
-			if st == "working" || st == "running" || st == "thinking" {
+			if info.Starting || st == "working" || st == "running" || st == "thinking" {
 				seenWorking = true
 			}
 			answer, matched := extractAnswer(items, clientMsgID)
-			turnDone := st == "done" || st == "idle" || st == "ready" || st == "stopped" || st == "error" || st == "failed"
+			turnDone := !info.Starting && (st == "done" || st == "idle" || st == "unread" || st == "ready" || st == "stopped" || st == "interrupted" || st == "error" || st == "failed")
 			if turnDone && (matched || seenWorking || time.Since(start) > 3*pollInterval) {
 				if answer != "" {
 					return answer, nil
@@ -242,7 +293,7 @@ func (c *Client) WaitForAnswer(ctx context.Context, ref SessionRef, clientMsgID 
 				if strings.TrimSpace(info.LastText) != "" && clientMsgID == "" {
 					return strings.TrimSpace(info.LastText), nil
 				}
-				if st == "error" || st == "failed" || st == "stopped" {
+				if st == "error" || st == "failed" || st == "stopped" || st == "interrupted" {
 					return "", fmt.Errorf("conversation ended with status %s", st)
 				}
 			}
@@ -297,6 +348,20 @@ func (c *Client) NotifyOwner(ctx context.Context, title, body string) error {
 	}, nil)
 }
 
+const (
+	hubResponseLimit     = 4 << 20
+	maxHubErrorBodyRunes = 512
+)
+
+var hubLocalPathPattern = regexp.MustCompile(`(?i)(?:[a-z]:\\[^\s"'` + "`" + `<>]+|\\\\[^\s"'` + "`" + `<>]+|(?:\\?/)(?:home|Users|data00|root|tmp|var|private|etc|opt|srv|mnt|run|Library|Applications|Volumes|usr|bin|sbin|workspace|data|System)(?:\\?/)[^\s"'` + "`" + `<>]+)`)
+
+func (c *Client) redactToken(s string) string {
+	if c.token != "" {
+		return strings.ReplaceAll(s, c.token, "[REDACTED]")
+	}
+	return s
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) error {
 	var bodyReader io.Reader
 	if in != nil {
@@ -318,15 +383,25 @@ func (c *Client) doJSON(ctx context.Context, method, path string, in, out any) e
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {
+		if c.token != "" && strings.Contains(err.Error(), c.token) {
+			return errors.New(c.redactToken(err.Error()))
+		}
 		return err
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, hubResponseLimit+1))
 	if err != nil {
 		return err
 	}
+	if len(raw) > hubResponseLimit {
+		return fmt.Errorf("hub %s %s: response exceeded %d bytes", method, path, hubResponseLimit)
+	}
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("hub %s %s: HTTP %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		snippet := hubLocalPathPattern.ReplaceAllString(c.redactToken(strings.TrimSpace(string(raw))), "[local-path]")
+		if runes := []rune(snippet); len(runes) > maxHubErrorBodyRunes {
+			snippet = strings.TrimSpace(string(runes[:maxHubErrorBodyRunes])) + "…"
+		}
+		return fmt.Errorf("hub %s %s: HTTP %d: %s", method, path, resp.StatusCode, snippet)
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)

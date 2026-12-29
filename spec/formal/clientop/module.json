@@ -1,0 +1,207 @@
+{
+  "name": "ClientOpReceipt",
+  "spec": "ClientOpReceiptU1.tla",
+  "configs": {
+    "normal": "cfg/normal.cfg",
+    "fault": "cfg/fault.cfg",
+    "deadlock": "cfg/deadlock.cfg",
+    "graph": "cfg/graph.cfg"
+  },
+  "invariants": [
+    "I1_NoDuplicateExecution",
+    "I2_OwnerExclusive",
+    "I3_TerminalImmutable",
+    "I4_ConvergedParity",
+    "I5_TerminalProjection",
+    "I6_ModelInputProjection",
+    "I7_SendTargetExclusive",
+    "I8_NoDuplicateDispatch",
+    "I9_DeadlineSafety",
+    "I10_OpIdentity"
+  ],
+  "required_actions": [
+    "PrepareMessage",
+    "PrepareClarify",
+    "PrepareClarifyKept",
+    "PrepareResolve",
+    "PrepareReplay",
+    "OwnedAcceptA",
+    "OwnedAcceptB",
+    "OwnedDeny",
+    "ClaimOp",
+    "ReplayOp",
+    "ConflictOp",
+    "FinishDone",
+    "FinishFailed",
+    "FinishUnknown",
+    "FinishUnknownRetryable",
+    "ReopenOp",
+    "ClaimRetry",
+    "AdvanceAge",
+    "RecoverOp",
+    "GraceElapsed",
+    "ConvergeStale",
+    "ConvergeUntouched",
+    "ObserveTerminal",
+    "RecordRead",
+    "RecordCancelled",
+    "RecordInvalid",
+    "ProjectModelInput",
+    "SendRead",
+    "SendClaim",
+    "SendDuplicate",
+    "SendConflict",
+    "SendResultDelivered",
+    "SendResultKept",
+    "SendResultFailed",
+    "SendResultUnknown",
+    "ChannelBegin",
+    "ChannelReplay",
+    "ChannelInDoubt",
+    "ChannelConflict",
+    "ChannelSettleDelivered",
+    "ChannelSettleUnknown",
+    "ChannelSettleReleased",
+    "HeldOffline",
+    "HeldDeadlineRetryable",
+    "HeldDeadlineRefused",
+    "HeldBareDeadline",
+    "HeldOrdinaryRefusal",
+    "HeldUnclearOther"
+  ],
+  "probes": [
+    {
+      "name": "Claimed",
+      "cfg": "cfg/probe_Claimed.cfg",
+      "invariant": "ProbeClaimed",
+      "target": {"opState": "pending", "opOwner": "mgrA", "execCount": 1, "last": "claimed"}
+    },
+    {
+      "name": "Replayed",
+      "cfg": "cfg/probe_Replayed.cfg",
+      "invariant": "ProbeReplayed",
+      "target": {"opState": "done", "opOwner": "mgrA", "execCount": 1, "last": "replayed"}
+    },
+    {
+      "name": "OwnerConflict",
+      "cfg": "cfg/probe_OwnerConflict.cfg",
+      "invariant": "ProbeOwnerConflict",
+      "target": {"opState": "pending", "opOwner": "mgrA", "reqOwner": "mgrB", "last": "reused"}
+    },
+    {
+      "name": "ConvergedTimeout",
+      "cfg": "cfg/probe_ConvergedTimeout.cfg",
+      "invariant": "ProbeConvergedTimeout",
+      "target": {"opState": "unknown", "converged": true, "retryable": false, "locked": "unknown", "recovered": "none", "last": "converged"}
+    },
+    {
+      "name": "RecoveredExpired",
+      "cfg": "cfg/probe_RecoveredExpired.cfg",
+      "invariant": "ProbeRecoveredExpired",
+      "target": {"opState": "unknown", "recovered": "expired", "locked": "none", "last": "grace_over"}
+    },
+    {
+      "name": "ChannelDelivered",
+      "cfg": "cfg/probe_ChannelDelivered.cfg",
+      "invariant": "ProbeChannelDelivered",
+      "target": {"opState": "done", "sendState": "delivered", "channelClaim": "none", "dispatches": 1, "sendTarget": "t1", "last": "channel_settled_delivered"}
+    },
+    {
+      "name": "ModelInputProjected",
+      "cfg": "cfg/probe_ModelInputProjected.cfg",
+      "invariant": "ProbeModelInputProjected",
+      "target": {"modelInput": "read", "modelProjected": "read", "projectedFresh": true, "last": "model_projected"}
+    },
+    {
+      "name": "DeadlineBareUnclear",
+      "cfg": "cfg/probe_DeadlineBareUnclear.cfg",
+      "invariant": "ProbeDeadlineBareUnclear",
+      "target": {"heldEvidence": "bare_deadline", "heldOutcome": "unclear", "last": "held_unclear"}
+    }
+  ],
+  "ablation": {
+    "cfg": "cfg/ablate.cfg",
+    "expect_invariant": "AllSafe"
+  },
+  "invariant_cfg": "CONSTANTS Strict = TRUE\nINIT Init\nNEXT Next\nINVARIANT {invariant}\nCHECK_DEADLOCK FALSE\n",
+  "mutants": [
+    {
+      "id": "M1_replay_reexecutes",
+      "old": "  /\\ execCount' = execCount",
+      "new": "  /\\ execCount' = execCount + 1",
+      "target": "I1_NoDuplicateExecution"
+    },
+    {
+      "id": "M2_claim_wrong_owner",
+      "old": "  /\\ opOwner' = reqOwner",
+      "new": "  /\\ opOwner' = \"mgrB\"",
+      "target": "I2_OwnerExclusive"
+    },
+    {
+      "id": "M3_converge_overwrites_terminal",
+      "old": "(opState = \"pending\" /\\ age = \"stale\")",
+      "new": "((opState = \"pending\" \\/ opState = \"done\" \\/ opState = \"failed\") /\\ age = \"stale\")",
+      "target": "I3_TerminalImmutable"
+    },
+    {
+      "id": "M4_converged_retryable",
+      "old": "  /\\ converged' = TRUE /\\ retryable' = FALSE",
+      "new": "  /\\ converged' = TRUE /\\ retryable' = TRUE",
+      "target": "I4_ConvergedParity"
+    },
+    {
+      "id": "M5_terminal_projection_wrong",
+      "old": "  /\\ terminal' = TerminalNow(opState, age, recovered)",
+      "new": "  /\\ terminal' = TRUE",
+      "target": "I5_TerminalProjection"
+    },
+    {
+      "id": "M6_model_projection_wrong",
+      "old": "IF modelInput = \"read\" THEN \"read\" ELSE IF modelInput = \"cancelled\" THEN \"cancelled\" ELSE \"unconfirmed\"",
+      "new": "\"unconfirmed\"",
+      "target": "I6_ModelInputProjection"
+    },
+    {
+      "id": "M7_channel_begin_redispatches",
+      "old": "sendState = \"none\" /\\ channelClaim = \"none\"",
+      "new": "channelClaim = \"none\"",
+      "target": "I8_NoDuplicateDispatch"
+    },
+    {
+      "id": "M8_send_claim_no_target",
+      "old": "sendState' = \"sending\" /\\ sendTarget' = \"t1\"",
+      "new": "sendState' = \"sending\" /\\ sendTarget' = \"none\"",
+      "target": "I7_SendTargetExclusive"
+    },
+    {
+      "id": "M9_deadline_bare_reclaims",
+      "old": "heldEvidence' = \"bare_deadline\" /\\ heldOutcome' = \"unclear\"",
+      "new": "heldEvidence' = \"bare_deadline\" /\\ heldOutcome' = \"not_sent\"",
+      "target": "I9_DeadlineSafety"
+    },
+    {
+      "id": "M10_prepare_clarify_wrong_id",
+      "old": "  /\\ clientMsgID' = \"approval-question-op1\"",
+      "new": "  /\\ clientMsgID' = \"op1\"",
+      "target": "I10_OpIdentity"
+    }
+  ],
+  "traces": [
+    "traces/normal_op_done_and_model_input.jsonl",
+    "traces/duplicate_replay_pending.jsonl",
+    "traces/ownership_conflict_and_deny.jsonl",
+    "traces/converge_stale_pending.jsonl",
+    "traces/recovered_unknown_grace_expired.jsonl",
+    "traces/deadline_held_start.jsonl",
+    "traces/error_unknown_retryable_reopen.jsonl",
+    "traces/error_failed_reopen_done.jsonl",
+    "traces/error_unknown_delivered.jsonl",
+    "traces/channel_delivered.jsonl",
+    "traces/channel_unknown.jsonl",
+    "traces/channel_released_and_send_results.jsonl",
+    "traces/send_kept.jsonl"
+  ],
+  "workers": 1,
+  "timeout": 60,
+  "java_args": ["-XX:+UseParallelGC", "-XX:TieredStopAtLevel=1"]
+}

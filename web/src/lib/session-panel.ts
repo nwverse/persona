@@ -9,21 +9,26 @@
 // engine needs a new conversation, and an agent that can't change its model while it runs (a Codex thread) keeps its
 // effort and speed only. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
-import { activityOf, isStoppedAgent, sessionCan } from "./format";
-import { agentId, agentName, providerAgent } from "./agent-kind";
+import { activityOf, isStoppedAgent, sessionCan, backgroundWaiting } from "./format";
+import { agentId, agentName, providerAgent, sessionAgent } from "./agent-kind";
 import { ALL_EFFORTS, defaultModel, effortVariantBase, launcherAgent, modelName, typedModelOffered, type AgentModel, type LauncherModels } from "./launcher-models";
-import { launcherBlock } from "./launcher-health";
+import { isLauncherNotLoggedIn, launcherBlock } from "./launcher-health";
 import { validModelId } from "./model-id";
 import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
-import { canSwitchModel, isCurrentModel, modelBusy, modelQueuedNow, sessionLauncher, stoppedClaudeModes } from "./model-switch";
+import { canSwitchModel, isCurrentModel, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { launcherTitle } from "./provider-titles";
 import { modelQuotaReason } from "./quota";
 import { currentModelRow, defaultRunsName, modelLabel, pendingEngine, pillModel, sessionDisplayModel, sessionEngine, sessionSwitches, type ModelList } from "./session-models";
 import { effortTitle } from "./session-actions";
 import { engineSwitchable } from "./session-model-more";
-import { speedId, speedOptions, speedTier } from "./session-speed";
+import { speedId, speedOptions } from "./session-speed";
 import type { Launcher, Session } from "./types";
+
+function speedTier(s: Session, speed: string): string | undefined {
+  if (!speedOptions(s).some((choice) => choice.id === speed)) return undefined;
+  return s.service_tiers?.find((tier) => speedId(tier.id) === speed)?.id ?? "default";
+}
 
 /** The efforts a row's slider offers. Antigravity lists one model per thinking level, so its rows have none (a pick
  *  takes the variant's own); the model a thread runs takes the thread's own levels (a Codex thread says them); an ID
@@ -129,10 +134,20 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
     // what a start with no model runs on it: the launcher's summary says it, and so does Claude Code's own default entry
     // (followDefaultRow), as New Agent's Default row does
     const runs = defaultRunsName(e.list, launcher?.model);
-    const p: PanelProvider = { id: name, name: launcherTitle(name, all), engine: kind, models: null, defaultModel: runs || undefined, status: launcherBlock(launcher)?.reason };
+    const notLoggedIn = isLauncherNotLoggedIn(launcher);
+    const p: PanelProvider = {
+      id: name,
+      name: launcherTitle(name, all),
+      engine: kind,
+      models: null,
+      defaultModel: runs || undefined,
+      status: launcherBlock(launcher)?.reason ?? (mine && notLoggedIn ? t("lib-launcher-health.not_logged_in") : undefined),
+      ...(notLoggedIn ? { notLoggedIn: true } : {}),
+    };
     // the session's own provider is called what its row calls it (a Paseo provider's label, #8142)
     if (mine && s.agent_label) p.engineLabel = s.agent_label;
     if (e.error) p.error = e.error;
+    if (e.errorCode) p.errorCode = e.errorCode;
     if (e.loading || (e.list === undefined && !e.error)) p.loading = true;
     if (e.list === undefined) {
       // the model it runs stays there while its list is read or couldn't be: its flyout (effort, Fast, ultracode) works
@@ -150,7 +165,9 @@ export function sessionPanel(s: Session, launchers: Launcher[] | undefined, list
       if (mine && !row && shownModel) models.push(panelModel({ id: shownModel, name: modelLabel(shownModel) }, kind, true, s, false));
       p.models = models;
     }
-    if (other) {
+    if (!mine && notLoggedIn) {
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (other) {
       if (typedModelOffered(kind, e.list)) p.typable = true;
     } else if (!mine) {
       p.unavailable = kind === engine ? t("chat-modelpanel.other_provider") : t("chat-modelpanel.other_engine", { from: agentName(engine, s.agent_label), to: agentName(kind) });
@@ -282,4 +299,24 @@ export function speedStep(s: Session, speed: string | undefined, always = false)
   const tier = speedTier(s, speed);
   if (!tier || (!always && speedId(s.service_tier ?? "") === speed)) return undefined;
   return { service_tier: tier };
+}
+
+/** Whether a model picked while `s` works waits for its turn to end (`capabilities.model_queue`: a Claude Code terminal,
+ *  an Antigravity conversation, docs/protocol/protocol.md "Queuing a model change"). */
+export const queuesModel = (s: Session): boolean => s.capabilities?.model_queue === true;
+
+/** Whether a model picked now waits (queuesModel, and the session works or asks). */
+export function modelQueuedNow(s: Session): boolean {
+  const st = activityOf(s);
+  return queuesModel(s) && ((st === "working" && !backgroundWaiting(s)) || st === "needs_you");
+}
+
+/** Why the model cannot be switched right now, "" when it can (the node refuses the same cases). Codex applies model
+ *  and effort changes to the next turn without interrupting a running one; a session that queues a model takes the
+ *  pick for after its turn. */
+export function modelBusy(s: Session): string {
+  if (agentId(sessionAgent(s).agent) === "codex" || queuesModel(s)) return "";
+  if (s.capabilities?.model && !s.pane_id && (s.source_kind === "claude_desktop" || s.capabilities.plugin_input)) return "";
+  const st = activityOf(s);
+  return (st === "working" && !backgroundWaiting(s)) || st === "needs_you" ? t("composer.busy") : "";
 }

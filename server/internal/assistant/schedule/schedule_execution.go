@@ -336,9 +336,12 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 			if err := json.Unmarshal(v, &text); err != nil {
 				return nil, err
 			}
+			if key == "launcher" && strings.ContainsAny(text, "\x00\r\n") {
+				return nil, i18n.Err("assistant-models.err_field_invalid")
+			}
 			text = strings.TrimSpace(text)
 			if key == "launcher" && text != "" {
-				if !launcherName.MatchString(text) {
+				if !validTaskLauncherName(text) {
 					return nil, i18n.Err("assistant-models.err_field_invalid")
 				}
 				text = models.LauncherProvider(text)
@@ -399,15 +402,21 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 	if err != nil {
 		return nil, err
 	}
+	if err := c.checkTaskLauncherEdit(ctx, b.Provider, old.Binding.Provider, base.Provider); err != nil {
+		return nil, err
+	}
 	if b.Provider == "" && (b.Model != "" || b.Effort != "") {
 		b.Provider = base.Provider
 	}
 	effective := models.MergeModel(base, b)
 	if t.Tier != "" {
 		// Checked as its next run would resolve it: on this computer, in the profile in use now.
-		if effective, err = c.ResolveTaskTier(ctx, t.Tier, p.MachineID, true); err != nil {
-			return nil, err
-		}
+		effective, err = c.ResolveTaskTier(ctx, t.Tier, p.MachineID, true)
+	} else {
+		effective, err = c.previewTaskDefault(ctx, t.ID, p.MachineID, effective, b)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if err := models.CheckModelID(effective.Model); err != nil {
 		return nil, err
@@ -471,9 +480,12 @@ func (c *Component) patchTaskExecution(ctx context.Context, t *Task, raw map[str
 
 func (c *Component) validateTaskExecutionModel(ctx context.Context, p models.ModelPurpose, b assistantwire.ModelBinding, catalogKnown bool) error {
 	ctx = models.WithLauncherPurpose(ctx, "assistant")
+	name, isLauncher := strings.CutPrefix(b.Provider, "launcher.")
+	if isLauncher && name != "" {
+		ctx = models.WithUnhidden(ctx, name)
+	}
 	providers := c.host.Models().ModelProviders(ctx)
-	name := strings.TrimPrefix(b.Provider, "launcher.")
-	if !catalogKnown && strings.HasPrefix(b.Provider, "launcher.") && launcherName.MatchString(name) && !slices.ContainsFunc(providers, func(v models.ModelProvider) bool { return v.ID == b.Provider }) {
+	if !catalogKnown && strings.HasPrefix(b.Provider, "launcher.") && validTaskLauncherName(name) && !slices.ContainsFunc(providers, func(v models.ModelProvider) bool { return v.ID == b.Provider }) {
 		// Unknown discovery cannot prove absence. Keep model, effort, capability and machine-scope checks.
 		providers = append(providers, models.ModelProvider{ID: b.Provider, Kind: "launcher"})
 	}
@@ -532,6 +544,7 @@ var errTaskEditGone = i18n.Err("assistant-schedule.gone")
 func taskEditConfig(t Task) Task {
 	t.RunMachineID, t.RunSessionID, t.RunLauncher, t.RunExecution = "", "", "", nil
 	t.LastRun, t.StatusRun = time.Time{}, time.Time{}
+	t.CalendarCursor = nil
 	t.LastPhase, t.LastPhaseAt = "", time.Time{}
 	t.LastSessionID, t.LastStatus, t.LastError = "", "", ""
 	t.TodoProgress, t.StateNote = nil, nil
@@ -582,6 +595,10 @@ func MergeTaskEditRuntime(task *Task, before, current Task) error {
 		task.RunLauncher, task.RunExecution = current.RunLauncher, current.RunExecution
 	}
 	task.LastRun, task.StatusRun = current.LastRun, current.StatusRun
+	task.CalendarCursor = current.CalendarCursor
+	if !task.Calendar() {
+		task.CalendarCursor = nil
+	}
 	task.LastPhase, task.LastPhaseAt = current.LastPhase, time.Time{}
 	task.LastSessionID, task.LastStatus, task.LastError = current.LastSessionID, current.LastStatus, current.LastError
 	task.TodoProgress = current.TodoProgress
@@ -719,17 +736,26 @@ func compatibleTaskExecution(old, next TaskExecution) bool {
 }
 
 type taskRunModel struct {
-	effective      assistantwire.ModelBinding
-	override       assistantwire.ModelBinding
-	defaultBinding assistantwire.ModelBinding
+	effective    assistantwire.ModelBinding
+	override     assistantwire.ModelBinding
+	defaults     models.ModelRecord
+	releaseProbe func()
+	backup       bool
+}
+
+func (m *taskRunModel) abandonProbe() {
+	if m.releaseProbe != nil {
+		m.releaseProbe()
+		m.releaseProbe = nil
+	}
 }
 
 func (m taskRunModel) hasDefaultOverride() bool {
-	return m.defaultBinding != (assistantwire.ModelBinding{})
+	return m.backup || m.defaults.Binding != (assistantwire.ModelBinding{})
 }
 
 func (m taskRunModel) hasDefaultRouteOverride() bool {
-	return m.defaultBinding.Provider != "" || m.defaultBinding.Model != ""
+	return m.backup || m.defaults.Binding.Provider != "" || m.defaults.Binding.Model != ""
 }
 
 // taskRunSnapshot pairs the task's directory/computer with its model record under the writers' lock order. A task
@@ -742,11 +768,22 @@ func (c *Component) taskRunSnapshot(ctx context.Context, t Task, fallback *assis
 		// A launcher fallback rerun starts on the launcher it was given (schedule_launcher_fallback.go).
 		return t, taskRunModel{effective: *fallback, override: *fallback}, err
 	}
-	if err != nil || t.Tier == "" {
+	if err != nil {
 		return t, model, err
 	}
-	b, err := c.TaskTierBinding(ctx, t.Tier, c.TaskMachine(ctx, t))
-	return t, taskRunModel{effective: b, override: b}, err
+	if t.Tier != "" {
+		b, err := c.TaskTierBinding(ctx, t.Tier, c.TaskMachine(ctx, t))
+		return t, taskRunModel{effective: b, override: b}, err
+	}
+	if !t.ContinuesSource() && inheritsTaskRoute(model.override) {
+		primary := model.effective
+		model.effective, model.releaseProbe = c.host.Models().SelectTaskDefault(ctx, t.ID, c.TaskMachine(ctx, t), primary, model.defaults, true)
+		if model.effective != primary {
+			model.backup = true
+			t.RunGrantBasis = "" // a temporary substitute cannot use the original route's grant
+		}
+	}
+	return t, model, nil
 }
 
 func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskRunModel, error) {
@@ -760,6 +797,9 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 		t = sc.Tasks[i]
 	}
 	sc.Mu.Unlock()
+	if !t.agentMode() {
+		return t, taskRunModel{}, errUnsupportedTaskMode
+	}
 	if err := c.checkTaskExecutionSpace(ctx, t, c.TaskMachine(ctx, t)); err != nil {
 		return t, taskRunModel{}, err
 	}
@@ -783,7 +823,7 @@ func (c *Component) taskRecordSnapshot(ctx context.Context, t Task) (Task, taskR
 	if r.Binding != (assistantwire.ModelBinding{}) {
 		t.RunGrantBasis = t.GrantBasis(b)
 	}
-	return t, taskRunModel{effective: b, override: r.Binding, defaultBinding: def.Binding}, err
+	return t, taskRunModel{effective: b, override: r.Binding, defaults: def}, err
 }
 
 // Only explicit pre-delivery refusals permit starting a replacement conversation.
@@ -800,13 +840,24 @@ func (c *Component) checkTaskModelCapabilities(ctx context.Context, machine stri
 }
 
 func (c *Component) lookupDevice(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	var d assistantwire.Device
+	var found bool
+	var err error
 	if host, ok := c.host.(interface {
 		DeviceWithErr(context.Context, string) (assistantwire.Device, bool, error)
 	}); ok {
-		return host.DeviceWithErr(ctx, id)
+		d, found, err = host.DeviceWithErr(ctx, id)
+	} else {
+		d, found = c.host.Device(ctx, id)
 	}
-	d, ok := c.host.Device(ctx, id)
-	return d, ok, nil
+	if err == nil && found && !d.Online {
+		if d.Reachable {
+			d.Online = true
+		} else if d.StatusTimedOut {
+			err = context.DeadlineExceeded
+		}
+	}
+	return d, found, err
 }
 
 // deviceInventoryErr wraps transient device-list query failures so pre-delivery retry recognizes them

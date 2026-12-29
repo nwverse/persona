@@ -1,9 +1,13 @@
 package recordingext
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,12 +54,7 @@ func (p *sessionAgentPort) StartAgent(ctx context.Context, req meetingroom.Start
 	}
 	mode := req.Mode
 	if mode == "" {
-		switch {
-		case req.Room:
-			mode = sessionport.BoundModeRoom
-		case req.Main:
-			mode = sessionport.BoundModeMain
-		default:
+		if mode = sessionport.BoundModeMain; !req.Main {
 			return meetingroom.StartResult{}, meetingroom.NewDeliveryError("bad_request", true, errors.New("unbound start is not supported"))
 		}
 	}
@@ -270,13 +269,9 @@ func (n *sessionMeetingNotifier) Reminder(ctx context.Context, id string, r meet
 	if n == nil || n.app == nil {
 		return
 	}
-	reason := r.Reason
-	title := "Meeting reminder"
-	body := fmt.Sprintf("Your recording has been quiet for %d minutes.", r.Minutes)
-	if reason == meetingroom.ReminderLong {
-		body = fmt.Sprintf("Your recording has reached %d minutes.", r.Minutes)
-	}
-	occurrence := fmt.Sprintf("meeting-reminder:%s:%s", id, reason)
+	state, _ := n.app.recordingState(ctx, id)
+	title, body := n.app.noticeText(ctx).reminder(noticeName(id, state), r.Reason, r.Minutes)
+	occurrence := fmt.Sprintf("meeting-reminder:%s:%s", id, r.Reason)
 	_, _ = n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverGuard,
 		OccurrenceKey: occurrence,
@@ -301,17 +296,27 @@ type summaryNotifier struct {
 	app *runtimeApp
 }
 
+// dropAudioAfterMinutes deletes the recording's hub-mode audio once minutes
+// from a final transcript have been written or permanently failed.
+func (n summaryNotifier) dropAudioAfterMinutes(ctx context.Context, id string) {
+	if state, err := n.app.recordingState(ctx, id); err == nil && state != nil {
+		n.app.releaseAudio(ctx, id, state)
+	}
+}
+
 func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.MinutesWrittenEvent) {
 	if n.app == nil {
 		return
 	}
 	id := string(ev.ID)
-	title := "Minutes are ready"
-	body := fmt.Sprintf("The minutes of recording %s are ready.", id)
+	n.dropAudioAfterMinutes(ctx, id)
+	text := n.app.noticeText(ctx)
+	state, _ := n.app.recordingState(ctx, id)
+	body := noticeName(id, state) // when the minutes cannot be read back
 	if docs := n.app.summaries; docs != nil {
 		if doc, err := docs.ReadMinutes(ctx, id); err == nil && doc != nil {
-			title = "Minutes are ready"
-			body = fmt.Sprintf("%s — %d decisions, %d action items", doc.Title, len(doc.Decisions), len(doc.Actions))
+			body = text.say("minutes_ready_body", "{name}", doc.Title,
+				"{decisions}", strconv.Itoa(len(doc.Decisions)), "{actions}", strconv.Itoa(len(doc.Actions)))
 		}
 	}
 	occurrence := fmt.Sprintf("minutes_%s_%d", id, ev.Version)
@@ -323,9 +328,15 @@ func (n summaryNotifier) OnMinutesWritten(ctx context.Context, ev summarywriter.
 		},
 		DomainRef:   sessionport.DomainRef{RecordingID: id},
 		RecordingID: id,
-		Title:       title,
+		Link:        recordingLink(id),
+		Title:       text.say("minutes_ready_title"),
 		Body:        body,
 	})
+}
+
+// minutesFailedKey names one failure: the host tells each key once.
+func minutesFailedKey(ev summarywriter.MinutesFailedEvent) string {
+	return fmt.Sprintf("minutes_failed_%s_%d_%d_%s", ev.ID, ev.Revision, ev.Asks, ev.Reason)
 }
 
 func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.MinutesFailedEvent) {
@@ -333,9 +344,10 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 		return
 	}
 	id := string(ev.ID)
-	title := "Minutes could not be written"
-	body := fmt.Sprintf("Minutes for recording %s failed: %s", id, ev.Reason)
-	occurrence := fmt.Sprintf("minutes_failed_%s_%d_%s", id, ev.Revision, ev.Reason)
+	n.dropAudioAfterMinutes(ctx, id)
+	state, _ := n.app.recordingState(ctx, id)
+	text := n.app.noticeText(ctx)
+	occurrence := minutesFailedKey(ev)
 	_, _ = n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverMinutesFailed,
 		OccurrenceKey: occurrence,
@@ -344,8 +356,9 @@ func (n summaryNotifier) OnMinutesFailed(ctx context.Context, ev summarywriter.M
 		},
 		DomainRef:   sessionport.DomainRef{RecordingID: id},
 		RecordingID: id,
-		Title:       title,
-		Body:        body,
+		Link:        recordingLink(id),
+		Title:       text.say("minutes_failed_title"),
+		Body:        text.say("minutes_failed_body", "{name}", noticeName(id, state), "{reason}", text.failedReason(ev.Reason)),
 	})
 }
 
@@ -354,19 +367,7 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 		return nil, errHostCapability
 	}
 	id := string(ev.ID)
-	day := ""
-	if m, ok := n.app.docs.(interface {
-		ReadMeta(context.Context, string) (*docwriter.Meta, error)
-	}); ok && m != nil {
-		if meta, merr := m.ReadMeta(ctx, id); merr == nil && meta != nil {
-			day = meta.Day
-		}
-	}
-	title := "Day recap is ready"
-	body := "The day recap is ready."
-	if day != "" {
-		body = fmt.Sprintf("The recap of %s is ready.", day)
-	}
+	day := n.app.recordingDay(ctx, id)
 	destinations := make([]string, 0, len(ev.PendingChannels))
 	for _, ch := range ev.PendingChannels {
 		switch ch {
@@ -381,14 +382,22 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 	if len(destinations) == 0 {
 		return nil, nil
 	}
-	occurrence := fmt.Sprintf("day_recap_%s_%d", id, ev.Version)
+	text := n.app.noticeText(ctx)
+	body := ""
+	if day != "" {
+		if meetings, actions, err := n.app.dayRecapCounts(ctx, day); err == nil {
+			body = text.say("recap_ready_body", "{day}", day, "{meetings}", strconv.Itoa(meetings), "{actions}", strconv.Itoa(actions))
+		}
+	}
+	occurrence := "day_recap_" + cmp.Or(day, id) // one notice a day, whichever part or version it goes with
 	res, err := n.app.deliver(ctx, sessionport.DeliverRequest{
 		Kind:          sessionport.DeliverDayRecap,
 		OccurrenceKey: occurrence,
 		Destinations:  destinations,
 		DomainRef:     sessionport.DomainRef{RecordingID: id},
 		RecordingID:   id,
-		Title:         title,
+		Link:          recordingLink(id),
+		Title:         text.say("recap_ready_title"),
 		Body:          body,
 	})
 	if err != nil {
@@ -408,10 +417,10 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 		switch r.State {
 		case "sent":
 			took = append(took, receiptKey)
-		case "held":
-			// Held is durably accepted but copies stay gated; try the
-			// remainder later without claiming a definite release.
-			failed = errors.New("delivery held")
+		case "held", "refused":
+			// The hub's last word: it keeps the notice for the phone itself, or has nobody to tell. No copy goes out
+			// without its release, now or later.
+			return slices.Clone(ev.PendingChannels), nil
 		case "unknown":
 			unknown = true
 		default:
@@ -425,6 +434,48 @@ func (n summaryNotifier) OnDayRecapWritten(ctx context.Context, ev summarywriter
 		return took, failed
 	}
 	return took, nil
+}
+
+// recordingDay is the day recording id is of; "" for any other than an all-day one, or when it cannot be read.
+func (a *runtimeApp) recordingDay(ctx context.Context, id string) string {
+	docs, ok := a.docs.(interface {
+		ReadMeta(context.Context, string) (*docwriter.Meta, error)
+	})
+	if !ok || docs == nil {
+		return ""
+	}
+	meta, err := docs.ReadMeta(ctx, id)
+	if err != nil || meta == nil {
+		return ""
+	}
+	return meta.Day
+}
+
+// dayRecapCounts is what the recaps of day hold, whatever part of it they are of: the meetings the hub knows of, each
+// once, and the suggested to-dos. A recap that cannot be read is left out, as the notice does not wait for it; when the
+// recordings cannot be listed there is nothing to say.
+func (a *runtimeApp) dayRecapCounts(ctx context.Context, day string) (meetings, actions int, err error) {
+	ids, err := a.listRecordingIDs(ctx)
+	if err != nil {
+		return 0, 0, err
+	}
+	known := map[[2]string]bool{}
+	for _, id := range ids {
+		if a.recordingDay(ctx, id) != day {
+			continue
+		}
+		recap, err := a.summaries.ReadRecap(ctx, id)
+		if err != nil {
+			continue
+		}
+		for _, entry := range recap.Timeline {
+			if m := entry.Meeting; entry.Kind == "meeting" && m != nil && m.ID != "" {
+				known[[2]string{m.Kind, m.ID}] = true
+			}
+		}
+		actions += len(recap.Actions)
+	}
+	return len(known), actions, nil
 }
 
 // runtimeApp accessors -----------------------------------------------------
@@ -499,15 +550,28 @@ type hostModel struct {
 	sessions *sessionport.Client
 }
 
+// longModelCallSeconds is how long the minutes and the recap of a recording may take the model: the most the host gives
+// one call (model.complete's timeout_seconds). An hour of talk is minutes of writing.
+const longModelCallSeconds = 600
+
+// titleCallSeconds is a live title's: the answer is a few words.
+const titleCallSeconds = 60
+
+// limitSeconds is limit as model.complete's timeout_seconds, whole seconds from one up.
+func limitSeconds(limit time.Duration) int { return max(1, int(math.Ceil(limit.Seconds()))) }
+
+// stopMaxTokens is model.complete's stop_reason of an answer cut off at its length limit.
+const stopMaxTokens = "max_tokens"
+
 func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
-	slot := ""
+	slot, seconds := "", 0
 	switch purpose {
 	case purposeMeetingMinutes:
-		slot = sessionport.ModelSlotMinutes
+		slot, seconds = sessionport.ModelSlotMinutes, longModelCallSeconds
 	case purposeKBCompress:
-		slot = sessionport.ModelSlotCompress
+		slot, seconds = sessionport.ModelSlotCompress, longModelCallSeconds
 	case purposeMeetingTitle:
-		slot = sessionport.ModelSlotTitle
+		slot, seconds = sessionport.ModelSlotTitle, titleCallSeconds
 	case purposeMeetingAnswer:
 		slot = sessionport.ModelSlotAnswer
 	default:
@@ -519,10 +583,13 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	res, err := m.sessions.AssignedModel(ctx, slot, sessionport.ModelCompleteInput{
 		System:    system,
 		Messages:  []sessionport.ModelMessage{{Role: wire.ModelRoleUser, Content: user}},
-		MaxTokens: maxTokens,
+		MaxTokens: maxTokens, TimeoutSeconds: seconds,
 	})
 	if err != nil {
 		return nil, classifyModelError(err)
+	}
+	if res.StopReason == stopMaxTokens {
+		return nil, fmt.Errorf("%w at %d tokens", summarywriter.ErrModelTruncated, maxTokens)
 	}
 	if len(res.JSON) > 0 {
 		return res.JSON, nil
@@ -530,32 +597,37 @@ func (m *hostModel) CompleteJSON(ctx context.Context, purpose, system, user stri
 	return []byte(res.Text), nil
 }
 
+// classifyModelError says what a failed call means for the recording (sessionport.ModelFailureOf): the model itself
+// failed on this input, there is none to call now, or neither. A database's "connection refused" once counted as the
+// model refusing, and three of those failed the minutes for good.
 func classifyModelError(err error) error {
-	if err == nil {
-		return nil
-	}
-	msg := strings.ToLower(err.Error())
-	var se *sessionport.Error
-	if errors.As(err, &se) {
-		switch se.Code() {
-		case "model_unavailable", "unsupported":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
-		case "model_paused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
-		case "model_refused":
-			return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
-		}
-	}
-	switch {
-	case errors.Is(err, context.DeadlineExceeded) || strings.Contains(msg, "timeout"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelTimeout, err)
-	case strings.Contains(msg, "paused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelPaused, err)
-	case strings.Contains(msg, "refused"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelRefused, err)
-	case strings.Contains(msg, "unavailable") || strings.Contains(msg, "503"):
-		return fmt.Errorf("%w: %v", summarywriter.ErrModelUnavailable, err)
-	default:
+	if err == nil || errors.Is(err, context.Canceled) {
 		return err
 	}
+	class := summarywriter.ErrModelFailed
+	switch sessionport.ModelFailureOf(err) {
+	case sessionport.ModelNone:
+		class = summarywriter.ErrModelUnavailable
+	case sessionport.ModelPaused:
+		class = summarywriter.ErrModelPaused
+	case sessionport.ModelRefused:
+		class = summarywriter.ErrModelRefused
+	case sessionport.ModelTimedOut:
+		class = summarywriter.ErrModelTimeout
+	case sessionport.ModelNoJSON:
+		class = summarywriter.ErrModelNoObject
+	}
+	return fmt.Errorf("%w: %w", class, err)
+}
+
+// askErrorOf is what the asker is told about a question the model did not answer.
+func askErrorOf(ctx context.Context, err error) string {
+	failure := sessionport.ModelFailureOf(err)
+	switch {
+	case errors.Is(ctx.Err(), context.DeadlineExceeded), errors.Is(err, context.DeadlineExceeded), failure == sessionport.ModelTimedOut:
+		return meetingroom.AskErrorModelTimeout
+	case failure == sessionport.ModelNone, failure == sessionport.ModelPaused:
+		return meetingroom.AskErrorModelUnavailable
+	}
+	return meetingroom.AskErrorModelError
 }

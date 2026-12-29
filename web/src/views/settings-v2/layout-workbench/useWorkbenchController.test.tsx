@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { initI18n } from "../../../i18n";
-import { adoptSidebarPrefs, getSidebarPrefs, resetSidebarPrefs } from "../../../lib/sidebar-pages";
+import { chooseManager, resetManagerChoice } from "../../../lib/manager-choice";
+import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import * as client from "../../../lib/ui-placements-client";
 import {
   uIPlacementID,
@@ -12,8 +13,10 @@ import {
   uIPlacementRevision,
   uIPlacementScope,
   type UIPlacementBucket,
+  type UIPlacementPlan,
 } from "../../../lib/ui-placements-wire";
-import { layoutHistoryStore } from "../interface-layout-history";
+import { COMPOSER_SAVED_PROMPTS_REGION, savedPromptPlacementID } from "../../chat/composer-saved-prompt-placements";
+import { captureLayoutHistoryPayload, layoutHistoryStore } from "../interface-layout-history";
 import { useWorkbenchController, type WorkbenchController } from "./useWorkbenchController";
 
 vi.mock("../interface-layout-history", async (importOriginal) => {
@@ -49,6 +52,27 @@ function snapshot(revision = "first"): client.PublicPlacements {
 
 let root: Root;
 let controller: WorkbenchController;
+
+function withTimeline(state: client.PublicPlacements): client.PublicPlacements {
+  state.layout.timeline = {
+    adopted: true,
+    baseline: [],
+    overrides: [{
+      scope: regular,
+      entries: [{ class_id: "patrol_followup", position: "inside" }],
+      grouping: "adjacent",
+      style: "compact",
+    }],
+  };
+  state.recommendation.timeline = {
+    catalog: [{ class_id: "patrol_followup", hosts: ["web"], default_position: "inside" }],
+    baseline: [],
+    disclosures: ["collapsed", "expanded"],
+    groupings: ["adjacent", "same_class", "single"],
+    styles: ["compact", "card"],
+  };
+  return state;
+}
 
 function Harness() {
   controller = useWorkbenchController();
@@ -93,7 +117,7 @@ describe("layout workbench controller", () => {
     }
     vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
     const patch = vi.spyOn(client, "patchPublicUIPlacements").mockResolvedValue({ status: "saved", revision: uIPlacementRevision("next") });
-    localStorage.setItem("persona.sidebar-row-display", '{"machineBadge":false,"timestamp":false}');
+    localStorage.setItem("persona.sidebar-row-display", '{"machineBadge":true,"timestamp":false}');
     localStorage.setItem("persona.sidebar-usage", "0");
     localStorage.setItem("persona.conversation-topics-bar", "0");
     localStorage.setItem("persona.sidebar-recent", "15");
@@ -156,7 +180,10 @@ describe("layout workbench controller", () => {
     const patch = vi.spyOn(client, "patchPublicUIPlacements").mockReturnValueOnce(pending);
     const entry = controller.layout.activeResolved.items.find((row) => row.item.id === share)!;
     act(() => controller.edits.handleVisibilityChange(controller.layout.activeRegion, entry, "hidden"));
-    expect(controller.status.canWritePlacements).toBe(false);
+    // Only the control being saved is marked; the others stay editable.
+    expect(controller.status.canWritePlacements).toBe(true);
+    expect(controller.status.isSaving(region, share)).toBe(true);
+    expect(controller.status.isSaving(region, tasks)).toBe(false);
     expect(patch).toHaveBeenCalledTimes(1);
     expect(patch.mock.calls[0][0]).toMatchObject({
       formFactor: "regular", scope: "web:regular",
@@ -166,7 +193,7 @@ describe("layout workbench controller", () => {
       ],
     });
     await act(async () => finish({ status: "conflict", reason: "revision_conflict", latest: snapshot("second") }));
-    expect(controller.status.canWritePlacements).toBe(true);
+    expect(controller.status.isSaving(region, share)).toBe(false);
     expect(controller.status.conflictNotice).toBeTruthy();
     expect(controller.history.historyEntries).toHaveLength(0);
     patch.mockResolvedValueOnce({ status: "saved", revision: uIPlacementRevision("third") });
@@ -176,6 +203,35 @@ describe("layout workbench controller", () => {
     act(() => controller.navigation.selectScope("global"));
     expect(controller.history.historyEntries).toHaveLength(0);
     expect(layoutHistoryStore.hasActiveSession(regular)).toBe(false);
+  });
+
+  it("leaves the shown layout alone while a bulk adoption is being saved", async () => {
+    let finish!: (result: client.PublicPlacementPatchResult) => void;
+    vi.spyOn(client, "patchPublicUIPlacements").mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    const shown = controller.layout.displaySnapshot!;
+    const plan: UIPlacementPlan = {
+      owner: shown.layout.owner,
+      revision: shown.layout.revision,
+      scope: regular,
+      source: { kind: "recommendation" },
+      plan_digest: "plan-digest-bulk",
+      changes: [
+        {
+          key: `${region}:${share}:binding`,
+          region_id: region,
+          id: share,
+          leaf: "binding",
+          write_scope: regular,
+          target: { visibility: "more" },
+          state: "new",
+        },
+      ],
+    };
+    act(() => { void controller.adoption.confirmServerPlan(plan, new Set(plan.changes.map((change) => change.key))); });
+    expect(controller.status.busy).toBe(true);
+    // The very same snapshot: a preview would drop what the server resolved for it.
+    expect(controller.layout.displaySnapshot).toBe(shown);
+    await act(async () => finish({ status: "saved", revision: uIPlacementRevision("second") }));
   });
 
   it("keeps history open without replaying a rollback rejected by the client", async () => {
@@ -194,22 +250,255 @@ describe("layout workbench controller", () => {
     expect(controller.history.historyEntries.map((entry) => entry.reason)).toEqual(["before_rollback", "before_restore"]);
   });
 
-  it("captures restore history but stops before changing sidebar preferences when the public write fails", async () => {
-    act(() => adoptSidebarPrefs({ order: ["inbox", "home"], shown: [], hidden: [] }));
-    const before = getSidebarPrefs();
-    const patch = vi.spyOn(client, "patchPublicUIPlacements").mockResolvedValue({ status: "read_only", reason: "owner_changed" });
-    act(() => controller.restore.openRestoreDialog());
-    act(() => controller.restore.setRestoreIncludeSidebar(true));
-    await act(() => controller.restore.handleConfirmRestoreAll());
-    expect(patch).toHaveBeenCalledTimes(1);
-    expect(patch.mock.calls[0][0].operations).toHaveLength(2);
-    expect(controller.history.historyEntries[0]?.reason).toBe("before_restore");
-    expect(getSidebarPrefs()).toEqual(before);
-    expect(controller.navigation.toolbar.restoreOpen).toBe(true);
-    expect(controller.restore.restoringAll).toBe(false);
-    patch.mockResolvedValueOnce({ status: "saved", revision: uIPlacementRevision("second") });
-    await act(() => controller.restore.handleConfirmRestoreAll());
-    expect(getSidebarPrefs().order).toEqual([]);
-    expect(controller.navigation.toolbar.restoreOpen).toBe(false);
+  it("offers single-step undo for timeline position, scene, clear, and scope reset but not protected adoption", async () => {
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(withTimeline(snapshot()));
+    const patch = vi.spyOn(client, "patchPublicUIPlacements")
+      .mockResolvedValue({ status: "saved", revision: uIPlacementRevision("next") });
+    act(() => root.render(<Harness />));
+    const flush = async () => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+
+    act(() => controller.edits.handleSetTimelinePosition("patrol_followup", "outside"));
+    await flush();
+    expect(controller.undo.pending?.changes).toMatchObject([
+      { leaf: "timeline_position", target: { class_id: "patrol_followup" }, before: "inside", after: "outside" },
+    ]);
+    await act(async () => { await controller.undo.execute(); });
+    expect(patch).toHaveBeenLastCalledWith(expect.objectContaining({
+      operations: [{ op: "set_timeline_position", class_id: "patrol_followup", position: "inside" }],
+    }));
+
+    act(() => controller.edits.handleSetTimelineScene({ grouping: "same_class" }));
+    await flush();
+    expect(controller.undo.pending?.changes).toMatchObject([
+      { leaf: "timeline_scene", target: { field: "grouping" }, before: "adjacent", after: "same_class" },
+    ]);
+
+    act(() => controller.edits.handleClearTimelineOverride("style"));
+    await flush();
+    expect(controller.undo.pending?.changes).toMatchObject([
+      { leaf: "timeline_scene", target: { field: "style" }, before: "compact", after: null },
+    ]);
+
+    // The canonical read ends the previews of the edits above.
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(withTimeline(snapshot()));
+    act(() => root.render(<Harness />));
+    act(() => controller.edits.handleResetTimelineScope());
+    await flush();
+    expect(controller.undo.pending?.changes).toHaveLength(3);
+    expect(controller.undo.pending?.changes?.map((change) => change.leaf)).toEqual([
+      "timeline_position",
+      "timeline_scene",
+      "timeline_scene",
+    ]);
+
+    act(() => controller.undo.dismiss());
+    act(() => controller.edits.handleAdoptTimelineBaseline());
+    await flush();
+    expect(controller.undo.pending).toBeNull();
+  });
+
+  it("chunks a >64-operation history rollback and advances the base revision per batch", async () => {
+    const state = snapshot("bulk");
+    const ids = Array.from({ length: 70 }, (_, index) => uIPlacementID(`core/conversation.bulk-${index}`));
+    const adopted = ids.map((id) => ({
+      id,
+      visibility: "pinned" as const,
+      binding: { hosts: ["web"] },
+    }));
+    state.layout.baseline = [
+      ...state.layout.baseline,
+      { scope: regular, region_id: region, entries: adopted },
+    ];
+    state.recommendation.baseline = [
+      ...state.recommendation.baseline,
+      { scope: regular, region_id: region, entries: adopted },
+    ];
+    state.layout.overrides = [{
+      scope: regular,
+      region_id: region,
+      entries: ids.map((id) => ({ id, visibility: "hidden" as const })),
+    }];
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
+    act(() => root.render(<Harness />));
+
+    const empty = { ...state, layout: { ...state.layout, overrides: [] } };
+    const payload = captureLayoutHistoryPayload({
+      publicSnapshot: empty,
+      privateSnapshot: undefined,
+      scope: regular,
+      managerId: "owner",
+      sidebarPrefs: { order: [], shown: [], hidden: [] },
+      overviewPrefs: [],
+    });
+    act(() => {
+      layoutHistoryStore.captureBeforeAction(regular, payload, "before_restore");
+    });
+    const entry = layoutHistoryStore.getEntries(regular)[0]!;
+
+    const calls: { revision: string; count: number }[] = [];
+    const patch = vi.spyOn(client, "patchPublicUIPlacements").mockImplementation(async (args) => {
+      calls.push({
+        revision: args.base?.layout.revision as string,
+        count: args.operations.length,
+      });
+      return { status: "saved", revision: uIPlacementRevision(`rev-${calls.length + 1}`) };
+    });
+
+    await act(async () => {
+      await controller.restore.handleRollbackSnapshot(entry);
+    });
+
+    expect(calls).toEqual([
+      { revision: "bulk", count: 64 },
+      { revision: "rev-2", count: 6 },
+    ]);
+    expect(patch).toHaveBeenCalledTimes(2);
+    expect(controller.status.busy).toBe(false);
+  });
+
+  it("retries a failed history rollback after the committed batch instead of replaying it", async () => {
+    const state = snapshot("bulk");
+    const ids = Array.from({ length: 70 }, (_, index) => uIPlacementID(`core/conversation.bulk-${index}`));
+    const recommended = ids.map((id) => ({
+      id,
+      visibility: "pinned" as const,
+      binding: { hosts: ["web"] },
+    }));
+    // Recommended but not yet adopted, so the rollback plan starts with adopt_recommendation.
+    state.recommendation.baseline = [
+      ...state.recommendation.baseline,
+      { scope: regular, region_id: region, entries: recommended },
+    ];
+    state.layout.overrides = [{
+      scope: regular,
+      region_id: region,
+      entries: ids.map((id) => ({ id, visibility: "hidden" as const })),
+    }];
+    vi.mocked(client.usePublicUIPlacements).mockReturnValue(state);
+    act(() => root.render(<Harness />));
+
+    const target = {
+      ...state,
+      layout: {
+        ...state.layout,
+        overrides: [{
+          scope: regular,
+          region_id: region,
+          entries: ids.map((id) => ({ id, visibility: "pinned" as const })),
+        }],
+      },
+    };
+    const payload = captureLayoutHistoryPayload({
+      publicSnapshot: target,
+      privateSnapshot: undefined,
+      scope: regular,
+      managerId: "owner",
+      sidebarPrefs: { order: [], shown: [], hidden: [] },
+      overviewPrefs: [],
+    });
+    act(() => {
+      layoutHistoryStore.captureBeforeAction(regular, payload, "before_restore");
+    });
+    const entry = layoutHistoryStore.getEntries(regular)[0]!;
+
+    const calls: { revision: string; count: number; kinds: string[]; operations: readonly unknown[] }[] = [];
+    const patch = vi.spyOn(client, "patchPublicUIPlacements").mockImplementation(async (args) => {
+      calls.push({
+        revision: args.base?.layout.revision as string,
+        count: args.operations.length,
+        kinds: args.operations.map((op) => op.op),
+        operations: args.operations,
+      });
+      if (calls.length === 1) {
+        state.layout.revision = uIPlacementRevision("rev-2");
+        return { status: "saved", revision: uIPlacementRevision("rev-2") };
+      }
+      if (calls.length === 2) return { status: "read_only", reason: "owner_changed" };
+      return { status: "saved", revision: uIPlacementRevision("rev-3") };
+    });
+
+    await act(async () => {
+      await controller.restore.handleRollbackSnapshot(entry);
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toMatchObject({ revision: "bulk", count: 64 });
+    expect(calls[0]!.kinds).toContain("adopt_recommendation");
+    expect(calls[1]).toMatchObject({ revision: "rev-2", count: 7 });
+    expect(controller.restore.rollbackReport?.outcomes.public).toBe("failed");
+    expect(controller.restore.rollbackReport?.plan.public).toHaveLength(7);
+
+    await act(async () => {
+      await controller.restore.handleRetryRollbackSource("public");
+    });
+
+    expect(patch).toHaveBeenCalledTimes(3);
+    expect(calls[2]).toMatchObject({ revision: "rev-2", count: 7 });
+    expect(calls[2]!.operations).toEqual(calls[1]!.operations);
+    expect(calls[2]!.kinds).not.toContain("adopt_recommendation");
+    expect(controller.restore.rollbackReport).toBeNull();
+  });
+
+  describe("private saved prompts, edited again before the layout is reread", () => {
+    const [a, b, c] = ["a", "b", "c"].map(savedPromptPlacementID);
+    const saved = (revision: string): client.PrivatePlacementPatchResult => ({ status: "saved", revision: uIPlacementRevision(revision) });
+    const show = (id: string, visibility: "pinned" | "more" | "hidden") =>
+      controller.edits.handlePrivateVisibilityChange(controller.layout.privateResolved.items.find((entry) => entry.id === id)!, visibility);
+    let patch: MockInstance<typeof client.patchPrivateUIPlacements>;
+    const operations = () => patch.mock.calls.at(-1)![0].operations;
+
+    beforeEach(() => {
+      const state = snapshot("p1");
+      const bucket: UIPlacementBucket = {
+        region_id: COMPOSER_SAVED_PROMPTS_REGION, scope: uIPlacementScope("global"),
+        entries: [a, b, c].map((id) => ({ id, binding: { hosts: ["web"] }, visibility: "more" })),
+      };
+      state.layout.owner = { kind: "assistant_private", hub_scope: "test", manager_id: uIPlacementManagerID("owner") };
+      state.layout.baseline = [bucket];
+      state.layout.overrides = [];
+      state.recommendation.baseline = [bucket];
+      vi.mocked(client.usePrivateUIPlacements).mockReturnValue(state);
+      vi.mocked(client.usePrivateUIPlacementsReadOnly).mockReturnValue(undefined);
+      patch = vi.spyOn(client, "patchPrivateUIPlacements");
+      act(() => { chooseManager("owner"); root.render(<Harness />); });
+    });
+    afterEach(() => act(() => resetManagerChoice()));
+
+    it("undoes only the second edit, queued behind the first or made after it was saved", async () => {
+      let answer!: (result: client.PrivatePlacementPatchResult) => void;
+      patch.mockReturnValueOnce(new Promise((resolve) => { answer = resolve; })).mockResolvedValue(saved("p3"));
+      act(() => show(a, "pinned"));
+      act(() => show(a, "hidden"));
+      expect(patch).toHaveBeenCalledTimes(1);
+      await act(async () => answer(saved("p2")));
+      expect(patch).toHaveBeenCalledTimes(2);
+      await act(() => controller.undo.execute());
+      expect(operations()).toMatchObject([{ op: "set_visibility", target: { id: a }, visibility: "pinned" }]);
+
+      await act(async () => show(a, "more"));
+      await act(() => controller.undo.execute());
+      expect(operations()).toMatchObject([{ op: "set_visibility", target: { id: a }, visibility: "pinned" }]);
+    });
+
+    it("undoes only the second move", async () => {
+      patch.mockResolvedValue(saved("p2"));
+      await act(async () => controller.edits.handlePrivateMoveItem(a, b, "after"));
+      await act(async () => controller.edits.handlePrivateMoveItem(c, a, "before"));
+      const order = controller.undo.pending?.changes?.find((change) => change.leaf === "order");
+      expect(order?.before).toEqual([b, a, c]);
+    });
+
+    it("does not count an edit that could not be saved", async () => {
+      patch.mockResolvedValueOnce(saved("p2")).mockResolvedValueOnce({ status: "conflict", reason: "outcome_unknown" }).mockResolvedValue(saved("p3"));
+      await act(async () => show(a, "pinned"));
+      await act(async () => show(a, "hidden"));
+      await act(async () => show(a, "more"));
+      await act(() => controller.undo.execute());
+      expect(operations()).toMatchObject([{ op: "set_visibility", target: { id: a }, visibility: "pinned" }]);
+    });
   });
 });

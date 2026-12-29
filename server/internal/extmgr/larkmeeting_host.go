@@ -30,10 +30,10 @@ func (a larkMeetingHost) BotClient() (botport.MeetingClient, string, string, str
 	if !b.loaded {
 		_ = a.h.loadBotsLocked(context.Background())
 	}
-	if b.api == nil || !b.set.Enabled || b.set.Owner == nil {
+	if a.h.bots.link.Client() == nil || !b.set.Enabled || b.set.Owner == nil {
 		return nil, "", "", "", false
 	}
-	return b.api, b.set.Owner.OpenID, b.set.Owner.ChatID, b.info.OpenID, true
+	return a.h.bots.link.Client(), b.set.Owner.OpenID, b.set.Owner.ChatID, a.h.bots.link.Info().OpenID, true
 }
 
 func (a larkMeetingHost) MeetingsEnabled() bool {
@@ -71,7 +71,8 @@ func (a larkMeetingHost) MeetingsSettingsKnown() bool {
 }
 
 func (a larkMeetingHost) Capture() recordingwire.Capture {
-	return a.h.RecordingCapture()
+	c, _ := a.h.RecordingCapture().(recordingwire.Capture)
+	return c
 }
 
 func (a larkMeetingHost) HasMeetingAudio(kind string) bool {
@@ -464,10 +465,24 @@ func (a larkMeetingHost) AskOwnerCalendarGrant(ctx context.Context, done func())
 			}
 		}
 		link, err := g.AskOwnerInBrowser(ctx, owner, redirect, larkCalendarScopeSets[:2])
-		if err == nil && done != nil {
+		if err != nil {
+			var manual interface {
+				ManualRedirect() (string, string, string)
+			}
+			if errors.As(err, &manual) {
+				redir, console, authURL := manual.ManualRedirect()
+				return "", &meetingwire.ManualRedirectError{RedirectURI: redir, ConsoleURL: console, AuthorizeURL: authURL}
+			}
+			var retryable interface{ Transient() bool }
+			if errors.As(err, &retryable) && retryable.Transient() {
+				return "", meetingwire.ErrGrantRetry
+			}
+			return "", err
+		}
+		if done != nil {
 			done()
 		}
-		return link, err
+		return link, nil
 	}
 	return "", errors.New("the owner's authorization is not available on this server")
 }

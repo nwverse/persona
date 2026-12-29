@@ -1,10 +1,14 @@
 package node
 
 import (
+	"context"
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/osproc"
 )
 
 // The login shell is bash on many Linux machines (no zsh at all, or a login shell left at bash): launcherScript then
@@ -62,73 +66,49 @@ func bashAliases(out string) string {
 	return b.String()
 }
 
-// shellWords splits s into words as a POSIX shell would before expanding anything: blanks separate, quotes and
-// backslashes are removed, and an unquoted ; & | && || is a word of its own. Nothing is expanded or run.
-func shellWords(s string) []string {
-	var words []string
-	var cur strings.Builder
-	in := false
-	flush := func() {
-		if in {
-			words = append(words, cur.String())
-			cur.Reset()
-			in = false
-		}
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		switch {
-		case c == ' ' || c == '\t' || c == '\n':
-			flush()
-		case c == '\'':
-			in = true
-			j := strings.IndexByte(s[i+1:], '\'')
-			if j < 0 {
-				cur.WriteString(s[i+1:])
-				i = len(s)
-				continue
-			}
-			cur.WriteString(s[i+1 : i+1+j])
-			i += j + 1
-		case c == '"':
-			in = true
-			for i++; i < len(s) && s[i] != '"'; i++ {
-				if s[i] == '\\' && i+1 < len(s) && strings.IndexByte("\"\\$`", s[i+1]) >= 0 {
-					i++
-				}
-				cur.WriteByte(s[i])
-			}
-		case c == '\\':
-			in = true
-			if i+1 < len(s) {
-				i++
-				cur.WriteByte(s[i])
-			}
-		case c == ';' || c == '&' || c == '|':
-			flush()
-			op := string(c)
-			if c != ';' && i+1 < len(s) && s[i+1] == c {
-				op += string(c)
-				i++
-			}
-			words = append(words, op)
-		default:
-			in = true
-			cur.WriteByte(c)
-		}
-	}
-	flush()
-	return words
+func shellWords(s string) []string { return osproc.ShellWords(s) }
+
+// Node.js interpreter discovery moved to node/launchhook (which owns agent
+// executable discovery); these root wrappers preserve the Node call sites.
+
+func nvmVersionsDirs(home string) []string { return launchhook.NvmVersionsDirs(home) }
+
+func nvmBinPaths(dir, bin string) []string { return launchhook.NvmBinPaths(dir, bin) }
+
+func fnmVersionsDirs(home string) []string { return launchhook.FnmVersionsDirs(home) }
+
+func fnmNodePaths(home string) []string { return launchhook.FnmNodePaths(home) }
+
+func launcherNodeDir(exe string) (dir string, needsNode bool) {
+	return launchhook.LauncherNodeDir(exe)
 }
 
-// passwdShell is the base name of the login shell of uid in an /etc/passwd file; "" when it has no entry.
-func passwdShell(passwd string, uid int) string {
-	id := strconv.Itoa(uid)
-	for _, line := range strings.Split(passwd, "\n") {
-		f := strings.Split(strings.TrimSpace(line), ":")
-		if len(f) == 7 && f[2] == id && f[6] != "" {
-			return filepath.Base(f[6])
-		}
+func hasLauncherNode(dir string) bool { return launchhook.HasLauncherNode(dir) }
+
+func envNodeScript(path string) bool { return launchhook.EnvNodeScript(path) }
+
+type launcherPurposeKey struct{}
+
+// withLauncherPurpose attaches a recognized launchers.check / launchers.models
+// purpose to ctx as the unified agentexec.LaunchPurpose. An unknown wire token
+// leaves ctx unchanged, so the caller's default route applies.
+func withLauncherPurpose(ctx context.Context, purpose string) context.Context {
+	p, ok := agentexec.ParsePurposeWire(purpose)
+	if !ok {
+		return ctx
 	}
-	return ""
+	return context.WithValue(ctx, launcherPurposeKey{}, p)
+}
+
+func launcherPurpose(ctx context.Context) agentexec.LaunchPurpose {
+	purpose, _ := ctx.Value(launcherPurposeKey{}).(agentexec.LaunchPurpose)
+	return purpose
+}
+
+func assistantLauncherPurpose(ctx context.Context) bool {
+	return launcherPurpose(ctx) == agentexec.HostedAssistant
+}
+
+func modelRunLauncherPurpose(ctx context.Context) bool {
+	return launcherPurpose(ctx) == agentexec.ModelInvocation
 }

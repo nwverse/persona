@@ -5,8 +5,8 @@
 package relayrows
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -50,8 +50,17 @@ type Store interface {
 }
 
 type row struct {
-	rev int64
-	val []byte // canonical JSON as last read or written
+	rev     int64
+	hash    [32]byte // sha256 of canonical JSON as last read or written
+	hasHash bool
+}
+
+func makeRow(rev int64, canonicalVal []byte) row {
+	return row{rev: rev, hash: sha256.Sum256(canonicalVal), hasHash: true}
+}
+
+func (r row) matches(canonicalVal []byte) bool {
+	return r.hasHash && r.hash == sha256.Sum256(canonicalVal)
 }
 
 type stagedSnapshot struct {
@@ -73,6 +82,7 @@ type Book struct {
 	migrated      bool // head holds no per-conversation section
 	version       int64
 	commitGen     int64
+	rowCommitGen  map[string]int64 // successful row writes by settings key, including head
 	epoch         int64
 	invalidateGen int64
 	rows          map[string]row  // by settings key, head included
@@ -80,15 +90,61 @@ type Book struct {
 	locks         [lockStripes]sync.Mutex
 	pruned        bool
 	flying        map[string]*inFlight // conversations Unlocked is writing; guarded by its caller's lock
+	flyingHead    *inFlight            // cross-conversation head follow-up write; guarded by its caller's lock
+	excludeHead   []string             // JSON names of head fields persisted outside this Book
 }
 
-func (b *Book) lockFor(key string) *sync.Mutex {
+// SetExcludedHead configures JSON names of cross-conversation head fields that live
+// in dedicated external tables rather than the relay head row. When enabled is false,
+// no head fields are excluded. Scoped head snapshots, head encoding, conflict rereads,
+// in-flight delta tracking, and CopyHead skip excluded fields so they are neither
+// written into the head row nor overwritten in memory.
+func (b *Book) SetExcludedHead(enabled bool, fields ...string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !enabled || len(fields) == 0 {
+		b.excludeHead = nil
+		return
+	}
+	b.excludeHead = slices.Compact(slices.Sorted(slices.Values(fields)))
+}
+
+func (b *Book) excludedHead() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.excludeHead
+}
+
+func stripeIndex(key string) int {
 	var h uint32 = 2166136261
 	for i := range len(key) {
 		h ^= uint32(key[i])
 		h *= 16777619
 	}
-	return &b.locks[h%lockStripes]
+	return int(h % lockStripes)
+}
+
+func (b *Book) lockFor(key string) *sync.Mutex {
+	return &b.locks[stripeIndex(key)]
+}
+
+// lockForKeys acquires the stripe mutexes for keys in strictly ascending stripe order
+// (deduplicating colliding stripes) and returns a release function unlocking in reverse order.
+func (b *Book) lockForKeys(keys ...string) func() {
+	idx := make([]int, 0, len(keys))
+	for _, k := range keys {
+		idx = append(idx, stripeIndex(k))
+	}
+	slices.Sort(idx)
+	idx = slices.Compact(idx)
+	for _, i := range idx {
+		b.locks[i].Lock()
+	}
+	return func() {
+		for i := len(idx) - 1; i >= 0; i-- {
+			b.locks[idx[i]].Unlock()
+		}
+	}
 }
 
 // Open loads the document into out. engaged false means st holds no rows and none
@@ -233,16 +289,20 @@ func (b *Book) readAndInstall(ctx context.Context, head string, out any, install
 	}
 	rows := make(map[string]row, len(raws))
 	convs := map[string]json.RawMessage{}
+	var headVal []byte
 	for key, raw := range raws {
 		if revs[key] == 0 {
 			continue
 		}
-		rows[key] = row{rev: revs[key], val: canonical(*raw)}
-		if conv, ok := strings.CutPrefix(key, head+rowInfix); ok {
+		canon := canonical(*raw)
+		rows[key] = makeRow(revs[key], canon)
+		if key == head {
+			headVal = canon
+		} else if conv, ok := strings.CutPrefix(key, head+rowInfix); ok {
 			convs[conv] = *raw
 		}
 	}
-	doc, legacy, err := join(rows[head].val, convs)
+	doc, legacy, err := join(headVal, convs)
 	if err != nil {
 		return 0, false, err
 	}
@@ -323,7 +383,7 @@ func (b *Book) plan(value any, base map[string]row) (map[string]int64, map[strin
 	}
 	expected, values := map[string]int64{}, map[string]any{}
 	for key, v := range want {
-		if old, ok := base[key]; ok && old.val != nil && bytes.Equal(old.val, v) {
+		if old, ok := base[key]; ok && old.matches(v) {
 			continue
 		}
 		expected[key], values[key] = base[key].rev, json.RawMessage(v)
@@ -346,7 +406,7 @@ func (b *Book) applied(snap *stagedSnapshot, revs map[string]int64, values map[s
 		}
 	}
 	for key, v := range values {
-		b.keepFresh(key, row{rev: revs[key], val: v.(json.RawMessage)})
+		b.keepFresh(key, makeRow(revs[key], v.(json.RawMessage)))
 	}
 	b.version++
 	b.commitGen++
@@ -360,27 +420,27 @@ func (b *Book) applied(snap *stagedSnapshot, revs map[string]int64, values map[s
 }
 
 // keep updates b.rows[key] from a write/flush result. When an invalidated entry
-// has val == nil at the same revision, keep refuses to overwrite it so a stale
+// has hasHash == false at the same revision, keep refuses to overwrite it so a stale
 // pre-invalidate write cannot mask an out-of-band DB change.
 func (b *Book) keep(key string, r row) {
 	if b.rows == nil {
 		b.rows = map[string]row{}
 	}
 	existing, ok := b.rows[key]
-	if !ok || r.rev > existing.rev || (r.rev == existing.rev && existing.val != nil) {
+	if !ok || r.rev > existing.rev || (r.rev == existing.rev && existing.hasHash) {
 		b.rows[key] = r
 	}
 }
 
 // keepFresh updates b.rows[key] from a verified post-invalidate DB read or a freshly
-// committed write, allowing a same-revision read to refill an invalidated nil val
+// committed write, allowing a same-revision read to refill an invalidated entry
 // so unchanged rows are not unnecessarily rewritten after Invalidate.
 func (b *Book) keepFresh(key string, r row) {
 	if b.rows == nil {
 		b.rows = map[string]row{}
 	}
 	existing, ok := b.rows[key]
-	if !ok || r.rev > existing.rev || (r.rev == existing.rev && (existing.val != nil || r.val != nil)) {
+	if !ok || r.rev > existing.rev || (r.rev == existing.rev && (existing.hasHash || r.hasHash)) {
 		b.rows[key] = r
 	}
 }
@@ -461,21 +521,37 @@ func (b *Book) CompareSettingRevision(ctx context.Context, head string, rev int6
 	return done(revs), true, nil
 }
 
+// Row commits do not advance commitGen: an unrelated row still needs its rollback.
+// Callers hold b.mu.
+func (b *Book) recordRowCommitLocked(key string) {
+	if b.rowCommitGen == nil {
+		b.rowCommitGen = make(map[string]int64)
+	}
+	b.rowCommitGen[key]++
+}
+
+// The stripe stays locked during notification. Release b.mu before taking the caller lock.
+type flushCommit func(epoch, version int64, convRaw, headRaw json.RawMessage)
+
 // Flush writes one conversation's row without blocking any other conversation.
 // snapshot returns the current in-memory section; it is read again after the write
 // until the row matches it, so a slower write never leaves an older row behind.
 func (b *Book) Flush(ctx context.Context, conv string, snapshot func() (json.RawMessage, bool)) error {
+	return b.flush(ctx, conv, nil, snapshot)
+}
+
+func (b *Book) flush(ctx context.Context, conv string, committed flushCommit, snapshot func() (json.RawMessage, bool)) error {
 	b.mu.Lock()
 	key := b.head + rowInfix + conv
 	b.mu.Unlock()
 	lock := b.lockFor(key)
 	lock.Lock()
 	defer lock.Unlock()
-	return b.flushLocked(ctx, key, snapshot)
+	return b.flushLocked(ctx, key, committed, snapshot)
 }
 
-func (b *Book) flushLocked(ctx context.Context, key string, snapshot func() (json.RawMessage, bool)) error {
-	for range attempts {
+func (b *Book) flushLocked(ctx context.Context, key string, committed flushCommit, snapshot func() (json.RawMessage, bool)) error {
+	for attempt := range attempts {
 		raw, ok := snapshot()
 		if !ok {
 			return ErrNotReady
@@ -485,12 +561,12 @@ func (b *Book) flushLocked(ctx context.Context, key string, snapshot func() (jso
 		s := b.store
 		old, found := b.rows[key]
 		ready := s != nil && b.split && b.migrated
-		ioEpoch, ioInvGen := b.epoch, b.invalidateGen
+		ioEpoch, ioInvGen, ioVersion := b.epoch, b.invalidateGen, b.commitGen
 		b.mu.Unlock()
 		if !ready {
 			return ErrNotReady
 		}
-		if found && old.val != nil && bytes.Equal(old.val, val) || !found && string(val) == empty {
+		if found && old.matches(val) || !found && string(val) == empty {
 			return nil
 		}
 		next, saved, err := s.CompareSettingRevision(ctx, key, old.rev, json.RawMessage(val))
@@ -504,19 +580,147 @@ func (b *Book) flushLocked(ctx context.Context, key string, snapshot func() (jso
 			}
 			val = canonical(cur)
 		}
+		updated := false
 		b.mu.Lock()
 		if b.epoch == ioEpoch && b.invalidateGen == ioInvGen {
+			if saved && b.commitGen == ioVersion {
+				b.recordRowCommitLocked(key)
+			}
+			updated = true
 			if !saved && next == 0 {
 				if b.rows[key].rev == old.rev {
 					delete(b.rows, key)
 				}
 			} else if !saved {
-				b.keepFresh(key, row{rev: next, val: val})
+				b.keepFresh(key, makeRow(next, val))
 			} else {
-				b.keep(key, row{rev: next, val: val})
+				b.keep(key, makeRow(next, val))
 			}
 		}
 		b.mu.Unlock()
+		if saved && updated && committed != nil {
+			committed(ioEpoch, ioVersion, val, nil)
+		}
+		if saved && attempt == attempts-1 && updated {
+			// A commit on the final attempt still has to observe the current
+			// snapshot; check it without spending another compare-and-set.
+			raw, ok = snapshot()
+			if !ok {
+				return ErrNotReady
+			}
+			if string(canonical(raw)) == string(val) {
+				return nil
+			}
+		}
+	}
+	return ErrConflict
+}
+
+// flushScopedLocked flushes headKey and convKey atomically while the caller holds their
+// stripe locks, rereading on revision conflict until both rows match snapshot.
+func (b *Book) flushScopedLocked(ctx context.Context, headKey, convKey string, committed flushCommit, snapshot func() (headRaw, convRaw json.RawMessage, ok bool)) error {
+	for attempt := range attempts {
+		headRaw, convRaw, ok := snapshot()
+		if !ok {
+			return ErrNotReady
+		}
+		headVal, convVal := canonical(headRaw), canonical(convRaw)
+		b.mu.Lock()
+		s := b.store
+		oldHead, foundHead := b.rows[headKey]
+		oldConv, foundConv := b.rows[convKey]
+		ready := s != nil && b.split && b.migrated
+		ioEpoch, ioInvGen, ioVersion := b.epoch, b.invalidateGen, b.commitGen
+		b.mu.Unlock()
+		if !ready {
+			return ErrNotReady
+		}
+		headSame := foundHead && oldHead.matches(headVal) || !foundHead && string(headVal) == empty
+		convSame := foundConv && oldConv.matches(convVal) || !foundConv && string(convVal) == empty
+		if headSame && convSame {
+			return nil
+		}
+		expected := map[string]int64{}
+		values := map[string]any{}
+		canonVals := map[string][]byte{}
+		if !headSame {
+			expected[headKey] = oldHead.rev
+			values[headKey] = json.RawMessage(headVal)
+			canonVals[headKey] = headVal
+		}
+		if !convSame {
+			expected[convKey] = oldConv.rev
+			values[convKey] = json.RawMessage(convVal)
+			canonVals[convKey] = convVal
+		}
+		var revs map[string]int64
+		var saved bool
+		var err error
+		if len(values) == 1 {
+			for k, v := range values {
+				var next int64
+				next, saved, err = s.CompareSettingRevision(ctx, k, expected[k], v)
+				revs = map[string]int64{k: next}
+			}
+		} else {
+			revs, saved, err = s.CompareSettingsRevisions(ctx, expected, values)
+		}
+		if err != nil {
+			return err
+		}
+		if !saved {
+			raws := make(map[string]*json.RawMessage, len(expected))
+			dest := make(map[string]any, len(expected))
+			for k := range expected {
+				raws[k] = new(json.RawMessage)
+				dest[k] = raws[k]
+			}
+			freshRevs, rerr := s.SettingsWithRevisions(ctx, dest)
+			if rerr != nil {
+				return rerr
+			}
+			b.mu.Lock()
+			if b.epoch == ioEpoch && b.invalidateGen == ioInvGen {
+				for k, oldRev := range expected {
+					fRev := freshRevs[k]
+					if fRev == 0 {
+						if b.rows[k].rev == oldRev {
+							delete(b.rows, k)
+						}
+					} else {
+						b.keepFresh(k, makeRow(fRev, canonical(*raws[k])))
+					}
+				}
+			}
+			b.mu.Unlock()
+			continue
+		}
+		updated := false
+		b.mu.Lock()
+		if b.epoch == ioEpoch && b.invalidateGen == ioInvGen {
+			updated = true
+			for k, v := range canonVals {
+				if b.commitGen == ioVersion {
+					b.recordRowCommitLocked(k)
+				}
+				b.keep(k, makeRow(revs[k], v))
+			}
+		}
+		b.mu.Unlock()
+		if updated && committed != nil {
+			committed(ioEpoch, ioVersion, canonVals[convKey], canonVals[headKey])
+		}
+		if saved && attempt == attempts-1 && updated {
+			// A commit on the final attempt still has to observe the current
+			// snapshot; check it without spending another compare-and-set.
+			headNow, convNow, ok := snapshot()
+			if !ok {
+				return ErrNotReady
+			}
+			if string(canonical(headNow)) == string(headVal) && string(canonical(convNow)) == string(convVal) {
+				return nil
+			}
+		}
 	}
 	return ErrConflict
 }

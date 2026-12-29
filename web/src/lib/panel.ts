@@ -3,7 +3,7 @@
 // One panel at a time: opening from outside replaces it and clears the back stack; drilling in from inside the active
 // side panel pushes the previous panel onto a bounded back stack. Session panels close when the page moves to another
 // conversation; a link, a task, an Agent and an extension's side panel stay until closed (they are not tied to the
-// conversation they came from).
+// conversation they came from), a link also until a conversation with a panel of its own (lib/panel-memory-session.ts).
 import { createContext, useContext, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import type { DiffScope, MarkdownAnchor } from "./comments";
 import type { MessagePinRole } from "./message-pins";
@@ -120,8 +120,9 @@ export type Panel =
   | { kind: "team"; mid: string; sid: string; worker?: string; at?: string }
   /** A session's side sessions (#7944, lib/side-panel.ts): the Team panel's strip of them and the conversation of `side`
    *  (else the one lib/side-panel.ts shownSide picks), landed at `at` (a search hit's message). `sid` is the parent's: the
-   *  panel stays while the page shows the parent. */
-  | { kind: "sides"; mid: string; sid: string; side?: string; at?: string }
+   *  panel stays while the page shows the parent. `kept`: brought back by lib/panel-memory.ts, so a side gone since falls
+   *  back quietly. */
+  | { kind: "sides"; mid: string; sid: string; side?: string; at?: string; kept?: boolean }
   /** An Agent's background work (#5421, cindy's Background tasks tab; lib/background-panel.ts): its /loop, background tasks
    *  and workflow runs. `run`: a workflow run's task_id; `task`: a background command's id; `from`: Session overview when
    *  that view opened the detail. */
@@ -154,7 +155,7 @@ export type Panel =
   /** A conversation message opened beside the chat for side-by-side reading (#25420): reads live text from
    *  `useMessagePins(mid, sid)` when pinned, or falls back to the carried snapshot so opening from the message menu
    *  works smoothly without pinning first or extra network calls. Session-scoped: closes on conversation switch. */
-  | { kind: "message"; mid: string; sid: string; id: string; lineId?: string; role?: MessagePinRole; text?: string; excerpt?: string; ts?: string; speaker?: string };
+  | { kind: "message"; mid: string; sid: string; id: string; lineId?: string; generation?: string; role?: MessagePinRole; text?: string; excerpt?: string; ts?: string; speaker?: string };
 
 /** Files and Git state belongs to a directory even when that workspace has no Agent/session ID. */
 export function directoryPanelKey(panel: { mid: string; sid: string; cwd: string }): string {
@@ -375,6 +376,12 @@ export function getPanelHistory(): readonly Panel[] {
 /** What had the focus when the open panel was opened (see openPanel). */
 export function panelOpener(): Element | null {
   return opener;
+}
+
+/** Hands an already-open panel the page control that opened the narrow overlay it replaced (the sidebar drawer), so
+ *  closing the panel gives focus back to that page control instead of the overlay that is closing. */
+export function adoptPanelOpener(el: Element | null): void {
+  if (el) opener = el;
 }
 
 /** Toggle a side panel from a trigger button: the same kind (and session, for session panels) closes it; another replaces it. */

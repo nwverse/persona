@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/telemetry"
 )
 
 // What the hub asks of the manager about the machines (devicewire), and what the manager asks of it.
@@ -375,6 +376,8 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("PUT /api/v1/machines/{mid}/claude-live-replies", d.putLiveReplies)
 	route("GET /api/v1/machines/{mid}/live-replies", d.getLiveRepliesGeneral)
 	route("PUT /api/v1/machines/{mid}/live-replies", d.putLiveRepliesGeneral)
+	route("GET /api/v1/machines/{mid}/op-guard", d.getOpGuard)
+	route("PUT /api/v1/machines/{mid}/op-guard", d.putOpGuard)
 	route("GET /api/v1/machines/{mid}/clipboard", d.getClipboard)
 	route("PUT /api/v1/machines/{mid}/clipboard", d.putClipboard)
 	route("GET /api/v1/machines/{mid}/clipboard/settings", d.getClipboardSettings)
@@ -399,5 +402,8 @@ func (d *Devices) Handler(next http.Handler) http.Handler {
 	route("PUT /api/v1/machines/{mid}/claude-dirs/blocked", d.putClaudeDirsBlocked)
 	route("PUT /api/v1/machines/{mid}/codex-dirs/blocked", d.putCodexDirsBlocked)
 	mux.Handle("/", next)
-	return mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r)
+		telemetry.RelayedRoute(r.Context(), r.Pattern)
+	})
 }

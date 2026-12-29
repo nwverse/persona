@@ -43,31 +43,19 @@ func (c *Component) composeEnforceViaHook(
 	pack outboundcompose.ContextPack,
 	req AsyncPublishRequest,
 ) FrozenPublishResult {
-	if c == nil || c.hook == nil {
-		c.logHookClassification("message", "hook_not_wired")
-		c.RecordFunnelEvent(NewFunnelEvent(
-			FunnelCheckerCompose, FunnelStageSkipped,
-			WithFunnelEventID(req.eventID),
-			WithFunnelReason(FunnelReasonNoProvider),
-			WithFunnelChannel(env.Channel().String()),
-			WithFunnelOrigin(env.Origin().String()),
-			WithFunnelIdentity(req.identity),
-			WithFunnelMode(FunnelModeEnforce),
-		))
-		return freezeHookBaseline(pendingID, env,
-			newComposeOutcome(outboundcompose.OutcomeSkippedUnconfigured, outboundcompose.FallbackModelUnconfigured, nil, 0), nil, nil)
-	}
+	sink := airlockTraceSinkFromContext(ctx)
+	dispatcherWired := c != nil && c.hook != nil
+	route := newAirlockRouteState(dispatcherWired)
+	route.traceInitial(sink)
 	channel := env.Channel().String()
 	origin := env.Origin().String()
-	emit := func(checker, stage string, extra ...FunnelOption) {
-		opts := []FunnelOption{
-			WithFunnelEventID(req.eventID),
-			WithFunnelChannel(channel),
-			WithFunnelOrigin(origin),
-			WithFunnelIdentity(req.identity),
-			WithFunnelMode(FunnelModeEnforce),
-		}
-		c.RecordFunnelEvent(NewFunnelEvent(checker, stage, append(opts, extra...)...))
+	if !dispatcherWired {
+		var specs []airlockFunnelSpec
+		route, specs = route.dispatcherMissing(sink)
+		c.logHookClassification("message", "hook_not_wired")
+		c.recordAirlockFunnelSpecs(req, channel, origin, 0, specs)
+		return freezeHookBaseline(pendingID, env,
+			newComposeOutcome(outboundcompose.OutcomeSkippedUnconfigured, outboundcompose.FallbackModelUnconfigured, nil, 0), nil, nil)
 	}
 	// Restore the exact eligibility contract the legacy Core composer enforced
 	// before the hook cutover: verbatim requests, user-edited drafts, raw
@@ -79,12 +67,14 @@ func (c *Component) composeEnforceViaHook(
 	// terminal compose/skipped event, mirroring CheckAsyncEligibility, so an
 	// eligible event never dangles without a terminal stage.
 	if eligible, reason := outboundcompose.CheckEligibility(env, req.Verbatim(), req.UserEdited()); !eligible {
+		var specs []airlockFunnelSpec
+		route, specs = route.eligibilitySkip(airlockEligibilitySkipReason(reason), airlockFunnelModeFor(req.mode), sink)
 		c.logHookClassification("message", "skipped_ineligible")
-		skipReason := mapEligibilitySkipReason(reason)
-		c.RecordComposeSkipped(req, skipReason)
+		c.recordAirlockFunnelSpecs(req, channel, origin, 0, specs)
 		oc := newComposeOutcome(outboundcompose.OutcomeSkippedIneligible, outboundcompose.FallbackNone, nil, 0)
 		return freezeHookBaseline(pendingID, env, oc, nil, nil)
 	}
+	route = route.eligibilityPass(sink)
 	// One-time idempotent mode/model compatibility bridge before the first
 	// provider call so a legacy outbound.compose model pin is seeded onto the
 	// extension purpose slots. Best-effort; never blocks adoption.
@@ -102,31 +92,36 @@ func (c *Component) composeEnforceViaHook(
 	if len(results) == 0 {
 		if c.hook.ProviderCount() == 0 {
 			// Core-only build or extensions disabled: deterministic baseline.
+			var specs []airlockFunnelSpec
+			route, specs = route.dispatchNoProvider(sink)
 			c.logHookClassification("message", "no_provider")
-			emit(FunnelCheckerOutboundHook, FunnelStageSkipped, WithFunnelReason(FunnelReasonNoProvider))
-			emit(FunnelCheckerCompose, FunnelStageSkipped, WithFunnelReason(FunnelReasonNoProvider))
+			c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, specs)
 			oc := newComposeOutcome(outboundcompose.OutcomeSkippedUnconfigured, outboundcompose.FallbackModelUnconfigured, nil, latencyMS)
 			return freezeHookBaseline(pendingID, env, oc, nil, nil)
 		}
 		// Every provider timed out, errored or panicked; the dispatcher already
 		// logged the fixed fault class anonymously.
 		c.logHookClassification("message", "provider_unavailable")
-		failReason := FunnelReasonProviderError
-		if timedOut {
-			failReason = FunnelReasonTimeout
-		}
-		emit(FunnelCheckerOutboundHook, FunnelStageInvoked, WithFunnelLatencyMS(latencyMS))
-		emit(FunnelCheckerOutboundHook, FunnelStageFailed, WithFunnelReason(failReason), WithFunnelLatencyMS(latencyMS))
-		emit(FunnelCheckerCompose, FunnelStageInvoked, WithFunnelLatencyMS(latencyMS))
-		emit(FunnelCheckerCompose, FunnelStageFailed, WithFunnelReason(failReason), WithFunnelLatencyMS(latencyMS))
+		var specs []airlockFunnelSpec
 		oc := newComposeOutcome(outboundcompose.OutcomeFallbackError, outboundcompose.FallbackProviderError, nil, latencyMS)
 		if timedOut {
+			route, specs = route.dispatchTimeout(sink)
 			oc = newComposeOutcome(outboundcompose.OutcomeFallbackTimeout, outboundcompose.FallbackTimeout, nil, latencyMS)
+		} else {
+			route, specs = route.dispatchProviderError(sink)
 		}
+		c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, specs)
 		return freezeHookBaseline(pendingID, env, oc, nil, nil)
 	}
-	emit(FunnelCheckerOutboundHook, FunnelStageInvoked, WithFunnelLatencyMS(latencyMS))
-	emit(FunnelCheckerCompose, FunnelStageInvoked, WithFunnelLatencyMS(latencyMS))
+	nonEmpty := 0
+	for _, res := range results {
+		if strings.TrimSpace(res.Text) != "" {
+			nonEmpty++
+		}
+	}
+	var dispatchSpecs []airlockFunnelSpec
+	route, dispatchSpecs = route.dispatchCandidates(nonEmpty, sink)
+	c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, dispatchSpecs)
 
 	var (
 		rejectedScreen outboundcompose.HookScreen
@@ -143,8 +138,9 @@ func (c *Component) composeEnforceViaHook(
 		)
 		if screen.Adopted() {
 			anns, codes := classifyHookSignals(res.Annotations, res.GuardCodes)
-			emit(FunnelCheckerOutboundHook, FunnelStageApplied, WithFunnelLatencyMS(latencyMS))
-			emit(FunnelCheckerCompose, FunnelStageApplied, WithFunnelLatencyMS(latencyMS))
+			var appliedSpecs []airlockFunnelSpec
+			route, appliedSpecs = route.screenAdopt(sink)
+			c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, appliedSpecs)
 			oc := newComposeOutcome(outboundcompose.OutcomeComposed, outboundcompose.FallbackNone, nil, latencyMS)
 			return freezeHookAdopted(pendingID, env, screen.Text(), oc, anns, codes)
 		}
@@ -162,14 +158,45 @@ func (c *Component) composeEnforceViaHook(
 	if haveRejection {
 		oc := hookRejectionOutcome(rejectedScreen, rejectedCode, latencyMS)
 		rejCodes := sanitizeFunnelCodes(oc.GuardCodes())
-		emit(FunnelCheckerCompose, FunnelStageFailed, WithFunnelReason(FunnelReasonAirlockRejected), WithFunnelFindings(len(rejCodes), rejCodes), WithFunnelLatencyMS(latencyMS))
+		var rejectSpecs []airlockFunnelSpec
+		route, rejectSpecs = route.screenReject(rejectedCode, len(rejCodes), rejCodes, sink)
+		c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, rejectSpecs)
 		return freezeHookBaseline(pendingID, env, oc, nil, nil)
 	}
 
+	var emptySpecs []airlockFunnelSpec
+	route, emptySpecs = route.screenEmptyCandidate(sink)
 	c.logHookClassification("message", "empty_candidate")
-	emit(FunnelCheckerCompose, FunnelStageFailed, WithFunnelReason(FunnelReasonEmptyCandidate), WithFunnelLatencyMS(latencyMS))
+	c.recordAirlockFunnelSpecs(req, channel, origin, latencyMS, emptySpecs)
 	oc := newComposeOutcome(outboundcompose.OutcomeFallbackError, outboundcompose.FallbackEmptyOutput, nil, latencyMS)
 	return freezeHookBaseline(pendingID, env, oc, nil, nil)
+}
+
+// recordAirlockFunnelSpecs emits the closed anonymous funnel events produced by
+// the airlock state kernel, preserving the request metadata and mode defaults.
+func (c *Component) recordAirlockFunnelSpecs(req AsyncPublishRequest, channel, origin string, latencyMS int64, specs []airlockFunnelSpec) {
+	for _, spec := range specs {
+		opts := []FunnelOption{
+			WithFunnelEventID(req.eventID),
+			WithFunnelChannel(channel),
+			WithFunnelOrigin(origin),
+			WithFunnelIdentity(req.identity),
+			WithFunnelMode(FunnelModeEnforce),
+		}
+		if spec.Mode != "" {
+			opts[len(opts)-1] = WithFunnelMode(spec.Mode)
+		}
+		if spec.Reason != "" {
+			opts = append(opts, WithFunnelReason(spec.Reason))
+		}
+		if spec.HasFindings {
+			opts = append(opts, WithFunnelFindings(spec.FindingsCount, spec.FindingsCodes))
+		}
+		if spec.WithLatency {
+			opts = append(opts, WithFunnelLatencyMS(latencyMS))
+		}
+		c.RecordFunnelEvent(NewFunnelEvent(spec.Checker, spec.Stage, opts...))
+	}
 }
 
 // hookRejectionOutcome maps the closed screen reject code onto the legacy
@@ -205,7 +232,7 @@ func buildMessageEnforceRequest(
 		Purpose:        hookEnforcePurpose(env),
 		Channel:        HookChannel(env.Channel().String()),
 		Origin:         hookEnforceOrigin(env.Origin()),
-		Audience:       hookEnforceAudience(pack.AudienceRegister()),
+		Audience:       hookEnforceAudience(outboundcompose.MergeAudienceRegister(env.AudienceRegister(), pack.AudienceRegister())),
 		PrivacyScope:   hookPrivacyScope(env.Scope()),
 		Text:           prep.NormalizedDraft(),
 		Ask:            strings.TrimSpace(env.Ask()),
@@ -250,14 +277,14 @@ func hookEnforceOrigin(o visiblewrite.Origin) outboundhookwire.Origin {
 }
 
 func hookEnforceAudience(r visiblewrite.AudienceRegister) outboundhookwire.Audience {
-	if r == visiblewrite.RegisterEngineer {
+	if !r.AllowsOmittingInternalSymbols() {
 		return outboundhookwire.AudienceEngineer
 	}
 	return outboundhookwire.AudienceExecutive
 }
 
 // hookEnforceSlots converts the real rN slot table into neutral metadata. The
-// id is the Core placeholder id so the extension can preserve ⟦rN⟧ tokens; the
+// id is the Core placeholder id so the extension can preserve rN placeholder tokens; the
 // label is the same bounded sanitized label the Core prompt uses. Raw mention
 // ids/keys and full URLs are never emitted.
 func hookEnforceSlots(table visiblewrite.SlotTable) []outboundhookwire.SlotMeta {

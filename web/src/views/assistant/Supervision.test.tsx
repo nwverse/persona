@@ -158,8 +158,8 @@ describe("a supervised task", () => {
   it("marks a line to a task that cut its turn short", () => {
     const say = (body: Record<string, unknown>): string =>
       renderToStaticMarkup(<FeedLineView item={{ id: "f3", conversation: "main", at: "2026-11-05T09:00:00Z", kind: "routed", ref: "todo_1", body }} />);
-    expect(say({ text: "先修测试", interrupted: true })).toContain("已中断「");
-    expect(say({ text: "先修测试" })).not.toContain("已中断「");
+    expect(say({ text: "先修测试", interrupted: true })).toContain("已打断并转告「");
+    expect(say({ text: "先修测试" })).not.toContain("已打断并转告「");
     expect(say({ text: "先修测试" })).toContain("对「");
   });
 

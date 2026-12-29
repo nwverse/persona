@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
@@ -36,6 +37,16 @@ type ingestItemsResult struct {
 // this with the trusted source id, so deduplication, canonical alignment, Selection gates, ownership checks and
 // atomic writes have one implementation and cannot diverge between push and pull.
 func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
+	var result ingestItemsResult
+	err := memorypurge.CommitWork(ctx, func() error {
+		var err error
+		result, err = e.ingestItems(ctx, source, items)
+		return err
+	})
+	return result, err
+}
+
+func (e *Engine) ingestItems(ctx context.Context, source string, items []kbwire.Item) (ingestItemsResult, error) {
 	if e.Store.ReadOnly() {
 		return ingestItemsResult{}, ErrReadOnly
 	}
@@ -135,9 +146,13 @@ func (e *Engine) IngestItems(ctx context.Context, source string, items []kbwire.
 				}
 			}
 			if !it.bodyChanged(old) && old.Revision == it.Revision && old.Source == it.Source && old.Title == it.Title && old.At.Equal(it.At) {
-				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), it.Signals) { // canonical: a reordering is no change
-					// Only why it concerns the owner moved: keep them as the source says now, without tagging it again.
-					old.Signals = it.Signals
+				signals := kbwire.CanonicalSignals(it.Signals)
+				if !slices.Equal(kbwire.CanonicalSignals(old.Signals), signals) { // canonical: a reordering is no change
+					if taggingSignalUpgrade(signals, old.Signals) {
+						old.TaggedAt = time.Time{}
+					}
+					// Keep the source's latest signals; a strong-signal upgrade asks for a fresh tag result.
+					old.Signals = signals
 					if err := e.Store.PutItem(old); err != nil {
 						return res, err
 					}
@@ -361,17 +376,17 @@ func (e *Engine) itemSource(it *Item) string {
 
 type itemTags struct {
 	Items []struct {
-		ID         string     `json:"id"`
-		Importance string     `json:"importance"`
-		Relevance  modelScore `json:"relevance"`
-		Tags       []string   `json:"tags"`
-		Project    string     `json:"project"`
-		Note       string     `json:"note"`
+		ID         string          `json:"id"`
+		Importance modelImportance `json:"importance"`
+		Relevance  modelScore      `json:"relevance"`
+		Tags       []string        `json:"tags"`
+		Project    string          `json:"project"`
+		Note       string          `json:"note"`
 	} `json:"items"`
 }
 
 // tagItemsBatch is how many items one tagging call reads.
-const tagItemsBatch = 40
+const tagItemsBatch = 20
 
 // TagItems tags documents, meetings and events that are new or changed, tagItemsBatch per call and at most max calls
 // per run; more reports that untagged ones are left for the next round: the cap was reached, the connection is paused or
@@ -414,7 +429,8 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 		todo = todo[len(batch):]
 		byID := map[string]*Item{}
 		owner := e.knowledgeOwner()
-		in := prompts.KBItemsInput{Language: owner.Language, Projects: e.knownProjects(), Tags: e.TopTags(40)}
+		in := prompts.KBItemsInput{Language: owner.Language, Tags: e.TopTags(40)}
+		var text strings.Builder
 		for _, it := range batch {
 			key := it.Kind + "/" + it.ID
 			byID[key] = it
@@ -426,8 +442,10 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 			if c, ok := e.Store.Chat(it.Where); ok {
 				where = c.Name
 			}
-			in.Items = append(in.Items, prompts.KBItem{Pinned: it.Pinned, Key: key, Kind: it.Kind, Title: it.Title, At: at, Where: where})
+			in.Items = append(in.Items, e.tagPromptItem(it, key, at, where))
+			text.WriteString(it.Title + "\n" + where + "\n" + it.Pinned + "\n")
 		}
+		in.Projects = e.knownProjects(text.String())
 		var out itemTags
 		cctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 		err := jsonMaxNoThinking(cctx, e.modelFor("kb.items"), prompts.RenderKBItems(owner), prompts.RenderKBItemsInput(in), 6000, &out)
@@ -457,7 +475,8 @@ func (e *Engine) TagItems(ctx context.Context, max int) (more bool, err error) {
 				continue
 			}
 			it = cur
-			applyTags(&it.Tagging, t.Importance, int(t.Relevance), t.Tags, now)
+			importance, relevance := calibrateItemScore(it, t.Importance.String(), int(t.Relevance))
+			applyTags(&it.Tagging, importance, relevance, t.Tags, now)
 			it.Note = oneLine(t.Note)
 			if p := e.FindProject(t.Project); p != nil {
 				it.Projects = addUnique(it.Projects, p.Slug)
@@ -510,7 +529,8 @@ func (cur *Item) awaitingTagsFor(sent *Item) bool {
 
 // itemAbout is what the model reads of an item to tag it: an item changed since a failure is tried at once.
 func itemAbout(it *Item) string {
-	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned + "\x00" + it.BodyState + "\x00" + it.BodyHash
+	return it.Title + "\x00" + it.At.UTC().Format(time.RFC3339) + "\x00" + it.Where + "\x00" + it.Pinned + "\x00" + it.BodyState + "\x00" + it.BodyHash +
+		"\x00" + strings.Join(kbwire.CanonicalSignals(it.Signals), ",")
 }
 
 // --- reading ---
@@ -535,22 +555,62 @@ var extraDirWalkHook func(path string)
 // hits gathered before the next file boundary and no error; only a context that ends while waiting for a scan slot
 // returns ctx.Err before any file was read.
 func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
-	release, err := e.beginSearch(ctx)
+	hits, _, _, err := e.SearchFilteredContextOutcome(ctx, query, messages, limit, skipPath, skip...)
+	return hits, err
+}
+
+// SearchFilteredContextOutcome is SearchFilteredContext with the observed stop outcome and cause for HTTP/RPC
+// callers and the slow-search log.
+func (e *Engine) SearchFilteredContextOutcome(ctx context.Context, query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit, reason, cause string, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
+			err = memorypurge.ErrRevoked
+		}
+	}()
+	stats := newSearchRunStats()
+	if skipPath != nil {
+		stats.redactForVisibility()
+	}
+	ctx = contextWithSearchStats(ctx, stats)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		return nil, err
+		reason, cause = classifySearchAdmission(ctx, err)
+		e.logSlowSearch(stats, 0, 0, reason, cause)
+		return nil, reason, cause, err
 	}
 	defer release()
-	s := e.newSearcherContext(ctx, query, limit, true)
+	var s *searcher
+	defer func() {
+		if s != nil {
+			hits = s.hits
+		}
+		if reason == "" {
+			truncated := s != nil && s.full()
+			reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(hits), truncated)
+		}
+		e.logSlowSearch(stats, len(hits), len(hits), reason, cause)
+	}()
+	s = e.newSearcherContext(ctx, query, limit, true)
 	if s == nil {
-		return nil, nil
+		return nil, "", "", nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	walkStart := time.Now()
 	o := e.searchFilesContext(ctx)
 	e.logSearchPhase("directory walk", time.Since(walkStart))
-	if o == nil || s.stopped() {
-		return s.hits, nil
+	if o != nil {
+		stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
+	} else {
+		stats.walkDone(walkStart, 0)
+	}
+	// Check cancellation even when o is nil: the nil walk is exactly the lock-wait timeout path, and Go's ||
+	// short-circuit must not skip the interruption marker.
+	stopped := s.stopped()
+	if o == nil || stopped {
+		return s.hits, "", "", nil
 	}
 	s.scanAll(o.files)
 	for _, dir := range e.ExtraDirs {
@@ -585,7 +645,7 @@ func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messag
 	if !s.stopped() {
 		s.scanAll(o.moments)
 	}
-	return s.hits, nil
+	return s.hits, "", "", nil
 }
 
 // Search finds lines containing every word of the query (case-insensitive) in summaries, metadata, timelines, the
@@ -597,15 +657,24 @@ func (e *Engine) Search(query string, messages bool, limit int, skip ...func(lin
 
 // SearchRankedFiltered is SearchRanked with an optional path predicate; files for which skipPath returns true are
 // skipped before being read and never consume limit.
-func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) []Hit {
-	release, _ := e.beginSearch(context.Background())
+func (e *Engine) SearchRankedFiltered(query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits = nil
+		}
+	}()
+	release, err := e.beginSearch(context.Background())
+	if err != nil {
+		return nil
+	}
 	defer release()
 	s := e.newSearcher(query, limit, true)
 	if s == nil {
 		return nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	o := e.searchFiles()
 	ordered := slices.Clone(o.files)
 	sort.SliceStable(ordered, func(i, j int) bool { return searchFileTier(ordered[i].rel) < searchFileTier(ordered[j].rel) })
@@ -653,22 +722,53 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 
 // SearchKindFilteredContext is SearchKindFiltered with foreground admission and cancellation.
 func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
+	hits, _, _, err := e.SearchKindFilteredContextOutcome(ctx, query, kind, messages, limit, skipPath, skip...)
+	return hits, err
+}
+
+// SearchKindFilteredContextOutcome is SearchKindFilteredContext with the observed stop outcome and cause.
+func (e *Engine) SearchKindFilteredContextOutcome(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit, reason, cause string, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
+			err = memorypurge.ErrRevoked
+		}
+	}()
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:
-		return nil, nil
+		return nil, kbwire.SearchStopComplete, kbwire.SearchCauseNone, nil
 	}
-	release, err := e.beginSearch(ctx)
+	stats := newSearchRunStats()
+	if skipPath != nil {
+		stats.redactForVisibility()
+	}
+	ctx = contextWithSearchStats(ctx, stats)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		return nil, err
+		reason, cause = classifySearchAdmission(ctx, err)
+		e.logSlowSearch(stats, 0, 0, reason, cause)
+		return nil, reason, cause, err
 	}
 	defer release()
-	s := e.newSearcherContext(ctx, query, limit, kind == KindRecording)
+	var s *searcher
+	defer func() {
+		if s != nil {
+			hits = s.hits
+		}
+		if reason == "" {
+			truncated := s != nil && s.full()
+			reason, cause = classifySearchStop(ctx.Err(), stats.interrupted.Load(), len(hits), truncated)
+		}
+		e.logSlowSearch(stats, len(hits), len(hits), reason, cause)
+	}()
+	s = e.newSearcherContext(ctx, query, limit, kind == KindRecording)
 	if s == nil {
-		return nil, nil
+		return nil, "", "", nil
 	}
 	s.skip = skip
-	s.skipPath = skipPath
+	s.skipPath = e.archiveSkip(skipPath)
 	list := e.List(kind, "")
 	if kind == KindRecording { // kb_list's order for recordings, newest first (List ranks them by the model's importance)
 		start := map[string]time.Time{}
@@ -685,9 +785,19 @@ func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind stri
 		}
 		rank[SafeID(en.ID)] = r
 	}
+	walkStart := time.Now()
 	o := e.searchFilesContext(ctx)
-	if o == nil || ctx.Err() != nil {
-		return nil, nil
+	e.logSearchPhase("directory walk", time.Since(walkStart))
+	if o != nil {
+		stats.walkDone(walkStart, len(o.files)+len(o.days)+len(o.moments))
+	} else {
+		stats.walkDone(walkStart, 0)
+	}
+	// Check cancellation even when o is nil: the nil walk is exactly the lock-wait timeout path, and Go's ||
+	// short-circuit must not skip the interruption marker.
+	stopped := s.stopped()
+	if o == nil || stopped {
+		return s.hits, "", "", nil
 	}
 	type ranked struct {
 		d    *dirEnt
@@ -719,7 +829,7 @@ func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind stri
 		// Every day is a chat's: o.days are the files under a messages/ directory, which only chats have.
 		s.scanAll(o.days, func(d *dirEnt) bool { return strings.HasPrefix(d.rel, kind+"/") })
 	}
-	return s.hits, nil
+	return s.hits, "", "", nil
 }
 
 // SearchKind is Search within one kind of entry (projects, chats, people, docs, meetings, events, recordings): the
@@ -734,6 +844,7 @@ func (e *Engine) SearchKind(query, kind string, messages bool, limit int, skip .
 // searcher gathers the hits of Search and SearchKind: the lines with every word of the query, at most limit.
 type searcher struct {
 	e         *Engine
+	stats     *searchRunStats
 	match     func(string) bool
 	ws        []string
 	gen       uint64
@@ -763,9 +874,10 @@ func (e *Engine) newSearcherContext(ctx context.Context, query string, limit int
 	if match == nil || limit <= 0 {
 		return nil
 	}
-	s := &searcher{e: e, match: match, ws: words(query), limit: limit, ctx: ctx, folded: e.foldedMeetingFiles(ctx)}
+	s := &searcher{e: e, stats: searchStatsFromContext(ctx), match: match, ws: words(query), limit: limit, ctx: ctx, folded: e.foldedMeetingFiles(ctx)}
 	if recordings {
 		s.recording = e.Store.recordingSearchSourceContext(ctx)
+		s.recording.shared = &e.find
 	}
 	filterStart := time.Now()
 	s.filter = e.searchFilterContext(ctx, s.ws)
@@ -776,25 +888,38 @@ func (e *Engine) newSearcherContext(ctx context.Context, query string, limit int
 
 // stopped reports that the caller's deadline or cancellation ended this scan. Work already in flight finishes at the
 // current file/chunk boundary, so the search does not continue in the background after its caller gave up.
-func (s *searcher) stopped() bool { return s.ctx != nil && s.ctx.Err() != nil }
+func (s *searcher) stopped() bool {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		s.stats.noteInterrupted()
+		return true
+	}
+	return false
+}
 
 // scanAll scans the files of the data dir in l, in order, until the limit; only those keep says yes to, when it is
 // given. With a search index the files it rules out are passed over without being read: a stretch of files at a
 // time is looked at (a stat each, in parallel), a short one first and longer ones as the search goes on without
 // filling the limit, then the files left of it are scanned in order. A query no file has costs the stats alone.
 func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
-	want := func(d *dirEnt) bool {
+	scanStart := time.Now()
+	defer s.stats.scanDone(scanStart)
+	cheap := func(d *dirEnt) bool {
+		return len(keep) == 0 || keep[0](d)
+	}
+	// allow runs the expensive entity visibility and meeting-fold predicates. With an index it is called only after
+	// the file survived the index check, so a proven negative never causes a full entity read.
+	allow := func(d *dirEnt) bool {
 		if s.skipPath != nil && s.skipPath(d.rel) || s.folded(d.rel) {
 			return false
 		}
-		return len(keep) == 0 || keep[0](d)
+		return true
 	}
 	if s.filter == nil {
 		for _, d := range l {
 			if s.full() || s.stopped() {
 				return
 			}
-			if want(d) {
+			if cheap(d) && allow(d) {
 				s.scan(d.fullPath(s.e.Store.Dir))
 			}
 		}
@@ -811,16 +936,32 @@ func (s *searcher) scanAll(l []*dirEnt, keep ...func(*dirEnt) bool) {
 				return
 			}
 			d := part[i]
-			if !want(d) {
+			if !cheap(d) {
 				return
 			}
 			paths[i] = d.fullPath(s.e.Store.Dir)
 			if recordingViewFile(d.rel) {
+				if !allow(d) {
+					paths[i] = ""
+				}
 				return // not read from disk (searchText): the index does not have it
 			}
 			// A file that is gone is left to scan, which finds it so.
-			if st := statFile(paths[i]); st.ok && s.filter.skip(d.rel, st) {
+			st := statFile(paths[i])
+			if !s.stats.visibilityRedacted() {
+				s.stats.noteStat()
+			}
+			if st.ok && s.filter.skip(d.rel, st) {
+				s.stats.noteIndexExcluded()
 				paths[i] = ""
+				return
+			}
+			if !allow(d) {
+				paths[i] = ""
+				return
+			}
+			if s.stats.visibilityRedacted() {
+				s.stats.noteStat()
 			}
 		})
 		for _, path := range paths {
@@ -843,20 +984,23 @@ func (s *searcher) scan(p string) {
 	if s.full() || s.stopped() {
 		return
 	}
-	t, _, ok := s.e.searchText(p, s.gen, s.recording)
-	if !ok || !hasAll(t.lower, s.ws) {
+	readStart := time.Now()
+	t, _, ok := s.e.searchTextObserved(p, s.gen, s.recording, s.stats)
+	s.stats.readDone(readStart, ok)
+	if !ok || !t.matchesWords(t.raw, s.ws, false) {
 		return
 	}
 	rel, err := filepath.Rel(s.e.Store.Dir, p)
 	if err != nil || strings.HasPrefix(rel, "..") {
 		rel = p
 	}
-	for _, l := range strings.Split(t.raw, "\n") {
+	for l := range strings.SplitSeq(t.raw, "\n") {
 		if s.full() || s.stopped() {
 			return
 		}
-		if s.match(l) && !s.skipped(l) {
+		if t.matchesWords(l, s.ws, false) && !s.skipped(l) {
 			s.hits = append(s.hits, Hit{Path: rel, Line: clip(strings.TrimSpace(l), 300)})
+			s.stats.noteMatch()
 		}
 	}
 }
@@ -945,7 +1089,11 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 	}
 	switch kind {
 	case KindProject:
-		return e.listProjectEntriesContext(ctx, has, provenance)
+		out, err := e.listProjectEntriesContext(ctx, has, provenance)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	case KindChat:
 		chats, err := e.Store.ChatsContext(ctx)
 		if err != nil {
@@ -961,7 +1109,11 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 			}
 		}
 	case KindPerson:
-		return e.copyIndexedEntries(ctx, kind, has)
+		out, err := e.copyIndexedEntries(ctx, kind, has)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	case KindDoc, KindMeeting, KindEvent:
 		items, err := e.Store.ItemsContext(ctx, kind)
 		if err != nil {
@@ -988,13 +1140,25 @@ func (e *Engine) listForToolContext(ctx context.Context, kind, tag string, inclu
 			}
 		}
 	case KindTopic:
-		return e.listTopicsContext(ctx, has)
+		out, err := e.listTopicsContext(ctx, has)
+		if err != nil {
+			return nil, err
+		}
+		return e.filterArchiveHiddenEntries(out), nil
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	out = e.filterArchiveHiddenEntries(out)
 	Rank(out)
 	return out, nil
+}
+
+func (e *Engine) filterArchiveHiddenEntries(entries []Entry) []Entry {
+	if e == nil || e.ArchiveFence == nil || len(e.ArchiveFence()) == 0 {
+		return entries
+	}
+	return slices.DeleteFunc(entries, func(en Entry) bool { return e.ArchiveHidden(en.Kind, en.ID) })
 }
 
 func (e *Engine) listProjectEntries(has func([]string) bool, provenance bool) []Entry {
@@ -1175,8 +1339,9 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 	}
 	s := e.Store
 	d := prompts.KBDigest{Language: e.knowledgeOwner().Language}
+	fenced := e.ArchiveFence != nil && len(e.ArchiveFence()) > 0
 	old := s.prompt.Load()
-	if old != nil && old.projects == projects && old.chats == chats && old.language == d.Language && time.Now().Before(old.expires) {
+	if !fenced && old != nil && old.projects == projects && old.chats == chats && old.language == d.Language && time.Now().Before(old.expires) {
 		return old.text
 	}
 	for _, kind := range []string{KindProject, KindChat} {
@@ -1197,9 +1362,17 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 			}
 			if kind == KindChat {
 				if c, ok := s.Chat(id); ok && !c.Ended() && c.Importance != "P3" {
+					if e.ArchiveHidden(KindChat, c.ID) {
+						fenced = true
+						continue
+					}
 					entries = append(entries, Entry{ID: c.ID, Name: c.Name, Importance: c.Importance, Relevance: c.Relevance, Updated: c.LastAt, OneLine: c.OneLine})
 				}
 			} else if p, ok := s.Project(id); ok && p.Live() && p.Status != "done" && p.Status != "ignored" {
+				if e.ArchiveHidden(KindProject, p.Slug) {
+					fenced = true
+					continue
+				}
 				entries = append(entries, Entry{ID: p.Slug, Importance: p.Importance, Relevance: p.Relevance, Updated: p.Updated})
 			}
 		}
@@ -1225,7 +1398,9 @@ func (e *Engine) PromptContext(ctx context.Context, projects, chats int) string 
 		return ""
 	}
 	text := prompts.RenderKBDigest(d)
-	s.prompt.CompareAndSwap(old, &promptSnapshot{projects, chats, d.Language, text, time.Now().Add(90 * time.Second)})
+	if !fenced && (e.ArchiveFence == nil || len(e.ArchiveFence()) == 0) {
+		s.prompt.CompareAndSwap(old, &promptSnapshot{projects, chats, d.Language, text, time.Now().Add(90 * time.Second)})
+	}
 	return text
 }
 

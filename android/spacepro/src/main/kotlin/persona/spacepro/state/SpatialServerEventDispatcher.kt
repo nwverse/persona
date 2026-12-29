@@ -46,6 +46,10 @@ internal class SpatialServerEventDispatcher(
     private val onApplyTerminalEvent: (TerminalEvent, Long?) -> Unit,
     private val onApplyTerminalControlEvent: (TerminalControlEvent, Long?) -> Unit,
     private val onEventStreamHello: (Hello, Long?) -> Unit,
+    private val onEventStreamHelloDeliveredLocked: (Hello, Long, OkHttpHubConnection?) -> Unit = { _, _, _ -> },
+    private val onValidatedEventStreamSocketGenLocked: (Long, OkHttpHubConnection) -> Long? = { _, conn ->
+        conn.currentHello.value?.generation
+    },
     private val onEventStreamPong: (String?, Long?) -> Unit,
     private val onEnsureTerminalPreview: (SessionKey, Long?, Boolean) -> Unit,
     private val onRefreshLiveSnapshot: suspend (
@@ -63,7 +67,17 @@ internal class SpatialServerEventDispatcher(
     private val onSavedPromptsEvent: (manager: String?, hubGen: Long) -> Unit,
     private val onStarredMessagesEvent: (manager: String?, hubGen: Long) -> Unit,
     private val onHubUpdateEvent: (update: persona.core.contracts.api.HubUpdateStatus, redacted: Boolean, hubGen: Long) -> Unit,
+    private val onManagersEvent: (hubGen: Long) -> Unit = {},
+    private val onExtensionOperationEvent: (event: persona.core.contracts.ExtensionOperationEvent, hubGen: Long) -> Unit = { _, _ -> },
+    private val onPrepareMachinesManagementReconcileLocked: (
+        hubGen: Long,
+        current: SpatialUiState,
+        machines: List<persona.core.contracts.Machine>,
+        eventSocketGen: Long?,
+        prebuiltIndex: SpatialMachineIndexHolder,
+    ) -> ((SpatialUiState) -> SpatialUiState) = { _, _, _, _, _ -> { st -> st } },
     private val onReconcileSessionsLocked: (incoming: List<Session>, complete: Boolean, machineId: String?) -> List<SessionKey>,
+    private val onReconcileModelsAfterSessionsMergedLocked: (incoming: List<Session>, removedKeys: List<SessionKey>) -> Unit = { _, _ -> },
     private val onVisibilityChanged: () -> Unit,
     private val onLiveSessionActivity: (hubGen: Long) -> Unit,
     private val onMessageDeliveredOrKeptLocked: (SessionKey, String) -> Unit,
@@ -125,7 +139,14 @@ internal class SpatialServerEventDispatcher(
         }
     }
 
-    fun applyServerEventForTest(event: ServerEvent, expectedHubGen: Long? = null) {
+    @Volatile
+    internal var liveConnectionStateOverrideForTest: ((OkHttpHubConnection) -> persona.core.contracts.api.ConnectionState)? = null
+
+    fun applyServerEventForTest(
+        event: ServerEvent,
+        expectedHubGen: Long? = null,
+        liveConnectionOverride: OkHttpHubConnection? = null,
+    ) {
         val hubGen: Long
         val hubScope: HubScope
         val transport: ChatTransport?
@@ -136,7 +157,7 @@ internal class SpatialServerEventDispatcher(
             hubScope = runtime.activeHubScope ?: HubScope("test-hub", "gen-$hubGen")
             transport = runtime.activeChatTransport
             activeScope = runtime.hubCoroutineScope ?: defaultScope
-            liveConn = runtime.activeLiveConnection
+            liveConn = liveConnectionOverride ?: runtime.activeLiveConnection
         }
         applyServerEvent(
             event = event,
@@ -158,47 +179,239 @@ internal class SpatialServerEventDispatcher(
     ) {
         if (!runtime.isCurrentHubGen(hubGen)) return
         when (event) {
-            is MachinesEvent -> synchronized(runtime.hubStorageLock) {
-                if (runtime.lifecycleGen != hubGen) return
-                runtime.machinesEventSeq += 1L
-                state.update { current ->
-                    runtime.reconcileMachinesForRemoteScreenLocked(current, event.machines)
+            is MachinesEvent -> {
+                // P2-08(R22): Build the immutable MachineIndex ONCE OFF-LOCK before entering `hubStorageLock`
+                // and share it across Pairing, PortPreview, Management, Telemetry, and Remote Screen!
+                val prebuiltMachineIndex = SpatialMachineIndexHolder.of(event.machines)
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen != hubGen) return
+                    val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState ==
+                        persona.core.contracts.api.ConnectionState.Revoked
+                    var validatedEventSocketGen: Long? = null
+                    if (liveConnection != null) {
+                        val liveConnState = liveConnectionStateOverrideForTest?.invoke(liveConnection) ?: liveConnection.state.value
+                        if (runtime.activeLiveConnection !== liveConnection ||
+                            liveConnState == persona.core.contracts.api.ConnectionState.Revoked ||
+                            isRevokedLive
+                        ) {
+                            return
+                        }
+                        // P1-06: Capture validated FIFO Hello socket generation ONCE and pass it directly through
+                        // reconciliation instead of re-reading live `currentHello` later!
+                        validatedEventSocketGen = onValidatedEventStreamSocketGenLocked(hubGen, liveConnection) ?: return
+                    } else if (runtime.activeDemoHub == null && isRevokedLive) {
+                        return
+                    }
+                    val applyManagementReconcile = onPrepareMachinesManagementReconcileLocked(
+                        hubGen,
+                        state.value,
+                        event.machines,
+                        validatedEventSocketGen,
+                        prebuiltMachineIndex,
+                    )
+                    // P2-02: Never drop the event AFTER preparation has already performed coordinator mutations;
+                    // validatedEventSocketGen was captured once prior to preparation, so atomic state commit
+                    // always matches internal coordinator state while stale-socket events still never gain
+                    // newer-socket freshness authority.
+                    runtime.machinesEventSeq += 1L
+                    runtime.machinesRosterAuthoritySeq += 1L
+                    state.update { current ->
+                        // P1-03(R17) & P2-08(R22): Attach shared off-lock prebuilt machine index atomically!
+                        val withMachines = runtime.reconcileMachinesForRemoteScreenLocked(
+                            current = current,
+                            machines = event.machines,
+                            prebuiltIndex = prebuiltMachineIndex,
+                        )
+                        applyManagementReconcile(withMachines)
+                    }
                 }
             }
             is SessionsEvent -> {
                 var assistantManagerChanged = false
                 var confirmedRemovals: List<SessionKey> = emptyList()
                 var promotedTerminalKeys: List<SessionKey> = emptyList()
-                synchronized(runtime.hubStorageLock) {
+                // P2-08(R24) & P2-06(R25): For oversized session events (existing, incoming, combined > 64,
+                // or total port count > 64), build effective rows, merged session list, search-stub filtering,
+                // assistant-session projection, discovered-ports index, and normalized provenance records
+                // completely OFF-LOCK in a CAS loop!
+                val isOversized = synchronized(runtime.hubStorageLock) {
                     if (runtime.lifecycleGen != hubGen) return
-                    val effectiveSessions = if (runtime.activeDemoHub != null && runtime.demoSessionOverrides.isNotEmpty()) {
-                        val byKey = LinkedHashMap<SessionKey, Session>(event.sessions.size + runtime.demoSessionOverrides.size)
-                        for (row in event.sessions) byKey[row.key] = row
-                        for ((key, row) in runtime.demoSessionOverrides) {
-                            if (key.machineId == event.machineId) {
-                                if (row.archived || row.deleted) byKey.remove(key) else byKey[key] = row
+                    val curSessions = state.value.sessions
+                    val curSize = curSessions.size
+                    val incSize = event.sessions.size
+                    if (curSize > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_SESSION_LIMIT ||
+                        incSize > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_SESSION_LIMIT ||
+                        (curSize + incSize) > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_SESSION_LIMIT
+                    ) {
+                        true
+                    } else {
+                        // P2-09(R27): Count combined retained + incoming ports so 40 retained + 40 incoming
+                        // ports take the off-lock worker path instead of publishing an empty holder!
+                        var totalPorts = 0
+                        for (s in curSessions) {
+                            totalPorts += s.ports?.size ?: 0
+                            if (totalPorts > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_PORT_LIMIT) break
+                        }
+                        if (totalPorts <= SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_PORT_LIMIT) {
+                            for (s in event.sessions) {
+                                totalPorts += s.ports?.size ?: 0
+                                if (totalPorts > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_PORT_LIMIT) break
                             }
                         }
-                        byKey.values.toList()
-                    } else {
-                        event.sessions
+                        totalPorts > SpatialPortPreviewModel.SYNC_INDEX_FALLBACK_PORT_LIMIT
                     }
-                    val previousSessions = state.value.sessions
-                    runtime.recordSessionsEventLocked(event.machineId, effectiveSessions)
-                    val prevManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
-                    // Reconcile against raw authoritative machine rows BEFORE merging preserved search stubs so
-                    // confirmed removals drop stale stubs while authoritative offline rows in event.sessions stay visible.
-                    confirmedRemovals = onReconcileSessionsLocked(effectiveSessions, false, event.machineId)
-                    if (confirmedRemovals.isNotEmpty()) {
-                        confirmedRemovals.forEach { runtime.searchOpenedSessions.remove(it) }
+                }
+                if (isOversized) {
+                    while (true) {
+                        val snap = synchronized(runtime.hubStorageLock) {
+                            if (runtime.lifecycleGen != hubGen) return
+                            val cur = state.value
+                            val overrides = if (runtime.activeDemoHub != null && runtime.demoSessionOverrides.isNotEmpty()) {
+                                HashMap(runtime.demoSessionOverrides)
+                            } else {
+                                emptyMap()
+                            }
+                            val stubs = if (runtime.searchOpenedSessions.isNotEmpty()) {
+                                LinkedHashMap(runtime.searchOpenedSessions)
+                            } else {
+                                emptyMap()
+                            }
+                            val (obsMgr, obsEpoch, invalidated) = runtime.snapshotDefaultOwnershipForSessionsEventLocked()
+                            val explicitInv = runtime.defaultManagerDiscovery != null && invalidated
+                            Triple(
+                                Triple(cur.sessions, cur.agentLifecycle.pendingRemovals, overrides),
+                                stubs,
+                                Triple(obsMgr, obsEpoch, invalidated to explicitInv),
+                            )
+                        }
+                        val snapSessions = snap.first.first
+                        val snapRemovals = snap.first.second
+                        val snapOverrides = snap.first.third
+                        val snapStubs = snap.second
+                        val (obsMgr, obsEpoch, invPair) = snap.third
+                        val effectiveSessions = if (snapOverrides.isNotEmpty()) {
+                            val byKey = LinkedHashMap<SessionKey, Session>(event.sessions.size + snapOverrides.size)
+                            for (row in event.sessions) byKey[row.key] = row
+                            for ((key, row) in snapOverrides) {
+                                if (key.machineId == event.machineId) {
+                                    if (row.archived || row.deleted) byKey.remove(key) else byKey[key] = row
+                                }
+                            }
+                            byKey.values.toList()
+                        } else {
+                            event.sessions
+                        }
+                        val others = snapSessions.filterNot { it.machineId == event.machineId }
+                        val baseCombined = others + effectiveSessions
+                        val incomingKeys = if (snapStubs.isNotEmpty()) {
+                            effectiveSessions.mapTo(HashSet(effectiveSessions.size)) { it.key }
+                        } else {
+                            emptySet()
+                        }
+                        val combined = if (snapStubs.isEmpty()) {
+                            baseCombined
+                        } else {
+                            val presentKeys = baseCombined.mapTo(HashSet(baseCombined.size)) { it.key }
+                            val missingStubs = snapStubs.values.filter { it.key !in incomingKeys && it.key !in presentKeys }
+                            if (missingStubs.isEmpty()) baseCombined else baseCombined + missingStubs
+                        }
+                        val builtPortsHolder = SpatialDiscoveredPortsHolder.of(combined, snapRemovals)
+                        val builtAssistantSessions = SpatialUiProjectionMemo.buildAssistantSessions(combined)
+                        val provenanceBatch = runtime.prepareSessionsProvenanceOffLock(
+                            machineId = event.machineId,
+                            effectiveSessions = effectiveSessions,
+                            obsMgr = obsMgr,
+                            obsEpoch = obsEpoch,
+                            invalidated = invPair.first,
+                            explicitInvalidated = invPair.second,
+                        )
+                        val committed = synchronized(runtime.hubStorageLock) {
+                            if (runtime.lifecycleGen != hubGen) return
+                            val cur = state.value
+                            val (nowObsMgr, nowObsEpoch, nowInv) = runtime.snapshotDefaultOwnershipForSessionsEventLocked()
+                            val nowExplicitInv = runtime.defaultManagerDiscovery != null && nowInv
+                            val overridesUnchanged = (runtime.activeDemoHub == null || runtime.demoSessionOverrides.isEmpty()) == snapOverrides.isEmpty() &&
+                                (snapOverrides.isEmpty() || runtime.demoSessionOverrides == snapOverrides)
+                            val stubsUnchanged = runtime.searchOpenedSessions.size == snapStubs.size &&
+                                (snapStubs.isEmpty() || runtime.searchOpenedSessions == snapStubs)
+                            if (cur.sessions !== snapSessions ||
+                                cur.agentLifecycle.pendingRemovals !== snapRemovals ||
+                                !overridesUnchanged ||
+                                !stubsUnchanged ||
+                                nowObsMgr != obsMgr ||
+                                nowObsEpoch != obsEpoch ||
+                                nowInv != invPair.first ||
+                                nowExplicitInv != invPair.second
+                            ) {
+                                false
+                            } else {
+                                val previousSessions = cur.sessions
+                                runtime.commitPreparedSessionsProvenanceLocked(provenanceBatch)
+                                val prevManager = SpatialServerEventProjection.normalizeManager(cur.activeAssistantSession?.manager)
+                                confirmedRemovals = onReconcileSessionsLocked(effectiveSessions, false, event.machineId)
+                                if (confirmedRemovals.isNotEmpty()) {
+                                    confirmedRemovals.forEach { runtime.searchOpenedSessions.remove(it) }
+                                }
+                                if (incomingKeys.isNotEmpty()) {
+                                    incomingKeys.forEach { runtime.searchOpenedSessions.remove(it) }
+                                }
+                                cur.projectionMemo.putAssistantSessions(combined, builtAssistantSessions)
+                                state.update { current ->
+                                    current.copy(
+                                        sessionsMutationSeq = current.sessionsMutationSeq + 1L,
+                                        sessions = combined,
+                                        discoveredPortsHolder = builtPortsHolder,
+                                    )
+                                }
+                                onReconcileModelsAfterSessionsMergedLocked(effectiveSessions, confirmedRemovals)
+                                promotedTerminalKeys = onFindPromotedStubTerminalsLocked(previousSessions)
+                                val nextManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
+                                assistantManagerChanged = prevManager != nextManager
+                                true
+                            }
+                        }
+                        if (committed) break
                     }
-                    state.update { current ->
-                        val combined = runtime.mergeMachineSessionsEventLocked(current.sessions, event.machineId, effectiveSessions)
-                        current.copy(sessions = combined)
+                } else {
+                    synchronized(runtime.hubStorageLock) {
+                        if (runtime.lifecycleGen != hubGen) return
+                        val effectiveSessions = if (runtime.activeDemoHub != null && runtime.demoSessionOverrides.isNotEmpty()) {
+                            val byKey = LinkedHashMap<SessionKey, Session>(event.sessions.size + runtime.demoSessionOverrides.size)
+                            for (row in event.sessions) byKey[row.key] = row
+                            for ((key, row) in runtime.demoSessionOverrides) {
+                                if (key.machineId == event.machineId) {
+                                    if (row.archived || row.deleted) byKey.remove(key) else byKey[key] = row
+                                }
+                            }
+                            byKey.values.toList()
+                        } else {
+                            event.sessions
+                        }
+                        val previousSessions = state.value.sessions
+                        runtime.recordSessionsEventLocked(event.machineId, effectiveSessions)
+                        val prevManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
+                        confirmedRemovals = onReconcileSessionsLocked(effectiveSessions, false, event.machineId)
+                        if (confirmedRemovals.isNotEmpty()) {
+                            confirmedRemovals.forEach { runtime.searchOpenedSessions.remove(it) }
+                        }
+                        state.update { current ->
+                            val combined = runtime.mergeMachineSessionsEventLocked(current.sessions, event.machineId, effectiveSessions)
+                            val portsHolder = if (SpatialPortPreviewModel.isWithinSyncIndexBudget(combined)) {
+                                SpatialDiscoveredPortsHolder.of(combined, current.agentLifecycle.pendingRemovals)
+                            } else {
+                                SpatialDiscoveredPortsHolder.Empty
+                            }
+                            current.copy(
+                                sessionsMutationSeq = current.sessionsMutationSeq + 1L,
+                                sessions = combined,
+                                discoveredPortsHolder = portsHolder,
+                            )
+                        }
+                        onReconcileModelsAfterSessionsMergedLocked(effectiveSessions, confirmedRemovals)
+                        promotedTerminalKeys = onFindPromotedStubTerminalsLocked(previousSessions)
+                        val nextManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
+                        assistantManagerChanged = prevManager != nextManager
                     }
-                    promotedTerminalKeys = onFindPromotedStubTerminalsLocked(previousSessions)
-                    val nextManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
-                    assistantManagerChanged = prevManager != nextManager
                 }
                 confirmedRemovals.forEach { onCloseSubwindowIfInspecting(hubGen, it) }
                 if (runtime.isCurrentHubGen(hubGen)) {
@@ -212,6 +425,7 @@ internal class SpatialServerEventDispatcher(
                 var assistantManagerChanged = false
                 var confirmedRemovals: List<SessionKey> = emptyList()
                 var promotedTerminalKeys: List<SessionKey> = emptyList()
+                var deferredPortsTarget: Pair<List<Session>, Set<SessionKey>>? = null
                 synchronized(runtime.hubStorageLock) {
                     if (runtime.lifecycleGen != hubGen) return
                     val previousSessions = state.value.sessions
@@ -220,12 +434,44 @@ internal class SpatialServerEventDispatcher(
                     runtime.searchOpenedSessions.remove(event.session.key)
                     state.update { current ->
                         val nextSessions = SpatialServerEventProjection.upsertSessionRow(current.sessions, event.session)
-                        if (nextSessions === current.sessions) current else current.copy(sessions = nextSessions)
+                        if (nextSessions === current.sessions) {
+                            deferredPortsTarget = null
+                            current
+                        } else {
+                            // P2-08(R22): Keep lock-held indexing strictly within the <= 64 budget;
+                            // build oversized discovered-ports projections OFF-LOCK and revalidate!
+                            val portsHolder = if (SpatialPortPreviewModel.isWithinSyncIndexBudget(nextSessions)) {
+                                deferredPortsTarget = null
+                                SpatialDiscoveredPortsHolder.of(nextSessions, current.agentLifecycle.pendingRemovals)
+                            } else {
+                                deferredPortsTarget = nextSessions to current.agentLifecycle.pendingRemovals
+                                current.discoveredPortsHolder
+                            }
+                            current.copy(
+                                sessionsMutationSeq = current.sessionsMutationSeq + 1L,
+                                sessions = nextSessions,
+                                discoveredPortsHolder = portsHolder,
+                            )
+                        }
                     }
                     confirmedRemovals = onReconcileSessionsLocked(listOf(event.session), false, null)
+                    onReconcileModelsAfterSessionsMergedLocked(listOf(event.session), confirmedRemovals)
                     promotedTerminalKeys = onFindPromotedStubTerminalsLocked(previousSessions)
                     val nextManager = SpatialServerEventProjection.normalizeManager(state.value.activeAssistantSession?.manager)
                     assistantManagerChanged = prevManager != nextManager
+                }
+                deferredPortsTarget?.let { (targetSessions, targetRemovals) ->
+                    val builtPortsHolder = SpatialDiscoveredPortsHolder.of(targetSessions, targetRemovals)
+                    synchronized(runtime.hubStorageLock) {
+                        if (runtime.lifecycleGen == hubGen) {
+                            val current = state.value
+                            if (current.sessions === targetSessions &&
+                                current.agentLifecycle.pendingRemovals === targetRemovals
+                            ) {
+                                current.attachDiscoveredPortsIndex(builtPortsHolder)
+                            }
+                        }
+                    }
                 }
                 confirmedRemovals.forEach { onCloseSubwindowIfInspecting(hubGen, it) }
                 if (runtime.isCurrentHubGen(hubGen)) {
@@ -322,13 +568,22 @@ internal class SpatialServerEventDispatcher(
                 runtime.recordInteractionReansweredLocked()
                 state.update { current -> SpatialServerEventProjection.applyInteractionReanswered(current, event) }
             }
-            is Hello -> onEventStreamHello(event, hubGen)
+            is Hello -> {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen == hubGen) {
+                        onEventStreamHelloDeliveredLocked(event, hubGen, liveConnection)
+                    }
+                }
+                onEventStreamHello(event, hubGen)
+            }
             is Pong -> onEventStreamPong(event.id, hubGen)
             is TerminalEvent -> onApplyTerminalEvent(event, hubGen)
             is TerminalControlEvent -> onApplyTerminalControlEvent(event, hubGen)
             is SavedPromptsEvent -> onSavedPromptsEvent(event.manager, hubGen)
             is StarredMessagesEvent -> onStarredMessagesEvent(event.manager, hubGen)
             is persona.core.contracts.HubUpdateEvent -> onHubUpdateEvent(event.update, event.redacted, hubGen)
+            is persona.core.contracts.ManagersEvent -> onManagersEvent(hubGen)
+            is persona.core.contracts.ExtensionOperationEvent -> onExtensionOperationEvent(event, hubGen)
             else -> {
                 if (liveConnection == null) return
                 when (SpatialServerEventProjection.classifyRefreshSignal(event)) {

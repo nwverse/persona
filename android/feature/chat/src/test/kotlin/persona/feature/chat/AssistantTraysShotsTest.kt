@@ -19,6 +19,7 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.compose.ui.test.assertTextEquals
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.serialization.json.JsonObject
@@ -755,6 +756,13 @@ class AssistantTraysShotsTest {
         assertTrue(fixture.sends.isEmpty())
         assertEquals(listOf(question), fixture.requests.value)
         rule.onNodeWithTag("assistant-draft-reply-item").performScrollTo().assertIsDisplayed().performClick(); settle()
+        // P0-03: Send opens the full-body confirmation dialog first; nothing leaves before it is confirmed.
+        assertTrue(fixture.sends.isEmpty())
+        rule.onNodeWithTag("send-as-you-text").assertTextEquals(inboxDraft.suggestion.text)
+        val confirmLabel = androidx.test.core.app.ApplicationProvider
+            .getApplicationContext<android.content.Context>().resources
+            .getString(persona.feature.inbox.R.string.inbox_send)
+        rule.onNode(hasText(confirmLabel) and hasAnyAncestor(isDialog())).performClick(); settle()
         assertEquals(listOf(inboxDraft), fixture.sends)
         // the last card answered and the release agent back at work: nothing waits, the tray closes by itself
         fixture.requests.value = emptyList()
@@ -1012,9 +1020,14 @@ class AssistantTraysShotsTest {
         assertFalse(cancellation.done)
         assertTrue(cancellation.cancelled)
         val failed = current.copy(doneAt = "2026-11-01T11:00:00Z", startError = "Launcher unavailable")
-        val failure = trayProgress(listOf(failed), emptyList(), host).single()
-        assertFalse(failure.done)
-        assertTrue(failure.blocked)
+        val followUpFailure = trayProgress(listOf(failed), emptyList(), host).single()
+        assertFalse(followUpFailure.done)
+        assertFalse(followUpFailure.blocked)
+        val initialFailure = trayProgress(
+            listOf(failed.copy(agents = emptyList(), supervision = null)), emptyList(), host,
+        ).single()
+        assertFalse(initialFailure.done)
+        assertTrue(initialFailure.blocked)
     }
 
     @Test fun draftProjectionPrefersVersionedInboxAndNeverOffersPlaceholdersOrFieldPermissionsForApproval() {

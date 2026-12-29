@@ -7,7 +7,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../i18n";
 import { setToken } from "../lib/api";
 import { getState } from "../lib/store";
+import { withContexts } from "../lib/context-xml";
+import { forwardRef } from "../lib/forward-block";
 import type { AgentLaunch } from "../lib/new-agent";
+import { parseUserText } from "../lib/turns";
 
 vi.mock("../lib/store", async (original) => ({
   ...(await original<typeof import("../lib/store")>()),
@@ -225,4 +228,49 @@ it("sends a corrected path through the store and delivery module once", async ()
   expect(body).not.toHaveProperty("workspace_id");
   expect(body).not.toHaveProperty("desktop_project_id");
   expect(fixture.starts()).toHaveLength(1);
+});
+
+describe("a first message with forwards in front (#41717)", () => {
+  const forwarded = (item: string, text: string) => forwardRef(text, { mid: "mac", sid: "s1", item, role: "agent", author: "Claude", chat: "Network tests" });
+  const settle = async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+  };
+
+  it.each([1, 4])("says whom %i forwarded are from and what they say, never the block they travel in", async (count) => {
+    const refs = Array.from({ length: count }, (_, i) => forwarded(`i${i}`, `Three **times** ${i}`));
+    act(() => root.render(<StartingAgent launch={launch({ phase: "creating", text: withContexts(refs, "Same for photos") })} />));
+    await settle();
+    const carried = host.querySelector("[data-starting-carried]")!;
+    expect(carried.textContent).toContain("Network tests");
+    expect(carried.textContent).toContain("Three times 0");
+    expect(carried.textContent?.includes(t("chat-forwardto.more", { count: 1 }))).toBe(count > 3);
+    expect(carried.querySelector("button, a, [role=button]")).toBeNull(); // the cards to press are the chat's
+    expect(host.querySelector("[data-starting-message]")!.textContent).toMatch(/Same for photos$/);
+    expect(host.textContent).not.toContain("persona-context");
+  });
+
+  it("offers only the words to edit after a failure and sends the forward with them as it was", async () => {
+    const text = withContexts([forwarded("i1", "Three times")], "Same for photos");
+    const fixture = await retryFixture({ text, agentType: "codex" });
+    await settle();
+    const words = host.querySelector("textarea")!;
+    expect(words.value).toBe("Same for photos");
+    expect(host.textContent).not.toContain("persona-context");
+    typeRetry(words, "Only the uploads");
+    expect(words.value).toBe("Only the uploads");
+    await retry(fixture);
+    // read back: a hub that hasn't said what it knows is written the older tag names (lib/compatibility.ts)
+    const sent = parseUserText(JSON.parse(fixture.starts()[0][1]!.body as string).prompt);
+    expect(sent.text).toBe("Only the uploads");
+    expect(sent.contexts).toMatchObject([{ kind: "forward", text: "Three times", attrs: parseUserText(text).contexts[0].attrs }]);
+  });
+
+  it("shows words that only mention such a block as they were typed", async () => {
+    const text = "What does <persona-context kind=\"forward\"> do?";
+    act(() => root.render(<StartingAgent launch={launch({ text })} />));
+    await settle();
+    expect(host.querySelector("[data-starting-message]")?.textContent).toBe(text);
+    expect(host.querySelector("textarea")!.value).toBe(text);
+  });
 });

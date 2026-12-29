@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -81,16 +82,14 @@ func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Intera
 	reviews, err := s.sessionReviewRecords(ctx)
 	if err != nil {
 		// Keep the cards already published rather than withdrawing a finished result during a store outage.
-		s.fleet.mu.Lock()
 		var kept []proto.Interaction
 		seen := map[string]bool{}
-		for _, p := range s.fleet.interactions {
-			if p.ix.ToolName == sessionReviewTool {
-				kept = append(kept, p.ix)
-				seen[p.ix.ID] = true
+		for _, v := range s.fleet.cards.Views() {
+			if ix := v.Ix(); ix.ToolName == sessionReviewTool {
+				kept = append(kept, ix)
+				seen[ix.ID] = true
 			}
 		}
-		s.fleet.mu.Unlock()
 		return sessionreview.PendingCards(reviews, kept, seen), errors.Is(err, sessionreview.ErrStore)
 	}
 	return sessionreview.PendingCards(reviews, nil, nil), true
@@ -132,10 +131,10 @@ var _ sessionreview.Host = sessionReviewHost{}
 // AnswerRefusal: fleet_ix.go's own errors, which the card routes answer with 400 (fleet_routes.go).
 func (h sessionReviewHost) AnswerRefusal(r proto.Resolution) error {
 	if r.EditedText != "" {
-		return errInvalidEditedAnswer
+		return cardanswer.ErrInvalidEditedAnswer
 	}
 	if r.SelectedSender != "" {
-		return errInvalidSenderSelection
+		return cardanswer.ErrInvalidSenderSelection
 	}
 	return nil
 }

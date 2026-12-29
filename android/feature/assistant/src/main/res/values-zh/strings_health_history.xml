@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Permanent host-owned Health read-only history & export (#41744). -->
+<resources>
+    <string name="assistant_health_readonly_banner_title">健康功能已关闭</string>
+    <string name="assistant_health_readonly_banner_body">你保存的健康对话和历史记录仍可在这里只读查看和导出。</string>
+    <string name="assistant_health_extension_card_title">健康主页</string>
+    <string name="assistant_health_extension_card_body">打开健康主页查看日常记录、趋势和已同步的手机健康数据。</string>
+    <string name="assistant_health_extension_card_action">打开健康</string>
+    <string name="assistant_health_records_section">已保存记录</string>
+    <string name="assistant_health_records_dataset_intake">摄入</string>
+    <string name="assistant_health_records_dataset_strength">力量训练</string>
+    <string name="assistant_health_records_dataset_samples">健康样本</string>
+    <string name="assistant_health_records_export">导出</string>
+    <string name="assistant_health_records_exporting">正在导出…</string>
+    <string name="assistant_health_records_export_ready">已准备好 %1$s（%2$d 条记录）</string>
+    <string name="assistant_health_records_export_saved">已保存 %1$s</string>
+    <string name="assistant_health_records_export_failed">导出记录失败：%1$s</string>
+    <string name="assistant_health_records_load_more">加载更多</string>
+    <string name="assistant_health_records_loading">正在读取已保存记录…</string>
+    <string name="assistant_health_records_retry">重试</string>
+    <string name="assistant_health_records_load_failed">未能读取已保存记录：%1$s</string>
+    <string name="assistant_health_records_empty_title">暂无已保存记录</string>
+    <string name="assistant_health_records_empty_body">该分类下的历史记录会显示在这里。</string>
+    <string name="assistant_health_records_deleted">已移除</string>
+    <string name="assistant_health_records_warmup">热身</string>
+    <string name="assistant_health_records_reps_format">%1$s × %2$d</string>
+    <string name="assistant_health_records_intake_fallback">摄入</string>
+    <string name="assistant_health_records_strength_fallback">训练项目</string>
+    <string name="assistant_health_records_sample_fallback">健康记录</string>
+</resources>

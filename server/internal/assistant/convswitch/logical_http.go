@@ -17,6 +17,24 @@ import (
 // SegmentsKey controls admission of new switches. Existing segments keep routing.
 const SegmentsKey = "assistant.segments"
 
+// ActiveOperationView summarizes an open switch for GET /segments. When phase is "active",
+// replaceable reports whether IdleSwitchTarget permits replacing the idle segment before first input,
+// and carry reports the active fresh-segment carry mode when present.
+func ActiveOperationView(sw *db.ConversationSwitch, replaceable bool) map[string]any {
+	if sw == nil {
+		return nil
+	}
+	out := map[string]any{"operation_id": sw.OperationID, "phase": sw.Phase, "error": sw.Error}
+	if sw.Phase == "active" {
+		out["replaceable"] = replaceable
+	}
+	var req LogicalSwitchRequest
+	if json.Unmarshal(sw.Request, &req) == nil && req.Carry.Valid() {
+		out["carry"] = string(req.Carry)
+	}
+	return out
+}
+
 // SegmentsEnabled reports whether this manager accepts new segment switches.
 func (c *Component) SegmentsEnabled(ctx context.Context) bool {
 	if c.host.Store() == nil {
@@ -30,13 +48,14 @@ func (c *Component) SegmentsEnabled(ctx context.Context) bool {
 }
 
 // LogicalRoutes registers segment settings, explicit switches and operation receipts on the component Host.
-func (c *Component) LogicalRoutes(begin func(context.Context, string, string, LogicalSwitchRequest) (*Receipt, error)) {
-	c.LogicalRoutesOn(c.host, begin)
+func (c *Component) LogicalRoutes() {
+	c.LogicalRoutesOn(c.host)
 }
 
-// LogicalRoutesOn registers the logical-switch routes through r. Production supplies the kernel-backed route port;
-// component tests supply their fake Host.
-func (c *Component) LogicalRoutesOn(routes platform.Routes, begin func(context.Context, string, string, LogicalSwitchRequest) (*Receipt, error)) {
+// LogicalRoutesOn registers the logical-switch routes through routes. Production supplies the kernel-backed route port;
+// component tests supply their fake Host. Explicit switch starts go through Host.ConversationSwitch().Begin so a single
+// conversation's mutations and operation receipts share one boundary.
+func (c *Component) LogicalRoutesOn(routes platform.Routes) {
 	routes.Handle("GET /api/v1/assistant/segments", func(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteJSON(w, map[string]any{"enabled": c.SegmentsEnabled(r.Context()), "feature": "assistant_segments", "routing": true})
 	})
@@ -63,7 +82,12 @@ func (c *Component) LogicalRoutesOn(routes platform.Routes, begin func(context.C
 		apierr.WriteJSON(w, p)
 	})
 	start := func(w http.ResponseWriter, r *http.Request, machine string, request LogicalSwitchRequest) {
-		op, err := begin(r.Context(), machine, r.PathValue("id"), request)
+		switches := c.host.ConversationSwitch()
+		if switches == nil {
+			apierr.Call(w, c.host.Refusal(r.Context(), "unavailable"))
+			return
+		}
+		op, err := switches.Begin(r.Context(), machine, r.PathValue("id"), request)
 		if err != nil {
 			apierr.Call(w, err)
 			return

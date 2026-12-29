@@ -9,7 +9,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbdocadapt"
 	"github.com/nwverse/persona/server/internal/meetingsession/meetingsessionapp"
-	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/transcribejob"
 )
@@ -32,19 +31,23 @@ type Ports struct {
 	sessions       func() *meetingsessionapp.Service
 	roomTools      func() []string
 	target         func(ctx context.Context) (ref, choice string, err error)
-	transcribers   Transcriptions
+	transcribers   func() Transcriptions // asked at each use: the extensions are attached after the Ports are made
 	audioAdmission func() (release func(), ok bool)
+	spaceOwnership func(ctx context.Context, rawID string) (bool, error)
 	// c5c2 is the optional *assistant.Service adapter for the seven private host methods. It is kept as any so the
 	// base Ports constructor used by older embedders does not gain a dependency on the root package.
 	c5c2 any
 	// roomTurns holds only the current processes' exact-turn read evidence and validated tool sources. It is never
 	// persisted: a Manager or bridge restart fails closed instead of guessing which room turn produced an answer.
 	roomTurns roomTurnEvidenceStore
+	// room supplies the host-only language, to-do state and cloud document reader used by the candidate room's read
+	// tools. It is attached by the Assistant root and never comes from the extension request.
+	room *roomHostPorts
 }
 
 // newRecordingPorts binds the bridge to the Assistant's existing lazy accessors.
 func newRecordingPorts(knowledge Knowledge, runCtx func() context.Context, sessions func() *meetingsessionapp.Service,
-	roomTools func() []string, target func(context.Context) (string, string, error), transcribers Transcriptions,
+	roomTools func() []string, target func(context.Context) (string, string, error), transcribers func() Transcriptions,
 	audioAdmission ...func() (func(), bool)) *Ports {
 	p := &Ports{knowledge: knowledge, runCtx: runCtx, sessions: sessions, roomTools: roomTools, target: target, transcribers: transcribers}
 	if len(audioAdmission) > 0 {
@@ -122,10 +125,11 @@ func (p *Ports) HostTranscriptionTarget(ctx context.Context) (ref, pinnedInstall
 	if err != nil || ref == "" {
 		return ref, "", err
 	}
-	if p.transcribers == nil {
+	transcribers := p.transcribers()
+	if transcribers == nil {
 		return ref, "", transcribejob.ErrNoTranscribers
 	}
-	pinnedInstall = p.transcribers.TranscriptionInstall(ref)
+	pinnedInstall = transcribers.TranscriptionInstall(ref)
 	if pinnedInstall == "" {
 		return ref, "", errors.New("the selected transcription installation is not available")
 	}
@@ -133,7 +137,7 @@ func (p *Ports) HostTranscriptionTarget(ctx context.Context) (ref, pinnedInstall
 }
 
 type captureWithPorts struct {
-	recordinghost.Capture
+	recordingwire.Capture
 	*Ports
 }
 
@@ -171,7 +175,7 @@ func (c *captureAskMark) MarkCaptureOwnerAsked(ctx context.Context, id string, a
 
 // wrapRecordingCapture adds bridge providers without hiding optional Lark capabilities. A capability is exposed only when inner
 // implements it, preserving ProjectCapture's truthful method set.
-func wrapRecordingCapture(inner recordinghost.Capture, ports *Ports) recordinghost.Capture {
+func wrapRecordingCapture(inner recordingwire.Capture, ports *Ports) recordingwire.Capture {
 	if inner == nil {
 		return nil
 	}

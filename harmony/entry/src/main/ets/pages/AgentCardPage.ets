@@ -19,7 +19,7 @@ import {
 } from '../core/AgentCardPayload';
 import { Colors } from '../design/Colors';
 import { formatCount } from '../core/LocalePluralize';
-import { tr } from '../design/Strings';
+import { Strings, tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { Wire } from '../models/Wire';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
@@ -49,9 +49,46 @@ export struct AgentCardView {
   @Local watchState: WatchToggleState = { step: 'idle', status: 'watching', pendingAction: '' };
   @Local feedbackMessage: string = '';
   @Local private env: NativeEnvironment = nativeEnvironment;
+  private mounted: boolean = false;
+  private cardEpoch: number = 0;
+  private syncedCardKey: string = '';
   private syncedWatchId: string = '';
 
   aboutToAppear(): void {
+    this.mounted = true;
+    this.syncedCardKey = this.cardIdentityKey();
+    this.syncWatchStateIfNeeded();
+  }
+
+  aboutToDisappear(): void {
+    this.mounted = false;
+    this.cardEpoch++;
+  }
+
+  private cardIdentityKey(): string {
+    return [
+      this.card.variant,
+      this.card.decisionId,
+      this.card.createdAt || '',
+      this.card.questionKey,
+      this.card.watchId,
+      this.card.profileId,
+      this.card.managerId
+    ].join('\u0000');
+  }
+
+  @Monitor('card')
+  onCardChanged(): void {
+    const nextKey = this.cardIdentityKey();
+    if (nextKey !== this.syncedCardKey) {
+      this.syncedCardKey = nextKey;
+      this.cardEpoch++;
+      this.confirmStep = 'idle';
+      this.questionStep = 'idle';
+      this.selectedOption = undefined;
+      this.feedbackMessage = '';
+      this.syncedWatchId = '';
+    }
     this.syncWatchStateIfNeeded();
   }
 
@@ -63,18 +100,35 @@ export struct AgentCardView {
     }
   }
 
+  private resolveHostContext(): common.Context | undefined {
+    try {
+      return this.getUIContext().getHostContext() as common.Context | undefined;
+    } catch (_) {
+      return undefined;
+    }
+  }
+
   private openInPersona(): void {
-    const host = this.getUIContext().getHostContext() as common.UIExtensionContext | undefined;
+    const host = this.resolveHostContext() as common.UIExtensionContext | undefined;
     if (!host) return;
+    const epoch = this.cardEpoch;
     const bundleName: string = host.applicationInfo ? host.applicationInfo.name : '';
-    host.startAbility({
-      bundleName: bundleName || undefined,
-      abilityName: 'EntryAbility',
-      action: 'ohos.want.action.viewData',
-      uri: this.card.deepLinkUri
-    }).catch(() => {
-      this.feedbackMessage = tr('xiaoyi_card_open_failed');
-    });
+    try {
+      host.startAbility({
+        bundleName: bundleName || undefined,
+        abilityName: 'EntryAbility',
+        action: 'ohos.want.action.viewData',
+        uri: this.card.deepLinkUri
+      }).catch(() => {
+        if (this.mounted && this.cardEpoch === epoch) {
+          this.feedbackMessage = tr('xiaoyi_card_open_failed');
+        }
+      });
+    } catch (_) {
+      if (this.mounted && this.cardEpoch === epoch) {
+        this.feedbackMessage = tr('xiaoyi_card_open_failed');
+      }
+    }
   }
 
   private async submitInlineApproval(): Promise<void> {
@@ -84,26 +138,36 @@ export struct AgentCardView {
       this.openInPersona();
       return;
     }
-    const host = this.getUIContext().getHostContext() as common.Context | undefined;
+    const host = this.resolveHostContext();
     if (!host) {
-      this.confirmStep = nextInlineConfirmStep(this.confirmStep, 'error');
+      this.confirmStep = nextInlineConfirmStep(nextInlineConfirmStep(this.confirmStep, 'confirm'), 'error');
       this.feedbackMessage = tr('xiaoyi_failed');
       return;
     }
+    const epoch = this.cardEpoch;
+    const decisionId = this.card.decisionId;
+    const profileId = this.card.profileId;
+    const managerId = this.card.managerId || undefined;
+    const occurrence = this.card.createdAt || undefined;
+    const payloadHasRequiresReview = this.card.requiresReview === true;
     this.confirmStep = nextInlineConfirmStep(this.confirmStep, 'confirm');
     this.feedbackMessage = '';
     const hub = new HeadlessHubService(host);
     try {
       await hub.resolveDecision(
-        this.card.decisionId,
+        decisionId,
         payload,
         undefined,
-        this.card.profileId,
-        this.card.managerId || undefined
+        profileId,
+        managerId,
+        occurrence,
+        payloadHasRequiresReview
       );
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.confirmStep = nextInlineConfirmStep(this.confirmStep, 'ok');
       this.feedbackMessage = tr('xiaoyi_card_approved_done');
     } catch (error) {
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.confirmStep = nextInlineConfirmStep(this.confirmStep, 'error');
       this.feedbackMessage = XiaoYiRuntimeContext.formatError(error as Error);
     } finally {
@@ -118,26 +182,36 @@ export struct AgentCardView {
       this.openInPersona();
       return;
     }
-    const host = this.getUIContext().getHostContext() as common.Context | undefined;
+    const host = this.resolveHostContext();
     if (!host) {
-      this.questionStep = nextQuestionConfirmStep(this.questionStep, 'error');
+      this.questionStep = nextQuestionConfirmStep(nextQuestionConfirmStep(this.questionStep, 'confirm'), 'error');
       this.feedbackMessage = tr('xiaoyi_failed');
       return;
     }
+    const epoch = this.cardEpoch;
+    const decisionId = this.card.decisionId;
+    const profileId = this.card.profileId;
+    const managerId = this.card.managerId || undefined;
+    const occurrence = this.card.createdAt || undefined;
+    const payloadHasRequiresReview = this.card.requiresReview === true;
     this.questionStep = nextQuestionConfirmStep(this.questionStep, 'confirm');
     this.feedbackMessage = '';
     const hub = new HeadlessHubService(host);
     try {
       await hub.resolveDecision(
-        this.card.decisionId,
+        decisionId,
         payload,
         undefined,
-        this.card.profileId,
-        this.card.managerId || undefined
+        profileId,
+        managerId,
+        occurrence,
+        payloadHasRequiresReview
       );
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.questionStep = nextQuestionConfirmStep(this.questionStep, 'ok');
       this.feedbackMessage = tr('xy2_card_question_answered');
     } catch (error) {
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.questionStep = nextQuestionConfirmStep(this.questionStep, 'error');
       this.feedbackMessage = XiaoYiRuntimeContext.formatError(error as Error);
     } finally {
@@ -153,13 +227,16 @@ export struct AgentCardView {
       this.openInPersona();
       return;
     }
-    const host = this.getUIContext().getHostContext() as common.Context | undefined;
+    const host = this.resolveHostContext();
     if (!host) {
-      this.watchState = nextWatchToggleState(this.watchState, 'error');
+      this.watchState = nextWatchToggleState(nextWatchToggleState(this.watchState, 'confirm'), 'error');
       this.feedbackMessage = tr('xiaoyi_failed');
       return;
     }
+    const epoch = this.cardEpoch;
     const action = this.watchState.pendingAction;
+    const profileId = this.card.profileId;
+    const managerId = this.card.managerId || undefined;
     this.watchState = nextWatchToggleState(this.watchState, 'confirm');
     this.feedbackMessage = '';
     const hub = new HeadlessHubService(host);
@@ -168,13 +245,15 @@ export struct AgentCardView {
         target,
         action,
         undefined,
-        this.card.profileId,
-        this.card.managerId || undefined
+        profileId,
+        managerId
       );
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.watchState = nextWatchToggleState(this.watchState, 'ok');
       const key = outcome.status === 'paused' ? 'xy2_watch_paused_receipt' : 'xy2_watch_resumed_receipt';
       this.feedbackMessage = tr(key).replace('{name}', outcome.title);
     } catch (error) {
+      if (!this.mounted || this.cardEpoch !== epoch) return;
       this.watchState = nextWatchToggleState(this.watchState, 'error');
       this.feedbackMessage = XiaoYiRuntimeContext.formatError(error as Error);
     } finally {
@@ -209,6 +288,7 @@ export struct AgentCardView {
       case 'secret_handoff':
       case 'secret_token': return tr('xy2_card_safety_secret');
       case 'owner_approval_phrase': return tr('xy2_card_safety_owner_phrase');
+      case 'requires_review': return tr('interaction_review_required_notice');
       default: return tr('xy2_card_safety_review');
     }
   }
@@ -334,6 +414,15 @@ export struct AgentCardView {
         .width('100%')
         .padding({ top: Tokens.fine, bottom: Tokens.fine })
       }, (row: AgentCardSessionRow) => row.title + ':' + row.machine)
+
+      if (this.feedbackMessage) {
+        Text(this.feedbackMessage)
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -347,6 +436,20 @@ export struct AgentCardView {
           .fontColor(Colors.ink)
           .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
           .width('100%')
+      }
+
+      if (!this.card.canApproveInline && this.card.requiresAppHandoff) {
+        Text(this.safetyNoticeText())
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
+          .fontColor(Colors.danger)
+          .padding(Tokens.spaceS)
+          .backgroundColor(Colors.dangerWash)
+          .borderRadius(Tokens.radiusControl)
+          .width('100%')
+          .id('xiaoyi.card.approval.safety_notice')
       }
 
       if (this.feedbackMessage) {
@@ -503,7 +606,7 @@ export struct AgentCardView {
           .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.env.isCompactSlab))
           .fontColor(Colors.danger)
           .width('100%')
-          .id('xiaoyi.card.safety_notice')
+          .id('xiaoyi.card.plan.safety_notice')
       }
 
       if (this.feedbackMessage) {
@@ -753,6 +856,14 @@ export struct AgentCardView {
           .maxLines(8)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }
+      if (this.feedbackMessage) {
+        Text(this.feedbackMessage)
+          .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('secondary'))
+          .maxFontScale(Tokens.typeMaxScale('secondary'))
+          .fontColor(Colors.secondary)
+          .width('100%')
+      }
     }.width('100%').alignItems(HorizontalAlign.Start)
   }
 
@@ -821,14 +932,20 @@ struct AgentCardPage {
   @Local card: AgentCardModel = parseAgentCardPayload();
 
   aboutToAppear(): void {
-    const storage = this.getUIContext().getSharedLocalStorage();
-    const raw = storage ? storage.get<string>('agentCardParamsJson') : '';
-    if (raw) {
-      try {
-        this.card = parseAgentCardPayload(Wire.parse(raw));
-      } catch (_) {
-        this.card = parseAgentCardPayload();
+    try {
+      const host = this.getUIContext().getHostContext() as common.Context | undefined;
+      if (host?.resourceManager) {
+        Strings.bind(host.resourceManager);
       }
+    } catch (_) {}
+    try {
+      const storage = this.getUIContext().getSharedLocalStorage();
+      const raw = storage ? storage.get<string>('agentCardParamsJson') : '';
+      if (raw) {
+        this.card = parseAgentCardPayload(Wire.parse(raw));
+      }
+    } catch (_) {
+      this.card = parseAgentCardPayload();
     }
   }
 

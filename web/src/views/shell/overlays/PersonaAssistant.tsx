@@ -1,5 +1,5 @@
 import { storeValue } from "../../../lib/compatibility";
-import { api, errorText } from "../../../lib/api";
+import { api, credentialOwner, errorText } from "../../../lib/api";
 // The Persona tab: the headless assistant on the hub's machine (docs/assistant/assistant.md). `/` (and the old `/persona`) is the main
 // conversation, `/persona/<id>` one of them, `/persona/new` a new one-off conversation. With no main conversation yet, the first
 // message on `/` starts it.
@@ -101,7 +101,7 @@ export interface ConversationHome {
  * Where conversation sid runs (opened from an inbox item's hand-off, a link, the palette, a to-do's origin, or a reload of
  * any of these), or null for the current assistant's own, on its computer: its own list has it, or nothing says
  * otherwise. Else the row the hub gave for it (the exact lookup ChatView makes puts it in the store; a hub with the
- * paged list pushes no rows), a hand-off this tab made (lib/outbox.ts adoptConversation), and last what its address
+ * paged list pushes no rows), a hand-off this tab made (lib/outbox-ask.ts adoptConversation), and last what its address
  * names (`?machine=`, `?manager=`): what this tab noted is gone after a reload or in a new tab, the address is not.
  */
 export function conversationHome(sid: string, shown: string, assistant: AssistantInfo | null, sessions: Record<string, Session[]>, routed: RoutedConversation = {}): ConversationHome | null {
@@ -195,6 +195,7 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
   // only there), and before the first list arrives a cold start waits instead of mounting the writer chat.
   const healthArchive = useStore((s) => {
     if (!sid || fresh || !healthModuleOff()) return "";
+    if (s.assistant?.main === sid) return "";
     let row: Session | undefined;
     for (const list of Object.values(s.sessions)) {
       row = list.find((x) => x.session_id === sid);
@@ -202,7 +203,7 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
     }
     row ??= s.sessionSummaries.find((x) => x.session_id === sid) ?? s.assistant?.conversations.find((x) => x.session_id === sid);
     if (row?.assistant && row.space && healthReadOnly(row.space)) return row.space;
-    return !row && !s.loaded && healthModuleOff(true) ? "wait" : "";
+    return !row && !s.loaded && !adoptedConversation(sid) ? "wait" : "";
   });
   useEffect(() => {
     if (healthArchive && healthArchive !== "wait" && sid) navigate(spacePage(healthArchive, sid, at), true);
@@ -213,7 +214,14 @@ export function PersonaAssistant({ sid, fresh, routed, at, onToggleSidebar }: { 
     return page && (page.manager ?? "") === manager ? page : null;
   }, [scope, manager, sid, fresh, assistant]);
   const roster = useRoster();
-  const hinted = !sid && !fresh && !assistant && !cached ? rosterMain(roster, manager) : null;
+  const routeHint = useStore((s) => s.startupMain);
+  // During a restart the first roster may know the manager but not its main yet.
+  // Keep the mounted transcript until a complete route or a different identity arrives.
+  const fallback = routeHint && routeHint.owner === credentialOwner()
+    && (!(manager || roster?.default) || routeHint.manager === (manager || roster?.default))
+    && (!roster || roster.managers.some((m) => m.id === routeHint.manager && m.online && (!m.main || m.main === routeHint.sessionID)))
+    ? routeHint : null;
+  const hinted = !sid && !fresh && !assistant && !cached ? rosterMain(roster, manager) ?? fallback : null;
   const main = assistant?.main ?? cached?.sessionID ?? hinted?.sessionID;
   // this tab cleared the main conversation's context (/clear, lib/main-clear.ts): until the next one starts, its page
   // keeps the conversation's layout
@@ -408,6 +416,9 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
     </div>
   );
   const setup = Boolean(gate.step);
+  // While setup is blocked on the main conversation (missing computer, uninstalled Claude Code, or unconfigured model
+  // without a valid draft pick), suppress the pill unless another usable launcher exists on the computer.
+  const suppressPill = Boolean(main && gate.blocked);
   const mid = (!main && pickedStartMid) || assistant?.machine_id || "";
   const [runtimeSlot, setRuntimeSlot] = useState<HTMLSpanElement | null>(null);
   return (
@@ -489,7 +500,7 @@ function Starter({ main, cleared, onToggleSidebar }: { main?: boolean; cleared?:
           {/* the box: in the page's middle, or docked at the bottom as the conversation's (ChatView's dock) while the start is on its way */}
           <div ref={box} className={docked ? "mx-auto flex w-full composing flex-col justify-end gap-2 px-4 pb-4 sm:px-7 [@media(max-height:500px)]:pb-2" : undefined}>
             {call.slot}
-            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending) || opening} action={call.action} draftKey="persona-new" placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} /> : undefined} />
+            <Composer key={seed} blocked={offline ? undefined : gate.blocked} disabled={Boolean(offline) || Boolean(sending) || opening} action={call.action} draftKey="persona-new" draftPreview placeholder={offline ? offline.composer : t("personaassistant.ask_placeholder", { name: persona.name })} machineId={mid || undefined} mention={mention} onSend={start} autoFocus commands={commands} trailing={assistant && !sending ? <AssistantModelPill mainStart={main} setupBlocked={suppressPill} onInstallClaude={() => gate.help("install_claude")} /> : undefined} />
           </div>
           {!docked && (
           <div className="mt-4 grid grid-cols-1 gap-1.5 sm:grid-cols-2">

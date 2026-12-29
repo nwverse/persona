@@ -297,9 +297,7 @@ func TestWritableTaskPlanNeedsNoExplicitPermission(t *testing.T) {
 			t.Fatalf("%s, read-only: %v", self, err)
 		}
 	}
-	s.tasks.mu.Lock()
-	got := len(s.tasks.plans)
-	s.tasks.mu.Unlock()
+	got := len(s.queueCandidatePlans(t.Context()))
 	if got != 14 {
 		t.Fatalf("plans saved: %d", got)
 	}
@@ -790,7 +788,7 @@ func TestTaskLeaderAcceptedRequiresCompleteCurrentCriteria(t *testing.T) {
 				{name: "missing", checks: valid[:1], want: "has no check"},
 				{name: "duplicate", checks: []ReviewCheck{valid[0], valid[0], valid[1]}, want: "duplicate"},
 				{name: "unknown", checks: append(append([]ReviewCheck{}, valid...), ReviewCheck{Criterion: "old criterion", Met: true, Evidence: "old"}), want: "unknown current done_when"},
-				{name: "unmet", checks: []ReviewCheck{valid[0], {Criterion: before.Supervision.DoneWhen[1], Evidence: "still missing"}}, want: "not met; use rework for what is missing"},
+				{name: "unmet", checks: []ReviewCheck{valid[0], {Criterion: before.Supervision.DoneWhen[1], Evidence: "still missing"}}, want: "outstanding acceptance gap"},
 				{name: "blank evidence", checks: []ReviewCheck{valid[0], {Criterion: before.Supervision.DoneWhen[1], Met: true, Evidence: "  "}}, want: "non-empty evidence"},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
@@ -1058,7 +1056,7 @@ func TestWorkerAutomaticSignalsGoToLeader(t *testing.T) {
 					t.Fatalf("leader's estimate_due lacks its fact: %s", due)
 				}
 				waitFor(t, "leader delivery to persist estimate_due", func() bool {
-					b, ok := s.briefOfTodo(w.ID)
+					b, ok := s.tbriefs.OfTodo(s, w.ID)
 					return ok && b.EstimateDueToldAt != nil
 				})
 			case sigOrphaned:

@@ -6,12 +6,15 @@ extension SettingsPage {
         switch self {
         case .models, .agents, .labs, .assistantProfile, .defaultPermissions, .claude, .codex, .agy, .modelConfiguration, .triage, .standingAuthorizations, .agentFollowUp,
              .integrations, .connectors, .plugins, .channels, .extensionSlot,
-             .mail, .feishuBot, .sent, .skills,
-             .knowledgeSelection, .pluginMarket, .marketExtension, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
+             .feishuBot, .sent, .skills,
+             .knowledgeSelection, .pluginMarket, .pluginMarkets, .inboxSources, .sourcesGraph, .computers:
             true
-        case .connector(_, let manager), .plugin(_, let manager), .pluginPage(_, _, _, let manager), .channel(_, let manager),
-             .subscriptions(_, let manager), .feishu(let manager):
+        case .inboxTwin(let manager), .connector(_, let manager), .plugin(_, let manager), .pluginPage(_, _, _, let manager), .channel(_, let manager),
+             .subscriptions(_, let manager), .feishu(let manager), .mail(let manager),
+             .marketExtension(_, _, let manager):
             manager == nil || model.settingsRoute(manager) == nil
+        case .pluginMarketFor(let manager):
+            model.settingsRoute(manager) == nil
         #if os(iOS)
         case .assistant: false
         case .meetings, .repositories, .launcherQuota: true
@@ -48,9 +51,10 @@ struct SettingsEntry: Identifiable {
         /// While the hub reports the feature.
         case hubFeature(String)
         /// An opt-in module offered by the current hub hello.
-        case hubModule(String)
+        case hubModule(String, pairedOnly: Bool = false)
         /// While the hub has the extension manager.
         case extensionManager
+        case pairedExtensionManager
         /// With a hub paired: not in demo mode.
         case pairedHub
         /// While the hub enables Web Publishing (`GET /api/v1/artifacts/config`).
@@ -80,10 +84,11 @@ struct SettingsEntry: Identifiable {
         switch shown {
         case .always: true
         case .hubFeature(let feature): model.hubFeatures.contains(feature)
-        case .hubModule(let id):
-            HubModules(hello: model.hub?.currentFeatures ?? []).allows(
+        case .hubModule(let id, let pairedOnly):
+            (!pairedOnly || !model.isDemo) && HubModules(hello: model.hub?.currentFeatures ?? []).allows(
                 ModuleDescriptor(id: ModuleID(rawValue: id), hubGated: true, slots: [], requiresLiveHello: true))
         case .extensionManager: model.hubFeatures.hasExtensionFeature("manager")
+        case .pairedExtensionManager: !model.isDemo && model.hubFeatures.hasExtensionFeature("manager")
         case .pairedHub: !model.isDemo
         case .webPublishing: !model.isDemo && WebPublishingAvailability.shared.isEnabled
         #if os(iOS)

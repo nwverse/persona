@@ -2,6 +2,7 @@
 // this browser (or the desktop app) can record, in the menu's words.
 import { t } from "../../../i18n";
 import { ApiError } from "../../../lib/api";
+import { safeWebURL } from "../../../lib/format";
 import { oauthRedirectURI, rememberReturn } from "../../../lib/lark-sync";
 import type { MeetingSource } from "./recorder-audio";
 
@@ -23,7 +24,7 @@ export function askTabToEnd(id: string): void {
 }
 
 export function liveClock(ms: number): string {
-  const all = Math.max(0, Math.floor(ms / 1000));
+  const all = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   const h = Math.floor(all / 3600);
   const two = (n: number) => String(n).padStart(2, "0");
   const rest = `${two(Math.floor((all % 3600) / 60))}:${two(all % 60)}`;
@@ -87,7 +88,7 @@ export function writeKeptJoin(key: string, value: unknown | null): void {
 export function readKeptJoin(key: string): Record<string, unknown> | null {
   try {
     const raw = JSON.parse(localStorage.getItem(key) ?? "null");
-    return raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : null;
   } catch {
     return null;
   }
@@ -101,15 +102,63 @@ export function calendarGrantRedirect(provider?: string): string | undefined {
   return oauthRedirectURI();
 }
 
+/** How long a manual calendar-grant authorization URL stays valid on the hub (matching larksync authFor). */
+export const MANUAL_GRANT_TTL_MS = 10 * 60_000;
+
+/** When the hub cannot register the OAuth return URL automatically (for example, the app lacks
+ *  application:application:patch), the owner adds `redirectURI` in `consoleURL` before opening `authorizeURL`. */
+export interface ManualGrant {
+  readonly redirectURI: string;
+  readonly consoleURL?: string;
+  readonly authorizeURL?: string;
+  readonly expiresAt: number;
+}
+
+/** Parses a manual-redirect refusal body from POST …/calendar-grant, or null when the refusal is not one. */
+export function parseManualGrant(e: unknown): ManualGrant | null {
+  if (!(e instanceof ApiError) || e.body?.manual !== true || typeof e.body?.redirect_uri !== "string") return null;
+  const redirectURI = safeWebURL(e.body.redirect_uri, false);
+  if (!redirectURI) return null;
+  const consoleURL = typeof e.body.console_url === "string" ? safeWebURL(e.body.console_url, true) : undefined;
+  const authorizeURL = typeof e.body.authorize_url === "string" ? safeWebURL(e.body.authorize_url, true) : undefined;
+  return { redirectURI, ...(consoleURL ? { consoleURL } : {}), ...(authorizeURL ? { authorizeURL } : {}), expiresAt: Date.now() + MANUAL_GRANT_TTL_MS };
+}
+
+/** Polls a waiting join every `intervalMs` while visible (and immediately on visibility return or stale readAt). */
+export function startWaitingPoll(readAt: number, poll: () => void, intervalMs: number): () => void {
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tick = () => {
+    if (stopped) return;
+    if (document.visibilityState === "visible") poll();
+    if (!stopped) timer = setTimeout(tick, intervalMs);
+  };
+  const shown = () => {
+    if (!stopped && document.visibilityState === "visible") poll();
+  };
+  if (Date.now() - readAt > intervalMs && document.visibilityState === "visible") poll();
+  timer = setTimeout(tick, intervalMs);
+  document.addEventListener("visibilitychange", shown);
+  return () => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+    document.removeEventListener("visibilitychange", shown);
+  };
+}
+
 /** Polls `read` while visible every `pollMs` until `waitMs` elapses; returns a cleanup callback. */
 export function startGrantPoll(read: () => void, pollMs = 5_000, waitMs = 10 * 60_000): () => void {
   const until = Date.now() + waitMs;
-  let timer: ReturnType<typeof setTimeout>;
+  let stopped = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   const tick = () => {
-    if (Date.now() > until) return;
+    if (stopped || Date.now() > until) return;
     if (document.visibilityState === "visible") read();
-    timer = setTimeout(tick, pollMs);
+    if (!stopped) timer = setTimeout(tick, pollMs);
   };
   timer = setTimeout(tick, pollMs);
-  return () => clearTimeout(timer);
+  return () => {
+    stopped = true;
+    if (timer !== undefined) clearTimeout(timer);
+  };
 }

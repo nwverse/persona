@@ -15,6 +15,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -60,7 +62,7 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 	byStatus := herdrcore.Terminal{Address: "t51", Cwd: "/w", Status: &herdrcore.Status{App: "antigravity", State: "done"},
 		Foreground: &herdrcore.Foreground{Pid: 42, Name: "agy", Argv: []string{"agy"}}}
 	a := fromTerminal(byStatus)
-	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || reportedAgyConversation(a) != agyTestID {
+	if a.Agent != agyAgent || a.AgentStatus != proto.StatusDone || panebind.ReportedConversation(a) != agyTestID {
 		t.Fatalf("status antigravity: %+v session %+v", a, a.AgentSession)
 	}
 	byProgram := herdrcore.Terminal{Address: "t52", Cwd: "/w", Foreground: &herdrcore.Foreground{Pid: 7, Argv: []string{"/usr/local/bin/agy"}}}
@@ -75,13 +77,8 @@ func TestHerdrCoreAgyTerminal(t *testing.T) {
 
 	n, _, _ := herdrNode(t)
 	id := otherSession(a)
-	n.mu.Lock()
-	n.agents[id] = a
-	if n.hostAgents == nil {
-		n.hostAgents = map[string][]host.Agent{}
-	}
-	n.hostAgents[host.HerdrCore] = []host.Agent{a}
-	n.mu.Unlock()
+	seedLiveAgent(n, id, a)
+	seedHostAnswer(n, host.HerdrCore, 1, []host.Agent{a}, nil)
 	if got := n.agyConversation(id, a.PaneID); got != agyTestID {
 		t.Fatalf("herdr-core pane conversation %q, want %q", got, agyTestID)
 	}
@@ -110,6 +107,22 @@ func TestAgyCompanionRowCallsGoToItsPane(t *testing.T) {
 	}
 	if pane, _, held := n.agyOpenCall("session.items", acpRow); held || pane != "" {
 		t.Fatal("a read of the companion's row was taken from the companion")
+	}
+}
+
+// A message addressed to one conversation is refused, with nothing typed, when the pane has another one open.
+func TestAgyPaneSendRefusesAnotherConversationsEcho(t *testing.T) {
+	n, f, home := herdrNode(t)
+	seedAgents(t, n, f, agyTestAgent(agyTestPane, home, agyTestID))
+	stubAgyNativePrompt(t, n, f, agyTestPane, agyTestID)
+	a, ok := n.agent(agyTestRow)
+	if !ok {
+		t.Fatal("pane agent missing")
+	}
+	_, err, handled := n.workAgentCalls(context.Background(), "session.send", agyTestRow, a, json.RawMessage(`{"text":"hello"}`),
+		paneMessage{Text: "hello", EchoSession: agyAgent + "-" + agyOtherTestID})
+	if !handled || refusalCode(err) != proto.CodeStaleRoute || len(f.trace("agent.prompt")) != 0 {
+		t.Fatalf("handled=%v err=%v prompts=%v", handled, err, f.trace("agent.prompt"))
 	}
 }
 
@@ -258,16 +271,11 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	n.runtimes = newRuntimeRegistry()
 	companion := n.runtimes.add(nodePeer)
-	companion.ready = true
-	companion.hello = runtimeHello{
-		Runtime: agyAgent,
-		Agent:   agyAgent,
-		Name:    "Antigravity",
+	hello := runtimeHello{Runtime: agyAgent, Agent: agyAgent, Name: "Antigravity"}
+	hello.Caps.Send, hello.Caps.Interrupt, hello.Caps.Rewind, hello.Caps.Fork = true, true, true, true
+	if _, _, err := n.runtimes.registerHello(companion, hello, nil, nil); err != nil {
+		t.Fatal(err)
 	}
-	companion.hello.Caps.Send = true
-	companion.hello.Caps.Interrupt = true
-	companion.hello.Caps.Rewind = true
-	companion.hello.Caps.Fork = true
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusIdle}})
 
 	// 1. A failed companion call must not mask a subsequent external write.
@@ -328,7 +336,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	if _, err := request(t, n, "session.interrupt", map[string]any{"session_id": acpRow}); err != nil {
 		t.Fatalf("unsettled interrupt refused: %v", err)
 	}
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	mu.Lock()
 	interruptResult = map[string]any{"ok": true, "settled": true}
@@ -338,7 +346,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	}
 
 	// 5. After settled interrupt + 15s export settle window, an external terminal agy write IS refused.
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	setNow(getNow().Add(time.Second))
 	if _, err := request(t, n, "session.send", map[string]any{"session_id": acpRow, "text": "External", "client_msg_id": "m3"}); refusalCode(err) != codeAgyInTerminal {
@@ -369,7 +377,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 	n.runtimes.setSessions(companion, []proto.Session{{SessionID: acpRow, Agent: agyAgent, Cwd: home, Status: proto.StatusWorking}})
 	newSend(nil, false)
 	oldInterrupt(nil, true)
-	setNow(getNow().Add(agyExportSettleWindow + 5*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 5*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); held {
 		t.Fatal("stale settled interrupt cleared a newer active companion turn")
@@ -377,7 +385,7 @@ func TestAgyPresenceFallbackAllowsCompanionOwnWork(t *testing.T) {
 
 	// 8. Companion disconnect while a turn is active clears active state (never stuck active).
 	n.runtimes.remove(companion)
-	setNow(getNow().Add(agyExportSettleWindow + 2*time.Second))
+	setNow(getNow().Add(panebind.ExportSettleWindow + 2*time.Second))
 	writeAgyTranscriptAt(t, dir, agyTestID, agyFullTranscriptPath, getNow())
 	if _, _, held := n.agyOpenCall("session.send", acpRow); !held {
 		t.Fatal("external write after companion disconnect was not refused")
@@ -498,7 +506,7 @@ func TestOrcaAgyPanePresenceMergesCompanionRow(t *testing.T) {
 			args += fmt.Sprintf("%d S+ 01:00 agy\n", pid)
 			env += fmt.Sprintf("%d agy ORCA_PANE_KEY=%s\n", pid, pane)
 		}
-		procs.set(pane, parseOrcaPSEnv(env, parseOrcaPSArgs(args, time.Now()), nil)[pane]...)
+		procs.set(pane, orca.ParsePSEnv(env, orca.ParsePSArgs(args, time.Now()), nil)[pane]...)
 	}
 	setProcesses(4242)
 	paneRow := otherSession(host.Agent{Agent: agyAgent, PaneID: paneID})

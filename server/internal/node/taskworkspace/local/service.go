@@ -24,6 +24,8 @@ import (
 type State struct {
 	mirrors                   mirrorManager
 	remoteFetches             remoteFetchCoordinator
+	localObjectPreflights     localObjectPreflightCoordinator
+	deletePreviews            deletePreviewStore
 	buildCache                atomic.Bool
 	worktreeCacheSweepRunning atomic.Bool
 }
@@ -46,7 +48,7 @@ type Host interface {
 	AgentCwd(context.Context, string, string) (string, bool)
 	DesktopLauncher(string) bool
 	StartFailed(error) bool
-	LaunchStopped(context.Context, string, string, bool) bool
+	LaunchStopped(context.Context, string, string, bool, bool) bool
 	StartSession(context.Context, json.RawMessage) (*proto.Session, any, error)
 	GitCall(context.Context, string, json.RawMessage) (any, error)
 	LocalStatus(context.Context, string) (proto.WorktreeStatus, error)

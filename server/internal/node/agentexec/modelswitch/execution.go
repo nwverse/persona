@@ -69,6 +69,13 @@ type execution struct {
 	// unmanaged launcher such as Codex or an external adapter, an older manager, the setting at 0) leaves the launcher's
 	// (assistantCompactionPolicy). Omitted when 0, so a fingerprint from before it stays the same.
 	MainCompactWindow int `json:",omitempty"`
+	// FixedInstructions is the conversation's frozen fixed assistant instructions (CLAUDE.md / AGENTS.md body)
+	// delivered through the runtime's per-conversation channel. Omitted when empty so non-assistant and legacy
+	// execution fingerprints stay unchanged.
+	FixedInstructions string `json:",omitempty"`
+	// OpeningFrozen marks that FixedInstructions/SupervisionInstructions/StyleInstructions/SystemPrompt were
+	// already resolved from a frozen OpeningRecord and must not be re-derived from disk at spawn time.
+	OpeningFrozen bool `json:"-"`
 	// SupervisionInstructions is manager-authorized role policy, never task or event data.
 	// It changes the execution fingerprint so a role change resumes in a fresh process.
 	SupervisionInstructions string                        `json:",omitempty"`
@@ -82,6 +89,14 @@ type execution struct {
 	// conversation without a card keeps every fingerprint it had; a change alone never refuses a send.
 	StyleInstructions string `json:",omitempty"`
 	StyleResolved     bool   `json:"-"`
+	// SystemPrompt is the manager-attested optional custom system prompt for an explicit router session
+	// (system_prompt), joined after supervision and style into the single appended system layer. Omitted when empty
+	// so non-router execution fingerprints stay byte-identical.
+	SystemPrompt         string `json:",omitempty"`
+	SystemPromptResolved bool   `json:"-"`
+	// SessionProfile is the manager-attested session profile (empty default or "router"). Included in the execution
+	// fingerprint when non-empty so router and non-router processes never share keys or warm spares.
+	SessionProfile assistantwire.SessionProfile `json:",omitempty"`
 	// Origin is the conversation's manager-recorded source. It is authorization metadata, not a model choice, but its
 	// Inbox/ordinary class changes Claude's built-in tool list. The fingerprint uses that class so a real policy change
 	// gets a new process while ordinary aliases (for example user and empty) do not restart an identical tool policy.
@@ -138,6 +153,11 @@ type execution struct {
 	Goal string `json:"-"`
 	// InPane is session.start's in_pane: a failed start's kept tab to start in (startremedy.go).
 	InPane string `json:"-"`
+	// Categories / CategoriesUnknown carry manager-attested conversation categories decoded from assistant.model
+	// so recovery, cold compaction and TUI restarts sync PERSONA_CATEGORIES before spawning. They are per-lookup
+	// authorization metadata, never part of the execution fingerprint.
+	Categories        *[]string `json:"-"`
+	CategoriesUnknown bool      `json:"-"`
 }
 
 // Execution is the exported alias of execution.

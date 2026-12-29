@@ -1,6 +1,7 @@
 // Click-only switcher content: roster rows, appearance, other hubs and the shared Menu. The eager owner keeps all dialog state.
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../i18n";
+import { withUse } from "../lib/ui-placement-activation";
 import { managerHostName, managerOrder, statusLine, switcherLine, switcherManagers, type Manager, type ManagerList } from "../lib/managers";
 import { navigate } from "../lib/router";
 import { useStore } from "../lib/store";
@@ -13,7 +14,8 @@ import { ASSISTANT_MENU_WIDTH } from "../ui/menu-model";
 import { pageIconStyle, type NavPage } from "./SidebarParts";
 import { NavPageIcon } from "./extensions/NavPageIcon";
 import { projectSidebarHeader } from "./sidebar-placements";
-import { setTheme, useTheme, type Theme } from "./theme";
+import { setTheme as applyTheme, useTheme, type Theme } from "./theme";
+import { useGroupedHubItems } from "./hub-switcher-items";
 
 interface BaseProps {
   anchor: HTMLElement;
@@ -96,7 +98,7 @@ function useFullscreenMenu() {
   return { available, supported, full, toggle };
 }
 
-function useAssistantItems({ roster, current, badges, now, onSwitch, onShowCode, onNewAssistant }: ListProps): MenuItem[] {
+function useAssistantItems({ roster, current, badges, now, onSwitch, onShowCode, onNewAssistant }: ListProps, groupRows?: (rows: MenuItem[]) => MenuItem[]): MenuItem[] {
   const machines = useStore((s) => s.machines);
   if (!roster) return [];
   const installed = managerOrder(roster);
@@ -117,8 +119,9 @@ function useAssistantItems({ roster, current, badges, now, onSwitch, onShowCode,
       else if (m.id !== current) onSwitch(m);
     },
   });
+  const rows = [...listed, ...installing].map(row);
   return [
-    ...[...listed, ...installing].map(row),
+    ...(groupRows?.(rows) ?? rows),
     // assistant setup lives in the host roster
     { key: "new-assistant", label: t("sidebar.new_assistant"), icon: "plus" as const, divider: true, onSelect: onNewAssistant },
     // assistant management stays reachable from the roster
@@ -127,15 +130,22 @@ function useAssistantItems({ roster, current, badges, now, onSwitch, onShowCode,
 }
 
 function SidebarMenu(props: SidebarProps) {
-  const { anchor, onClose, beforeBackClose, hasAssistant, otherHubs, pages = [], activeKey, settingsInSidebar, onDisconnect } = props;
-  const assistants = useAssistantItems(props);
+  const { anchor, onClose, beforeBackClose, hasAssistant, pages = [], activeKey, settingsInSidebar, onDisconnect } = props;
+  const groupRows = useGroupedHubItems(hasAssistant, props.otherHubs);
+  const assistants = useAssistantItems(props, groupRows);
+  const otherHubs = groupRows ? [] : props.otherHubs;
   const theme = useTheme();
-  const fullscreen = useFullscreenMenu();
+  const rawFullscreen = useFullscreenMenu();
   const narrow = useMedia(NARROW);
+  const formFactor = narrow ? "compact" : "regular";
+  const setTheme = (next: Theme) => {
+    withUse("core/navigation.theme", () => applyTheme(next), true, formFactor)();
+  };
+  const fullscreen = { ...rawFullscreen, toggle: withUse("core/navigation.fullscreen", rawFullscreen.toggle, true, formFactor) };
   const publicPlacements = usePublicUIPlacements();
   const headerPlacement = useMemo(
-    () => projectSidebarHeader(publicPlacements, narrow ? "compact" : "regular"),
-    [publicPlacements, narrow],
+    () => projectSidebarHeader(publicPlacements, formFactor),
+    [publicPlacements, formFactor],
   );
   const showTheme = headerPlacement.showThemeInMenu;
   const showFullscreen = headerPlacement.showFullscreenInMenu && (headerPlacement.fullscreenPinned ? fullscreen.supported : fullscreen.available);
@@ -188,8 +198,7 @@ function SidebarMenu(props: SidebarProps) {
     { key: "logout", label: t("sidebar.disconnect"), icon: "logout", danger: true, divider: settingsRow, onSelect: onDisconnect },
   ];
   return (
-    // combines the host roster with projected appearance choices
-    <Menu anchor={anchor} onClose={onClose} beforeBackClose={beforeBackClose} width={hasAssistant ? ASSISTANT_MENU_WIDTH.roster : ASSISTANT_MENU_WIDTH.product} header={hasAssistant ? t("sidebar.assistants") : t("sidebar.appearance")} items={items} />
+    <Menu anchor={anchor} onClose={onClose} beforeBackClose={beforeBackClose} width={hasAssistant ? ASSISTANT_MENU_WIDTH.roster : ASSISTANT_MENU_WIDTH.product} header={groupRows ? undefined : hasAssistant ? t("sidebar.assistants") : t("sidebar.appearance")} items={items} />
   );
 }
 

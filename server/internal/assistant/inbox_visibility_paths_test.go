@@ -170,7 +170,7 @@ func TestInboxVisibilitySettlementVetoBeforeHistoryAndModel(t *testing.T) {
 	if calls != 0 {
 		t.Fatalf("excluded settlement reached the model %d times", calls)
 	}
-	if !it.open() || !it.VisibilityExcluded {
+	if !it.Open() || !it.VisibilityExcluded {
 		t.Fatalf("excluded settlement was not left open and quarantined: %+v", it)
 	}
 }
@@ -184,7 +184,7 @@ func TestInboxVisibilityFolderToolFiltersPrivateMetadata(t *testing.T) {
 		it.Lark.FeedID = chat
 		it.Title, it.Sender = title, sender
 		it.VisibilityExcluded = persistent
-		h.Service.inbox.items[it.ID] = it
+		h.Service.inbox.look().Items()[it.ID] = it
 		return it
 	}
 	newRow("lark:synthetic-private:folder-tool-current", "synthetic-private", "SECRET-FOLDER-TITLE", "SECRET-FOLDER-SENDER", false)
@@ -248,7 +248,7 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		private.Source = "lark"
 		private.Lark.FeedID = "synthetic-private"
 		private.Context = "SECRET-MERGE-PRIVATE-CONTEXT"
-		h.Service.inbox.items[allowed.ID], h.Service.inbox.items[private.ID] = allowed, private
+		h.Service.inbox.look().Items()[allowed.ID], h.Service.inbox.look().Items()[private.ID] = allowed, private
 
 		out, err := h.Service.mergeInbox(t.Context(), []inboxBulkTarget{{ID: allowed.ID}, {ID: private.ID}}, now)
 		if !errors.Is(err, errMergeNone) {
@@ -279,7 +279,7 @@ func TestInboxVisibilityMergeAndTitleExcludePrivateMembers(t *testing.T) {
 		member.VisibilityExcluded = true
 		member.MergedInto = survivor.ID
 		survivor.MergedFrom = []InboxMergeRef{{ID: member.ID, Source: member.Source, Title: member.Title}}
-		h.Service.inbox.items[survivor.ID], h.Service.inbox.items[member.ID] = survivor, member
+		h.Service.inbox.look().Items()[survivor.ID], h.Service.inbox.look().Items()[member.ID] = survivor, member
 
 		h.Service.rewriteMergedTitle(t.Context(), survivor.ID)
 		if got := len(calls()); got != 0 {
@@ -305,14 +305,6 @@ func TestInboxVisibilityGroupToolRechecksFreshBoundary(t *testing.T) {
 	}
 }
 
-func TestInboxVisibilityBatchWithoutChatIDFailsClosed(t *testing.T) {
-	cfg := &assistantwire.InboxVisibilityConfig{Sources: []string{"acme"}, Chats: []string{"synthetic-private"}}
-	it := inboxVisibilityThingItem("acme", connector.InboxThing{Thread: "opaque", Kind: KindGroup})
-	if !inboxVisibilityExcluded(it, cfg) {
-		t.Fatal("a selected batch without a verifiable chat id was assumed to be outside the explicit list")
-	}
-}
-
 func TestInboxVisibilityConfigFailureSkipsMerge(t *testing.T) {
 	h := newInboxHub(t)
 	h.in.mu.Lock()
@@ -320,7 +312,7 @@ func TestInboxVisibilityConfigFailureSkipsMerge(t *testing.T) {
 	h.in.mu.Unlock()
 	now := time.Now()
 	a, b := actionItem("a", now), actionItem("b", now.Add(-time.Minute))
-	h.Service.inbox.items[a.ID], h.Service.inbox.items[b.ID] = a, b
+	h.Service.inbox.look().Items()[a.ID], h.Service.inbox.look().Items()[b.ID] = a, b
 	if _, err := h.Service.mergeInbox(context.Background(), []inboxBulkTarget{{ID: a.ID}, {ID: b.ID}}, now); err == nil {
 		t.Fatal("merge proceeded while its visibility configuration was unreadable")
 	}

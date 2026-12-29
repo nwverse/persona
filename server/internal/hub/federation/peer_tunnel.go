@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/link"
 )
 
@@ -79,12 +78,6 @@ func (h *peer) linkTunnelURL() string {
 		return ""
 	}
 	return "https://" + auth
-}
-
-// hasMeshMembers reports whether this hub is the primary of a mesh with at
-// least one paired or known member hub. The record/view join is a Host leaf.
-func (h *peer) hasMeshMembers() bool {
-	return h.Host.HasMeshMembers()
 }
 
 // startLinkTunnelServer starts the primary hub's in-memory TLS server for tunneled Persona Link connections.
@@ -316,7 +309,7 @@ func (h *peer) serveTunnelOpen(w http.ResponseWriter, r *http.Request, from stri
 		return
 	}
 	var remoteAddr net.Addr
-	if rawIP := strings.TrimSpace(compat.Header(r.Header, hdrPeerClient)); rawIP != "" {
+	if rawIP := strings.TrimSpace(r.Header.Get(hdrPeerClient)); rawIP != "" {
 		if ip, err := netip.ParseAddr(rawIP); err == nil {
 			remoteAddr = &net.TCPAddr{IP: ip.Unmap().AsSlice(), Port: 0}
 		}
@@ -436,19 +429,22 @@ func (h *peer) serveLinkTunnelConnect(w http.ResponseWriter, r *http.Request) {
 
 	octx, ocancel := context.WithCancel(context.Background())
 	defer ocancel()
-	ms := h.Mesh
-	ms.Mu.Lock()
-	meshPut(&(*ms.Proxied), &ocancel, struct{}{})
-	ms.Mu.Unlock()
-	defer func() {
-		ms.Mu.Lock()
-		delete((*ms.Proxied), &ocancel)
-		ms.Mu.Unlock()
-	}()
+	defer h.TrackProxied(&ocancel)()
 
 	stopReq := context.AfterFunc(r.Context(), ocancel)
-	openTimer := time.AfterFunc(linkTunnelOpenWait, ocancel)
+	var openMu sync.Mutex
+	opened := false
+	openTimer := time.AfterFunc(linkTunnelOpenWait, func() {
+		openMu.Lock()
+		if !opened {
+			ocancel()
+		}
+		openMu.Unlock()
+	})
 	pipe, status, err := h.openLinkTunnel(octx, center, remoteIP(r))
+	openMu.Lock()
+	opened = true
+	openMu.Unlock()
 	openTimer.Stop()
 	reqCanceled := !stopReq()
 	if err != nil {
@@ -462,6 +458,11 @@ func (h *peer) serveLinkTunnelConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if reqCanceled {
 		pipe.Close()
+		return
+	}
+	if octx.Err() != nil {
+		pipe.Close()
+		writeErr(w, http.StatusServiceUnavailable, errors.New("link tunnel canceled"))
 		return
 	}
 	defer pipe.Close()
@@ -496,11 +497,11 @@ func (h *peer) openLinkTunnel(ctx context.Context, center string, clientIP netip
 	}
 	req.Header.Set("Connection", "Upgrade")
 	req.Header.Set("Upgrade", linkTunnelUpgrade)
-	compat.SetHeader(req.Header, hdrPeerTunnel, center)
-	compat.SetHeader(req.Header, hdrPeerFrom, h.hubID())
-	compat.SetHeader(req.Header, hdrPeerTTL, itoa(meshTTL))
+	req.Header.Set(hdrPeerTunnel, center)
+	req.Header.Set(hdrPeerFrom, h.hubID())
+	req.Header.Set(hdrPeerTTL, itoa(meshTTL))
 	if clientIP.IsValid() {
-		compat.SetHeader(req.Header, hdrPeerClient, clientIP.Unmap().String())
+		req.Header.Set(hdrPeerClient, clientIP.Unmap().String())
 	}
 	client := &http.Client{
 		Transport:     l.Transport,

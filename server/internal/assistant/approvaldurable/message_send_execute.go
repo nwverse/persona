@@ -3,24 +3,159 @@
 package approvaldurable
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/outboundcompose"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
+
+type messageSendIntentRef struct {
+	Ref              string `json:"id,omitempty"`
+	Title            string `json:"title,omitempty"`
+	URL              string `json:"url,omitempty"`
+	MissingURLReason string `json:"missing_url_reason,omitempty"`
+}
+
+// MessageSendIntentRef is one structured reference inside an optional message_send intent.
+type MessageSendIntentRef = messageSendIntentRef
+
+type messageSendIntent struct {
+	Purpose          string                 `json:"purpose,omitempty"`
+	RequestedAction  string                 `json:"requested_action,omitempty"`
+	DisclosableFacts []string               `json:"disclosable_facts,omitempty"`
+	Refs             []messageSendIntentRef `json:"refs,omitempty"`
+	DecisionEvidence string                 `json:"decision_evidence,omitempty"`
+	AudienceHint     string                 `json:"audience_hint,omitempty"`
+}
+
+// MessageSendIntent is the optional first-class structured intent on message_send.
+type MessageSendIntent = messageSendIntent
+
+// ValidateAndNormalizeMessageSendIntent validates an optional message_send intent payload and
+// converts it into a normalized OutboundIntent along with normalized purpose/ask/facts.
+// When in.Purpose or in.RequestedAction is omitted, fallbackPurpose and fallbackAsk are inherited.
+func ValidateAndNormalizeMessageSendIntent(in *MessageSendIntent, fallbackPurpose visiblewrite.IntentPurpose, fallbackAsk string) (
+	intent outboundcompose.OutboundIntent,
+	purpose visiblewrite.IntentPurpose,
+	reqAction string,
+	facts []string,
+	err error,
+) {
+	if in == nil {
+		return outboundcompose.OutboundIntent{}, visiblewrite.IntentPurpose{}, "", nil, nil
+	}
+	if len(in.Refs) > outboundvoice.MaxIntentRefs {
+		return outboundcompose.OutboundIntent{}, visiblewrite.IntentPurpose{}, "", nil, fmt.Errorf("intent.refs allows at most %d items", outboundvoice.MaxIntentRefs)
+	}
+	rawRefs := make([]outboundcompose.IntentRef, 0, len(in.Refs))
+	for _, r := range in.Refs {
+		validatedRef, refErr := outboundvoice.ValidateRawIntentRef(r.Ref, r.Title, r.URL, r.MissingURLReason)
+		if refErr != nil {
+			return outboundcompose.OutboundIntent{}, visiblewrite.IntentPurpose{}, "", nil, refErr
+		}
+		if validatedRef.Valid() {
+			rawRefs = append(rawRefs, validatedRef)
+		}
+	}
+	p, normAct, normFacts, normRefs, normEv, normCue, vErr := outboundvoice.ValidateAndNormalizeMessageSendIntent(
+		in.Purpose, in.RequestedAction, in.DisclosableFacts, rawRefs, in.DecisionEvidence, in.AudienceHint,
+	)
+	if vErr != nil {
+		return outboundcompose.OutboundIntent{}, visiblewrite.IntentPurpose{}, "", nil, vErr
+	}
+	if len(normFacts) == 0 && normAct == "" && len(normRefs) == 0 {
+		return outboundcompose.OutboundIntent{}, p, "", nil, nil
+	}
+	effPurpose := p
+	if !effPurpose.Valid() && fallbackPurpose.Valid() {
+		effPurpose = fallbackPurpose
+	}
+	effAction := normAct
+	if len(normFacts) > 0 || normAct != "" {
+		effAction = cmp.Or(normAct, fallbackAsk)
+	}
+	// Pass zero AudienceRegister so RecipientProfile.RegisterExplicit() is false and ContextPack's
+	// RegisterExecutive is never overwritten by a synthetic default.
+	rec := outboundcompose.NewRecipientProfile(outboundcompose.AudienceIMDM, true, 0, visiblewrite.AudienceRegister{}, visiblewrite.PrivacyExternalShared, normCue)
+	df := make([]outboundcompose.DisclosableFact, 0, len(normFacts))
+	for _, f := range normFacts {
+		df = append(df, outboundcompose.NewDisclosableFact(f, visiblewrite.EpistemicObserved, "caller_intent"))
+	}
+	opts := []outboundcompose.OutboundIntentOption{
+		outboundcompose.WithRequestedAction(effAction),
+		outboundcompose.WithDisclosableFacts(df),
+		outboundcompose.WithIntentRefs(normRefs),
+		outboundcompose.WithDecisionEvidence(normEv),
+	}
+	return outboundcompose.NewOutboundIntent(rec, effPurpose, opts...), p, normAct, normFacts, nil
+}
+
+// DurableMessageSendEventID extracts the frozen outbound_event_id from a durable message_send descriptor.
+func DurableMessageSendEventID(d approvalops.Durable) string {
+	var meta MessageSendDurableMeta
+	if json.Unmarshal(d.Meta(), &meta) != nil {
+		return ""
+	}
+	return meta.EventID
+}
+
+// DecodeAndPrepareMessageSendInput decodes strict message_send JSON, validates brief/purpose/intent
+// fields, and prepares wire/editable text and mentions in one call.
+func DecodeAndPrepareMessageSendInput(raw json.RawMessage) (
+	in MessageSendInput,
+	purpose visiblewrite.IntentPurpose,
+	msgIntent outboundcompose.OutboundIntent,
+	lintSource string,
+	prepared outboundtext.Message,
+	plainBotGroup, standingBotGroup bool,
+	err error,
+) {
+	if err = outboundvoice.DecodeStrictJSON(raw, &in, "message_send arguments must contain a single JSON object"); err != nil {
+		return
+	}
+	var normMsgType, normSingleAsk, normPriorRef string
+	var normFacts []string
+	normMsgType, normSingleAsk, normFacts, normPriorRef, purpose, lintSource, prepared, plainBotGroup, standingBotGroup, err = outboundvoice.PrepareMessageSendValidated(
+		in.Channel, in.Target, in.Text, in.Key, in.ReplyTo, in.ReplyInThread, in.SourceAccount,
+		in.MsgType, in.SingleAsk, in.SourceFacts, in.PriorThreadRef, in.Purpose, in.Mentions,
+	)
+	if err != nil {
+		return
+	}
+	var intentPurpose visiblewrite.IntentPurpose
+	var intentAsk string
+	var intentFacts []string
+	if msgIntent, intentPurpose, intentAsk, intentFacts, err = ValidateAndNormalizeMessageSendIntent(in.Intent, purpose, normSingleAsk); err != nil {
+		return
+	}
+	if !purpose.Valid() && intentPurpose.Valid() {
+		purpose = intentPurpose
+	}
+	in.MsgType, in.SingleAsk, in.SourceFacts, in.PriorThreadRef = normMsgType, cmp.Or(normSingleAsk, intentAsk), normFacts, normPriorRef
+	if len(in.SourceFacts) == 0 && len(intentFacts) > 0 {
+		in.SourceFacts, lintSource = intentFacts, outboundvoice.BuildLintSource(intentFacts)
+	}
+	return
+}
 
 // MessageSendInput is one approved outward message_send's canonical arguments.
 type messageSendInput struct {
@@ -40,6 +175,7 @@ type messageSendInput struct {
 	AllowTruncatedURL bool                   `json:"allow_truncated_url,omitempty"`
 	Purpose           string                 `json:"purpose,omitempty"`
 	Verbatim          bool                   `json:"verbatim,omitempty"`
+	Intent            *messageSendIntent     `json:"intent,omitempty"`
 }
 
 // MessageSendInput names the root's message_send arguments while the live card
@@ -86,7 +222,7 @@ type outboundApprovalState struct {
 	ID, Kind, Surface, Scenario, Identity, Machine, Session, Thread, EditedFrom, SelectedSender, Decision, Todo, ReplyTo, Recipient, Draft string
 	AccountScope, RendererVersion, DraftPayloadHash, ApprovedPayloadHash, SentPayloadHash, EventID, ResolvedTarget, InboxItemID            string
 	UnresolvedEntityCount, SuggestionVersion                                                                                               int
-	ReplyInThread, LegacyNoPayloadHash                                                                                                     bool
+	ReplyInThread, LegacyNoPayloadHash, IdentitySwitched                                                                                   bool
 	TargetKind                                                                                                                             connectorwire.TargetKind
 	OriginKind                                                                                                                             connectorwire.SentOriginKind
 	VoiceTier                                                                                                                              connectorwire.VoiceTier
@@ -102,17 +238,6 @@ type outboundApprovalKey struct{}
 
 // OutboundApprovalKey is the context key the root's send path and tests use.
 type OutboundApprovalKey = outboundApprovalKey
-
-// WithOutboundApproval attaches the approved send's audit identity to a transport ctx.
-func WithOutboundApproval(ctx context.Context, a OutboundApproval) context.Context {
-	return context.WithValue(ctx, outboundApprovalKey{}, a)
-}
-
-// OutboundApprovalFromContext returns the approved send audit identity on ctx.
-func OutboundApprovalFromContext(ctx context.Context) (OutboundApproval, bool) {
-	a, ok := ctx.Value(outboundApprovalKey{}).(OutboundApproval)
-	return a, ok
-}
 
 // MessageSendPort is what the approved message-send execution takes from the root:
 // fresh configuration, the transport and the audit sender, and the conversation
@@ -157,7 +282,20 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		fail(err)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, err)
 	}
-	autonomousSend := !meta.NeedsPrivacyReview && meta.Identity == "bot" && proto.AutonomousAllowed(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender), res, time.Now())
+	allowUserAutonomous := !settings.OutboundUserConfirm(applyCtx, p.Store()) && !prepared.HasAllMention()
+	identityAllowed := meta.Identity == "bot" || (allowUserAutonomous && meta.Identity == "user")
+	preview := proto.ApprovalMessagePreview{
+		Channel: "message_send", Operation: "send",
+		Body: prepared.EditableText, OriginalRunes: utf8.RuneCountInString(prepared.EditableText),
+	}
+	if len(prepared.MentionLabels) > 0 {
+		preview.Mentions = append([]string(nil), prepared.MentionLabels...)
+	}
+	if prepared.HasAllMention() {
+		preview.Mentions = append(preview.Mentions, "\u6240\u6709\u4eba") // i18n-ignore: canonical everyone label
+	}
+	autonomousSend := !meta.NeedsPrivacyReview && identityAllowed &&
+		proto.AutonomousAllowedWithUserSender(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender, preview), res, time.Now(), allowUserAutonomous)
 	if (!res.UserAllowed() && !autonomousSend) || (meta.NeedsPrivacyReview && res.Remembered) {
 		err := errors.New("the owner did not approve: nothing was sent.")
 		fail(err)
@@ -176,7 +314,7 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		fail(vErr)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, vErr)
 	}
-	chosen, optErr := outboundvoice.ResolveMessageSendOptionForApproval(meta.PrepOptions, res.SelectedSender, meta.DefaultSender, autonomousSend, ErrInvalidSenderSelection)
+	chosen, optErr := outboundvoice.ResolveMessageSendOptionForApprovalWithUserSender(meta.PrepOptions, res.SelectedSender, meta.DefaultSender, autonomousSend, allowUserAutonomous, cardanswer.ErrInvalidSenderSelection)
 	if optErr != nil {
 		fail(optErr)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, optErr)
@@ -196,9 +334,21 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 	if !legacyNoHash {
 		initialMentions = slices.Clone(meta.FrozenDraftMentions)
 	}
+	// Version 1 did not record how to render an owner edit. Unedited
+	// approvals always use the verified snapshot, including pre-upgrade data.
+	inline := chosen == nil
+	if chosen != nil {
+		if meta.PayloadHashVersion < 2 {
+			inline = chosen.Connector == "larkcli"
+		} else {
+			inline = slices.ContainsFunc(meta.ApprovedOptions, func(opt outboundvoice.FrozenOptionPayload) bool {
+				return opt.OptionKey() == string(chosen.Key) && opt.RendererVersion() == connectorwire.InlineAtVersion
+			})
+		}
+	}
 	finalEditableText, finalWireText, survivingMentions, edited, editErr := outboundvoice.ApplyMessageSendEdit(
-		prepared, baselineEditable, initialMentions, chosen, res.EditedText,
-		res.Remembered, res.PlainAllowWithEditedText(), ErrInvalidEditedAnswer,
+		prepared, baselineEditable, initialMentions, inline, res.EditedText,
+		res.Remembered, res.PlainAllowWithEditedText(), cardanswer.ErrInvalidEditedAnswer,
 	)
 	if editErr != nil {
 		fail(editErr)
@@ -279,9 +429,13 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 				return "", fmt.Errorf("%w: %w", approvalops.ErrStale, staleErr)
 			}
 		}
+		original, body := baselineEditable, finalEditableText
+		if inline {
+			original, body = prepared.WireText, finalWireText
+		}
 		sendReplyTo, sendReplyInThread, dispatchTarget, sendText, auditText, editedFrom, sendMentions, rendererVer, approvedHash, editedUnresolved, dErr := outboundvoice.ResolvePreparedMessageSendDelivery(
 			legacyNoHash, in.Channel, in.Target, in.ReplyTo, in.ReplyInThread, meta.Identity, in.SourceAccount,
-			chosen, prepared, baselineEditable, finalEditableText, finalWireText, survivingMentions, edited, meta.ApprovedOptions,
+			chosen, original, body, survivingMentions, edited, meta.ApprovedOptions,
 		)
 		if dErr != nil {
 			fail(dErr)
@@ -289,6 +443,7 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		}
 		sendApproval := a
 		sendApproval.Identity, sendApproval.SelectedSender = string(chosen.Identity), string(chosen.Key)
+		sendApproval.IdentitySwitched = meta.DefaultSender != "" && chosen.Key != meta.DefaultSender
 		sendApproval.ReplyTo, sendApproval.ReplyInThread = sendReplyTo, sendReplyInThread
 		sendApproval.AccountScope, sendApproval.DraftPayloadHash = in.SourceAccount, meta.DraftPayloadHash
 		sendApproval.UnresolvedEntityCount, sendApproval.LegacyNoPayloadHash = meta.UnresolvedEntityCount, legacyNoHash
@@ -323,8 +478,8 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, dupErr)
 	}
 	if res.UserAllowed() && meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
-		actualChannel == "larkcli" && actualIdentity == "bot" && actualTarget == in.Target &&
-		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && !outboundvoice.IsBotInviteOption(*chosen) && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
+		outboundvoice.AuthorizedBotGroup(actualChannel, actualTarget, actualIdentity) && actualTarget == in.Target &&
+		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && outboundvoice.StandingBotOption([]assistantwire.InboxOutboundOption{*chosen}, actualTarget, actualTarget) != nil)) {
 		p.OwnerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, meta.Scenario, actualIdentity, true, cardID)
 	}
 	if edited {
@@ -379,6 +534,11 @@ func (f messageSendFlow) ExecuteDurable(p MessageSendPort, ctx context.Context, 
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 	}
+	// Older descriptors may have been prepared by a different renderer.
+	// Version 2 binds the reviewed draft as well as its selected representation.
+	if meta.PayloadHashVersion >= 2 && (prepared.EditableText != meta.FrozenEditableText || !slices.Equal(outboundtext.PreparedMentions(prepared.Bindings), meta.FrozenDraftMentions)) {
+		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundvoice.ErrApprovedTextMismatch)
+	}
 	return f.Apply(p, ctx, d.MachineID(), d.SessionID(), d.InteractionID(), in, meta, prepared, r, false, nil)
 }
 
@@ -399,7 +559,7 @@ func DiscardDurableMessageSend(p MessageSendPort, ctx context.Context, d approva
 // denied; invalid descriptors simply record nothing.
 func RecordMessageSendDecline(p MessageSendPort, ctx context.Context, machine, session, cardID string,
 	in MessageSendInput, meta MessageSendDurableMeta) {
-	for _, target := range MessageSendDeclineTargets(meta.PlainBotGroupRequest, meta.NeedsPrivacyReview, in.Target, meta.PrepOptions, outboundvoice.ValidMessageChat) {
-		p.OwnerMessageSendDecided(ctx, machine, session, "larkcli", target, meta.Scenario, "bot", false, cardID)
+	if meta.PlainBotGroupRequest && !meta.NeedsPrivacyReview && outboundvoice.AuthorizedBotGroup(in.Channel, in.Target, "bot") {
+		p.OwnerMessageSendDecided(ctx, machine, session, in.Channel, in.Target, meta.Scenario, "bot", false, cardID)
 	}
 }

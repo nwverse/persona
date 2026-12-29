@@ -333,6 +333,9 @@ func (d *DB) ExtensionStorage(ctx context.Context, scope extension.StorageScope,
 	if err != nil {
 		return nil, err
 	}
+	if err := checkHealthMigrationWriteFenceTx(ctx, tx, id); err != nil {
+		return nil, err
+	}
 	if !scope.Start && previousRun != scope.Run {
 		return nil, extension.ErrStorageScope
 	}
@@ -395,6 +398,25 @@ func (d *DB) ExtensionStorageRead(ctx context.Context, scope extension.StorageSc
 		return nil, extension.ErrStorageDenied
 	}
 	return result, nil
+}
+
+// ExtensionStorageSpaceID returns the stable active space id for one exact installation generation. It is host
+// metadata for ownership checks, not an extension capability. A missing active space reports false; database errors
+// remain errors so a claimed provider fails closed instead of guessing a space.
+func (d *DB) ExtensionStorageSpaceID(ctx context.Context, plugin string, installedAt time.Time) (string, bool, error) {
+	if plugin == "" || installedAt.IsZero() {
+		return "", false, extension.ErrStorageDenied
+	}
+	var id string
+	err := d.pool.QueryRow(ctx, `SELECT id FROM extension_storage_spaces
+		WHERE plugin=$1 AND installed_at=$2 AND NOT retained`, plugin, installedAt).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return id, id != "", nil
 }
 
 // ExtensionStorageCheckScope verifies the active installation, grants and bound runtime
@@ -588,6 +610,9 @@ func (d *DB) PurgeRetainedSpace(ctx context.Context, scope extension.StorageScop
 		if err = clearExtensionRecordsTx(ctx, tx, spaceID); err != nil {
 			return false, err
 		}
+		if err = detachFinishedHealthMigrationRunsTx(ctx, tx, []string{spaceID}); err != nil {
+			return false, err
+		}
 		if _, err = tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1`, spaceID); err != nil {
 			return false, err
 		}
@@ -711,6 +736,9 @@ func (d *DB) PurgeExtensionRetention(ctx context.Context, id string, install []e
 		return false, err
 	}
 	if err := clearExtensionRecordSpacesTx(ctx, tx, spaceIDs); err != nil {
+		return false, err
+	}
+	if err := detachFinishedHealthMigrationRunsTx(ctx, tx, spaceIDs); err != nil {
 		return false, err
 	}
 	removed, err := tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE retained AND extension_key=$1`, id)
@@ -863,6 +891,9 @@ func (d *DB) uninstallExtension(ctx context.Context, row extension.Record, keepD
 		if err := clearExtensionRecordSpacesTx(ctx, tx, spaceIDs); err != nil {
 			return err
 		}
+		if err := detachFinishedHealthMigrationRunsTx(ctx, tx, spaceIDs); err != nil {
+			return err
+		}
 		if _, err = tx.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE plugin=$1 OR retained AND extension_key=$2`, row.StorageKey(), row.ID); err != nil {
 			return err
 		}
@@ -870,7 +901,12 @@ func (d *DB) uninstallExtension(ctx context.Context, row extension.Record, keepD
 			return err
 		}
 	}
-	if row.Source == extension.SourceBuiltin || row.VerifiedBuiltinPredecessor() {
+	// A market-only installation of a retired slot (no compiled built-in and no
+	// verified predecessor) must record the same owner removal: its leftover
+	// settings or credentials are the backfill evidence, and without this
+	// receipt the restart would resurrect the row. The composition list query
+	// keeps plugin ids out of Core and of this storage layer's literals.
+	if row.Source == extension.SourceBuiltin || row.VerifiedBuiltinPredecessor() || extension.IsRetiredBuiltin(row.ID) {
 		if _, err = tx.Exec(ctx, `INSERT INTO settings(key,value,updated_at) VALUES($1,'true',now())
 			ON CONFLICT (key) DO UPDATE SET value='true', updated_at=now()`, builtinStopShellPrefix+row.ID); err != nil {
 			return err

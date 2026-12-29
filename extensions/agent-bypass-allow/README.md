@@ -18,11 +18,17 @@ Claude Code (`bypassPermissions`), Google Antigravity CLI (`agy`, `toolPermissio
 | Codex CLI / `codex` | `~/.codex/hooks.json` | `PermissionRequest` | `bypassPermissions` | `codex_dirs` |
 | TRAE CLI / `traex` | `~/.trae/cli/hooks.json` | `PermissionRequest` | `bypassPermissions` | `traex_dirs` |
 
+Codex and TRAE invoke `hook-bin` in the node program's private data directory. Review the new command on first migration. Subsequent package upgrades atomically switch the link to the tested binary. Other changes to the hook definition may require another review.
+
+For explicit cleanup after stopping the node program, run the extension binary with `uninstall-hooks ~/.codex ~/.trae/cli`, substituting your configured directories. This removes both versioned and stable tagged entries while preserving other handlers in the same group.
+
 `codex_dirs` defaults to `["~/.codex"]` and `traex_dirs` to `["~/.trae/cli"]`. Each accepts up to eight directory strings of 1–512 characters; `~` means that computer's home directory, and a configured list replaces the default. Each directory's `hooks.json` receives the hook. When left at their defaults, missing agy, Codex or TRAE directories are skipped automatically and silently; the extension does not create them. Missing custom directories are reported on the extension page.
 
 Codex and TRAE share the `hooks.PermissionRequest` layout and approval response. Their hook requires stdin to report `permission_mode: "bypassPermissions"`; a missing or different mode leaves the request alone. `Bash`, `exec_command` and `shell` are normalized to the same command policy, taking the command from `command` or, if absent, `cmd`. The adapter also maps their read-only tools and `spawn_agent` to the existing policy. `assistant_writes` does not add Codex or TRAE write tools.
 
 Installation, refresh and removal edit only this extension's tagged entries, preserving Persona's `codex-hook`, user hooks and unrelated settings, including other handlers in a shared matcher group. Start a new CLI session after installing or updating hooks. An approval hook can answer only requests the harness sends it: an earlier denial, sandbox restriction or human-only confirmation remains in force. In particular, Codex can mark a dangerous command `Forbidden` under `approval_policy=Never` before invoking approval hooks.
+
+Stopping the node program removes the Claude and AGY entries. Codex and TRAE groups stay in `hooks.json` across every process exit: the SDK gives the node no stop reason, so a restart or upgrade cannot be told apart from switching the computer off, disabling or uninstalling the extension. The heartbeat is removed on exit, so a retained group fails closed and answers nothing until a healthy node reconciles; after disable or uninstall it therefore grants nothing, but the group remains until you delete this extension's tagged `PermissionRequest` group (whose command carries `--persona-extension=claude-bypass-allow`) from `hooks.json`. Removing a directory from `codex_dirs` or `traex_dirs` does remove that directory's group on the next reconciliation, and a failed hook self-test still removes every entry through the probe-failure path.
 
 ## Other agents without native hook support
 

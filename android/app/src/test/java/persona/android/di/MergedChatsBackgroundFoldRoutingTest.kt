@@ -111,9 +111,25 @@ class MergedChatsBackgroundFoldRoutingTest {
 
             // Policy reaches the owning stack's repository under the decoded raw key (no suffix).
             merged.setBackgroundFoldRequest(mergedKey, true)
-            val policy = fieldValue<ConcurrentHashMap<SessionKey, Boolean>>(repository, "backgroundFoldEnabled")
-            assertEquals(true, policy[rawKey])
+            val policy = fieldValue<ConcurrentHashMap<SessionKey, persona.core.contracts.api.BackgroundFoldRequest>>(
+                repository,
+                "backgroundFoldPolicy",
+            )
+            assertEquals(persona.core.contracts.api.BackgroundFoldRequest.Legacy(true), policy[rawKey])
             assertNull("The merged suffixed key must not be stored downstream", policy[mergedKey])
+
+            val foldSet = setOf(
+                persona.core.contracts.generated.TimelineEntryClass.PatrolFollowup,
+                persona.core.contracts.generated.TimelineEntryClass.Supervision,
+            )
+            merged.setBackgroundFoldPolicy(
+                mergedKey,
+                persona.core.contracts.api.BackgroundFoldRequest.Timeline(foldSet),
+            )
+            assertEquals(
+                persona.core.contracts.api.BackgroundFoldRequest.Timeline(foldSet),
+                policy[rawKey],
+            )
 
             // The dedicated fold page forwards with fold_work and the raw key, and returns instead of throwing UOE.
             val response = merged.loadBackgroundFoldPage(mergedKey, fromSeq = 2, throughSeq = 9)

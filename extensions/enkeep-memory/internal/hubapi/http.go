@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/sdk/go/ext"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -16,6 +16,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
+	"github.com/nwverse/persona/sdk/go/ext"
 )
 
 // HTTP reads the hub's HTTP API with the extension's token. Route shapes follow the hub (server/internal/hub/http.go
@@ -28,15 +31,25 @@ type HTTP struct {
 	// Paging is no longer set by hand: Interactions always asks with since / before and tells an older hub (which
 	// ignores them) by the cards it answers. Kept so callers that set it still compile.
 	Paging bool
-	// Call is the extension's RPC to the hub (ext.Hub.Call), for what is not an HTTP route: assistant.memory.
+	// Call is the extension's RPC to the hub (ext.Hub.Call), for methods with no HTTP route.
 	// Nil: those sources are missing.
 	Call func(ctx context.Context, method string, params, out any) error
+	// LookupRoots uses assistant.session_places when the Hub advertises it.
+	LookupRoots  func(context.Context, []string) (map[string]string, error)
+	ItemsBackoff *ItemsBackoff
 	// Bytes counts the response bytes read, by route kind (sessions, items, interactions, todos, decisions, about);
 	// the sources card shows how much was read.
 	mu    sync.Mutex
 	bytes map[string]int
 
 	spaces map[string]string // machine/session → its assistant space, as the last Sessions listed
+}
+
+func (h *HTTP) SessionRoots(ctx context.Context, ids []string) (map[string]string, error) {
+	if h.LookupRoots == nil {
+		return nil, nil
+	}
+	return h.LookupRoots(ctx, ids)
 }
 
 // FromInit uses the grant as a pair. Only older hosts without a grant use the environment.
@@ -165,7 +178,25 @@ func (h *HTTP) getHeader(ctx context.Context, kind, path string, q url.Values, o
 	return header, err
 }
 
-func (h *HTTP) doBufHeader(ctx context.Context, kind, method, path string, q url.Values, body any, out any, buf *[]byte) (int, http.Header, error) {
+type todosUntilKey struct{}
+
+// WithTodosUntil attaches the exclusive day upper bound to ctx for Todos pre-filtering.
+func WithTodosUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, todosUntilKey{}, until)
+}
+
+func (h *HTTP) doBufHeader(ctx context.Context, kind, method, path string, q url.Values, body any, out any, buf *[]byte) (n int, hdr http.Header, err error) {
+	if err = kbsrc.CheckYield(ctx); err != nil {
+		return 0, nil, err
+	}
+	_, err = kbsrc.RunRPC(ctx, "hub."+kind, false, func(c context.Context) (struct{}, error) {
+		n, hdr, err = h.doBufHeaderOnce(c, kind, method, path, q, body, out, buf)
+		return struct{}{}, err
+	})
+	return n, hdr, err
+}
+
+func (h *HTTP) doBufHeaderOnce(ctx context.Context, kind, method, path string, q url.Values, body any, out any, buf *[]byte) (int, http.Header, error) {
 	u := strings.TrimRight(h.Base, "/") + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
@@ -189,7 +220,7 @@ func (h *HTTP) doBufHeader(ctx context.Context, kind, method, path string, q url
 	}
 	c := h.Client
 	if c == nil {
-		c = &http.Client{Timeout: 60 * time.Second}
+		c = ext.NewSafeHTTPClient(60 * time.Second)
 	}
 	resp, err := c.Do(req)
 	if err != nil {
@@ -253,7 +284,7 @@ type hubSession struct {
 	Space     string    `json:"space"`
 	Subagent  bool      `json:"is_subagent"`
 	ByPersona bool      `json:"started_by_persona"`
-	ByJarvis  bool      `json:"started_by_jarvis"`
+	ByLegacy  bool      `json:"started_by_jarvis"`
 
 	ExecutionMachine string `json:"execution_machine_id"`
 	Manager          string `json:"manager"`
@@ -284,7 +315,7 @@ func (s hubSession) session() Session {
 		ExecutionMachine: s.ExecutionMachine, Manager: s.Manager, Rev: s.Rev, SourceKind: s.SourceKind,
 		Updated: s.Updated, Status: s.Status, Assistant: s.Assistant, Health: IsHealth(s.Assistant, s.Space),
 		Space:     spaceOf(s.Assistant, s.Space),
-		ByPersona: s.ByPersona || s.ByJarvis}
+		ByPersona: s.ByPersona || s.ByLegacy}
 	out.Project = s.Repo
 	if out.Project == "" {
 		out.Project = s.Cwd
@@ -460,6 +491,9 @@ type ItemsPage struct {
 	Pages        int
 	RawBytes     int // total response bytes read across pages (counted after each full page read)
 	MaxPageBytes int // largest single-page response byte count across pages
+	// History is the version of the transcript the seqs count in: a read after a seq goes on from an earlier one only
+	// under the same version. "" when the runtime gives none or the pages disagree (rewritten while it was read).
+	History string
 }
 
 // ItemsPagedHub is optionally implemented by hubs that report pagination truncation alongside
@@ -476,6 +510,12 @@ func (h *HTTP) Items(ctx context.Context, machine, session string, q ItemsQuery)
 
 // ItemsPaged reads a session's items and reports whether pagination hit the page cap while more items remained.
 func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQuery) (ItemsPage, error) {
+	ref := machine + "/" + session
+	origin, _ := ctx.Value(itemsOriginKey{}).(ItemsOrigin)
+	before, err := h.ItemsBackoff.check(ref, origin)
+	if err != nil {
+		return ItemsPage{}, err
+	}
 	v := url.Values{}
 	if q.Fold {
 		v.Set("fold_work", "1")
@@ -488,15 +528,16 @@ func (h *HTTP) ItemsPaged(ctx context.Context, machine, session string, q ItemsQ
 		// reverse tail branch (the last 80 raw items, answered with has_more but no more_after), which
 		// silently truncates every session with more than 80 raw items for every runtime. after_seq=0
 		// selects the forward branch (f.After(0, 500) / runtime-sdk page()), and items() follows
-		// more_after until the end. The forward branch returns unfolded pages, so FoldWork is applied
-		// locally below when q.Fold is set.
+		// more_after until the end. With fold_work a current node folds each page it reads itself; older
+		// nodes and other runtimes answer unfolded pages. items() makes both the same.
 		v.Set("after_seq", strconv.Itoa(q.After))
 	}
 	if q.Limit > 0 {
 		v.Set("limit", strconv.Itoa(q.Limit))
 	}
 	path := "/api/v1/sessions/" + url.PathEscape(machine) + "/" + url.PathEscape(session) + "/items"
-	return h.items(ctx, path, v, q)
+	p, err := h.items(ctx, path, v, q)
+	return p, h.ItemsBackoff.record(ref, origin, before, err)
 }
 
 func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuery) (ItemsPage, error) {
@@ -508,6 +549,8 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	// workFolder without flushing at page boundaries so raw tool_use,
 	// tool_result, and thinking payloads never accumulate across pages while
 	// producing output byte-identical to folding all pages after pagination.
+	// It also joins the node's folds with the work next to them: a page cut
+	// inside a run leaves its two halves on two pages.
 	streamFold := q.Fold && q.Through == 0
 	var out []Item
 	var pageBuf []byte
@@ -515,15 +558,10 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 	pages := 0
 	rawBytes := 0
 	maxPageBytes := 0
+	history := ""
 	result := func(truncated bool) ItemsPage {
 		if streamFold {
-			return ItemsPage{
-				Items:        folder.finish(),
-				Truncated:    truncated,
-				Pages:        pages,
-				RawBytes:     rawBytes,
-				MaxPageBytes: maxPageBytes,
-			}
+			out = folder.finish()
 		}
 		return ItemsPage{
 			Items:        out,
@@ -531,6 +569,7 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			Pages:        pages,
 			RawBytes:     rawBytes,
 			MaxPageBytes: maxPageBytes,
+			History:      history,
 		}
 	}
 	prevLast := -1
@@ -539,6 +578,7 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 			Items     []hubItem `json:"items"`
 			MoreAfter bool      `json:"more_after"`
 			More      bool      `json:"more"`
+			History   string    `json:"history"`
 		}
 		n, err := h.doBuf(ctx, "items", http.MethodGet, path, v, nil, &r, &pageBuf)
 		rawBytes += n
@@ -548,6 +588,11 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 		if err != nil {
 			return result(false), err
 		}
+		if pages == 0 {
+			history = r.History
+		} else if history != r.History {
+			history = ""
+		}
 		pages++
 		last := -1
 		for _, it := range r.Items {
@@ -555,6 +600,9 @@ func (h *HTTP) items(ctx context.Context, path string, v url.Values, q ItemsQuer
 				continue
 			}
 			if streamFold {
+				if q.Split > 0 && folder.open && folder.fold.To <= q.Split && it.Seq > q.Split {
+					folder.flush()
+				}
 				switch it.Kind {
 				case "tool_use":
 					var input []byte
@@ -882,11 +930,27 @@ func (h *HTTP) Todos(ctx context.Context, since time.Time) ([]Todo, error) {
 
 	seen := make(map[string]bool, len(tasks)+len(personal))
 	out := make([]Todo, 0, len(tasks)+len(personal))
+	until, _ := ctx.Value(todosUntilKey{}).(time.Time)
+	var cached map[string]hubTodo
+	_ = kbsrc.LoadSourceCheckpoint(ctx, "todos.details", &cached)
+	fresh, dirty := maps.Clone(cached), 0
+	if fresh == nil {
+		fresh = make(map[string]hubTodo)
+	}
+	defer func() {
+		if dirty > 0 {
+			kbsrc.SaveSourceCheckpoint(ctx, "todos.details", fresh)
+		}
+	}()
 	for _, task := range tasks {
-		if task.Updated.Before(since) || seen[task.ID] {
+		if task.Updated.Before(since) || seen[task.ID] || (!until.IsZero() && !task.Created.IsZero() && !task.Created.Before(until)) {
 			continue
 		}
 		seen[task.ID] = true
+		if c, ok := cached[task.ID]; ok && c.Updated.Equal(task.Updated) {
+			out = append(out, todoFromHub(c))
+			continue
+		}
 		// List projections omit close reasons and reopened_at. Only rows in
 		// the requested window need the extra detail read.
 		visible, err := h.hydrateTaskTodo(ctx, &task)
@@ -895,6 +959,12 @@ func (h *HTTP) Todos(ctx context.Context, since time.Time) ([]Todo, error) {
 		}
 		if !visible {
 			continue
+		}
+		fresh[task.ID] = task
+		dirty++
+		if dirty >= 20 {
+			kbsrc.SaveSourceCheckpoint(ctx, "todos.details", fresh)
+			dirty = 0
 		}
 		out = append(out, todoFromHub(task))
 	}
@@ -998,20 +1068,42 @@ func taskRouteAbsent(err error) bool {
 }
 
 func (h *HTTP) legacyTodos(ctx context.Context, since time.Time) ([]Todo, error) {
-	var r struct {
-		Todos []hubTodo `json:"todos"`
-	}
-	if err := h.get(ctx, "todos", "/api/v1/todos", nil, &r); err != nil {
-		return nil, err
-	}
-	out := make([]Todo, 0, len(r.Todos))
-	for _, t := range r.Todos {
-		if t.Updated.Before(since) {
-			continue
+	q := url.Values{"limit": {"200"}}
+	seen := map[string]bool{}
+	var out []Todo
+	for {
+		var page struct {
+			Todos   []hubTodo `json:"todos"`
+			Next    string    `json:"next_cursor"`
+			More    bool      `json:"has_more"`
+			Partial bool      `json:"partial"`
 		}
-		out = append(out, todoFromHub(t))
+		if err := h.get(ctx, "todos", "/api/v1/todos", q, &page); err != nil {
+			var e *apiError
+			if q.Has("limit") && !q.Has("cursor") && errors.As(err, &e) && ((e.Status == 501 && e.Code == "todos_pagination_unsupported") || (e.Status == 400 && e.Code == "todos_pagination_manager_required")) {
+				q = url.Values{}
+				continue
+			}
+			return nil, err
+		}
+		if page.Partial {
+			return nil, errors.New("incomplete legacy todo page")
+		}
+		// Creation order is not update order. Filter each page before releasing it.
+		for _, t := range page.Todos {
+			if !t.Updated.Before(since) {
+				out = append(out, todoFromHub(t))
+			}
+		}
+		if page.Next == "" && !page.More {
+			return out, nil
+		}
+		if page.Next == "" || seen[page.Next] || len(page.Todos) == 0 || !q.Has("limit") {
+			return nil, errors.New("invalid legacy todo cursor")
+		}
+		seen[page.Next] = true
+		q.Set("cursor", page.Next)
 	}
-	return out, nil
 }
 
 func todoFromHub(t hubTodo) Todo {

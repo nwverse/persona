@@ -113,7 +113,7 @@ describe("页面收到 worker 的消息", () => {
     deliver(note("allow"));
     answers[0]!({ ok: false, error: "这个请求已经过期，回答没有送到" });
     await settle();
-    expect(posted).toEqual([expect.objectContaining({ title: "无法允许", body: "这个请求已经过期，回答没有送到", url: "/s/m/a" })]);
+    expect(posted).toEqual([expect.objectContaining({ title: "无法允许", body: "这个请求已经过期，回答没有送到", url: "/s/m/a?view=chat" })]);
     expect(toasts).toEqual([]);
   });
 
@@ -177,4 +177,23 @@ it("opens a push for review even from an older Allow notification, and still acc
   const push = { ...perm, tool_input: { command: "git push" } };
   expect(planClick(note("allow"), [push], Date.now())).toBeUndefined();
   expect(planClick(note("deny"), [push], Date.now())).toEqual({ ix: push, allow: false, body: denyBody() });
+});
+
+it("blocks a review card's Allow from the notification but keeps quick Deny (#44271)", async () => {
+  const top = { ...perm, requires_review: true };
+  const mirrored = { ...perm, card: { requires_review: true } };
+  expect(planClick(note("allow"), [top], Date.now())).toBeUndefined();
+  expect(planClick(note("allow"), [mirrored], Date.now())).toBeUndefined();
+  expect(planClick(note("deny"), [top], Date.now())).toEqual({ ix: top, allow: false, body: denyBody() });
+
+  interactions = [top];
+  const allowPort = deliver(note("allow"));
+  expect(allowPort.postMessage).toHaveBeenCalledWith(false);
+  expect(answerCard).not.toHaveBeenCalled();
+
+  const denyPort = deliver(note("deny"));
+  expect(denyPort.postMessage).toHaveBeenCalledWith(true);
+  expect(answerCard).toHaveBeenCalledWith(top, denyBody());
+  answers[0]!({ ok: true, already: false });
+  await settle();
 });

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -33,7 +32,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(_ context.Context, machine, launcher string) (string, string, bool) {
 		agent := map[string]string{"claude": "claude", "cc-relay": "claude", "claude-desktop": "claude", "codex": "codex"}[launcher]
 		return agent, map[string]string{"paseo-mac": "paseo"}[machine], launcher == "claude-desktop" || machine == "old-node"
@@ -42,6 +41,10 @@ func TestVisitorStartsAreKept(t *testing.T) {
 		t.Helper()
 		if r, err := s.VisitorKept(ctx, id); r != root || err != nil {
 			t.Errorf("VisitorKept(%s) = %q, %v; want %q", id, r, err, root)
+		}
+		came, untold := strings.CutPrefix(root, startedFrom)
+		if r, f, err := s.VisitorSource(ctx, id); err != nil || untold && (r != "" || f != came) || !untold && (r != root || f != "") {
+			t.Errorf("VisitorSource(%s) = %q, %q, %v; kept as %q", id, r, f, err, root)
 		}
 	}
 	from, machine := "", "mac"
@@ -88,7 +91,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 			t.Errorf("a start not looked at (%v) was changed or refused: %v", p, err)
 		}
 	}
-	refused := map[string]map[string]any{"codex": {"launcher": "codex"}, "an agent_type": {"agent_type": "codex"}, "unknown launcher": {"launcher": "mystery"},
+	refused := map[string]map[string]any{"conflicting launcher": {"launcher": "codex", "agent_type": "claude"}, "an agent_type": {"agent_type": "codex"}, "unknown launcher": {"launcher": "mystery"},
 		"Claude's desktop app": {"launcher": "claude-desktop"}, "a runtime engine's host": {"launcher": "claude", "host": "paseo"}}
 	for name, p := range refused {
 		if err := start(s, "full", "session.start", p); err == nil || !strings.Contains(err.Error(), "picks its own") || p["session_id"] != nil {
@@ -194,14 +197,15 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	check(s, "not-a-visitors", "")
 
 	restarted := &Service{}
-	restarted.Bind(h)
+	restarted.Bind(h, WithWorkspaceHost(h))
 	check(restarted, "asked", "full")
 	check(restarted, "node-picked", "full")
 	check(restarted, "owner-agent", "")
 
 	flaky := &flakyStore{testStore: h.store}
 	down := &Service{newID: h.allocSessionID}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	flaky.unsaved = true
 	if err := start(down, "full", "session.start", map[string]any{"launcher": "claude"}); err == nil {
 		t.Error("a start whose session could not be kept was made")
@@ -230,7 +234,7 @@ func TestVisitorStartsAreKept(t *testing.T) {
 	if r, err := (&Service{}).VisitorKept(ctx, "x"); r != "" || err != nil {
 		t.Errorf("no store: %q, %v", r, err)
 	}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	full := &record{Key: "ou_v/oc_v", SessionID: "full", FullSession: true, At: time.Now()}
 	s.larkxDMBook().records, s.larkxDMBook().loaded = map[string]*record{full.Key: full}, true
 	check(s, "full", "full")
@@ -291,10 +295,11 @@ func (h stopHost) StopGuestSession(_ context.Context, machine, session string) b
 	return true
 }
 
-// flakyStore is a store whose reads and writes fail while down, and whose writes fail while unsaved.
+// flakyStore is a store whose reads and writes fail while down, and whose writes (of unsavedKey alone) fail while unsaved.
 type flakyStore struct {
 	*testStore
 	down, unsaved bool
+	unsavedKey    string // the only setting whose writes fail
 }
 
 func (f *flakyStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -305,7 +310,7 @@ func (f *flakyStore) Setting(ctx context.Context, key string, out any) (bool, er
 }
 
 func (f *flakyStore) PutSetting(ctx context.Context, key string, v any) error {
-	if f.down || f.unsaved {
+	if f.down || f.unsaved || key != "" && key == f.unsavedKey {
 		return errLost
 	}
 	return f.testStore.PutSetting(ctx, key, v)
@@ -326,7 +331,7 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	ids := 0
 	h.nextSessionID = func() string { ids++; return fmt.Sprint("given-", ids) }
 	s := &Service{newID: h.allocSessionID}
-	s.Bind(h)
+	s.Bind(h, WithWorkspaceHost(h))
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }
 	nothing := func(context.Context, string) (func(string) (bool, error), error) {
 		return func(string) (bool, error) { return false, nil }, nil
@@ -593,7 +598,8 @@ func TestOwnersStartsUnderWay(t *testing.T) {
 	}
 	flaky := &flakyStore{testStore: h.store, down: true}
 	down := &Service{}
-	down.Bind(storeHost{*h, flaky})
+	sh := storeHost{*h, flaky}
+	down.Bind(sh, WithWorkspaceHost(sh))
 	if !down.AdoptsOnlyByID(ctx, "anything") {
 		t.Error("a lost answer's start is guessed while the books cannot be read")
 	}
@@ -625,7 +631,7 @@ func TestOwnersStartsOutliveARestart(t *testing.T) {
 	boot := func() *Service { // the manager (re)started
 		h := storeHost{stopHost{testHost: base, stopped: stopped}, store}
 		s := &Service{newID: h.allocSessionID}
-		s.Bind(h)
+		s.Bind(h, WithWorkspaceHost(h))
 		return s
 	}
 	runs := func(context.Context, string, string) (string, string, bool) { return "claude", "", false }
@@ -704,8 +710,8 @@ func TestStartRequestReadsATypedStart(t *testing.T) {
 
 // A session a start is answered under carries on a conversation when its row names it under other ids (an engine
 // switch's earlier legs, its aliases): no session a start made. While a switch to another engine waits or is under way
-// on the computer, or its sessions cannot be listed, whose a new id is cannot be told. VisitorOf walks the same ids.
-func TestCarriesAndCameFrom(t *testing.T) {
+// on the computer, or its sessions cannot be listed, whose a new id is cannot be told. requestrole.CameFrom walks the same ids.
+func TestCarries(t *testing.T) {
 	switched := proto.Session{SessionID: "codex-2"}
 	switched.SetEngineHistory([]proto.EngineLeg{{SessionID: "claude-1", Agent: "claude"}})
 	aliased := proto.Session{SessionID: "agy-pane"}
@@ -733,12 +739,5 @@ func TestCarriesAndCameFrom(t *testing.T) {
 		if carried != c.carried || (err == nil) != (c.err == "") || err != nil && !strings.Contains(err.Error(), c.err) {
 			t.Errorf("Carries(%d rows, read %v)(%s) = %v, %v; want %v, %q", len(c.rows), c.read, c.id, carried, err, c.carried, c.err)
 		}
-	}
-	got := CameFrom("mac", aliased)
-	switched.SetAliases([]string{"codex-2-old"})
-	got = append(got, CameFrom("mac", switched)...)
-	want := [][2]string{{"mac", ""}, {"mac", "agy-conv"}, {"mac", ""}, {"mac", "claude-1"}, {"mac", "codex-2-old"}}
-	if !slices.Equal(got, want) {
-		t.Errorf("CameFrom = %v, want %v", got, want)
 	}
 }

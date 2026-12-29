@@ -1,15 +1,20 @@
 package persona.feature.assistant
 
 import android.content.res.Resources
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import persona.core.contracts.Session
+import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantRepository
+import persona.core.contracts.api.AssistantSnapshot
 import persona.core.contracts.api.ConversationPin
 import persona.core.designsystem.AppFeedback
 import persona.core.designsystem.FeedbackNotice
@@ -17,6 +22,9 @@ import persona.core.designsystem.FeedbackStyle
 import persona.core.designsystem.Haptic
 import persona.core.designsystem.JToastState
 import persona.core.designsystem.operationFeedback
+import persona.core.domain.conversationGroupOf
+import persona.core.domain.effectiveConversationGroups
+import persona.core.domain.movedConversationGroupTags
 
 /** Existing hub conversation mutations, with the page's optimistic state and feedback callbacks. */
 internal class AssistantConversationMutations(
@@ -35,41 +43,30 @@ internal class AssistantConversationMutations(
             operationFeedback(error).text.resolve(resources), style = FeedbackStyle.Error))
     }
 
-    fun archive(session: Session, archivedWords: String, hide: () -> Unit, restore: () -> Unit) {
-        val api = management ?: return
-        hide()
-        haptics(Haptic.Tap)
-        scope.launch {
-            var finishArchive: suspend (Boolean) -> Unit = {}
-            val wrote = try {
-                finishArchive = repository.beginConversationArchive(session.key, archived = true)
-                api.archiveConversation(session.key)
-                finishArchive(true)
-                if (feedback?.notice(archivedWords, FeedbackStyle.Success) != true)
-                    toast.show(FeedbackNotice(archivedWords, style = FeedbackStyle.Success))
-                true
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { finishArchive(false) }
-                restore()
-                throw cancelled
-            } catch (error: Exception) {
-                finishArchive(false)
-                restore()
-                failed(error)
-                false
-            }
-            if (wrote) {
-                assistantAttempt { repository.refresh() }
-                if (repository.assistant.value.conversations.none { it.key == session.key && !it.archived }) {
-                    restore()
-                } else {
-                    repository.assistant.first { snap ->
-                        snap.conversations.none { it.key == session.key && !it.archived }
-                    }
-                    restore()
-                }
-            }
-        }
+    // One archive/undo state machine for both the page root and the standalone sidebar (#33698).
+    private val archiveCoordinator = ConversationArchiveCoordinator(
+        scope = scope,
+        repository = repository,
+        management = management,
+        haptics = haptics,
+        feedback = feedback,
+        toast = toast,
+        presentError = { error -> failed(error) },
+        // The page scope can be a multi-thread IO scope; all mask/navigation/toast callbacks must stay on the main
+        // thread even though the write state machine runs on that scope (#33698 third-round P0).
+        uiContext = Dispatchers.Main.immediate,
+    )
+
+    fun archive(
+        session: Session,
+        archivedWords: String,
+        undoWords: String,
+        interaction: ConversationArchiveCoordinator.Interaction,
+    ) {
+        // No hub management (demo / unavailable): keep the old silent no-op instead of showing an Undo notice.
+        if (session.unlisted) return
+        management ?: return
+        archiveCoordinator.archive(session.key, archivedWords, undoWords, interaction)
     }
 
     private fun notifySuccess(message: String) {
@@ -78,13 +75,68 @@ internal class AssistantConversationMutations(
         }
     }
 
+    private var previewManagerId: String? by mutableStateOf(null)
+    private var previewTagOverrides: Map<SessionKey, Pair<Long, List<String>>> by mutableStateOf(emptyMap())
+    private var nextPreviewToken: Long = 0L
+
+    /** Applies optimistic group-tag removal while pinning a grouped chat (#45539), scoped to its owning manager. */
+    fun applyPreview(snapshot: AssistantSnapshot): AssistantSnapshot {
+        val overrides = previewTagOverrides
+        if (overrides.isEmpty() || previewManagerId != snapshot.managerId) return snapshot
+        return snapshot.copy(
+            conversations = snapshot.conversations.map { session ->
+                overrides[session.key]?.let { (_, tags) -> session.copy(tags = tags) } ?: session
+            },
+        )
+    }
+
+    private fun stagePinGroupRemoval(managerId: String, key: SessionKey, tags: List<String>): Long {
+        val token = ++nextPreviewToken
+        if (previewManagerId != managerId) {
+            previewTagOverrides = emptyMap()
+            previewManagerId = managerId
+        }
+        previewTagOverrides = previewTagOverrides + (key to (token to tags))
+        return token
+    }
+
+    private fun clearPinGroupRemoval(key: SessionKey, token: Long) {
+        val existing = previewTagOverrides[key] ?: return
+        if (existing.first != token) return
+        val remaining = previewTagOverrides - key
+        previewTagOverrides = remaining
+        if (remaining.isEmpty()) previewManagerId = null
+    }
+
     fun togglePin(session: Session, currentlyPinned: Boolean, currentPins: List<ConversationPin>) {
+        if (session.unlisted) return
         val api = management ?: return
+        val liveSnapshot = repository.assistant.value
+        val originManagerId = liveSnapshot.managerId
         val nextPins = if (currentlyPinned) {
             currentPins.filterNot { it.conversationId == session.sessionId }
         } else {
             listOf(ConversationPin(session.sessionId, session.machineId)) +
                 currentPins.filterNot { it.conversationId == session.sessionId }
+        }
+        // Pinning a chat that currently sits in a sidebar tag group atomically removes its group tag on the hub (#45539).
+        // Mirror that single-slot transition optimistically so the row leaves its tag group immediately and rolls back cleanly on failure.
+        val pinPreviewToken: Long? = if (!currentlyPinned) {
+            val groups = effectiveConversationGroups(
+                setting = liveSnapshot.conversationGroups,
+                tagFilters = liveSnapshot.conversationTagFilters,
+                conditional = liveSnapshot.conversationGroupsConditional,
+            )
+            val liveTags = liveSnapshot.conversations.firstOrNull { it.key == session.key }?.tags ?: session.tags
+            if (conversationGroupOf(liveTags, groups) != null) {
+                movedConversationGroupTags(liveTags, groups, "")?.let { clearedTags ->
+                    stagePinGroupRemoval(originManagerId, session.key, clearedTags)
+                }
+            } else {
+                null
+            }
+        } else {
+            null
         }
         haptics(Haptic.Tap)
         scope.launch {
@@ -98,68 +150,18 @@ internal class AssistantConversationMutations(
                 ))
                 assistantAttempt { repository.refresh() }
             } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { updatePins(currentPins) }
+                withContext(NonCancellable) {
+                    updatePins(currentPins)
+                    if (pinPreviewToken != null) clearPinGroupRemoval(session.key, pinPreviewToken)
+                }
                 throw cancelled
             } catch (error: Exception) {
                 updatePins(currentPins)
+                if (pinPreviewToken != null) clearPinGroupRemoval(session.key, pinPreviewToken)
                 assistantAttempt { repository.refresh() }
                 failed(error)
-            }
-        }
-    }
-
-    fun setLeader(session: Session, leaders: List<String>) {
-        val api = management ?: return
-        val leader = session.sessionId in leaders
-        scope.launch {
-            try {
-                if (leader) api.endDirection(session.key) else api.makeDirection(session.key)
-                notifySuccess(resources.getString(
-                    if (leader) R.string.assistant_ended_direction_notice else R.string.assistant_made_direction_notice,
-                ))
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                failed(error)
-            }
-        }
-    }
-
-    fun endDirectionAndPin(session: Session) {
-        val api = management ?: return
-        scope.launch {
-            try {
-                api.endDirectionAndPin(session.key)
-                notifySuccess(resources.getString(R.string.assistant_converted_to_pin_notice))
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                assistantAttempt { repository.refresh() }
-                failed(error)
-            }
-        }
-    }
-
-    fun fileToDirection(session: Session, directionId: String, directionName: String?) {
-        val api = management ?: return
-        scope.launch {
-            try {
-                api.fileSessionToDirection(session.key, directionId)
-                notifySuccess(
-                    if (directionId.isBlank()) {
-                        resources.getString(R.string.assistant_direction_removed_notice)
-                    } else {
-                        resources.getString(R.string.assistant_direction_filed_notice, directionName ?: directionId)
-                    },
-                )
-                assistantAttempt { repository.refresh() }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                assistantAttempt { repository.refresh() }
-                failed(error)
+            } finally {
+                if (pinPreviewToken != null) clearPinGroupRemoval(session.key, pinPreviewToken)
             }
         }
     }

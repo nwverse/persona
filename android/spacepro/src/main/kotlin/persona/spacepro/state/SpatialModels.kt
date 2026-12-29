@@ -6,10 +6,12 @@ import persona.core.contracts.AgentState
 import persona.core.contracts.ImagePayload
 import persona.core.contracts.InboxFolder
 import persona.core.contracts.InboxSuggestion
+import persona.core.contracts.Injected
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
 import persona.core.contracts.MetricSample
+import persona.core.contracts.ProtocolCompatibility
 import persona.core.contracts.SecondOpinionResponse
 import persona.core.contracts.SecondOpinionStatus
 import persona.core.contracts.Session
@@ -60,6 +62,7 @@ import persona.core.contracts.api.WorktreePrepare
 import persona.core.contracts.api.WorktreeSource
 import persona.core.contracts.parseTime
 import persona.core.contracts.state
+import persona.core.domain.WithdrawnMessages
 import persona.spacepro.photo.PendingPhoto
 import persona.spacepro.photo.PhotoFailure
 import persona.spacepro.photo.PhotoMessage
@@ -85,6 +88,8 @@ enum class HubWebDestination(val routePath: String) {
     Machines("/machines"),
     Extensions("/settings?tab=extensions"),
     TokenUsage("/overview"),
+    // The web fallback already shares this path with Usage. The headset keeps two distinct native pages.
+    Overview("/overview"),
     Settings("/settings"),
 }
 
@@ -94,6 +99,7 @@ sealed interface SubwindowMode {
         val sessionKey: SessionKey,
         val tab: SubwindowTab = SubwindowTab.Terminal,
         val returnWebDestination: HubWebDestination? = null,
+        val returnPrimaryDestination: PrimaryDestination = PrimaryDestination.Assistant,
     ) : SubwindowMode
     data class TerminalPane(
         val paneKey: SessionKey,
@@ -118,7 +124,14 @@ sealed interface WorkspaceMode {
     ) : WorkspaceMode
 }
 
-enum class OptimisticStatus { Processing, Held, Delivered, Failed }
+enum class OptimisticStatus {
+    Sending, Processing, Held, Kept, Delivered, Failed;
+
+    val inFlight: Boolean get() = this == Sending || this == Processing
+    val queued: Boolean get() = this == Held || this == Kept
+    // A kept message is now owned by the server. It cannot be resubmitted as a failed draft.
+    val acceptedByServer: Boolean get() = this == Kept || this == Delivered
+}
 
 data class OptimisticMessage(
     val clientMessageId: String,
@@ -126,7 +139,11 @@ data class OptimisticMessage(
     val status: OptimisticStatus,
     val error: String? = null,
     val photoPaths: List<String> = emptyList(),
-)
+    val refusedByServer: Boolean = false,
+) {
+    override fun toString(): String =
+        "OptimisticMessage(status=$status, hasError=${error != null}, photoCount=${photoPaths.size}, clientMessageId=<redacted>, text=<redacted>)"
+}
 
 data class RemoteScreenTarget(
     val machineId: String,
@@ -260,7 +277,11 @@ data class VoiceOrbState(
     val inputRouteLabel: String = "",
     val captureToken: Long = 0L,
     val stateSeq: Long = 0L,
+    /** The standalone orb keeps the conversation selected when its microphone opened, even across window recreation. */
+    val orbRecipient: SessionKey? = null,
 ) {
+    override fun toString(): String = "VoiceOrbState(status=$status, isListening=$isListening, engineSource=$engineSource)"
+
     val activeTranscript: String
         get() = listOf(finalTranscript.trim(), partialTranscript.trim())
             .filter(String::isNotEmpty)
@@ -280,6 +301,10 @@ internal fun SpatialUiState.withVoiceCapture(capture: VoiceOrbState): SpatialUiS
     voiceState = capture,
     voiceOrb = capture.recognitionState(),
     voiceListening = capture.isListening,
+    bannerNotice = bannerNotice?.takeUnless {
+        it == ORB_REVIEW_PENDING_NOTICE && (capture.captureToken != voiceState.captureToken ||
+            (capture.status != VoiceCaptureStatus.Processing && capture.activeTranscript.isBlank()))
+    },
 )
 
 /** One mute option advertised by an Inbox item (`mutes[]`: `repo`, `chat`, or `sender`). */
@@ -418,7 +443,13 @@ data class TokenUsageSummary(
     val activeWindowsCount: Int = 0,
     val hourlyUsage: UsageHours? = null,
     val projectUsage: UsageProjects? = null,
-)
+) {
+    /** A missing local day is different from a measured zero, even if an older sample is available. */
+    internal fun sampleOn(day: java.time.LocalDate = java.time.LocalDate.now()): UsageDay? {
+        val date = day.toString()
+        return recentDays.lastOrNull { it.date == date }
+    }
+}
 
 data class HubParitySnapshot(
     val inboxItems: List<InboxItemSummary> = emptyList(),
@@ -427,12 +458,17 @@ data class HubParitySnapshot(
     val directions: List<DirectionSummary> = emptyList(),
     val tokenUsage: TokenUsageSummary = TokenUsageSummary(),
     val extensions: List<HubExtension> = emptyList(),
+    // R30-P1-1: Default false until a live listing (or Demo seed) explicitly establishes installed-extension authority.
+    val extensionsAuthoritative: Boolean = false,
     val extensionsCanInstall: Boolean = false,
     val extensionsMarketsEnabled: Boolean = false,
     val subscriptions: List<SubscriptionSummaryLine> = emptyList(),
+    val subscriptionsOwner: String? = null,
+    val subscriptionsByManager: Map<String, List<SubscriptionSummaryLine>> = emptyMap(),
     val machineLoads: Map<String, MetricSample> = emptyMap(),
     val machineMetrics: Map<String, persona.core.contracts.MachineMetrics> = emptyMap(),
     val loading: Boolean = false,
+    val overviewData: OverviewData = OverviewData.Awaiting,
 ) {
     val openInboxCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) { inboxItems.count { !it.done } }
     val openTodosCount: Int by lazy(LazyThreadSafetyMode.PUBLICATION) { todos.count { it.doneAt.isNullOrBlank() } }
@@ -467,6 +503,7 @@ enum class SpatialTerminalControlState {
     Unknown,
     Starting,
     Active,
+    Fitted,
     Busy,
     TakenOver,
     Unsupported,
@@ -484,6 +521,8 @@ data class TerminalSnapshot(
     val cursorCol: Int? = null,
     val controlState: SpatialTerminalControlState = SpatialTerminalControlState.Unknown,
     val controlError: String? = null,
+    // P2-03(R25): Unwrapped logical lines for clipboard export so visual wrapping never splits URL credentials.
+    val copyLines: List<String>? = null,
 )
 
 sealed interface PairingStatus {
@@ -538,12 +577,20 @@ sealed interface TranscriptRow {
         val sourceFingerprint: String? = null,
         val fullSize: Int? = null,
         val starEligible: Boolean = false,
+        val deliveryUnconfirmed: Boolean = false,
     ) : TranscriptRow
+
+    /** Only the display line can reach the timeline, search and inspector, never the model input. */
+    data class SupervisionRow(override val stableId: String, val line: String) : TranscriptRow
 
     data class ToolGroupRow(
         override val stableId: String,
         val steps: List<ToolStepSummary>,
-    ) : TranscriptRow
+    ) : TranscriptRow {
+        // The hub's item count already includes calls, results and thoughts. Never allocate a row per count.
+        val stepCount: Int = steps.sumOf { (it.record?.fold?.items ?: 1).coerceAtLeast(1).toLong() }
+            .coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+    }
 }
 
 data class ToolStepSummary(
@@ -551,7 +598,10 @@ data class ToolStepSummary(
     val name: String,
     val detail: String,
     val isError: Boolean = false,
-)
+    val record: Item? = null,
+) {
+    override fun toString(): String = "ToolStepSummary(isError=$isError, record=<redacted>)"
+}
 
 /** Per-session `/items` tail-load, older-history paging, and full-item expansion state (#22336, Wave 37). */
 data class SessionItemsLoadState(
@@ -659,6 +709,7 @@ enum class SpatialExtensionNoticeKind {
     ContributionSaved,
     ConfigSaved,
     ConfigConflict,
+    ReadOnly,
     SecretSaved,
     SecretCleared,
     HandoffRuleRemoved,
@@ -677,6 +728,10 @@ data class SpatialExtensionCascadePrompt(
     val extensionName: String,
     val dependents: List<ExtensionDependent>,
     val isPack: Boolean = false,
+    val promptToken: Long = 0L,
+    val packMembersFollow: Boolean = false,
+    val packMemberIds: Set<String> = emptySet(),
+    val baselineOwnerExtensionIds: Set<String> = emptySet(),
 )
 
 /** Preserved extension configuration conflict state after `409 settings_moved` or dirty refresh divergence. */
@@ -692,10 +747,13 @@ data class SpatialExtensionConfigConflict(
 /** State for Wave 33 Native Extensions Manager (detail inspection, lifecycle, schema config, write-only secrets, contributions, schedules, handoff rules). */
 data class SpatialExtensionsState(
     val selectedExtensionId: String? = null,
+    val selectedExtensionManager: String? = null,
     val selectedDetail: ExtensionDetail? = null,
     val detailLoading: Boolean = false,
     val detailError: String? = null,
     val draftConfig: JsonObject = JsonObject(emptyMap()),
+    /** R59-P2-5: Effective acknowledged saved config when a pre-reconnect save succeeded before detail reload finished. */
+    val acknowledgedSavedConfig: JsonObject? = null,
     val numberInputs: Map<String, String> = emptyMap(),
     val numberErrors: Map<String, String> = emptyMap(),
     val fieldErrors: Map<String, String> = emptyMap(),
@@ -704,6 +762,9 @@ data class SpatialExtensionsState(
     val globalAutoUpgradesSupported: Boolean = true,
     val globalAutoUpgradesLoaded: Boolean = false,
     val globalAutoUpgrades: Boolean? = null,
+    val globalAutoUpgradesOwner: String? = null,
+    val globalAutoUpgradesOwnerEpoch: Long = 0L,
+    val globalAutoUpgradesLegacyAllowed: Boolean = false,
     val togglingGlobalAutoUpgrades: Boolean = false,
     val mutatingExtension: Boolean = false,
     val savingConfig: Boolean = false,
@@ -712,6 +773,7 @@ data class SpatialExtensionsState(
     val removingHandoffIds: Set<String> = emptySet(),
     val secretSaveEpoch: Long = 0L,
     val configSaveEpoch: Long = 0L,
+    val renamedAliases: Map<Pair<String?, String>, String> = emptyMap(),
     val feedback: SpatialExtensionFeedback? = null,
 )
 
@@ -732,6 +794,10 @@ enum class SpatialMarketNoticeKind {
     OperationCanceled,
     OperationRetried,
     Unsupported,
+    OwnerUnresolved,
+    CatalogOwnerChanged,
+    TargetExtensionNotInstalled,
+    UninstallHasDependents,
 }
 
 data class SpatialMarketFeedback(
@@ -744,12 +810,35 @@ data class SpatialMarketFeedback(
 data class SpatialUninstallPrompt(
     val extensionId: String,
     val extensionName: String,
+    val targetOwner: String? = null,
+    val legacyOwnerAllowed: Boolean = false,
+    val fromMarketCatalog: Boolean = false,
+    val openedFromDetail: Boolean = false,
     val isPack: Boolean = false,
     val resolvingPack: Boolean = false,
     val keepData: Boolean = true,
     val includeMembers: Boolean = false,
     val cascadeDependents: List<ExtensionDependent> = emptyList(),
     val awaitingCascade: Boolean = false,
+    val catalogDestinationId: String? = null,
+    val knownDestinationIds: Set<String> = emptySet(),
+    val declaredPackMemberIds: Set<String> = emptySet(),
+    val installedPackMemberIds: Set<String> = emptySet(),
+    val baselineOwnerInstalledIds: Set<String> = emptySet(),
+    val initialCanonicalId: String = extensionId,
+    val probedCanonicalId: String? = null,
+    val probedCanonicalObsSeq: Long = 0L,
+    val promptToken: Long = 0L,
+)
+
+/** Consent binding captured at render time for confirming a Market install/upgrade preview (R59-P1-3). */
+data class SpatialPreviewConsent(
+    val consentToken: Long,
+    val previewId: String,
+    val operationId: String? = null,
+    val extensionId: String,
+    val targetOwner: String? = null,
+    val upgradeOf: String? = null,
 )
 
 /** Structured report for `409 partial_uninstall` when some pack members could not be removed. */
@@ -770,6 +859,8 @@ data class SpatialRemovalWarningsNotice(
 data class SpatialExtensionMarketsState(
     val activeTab: SpatialExtensionsTab = SpatialExtensionsTab.Installed,
     val catalog: ExtensionCatalog? = null,
+    val catalogOwner: String? = null,
+    val catalogLegacyAllowed: Boolean = false,
     val catalogLoading: Boolean = false,
     val catalogError: String? = null,
     val searchQuery: String = "",
@@ -778,19 +869,63 @@ data class SpatialExtensionMarketsState(
     val marketActionBusy: Boolean = false,
     val marketAddEpoch: Long = 0L,
     val marketTokenEpoch: Long = 0L,
+    val marketOwnerEpoch: Long = 0L,
     val previewTargetMarket: String? = null,
     val previewTargetId: String? = null,
     val previewUpgradeOf: String? = null,
+    val previewTargetOwner: String? = null,
+    val previewLegacyAllowed: Boolean = false,
     val previewing: Boolean = false,
     val activePreview: ExtensionPreview? = null,
+    val previewConsentToken: Long = 0L,
     val committingPreview: Boolean = false,
+    val cancelingOperation: Boolean = false,
     val activeOperation: ExtensionOperation? = null,
+    val activeOperationOwner: String? = null,
     val uninstallPrompt: SpatialUninstallPrompt? = null,
     val uninstalling: Boolean = false,
     val partialUninstall: SpatialPartialUninstallReport? = null,
     val removalWarnings: SpatialRemovalWarningsNotice? = null,
     val feedback: SpatialMarketFeedback? = null,
-)
+) {
+    /** Canonical render-time consent binding for [activePreview] (R59-P1-3 / R60-P1-3). */
+    val activePreviewConsent: SpatialPreviewConsent?
+        get() {
+            val preview = activePreview ?: return null
+            if (previewConsentToken <= 0L) return null
+            val activeOp = activeOperation
+            if (activeOp != null) {
+                if (activeOp.state != ExtensionOperation.NeedsConsent) return null
+                val opPreviewId = activeOp.previewId?.trim()?.takeIf(String::isNotEmpty)
+                val nestedPreviewId = activeOp.preview?.previewId?.trim()?.takeIf(String::isNotEmpty)
+                val renderedPreviewId = preview.previewId.trim()
+                if (opPreviewId != null && renderedPreviewId != opPreviewId) {
+                    return null
+                }
+                if (opPreviewId != null && activeOp.preview != null && nestedPreviewId != opPreviewId) {
+                    return null
+                }
+                if (activeOp.preview != null && nestedPreviewId != renderedPreviewId) {
+                    return null
+                }
+            }
+            val owner = SpatialAssistantGovernanceModel.normalizeManager(
+                activeOperationOwner ?: activeOp?.manager ?: previewTargetOwner,
+            )
+            val extId = preview.manifest?.id?.trim()?.takeIf(String::isNotEmpty)
+                ?: previewTargetId?.trim().orEmpty()
+            val upgOf = previewUpgradeOf?.trim()?.takeIf(String::isNotEmpty)
+                ?: if (preview.upgrade) preview.manifest?.id?.trim()?.takeIf(String::isNotEmpty) else null
+            return SpatialPreviewConsent(
+                consentToken = previewConsentToken,
+                previewId = preview.previewId,
+                operationId = activeOp?.id?.trim()?.takeIf(String::isNotEmpty),
+                extensionId = extId,
+                targetOwner = owner,
+                upgradeOf = upgOf,
+            )
+        }
+}
 
 /** Structured outcome notices for Wave 35 Deep Todos Workbench. */
 enum class SpatialTodoNoticeKind {
@@ -843,10 +978,20 @@ data class SpatialHistoryCursorProgress(
     val nextCursor: TodoHistoryCursor?,
 )
 
+/** Per-to-do on-demand detail read state so narrow Core task summaries never overwrite unknown notes. */
+data class SpatialTodoDetailEntry(
+    val loading: Boolean = false,
+    val loadedRevision: String? = null,
+    val error: String? = null,
+)
+
 /** State for Wave 35 Deep Todos Workbench (edit, priority, due, seen, delete, Done history, decisions, batch queue & watch controls). */
 data class SpatialTodosWorkbenchState(
     val mutatingTodoIds: Set<String> = emptySet(),
     val editSaveEpoch: Long = 0L,
+    val editSaveEpochsByTodoId: Map<String, Long> = emptyMap(),
+    val detailNeededTodoIds: Set<String> = emptySet(),
+    val detailByTodoId: Map<String, SpatialTodoDetailEntry> = emptyMap(),
     val historyTodos: List<Todo> = emptyList(),
     /** Client-side paging progress per manager key (`""` for default manager), bound to the server start cursor. */
     val historyCursorProgress: Map<String, SpatialHistoryCursorProgress> = emptyMap(),
@@ -1193,6 +1338,10 @@ data class SpatialUiState(
     val primaryDestination: PrimaryDestination = PrimaryDestination.Assistant,
     val settingsOpen: Boolean = false,
     val settingsSection: SettingsSection = SettingsSection.Connection,
+    /** Monotonic counter placed BEFORE large rosters so `StateFlow` `equals()` short-circuits in O(1) (`P2-07(R24)`). */
+    val machinesMutationSeq: Long = 0L,
+    /** Monotonic counter placed BEFORE [sessions] so `StateFlow` `equals()` short-circuits in O(1) (`P2-07(R24)`). */
+    val sessionsMutationSeq: Long = 0L,
     val machines: List<Machine> = emptyList(),
     val sessions: List<Session> = emptyList(),
     val mainAssistantSessionId: String? = null,
@@ -1216,6 +1365,7 @@ data class SpatialUiState(
     val remoteScreenRouteEpoch: Long = 0L,
     val hubWebAccess: HubWebAccess? = null,
     val activeWebDestination: HubWebDestination? = null,
+    val overviewLink: SpatialOverviewLink? = null,
     val forceWebParity: Boolean = false,
     val localHubProbe: LocalHubProbeState = LocalHubProbeState(),
     val autoPairingInProgress: Boolean = false,
@@ -1267,6 +1417,9 @@ data class SpatialUiState(
     val pairingTokenInput: String = "",
     val pairingStatus: PairingStatus = PairingStatus.Idle,
     val pendingPairLinkConfirmation: String? = null,
+    val pendingPairLinkResetsRoster: Boolean = false,
+    val pendingPairLinkRetriesSave: Boolean = false,
+    val pendingPairLinkPromptEpoch: Long = 0L,
     val bannerNotice: String? = null,
     val approvalReceipt: SpatialApprovalReceipt? = null,
     val overviewWindowOpen: Boolean = false,
@@ -1278,20 +1431,42 @@ data class SpatialUiState(
     val customDeskPresets: List<SpatialCustomDeskPreset> = emptyList(),
     val activeCustomDeskPresetId: String? = null,
     val hubFeatures: Set<String> = emptySet(),
+    /** The module flags last known for this hub ([HubModuleFlags]), from its hello or its managers roster. */
+    val hubModuleFlags: Set<String> = emptySet(),
     val sessionReviews: Map<SessionKey, SpatialSessionReviewState> = emptyMap(),
     val agentModes: SpatialAgentModesState = SpatialAgentModesState(),
     val swarmBoard: SpatialSwarmBoardState = SpatialSwarmBoardState(),
     val machineTelemetry: SpatialMachineTelemetryState = SpatialMachineTelemetryState(),
+    val machineManagement: SpatialMachineManagementState = SpatialMachineManagementState(),
+    val computerPairing: SpatialComputerPairingState = SpatialComputerPairingState(),
+    val portPreview: SpatialPortPreviewState = SpatialPortPreviewState(),
     val serverSettings: SpatialServerSettingsState = SpatialServerSettingsState(),
     val assistantThreads: SpatialAssistantThreadsState = SpatialAssistantThreadsState(),
     val assistantMemory: SpatialAssistantMemoryState = SpatialAssistantMemoryState(),
     val assistantRoutines: SpatialAssistantRoutinesState = SpatialAssistantRoutinesState(),
     val assistantModels: SpatialAssistantModelsState = SpatialAssistantModelsState(),
+    val assistantGovernance: SpatialAssistantGovernanceState = SpatialAssistantGovernanceState(),
+    val observedDefaultManagerGen: Long = -1L,
+    val observedDefaultManagerId: String? = null,
+    val observedDefaultManagerEpoch: Long = 0L,
+    /**
+     * Immutable machine-roster index owned by this specific [machines] snapshot (`P1-03(R17)`, `R4`):
+     * built off-main-thread before publishing new rosters so overlapping A/B snapshots never evict each other.
+     */
+    val machineIndexHolder: SpatialMachineIndexHolder = SpatialMachineIndexHolder.Empty,
+    /**
+     * Immutable discovered-ports index owned by this specific [sessions] snapshot (`P1-03(R17)`, `R4`):
+     * built off-main-thread before publishing new session lists so overlapping snapshots never evict each other.
+     */
+    val discoveredPortsHolder: SpatialDiscoveredPortsHolder = SpatialDiscoveredPortsHolder.Empty,
     /**
      * Value-transparent cross-copy memo preserving derived session/machine/interaction projections
      * across high-frequency `copy(...)` mutations (`terminalSnapshots`, `drafts`, `voiceState`, notices).
      */
     val projectionMemo: SpatialUiProjectionMemo = SpatialUiProjectionMemo(),
+    val preferMacDesktopWebShell: Boolean = true,
+    val webShellRoute: String = "/",
+    val webShellRouteEpoch: Long = 0L,
 ) {
     /** Clears strictly the top-most visible notice (`bannerNotice`, then `photoNotice`, then `approvalReceipt`). */
     fun withShownNoticeDismissed(): SpatialUiState = when {
@@ -1299,6 +1474,9 @@ data class SpatialUiState(
         photoNotice != null -> copy(photoNotice = null)
         else -> copy(approvalReceipt = null)
     }
+
+    /** Whether this hub's computers offer their live screens. Every entry and an open window ask this. */
+    val screenShareAllowed: Boolean get() = HubModuleFlags.offersLiveScreens(hubModuleFlags)
 
     val quickSwitcherAvailable: Boolean get() = workspaceMode != WorkspaceMode.Unpaired
 
@@ -1311,37 +1489,110 @@ data class SpatialUiState(
     val sessionByKey: Map<SessionKey, Session>
         get() = projectionMemo.sessionIndex(sessions).byKey
 
-    /** O(1) first-occurrence machine lookup index (reused across high-frequency copies). */
+    // P1-10(R18): Per-instance snapshot-owned lazy slots (excluded from data-class copy/equals/hashCode)
+    // so even locally generated copies (e.g. Demo session/removal mutations) that do not attach a fresh
+    // holder NEVER evict another overlapping snapshot's warmed or resolved index!
+    @Volatile
+    private var localMachineIndex: SpatialUiProjectionMemo.MachineIndex? = null
+
+    @Volatile
+    private var localDiscoveredPortsIndex: SpatialUiProjectionMemo.DiscoveredPortsIndex? = null
+
+    private fun resolvedMachineIndex(): SpatialUiProjectionMemo.MachineIndex {
+        machineIndexHolder.matchOrNull(machines)?.let { return it }
+        localMachineIndex?.let { return it }
+        val built = projectionMemo.machineIndex(machines)
+        localMachineIndex = built
+        return built
+    }
+
+    /** O(1) first-occurrence machine lookup index (owned by immutable snapshot; zero A/B cache thrashing). */
     val machineById: Map<String, Machine>
-        get() = projectionMemo.machineIndex(machines).byId
+        get() = resolvedMachineIndex().byId
 
-    /** First-occurrence deduplicated machine roster (cached across high-frequency copies). */
+    /** First-occurrence deduplicated machine roster (owned by immutable snapshot). */
     val deduplicatedMachines: List<Machine>
-        get() = projectionMemo.machineIndex(machines).deduplicated
+        get() = resolvedMachineIndex().deduplicated
 
-    /** First-occurrence deduplicated online machine roster (cached across high-frequency copies). */
+    /** First-occurrence deduplicated online machine roster (owned by immutable snapshot). */
     val onlineMachines: List<Machine>
-        get() = projectionMemo.machineIndex(machines).onlineMachines
+        get() = resolvedMachineIndex().onlineMachines
+
+    /** First-occurrence deduplicated pending computer roster (O(1) cached lookup, `P1-05(R15)`). */
+    val pendingMachines: List<Machine>
+        get() = resolvedMachineIndex().pendingMachines
+
+    /** IDs of pending computers in the first-occurrence deduplicated roster (O(1) cached lookup, `P1-03(R16)`). */
+    val pendingMachineIds: Set<String>
+        get() = resolvedMachineIndex().pendingMachineIds
+
+    /** O(1) lookup of pending computer IDs whose name or displayName matches [name] case-insensitively (`P1-04(R17)`). */
+    internal fun pendingIdsForEquivalentName(name: String): Set<String> {
+        val key = SpatialComputerPairingModel.canonicalNameKey(name)
+        if (key.isEmpty()) return emptySet()
+        return resolvedMachineIndex().pendingIdsByCanonicalName[key].orEmpty()
+    }
+
+    /** First online pending computer, else first pending computer, matching `pendingToConfirm` (O(1) cached lookup, `P1-03(R16)`). */
+    val firstPendingConfirmMachine: Machine?
+        get() = resolvedMachineIndex().firstPendingConfirm
+
+    /** Pre-warms the immutable machine index off the main thread before publishing a roster snapshot (`P1-03(R16/R17)`, `P1-10(R18)`). */
+    fun warmMachineIndex() {
+        if (machineIndexHolder.matchOrNull(machines) != null || localMachineIndex != null) return
+        val built = SpatialUiProjectionMemo.buildMachineIndex(machines)
+        localMachineIndex = built
+        projectionMemo.putMachineIndex(built)
+    }
+
+    /** Returns a copy of this state owning a prebuilt immutable [SpatialMachineIndexHolder] for [nextMachines] (`P1-03(R17)`). */
+    fun withMachinesIndexed(
+        nextMachines: List<Machine>,
+        prebuiltIndex: SpatialMachineIndexHolder = SpatialMachineIndexHolder.of(nextMachines),
+    ): SpatialUiState = copy(
+        machines = nextMachines,
+        machineIndexHolder = prebuiltIndex,
+    )
 
     /** IDs of online machines in the first-occurrence deduplicated roster (O(1) cached lookup). */
     val onlineMachineIds: Set<String>
-        get() = projectionMemo.machineIndex(machines).onlineIds
+        get() = resolvedMachineIndex().onlineIds
 
     /** First online machine in first-occurrence deduplicated order (O(1) cached lookup). */
     val firstOnlineMachine: Machine?
-        get() = projectionMemo.machineIndex(machines).firstOnline
+        get() = resolvedMachineIndex().firstOnline
 
     /** First online machine with Screen Sharing enabled in first-occurrence deduplicated order (O(1) cached lookup). */
     val firstOnlineScreenSharingMachine: Machine?
-        get() = projectionMemo.machineIndex(machines).firstOnlineScreenSharing
+        get() = resolvedMachineIndex().firstOnlineScreenSharing
+
+    /** First confirmed (!pending) machine in first-occurrence deduplicated order (O(1) cached lookup, `P2-06(R21)`). */
+    val firstConfirmedMachine: Machine?
+        get() = resolvedMachineIndex().firstConfirmed
+
+    /** Summary-only diagnostic representation redacting sessions, port titles, drafts, photos, management, and pairing secrets (`P2-07(R21)`, `P2-12(R24)`). */
+    override fun toString(): String =
+        "SpatialUiState(mode=${workspaceMode::class.simpleName}, primaryDestination=$primaryDestination, " +
+            "machines=${machines.size}, sessions=${sessions.size}, drafts=${drafts.size}, " +
+            "pendingPhotos=${pendingPhotos.size}, sendingPhotos=${sendingPhotos.size}, " +
+            "machineManagement=$machineManagement, computerPairing=$computerPairing, portPreview=$portPreview)"
 
     /** Count of online machines in the first-occurrence deduplicated roster (O(1) cached lookup). */
     val onlineMachineCount: Int
-        get() = projectionMemo.machineIndex(machines).onlineCount
+        get() = resolvedMachineIndex().onlineCount
 
     /** Authoritative pending interactions sorted oldest-first (reused across high-frequency copies). */
     val actionableInteractions: List<Interaction>
         get() = projectionMemo.actionable(sessions, pendingInteractions).sorted
+
+    /** Both the floating preview and the cockpit advance through the same oldest-first list. */
+    internal val nextReviewRequest: Interaction?
+        get() {
+            val queue = projectionMemo.actionable(sessions, pendingInteractions)
+            val current = (subwindowMode as? SubwindowMode.NeedsYouReviewer)?.interactionId
+            val index = current?.let(queue.positionById::get) ?: -1
+            return queue.sorted.getOrNull(index + 1) ?: queue.sorted.firstOrNull()
+        }
 
     /** Authoritative pending interactions grouped per session key in oldest-first order (O(1) lookup). */
     val actionableBySession: Map<SessionKey, List<Interaction>>
@@ -1387,6 +1638,67 @@ data class SpatialUiState(
     fun isSessionMuted(session: Session): Boolean =
         projectionMemo.lifecyclePreferences(agentLifecycle).isMuted(session)
 
+    private fun resolvedDiscoveredPortsIndex(): SpatialUiProjectionMemo.DiscoveredPortsIndex {
+        discoveredPortsHolder.matchOrNull(sessions, agentLifecycle.pendingRemovals)?.let { return it }
+        localDiscoveredPortsIndex?.let { return it }
+        val built = projectionMemo.discoveredPorts(sessions, agentLifecycle.pendingRemovals)
+        localDiscoveredPortsIndex = built
+        return built
+    }
+
+    /** O(1) cached listening dev-server ports indexed per machine (`P1-03`, `P1-05`, `R4`). */
+    val discoveredPortsByMachine: Map<String, List<persona.core.contracts.ListeningPort>>
+        get() = resolvedDiscoveredPortsIndex().byMachine
+
+    /** O(1) cached `port -> title` lookup map indexed per machine (`P1-03`, `P1-05`, `R4`). */
+    val listedPortMapByMachine: Map<String, Map<Int, String?>>
+        get() = resolvedDiscoveredPortsIndex().listedPortMapByMachine
+
+    /** Non-blocking O(1) exact-hit peek into this snapshot's owned or worker-built discovered-ports index (`P1-10(R18)`). */
+    internal fun peekDiscoveredPortsIndex(): SpatialUiProjectionMemo.DiscoveredPortsIndex? =
+        discoveredPortsHolder.matchOrNull(sessions, agentLifecycle.pendingRemovals)
+            ?: localDiscoveredPortsIndex
+            ?: projectionMemo.peekDiscoveredPorts(sessions, agentLifecycle.pendingRemovals)
+
+    /** Non-blocking O(1) exact-hit peek for a single machine's listed port map (returns null on miss). */
+    internal fun peekListedPortMapForMachine(machineId: String): Map<Int, String?>? =
+        peekDiscoveredPortsIndex()?.let { idx ->
+            idx.listedPortMapByMachine[machineId].orEmpty()
+        }
+
+    /** Most recent worker-built discovered-ports snapshot (used as O(1) placeholder while an unseeded large list warms asynchronously). */
+    internal fun lastKnownDiscoveredPortsIndex(): SpatialPortPreviewModel.DiscoveredPortsProjection =
+        (discoveredPortsHolder.index ?: localDiscoveredPortsIndex)?.let { idx ->
+            SpatialPortPreviewModel.DiscoveredPortsProjection(
+                byMachine = idx.byMachine,
+                listedPortMapByMachine = idx.listedPortMapByMachine,
+            )
+        } ?: projectionMemo.lastKnownDiscoveredPorts()
+
+    /** Pre-warms the discovered-ports index off the main thread and pins it directly to this snapshot (`P1-03`, `P1-05`, `P1-10(R18)`). */
+    fun warmDiscoveredPortsIndex() {
+        if (discoveredPortsHolder.matchOrNull(sessions, agentLifecycle.pendingRemovals) != null ||
+            localDiscoveredPortsIndex != null
+        ) {
+            return
+        }
+        val built = SpatialUiProjectionMemo.buildDiscoveredPortsIndex(sessions, agentLifecycle.pendingRemovals)
+        localDiscoveredPortsIndex = built
+        projectionMemo.putDiscoveredPorts(built)
+    }
+
+    /**
+     * Attaches an off-lock prebuilt [SpatialDiscoveredPortsHolder] directly onto this immutable snapshot
+     * when `(sessions, pendingRemovals)` identity still matches (`P2-08(R22)`), bypassing `StateFlow`
+     * value-transparent equality elision on [SpatialDiscoveredPortsHolder].
+     */
+    internal fun attachDiscoveredPortsIndex(holder: SpatialDiscoveredPortsHolder): Boolean {
+        val matched = holder.matchOrNull(sessions, agentLifecycle.pendingRemovals) ?: return false
+        localDiscoveredPortsIndex = matched
+        projectionMemo.putDiscoveredPorts(matched)
+        return true
+    }
+
     val agentSessions: List<Session>
         get() = projectionMemo.agentSessions(
             sessions = sessions,
@@ -1428,6 +1740,69 @@ data class SpatialUiState(
 }
 
 /**
+ * Value-transparent immutable holder attaching a prebuilt [SpatialUiProjectionMemo.MachineIndex]
+ * directly to the owning [SpatialUiState] snapshot (`P1-03(R17)`, `R4`) so overlapping roster
+ * snapshots A and B never evict each other from a shared single-slot cache.
+ */
+class SpatialMachineIndexHolder internal constructor(
+    internal val index: SpatialUiProjectionMemo.MachineIndex?,
+) {
+    internal fun matchOrNull(machines: List<Machine>): SpatialUiProjectionMemo.MachineIndex? {
+        val idx = index ?: return null
+        return if (idx.machinesRef === machines && idx.machinesSize == machines.size) idx else null
+    }
+
+    override fun equals(other: Any?): Boolean = other is SpatialMachineIndexHolder
+    override fun hashCode(): Int = 0
+    override fun toString(): String = "SpatialMachineIndexHolder"
+
+    companion object {
+        val Empty = SpatialMachineIndexHolder(null)
+
+        fun of(machines: List<Machine>): SpatialMachineIndexHolder =
+            SpatialMachineIndexHolder(SpatialUiProjectionMemo.buildMachineIndex(machines))
+    }
+}
+
+/**
+ * Value-transparent immutable holder attaching a prebuilt [SpatialUiProjectionMemo.DiscoveredPortsIndex]
+ * directly to the owning [SpatialUiState] snapshot (`P1-03(R17)`, `R4`).
+ */
+class SpatialDiscoveredPortsHolder internal constructor(
+    internal val index: SpatialUiProjectionMemo.DiscoveredPortsIndex?,
+) {
+    internal fun matchOrNull(
+        sessions: List<Session>,
+        removals: Set<SessionKey>,
+    ): SpatialUiProjectionMemo.DiscoveredPortsIndex? {
+        val idx = index ?: return null
+        return if (idx.sessionsRef === sessions &&
+            idx.sessionsSize == sessions.size &&
+            idx.removalsRef === removals &&
+            idx.removalsSize == removals.size
+        ) {
+            idx
+        } else {
+            null
+        }
+    }
+
+    override fun equals(other: Any?): Boolean = other is SpatialDiscoveredPortsHolder
+    override fun hashCode(): Int = 0
+    override fun toString(): String = "SpatialDiscoveredPortsHolder"
+
+    companion object {
+        val Empty = SpatialDiscoveredPortsHolder(null)
+
+        fun of(
+            sessions: List<Session>,
+            removals: Set<SessionKey>,
+        ): SpatialDiscoveredPortsHolder =
+            SpatialDiscoveredPortsHolder(SpatialUiProjectionMemo.buildDiscoveredPortsIndex(sessions, removals))
+    }
+}
+
+/**
  * Lock-free, value-transparent projection cache carried across immutable [SpatialUiState.copy] chains.
  * High-frequency updates (`terminalSnapshots` at 15–30 Hz, composer `drafts`, voice meter) keep identical
  * `sessions`, `machines`, and `pendingInteractions` references, hitting `@Volatile` entries in O(1)
@@ -1448,10 +1823,15 @@ class SpatialUiProjectionMemo {
         val machinesSize: Int,
         val byId: Map<String, Machine>,
         val deduplicated: List<Machine>,
+        val pendingMachines: List<Machine>,
+        val pendingMachineIds: Set<String>,
+        val pendingIdsByCanonicalName: Map<String, Set<String>>,
+        val firstPendingConfirm: Machine?,
         val onlineMachines: List<Machine>,
         val onlineIds: Set<String>,
         val firstOnline: Machine?,
         val firstOnlineScreenSharing: Machine?,
+        val firstConfirmed: Machine?,
         val onlineCount: Int,
     )
 
@@ -1486,6 +1866,7 @@ class SpatialUiProjectionMemo {
         val pendingSize: Int,
         val rawPendingSessionKeys: Set<SessionKey>,
         val sorted: List<Interaction>,
+        val positionById: Map<String, Int>,
         val bySession: Map<SessionKey, List<Interaction>>,
         val countBySession: Map<SessionKey, Int>,
         val countByMachine: Map<String, Int>,
@@ -1498,6 +1879,15 @@ class SpatialUiProjectionMemo {
         val todosRef: List<Todo>,
         val todosSize: Int,
         val followUpIndices: Set<Int>,
+    )
+
+    internal class DiscoveredPortsIndex(
+        val sessionsRef: List<Session>,
+        val sessionsSize: Int,
+        val removalsRef: Set<SessionKey>,
+        val removalsSize: Int,
+        val byMachine: Map<String, List<persona.core.contracts.ListeningPort>>,
+        val listedPortMapByMachine: Map<String, Map<Int, String?>>,
     )
 
     private class AssistantListEntry(
@@ -1554,6 +1944,52 @@ class SpatialUiProjectionMemo {
     @Volatile private var agentTreeCache: AgentTreeEntry? = null
     @Volatile private var activeAssistantCache: ActiveAssistantEntry? = null
     @Volatile private var todoFollowUpCache: TodoFollowUpEntry? = null
+    @Volatile private var discoveredPortsCache: DiscoveredPortsIndex? = null
+
+    internal fun peekDiscoveredPorts(
+        sessions: List<Session>,
+        removals: Set<SessionKey>,
+    ): DiscoveredPortsIndex? {
+        val cached = discoveredPortsCache ?: return null
+        return if (cached.sessionsRef === sessions &&
+            cached.sessionsSize == sessions.size &&
+            cached.removalsRef === removals &&
+            cached.removalsSize == removals.size
+        ) {
+            cached
+        } else {
+            null
+        }
+    }
+
+    internal fun lastKnownDiscoveredPorts(): SpatialPortPreviewModel.DiscoveredPortsProjection {
+        val cached = discoveredPortsCache ?: return SpatialPortPreviewModel.DiscoveredPortsProjection.EMPTY
+        return SpatialPortPreviewModel.DiscoveredPortsProjection(
+            byMachine = cached.byMachine,
+            listedPortMapByMachine = cached.listedPortMapByMachine,
+        )
+    }
+
+    internal fun warmDiscoveredPorts(
+        sessions: List<Session>,
+        removals: Set<SessionKey>,
+    ): DiscoveredPortsIndex = discoveredPorts(sessions, removals)
+
+    internal fun putDiscoveredPorts(index: DiscoveredPortsIndex) {
+        discoveredPortsCache = index
+    }
+
+    internal fun putMachineIndex(index: MachineIndex) {
+        machineIndexCache = index
+    }
+
+    internal fun discoveredPorts(
+        sessions: List<Session>,
+        removals: Set<SessionKey>,
+    ): DiscoveredPortsIndex {
+        peekDiscoveredPorts(sessions, removals)?.let { return it }
+        return buildDiscoveredPortsIndex(sessions, removals).also { discoveredPortsCache = it }
+    }
 
     internal fun sessionIndex(sessions: List<Session>): SessionIndex {
         val cached = sessionIndexCache
@@ -1574,42 +2010,114 @@ class SpatialUiProjectionMemo {
         return SessionIndex(sessions, size, byKey, lastByKey, assistantKeys, stubKeys).also { sessionIndexCache = it }
     }
 
+    internal fun warmMachineIndex(machines: List<Machine>): MachineIndex = machineIndex(machines)
+
     internal fun machineIndex(machines: List<Machine>): MachineIndex {
         val cached = machineIndexCache
         val size = machines.size
         if (cached != null && cached.machinesRef === machines && cached.machinesSize == size) {
             return cached
         }
-        val byId = LinkedHashMap<String, Machine>(size)
-        val deduplicated = ArrayList<Machine>(size)
-        val online = ArrayList<Machine>(size)
-        val onlineIds = HashSet<String>(size)
-        var firstOnline: Machine? = null
-        var firstOnlineScreenSharing: Machine? = null
-        for (machine in machines) {
-            if (byId.putIfAbsent(machine.id, machine) == null) {
-                deduplicated.add(machine)
-                if (machine.online) {
-                    online.add(machine)
-                    onlineIds.add(machine.id)
-                    if (firstOnline == null) firstOnline = machine
-                    if (firstOnlineScreenSharing == null && machine.computer?.screenSharing == true) {
-                        firstOnlineScreenSharing = machine
+        return buildMachineIndex(machines).also { machineIndexCache = it }
+    }
+
+    companion object {
+        internal fun buildAssistantSessions(sessions: List<Session>): List<Session> =
+            sessions
+                .filter { it.assistant }
+                .map { it to (parseTime(it.updatedAt)?.toEpochMilli() ?: 0L) }
+                .sortedByDescending { it.second }
+                .map { it.first }
+
+        internal fun buildDiscoveredPortsIndex(
+            sessions: List<Session>,
+            removals: Set<SessionKey>,
+        ): DiscoveredPortsIndex {
+            val built = SpatialPortPreviewModel.buildDiscoveredPortsIndex(
+                sessions = sessions,
+                excludedSessionKeys = removals,
+            )
+            return DiscoveredPortsIndex(
+                sessionsRef = sessions,
+                sessionsSize = sessions.size,
+                removalsRef = removals,
+                removalsSize = removals.size,
+                byMachine = built.byMachine,
+                listedPortMapByMachine = built.listedPortMapByMachine,
+            )
+        }
+
+        internal fun buildMachineIndex(machines: List<Machine>): MachineIndex {
+            val size = machines.size
+            val byId = LinkedHashMap<String, Machine>(size)
+            val deduplicated = ArrayList<Machine>(size)
+            val pending = ArrayList<Machine>()
+            val pendingIds = HashSet<String>()
+            val pendingByName = HashMap<String, MutableSet<String>>()
+            var firstOnlinePending: Machine? = null
+            var firstAnyPending: Machine? = null
+            val online = ArrayList<Machine>(size)
+            val onlineIds = HashSet<String>(size)
+            var firstOnline: Machine? = null
+            var firstOnlineScreenSharing: Machine? = null
+            var firstConfirmed: Machine? = null
+            for (machine in machines) {
+                if (byId.putIfAbsent(machine.id, machine) == null) {
+                    deduplicated.add(machine)
+                    if (machine.pending) {
+                        pending.add(machine)
+                        pendingIds.add(machine.id)
+                        val nameKey = SpatialComputerPairingModel.canonicalNameKey(machine.name)
+                        if (nameKey.isNotEmpty()) {
+                            pendingByName.getOrPut(nameKey) { HashSet() }.add(machine.id)
+                        }
+                        val displayKey = SpatialComputerPairingModel.canonicalNameKey(machine.displayName)
+                        if (displayKey.isNotEmpty() && displayKey != nameKey) {
+                            pendingByName.getOrPut(displayKey) { HashSet() }.add(machine.id)
+                        }
+                        if (firstAnyPending == null) firstAnyPending = machine
+                        if (firstOnlinePending == null && machine.online) firstOnlinePending = machine
+                    } else if (firstConfirmed == null) {
+                        firstConfirmed = machine
+                    }
+                    // P2-12: Exclude unconfirmed pending computers from ready-online indices
+                    // (Remote Screen, Quick Switcher, Agents picker, Desk Presets).
+                    if (machine.online && !machine.pending) {
+                        online.add(machine)
+                        onlineIds.add(machine.id)
+                        if (firstOnline == null) firstOnline = machine
+                        if (firstOnlineScreenSharing == null && machine.computer?.screenSharing == true) {
+                            firstOnlineScreenSharing = machine
+                        }
                     }
                 }
             }
+            val frozenByName = if (pendingByName.isEmpty()) {
+                emptyMap()
+            } else {
+                val out = HashMap<String, Set<String>>(pendingByName.size)
+                for ((k, v) in pendingByName) {
+                    out[k] = java.util.Collections.unmodifiableSet(v)
+                }
+                java.util.Collections.unmodifiableMap(out)
+            }
+            return MachineIndex(
+                machinesRef = machines,
+                machinesSize = size,
+                byId = if (byId.isEmpty()) emptyMap() else java.util.Collections.unmodifiableMap(byId),
+                deduplicated = java.util.Collections.unmodifiableList(deduplicated),
+                pendingMachines = if (pending.isEmpty()) emptyList() else java.util.Collections.unmodifiableList(pending),
+                pendingMachineIds = if (pendingIds.isEmpty()) emptySet() else java.util.Collections.unmodifiableSet(pendingIds),
+                pendingIdsByCanonicalName = frozenByName,
+                firstPendingConfirm = firstOnlinePending ?: firstAnyPending,
+                onlineMachines = java.util.Collections.unmodifiableList(online),
+                onlineIds = if (onlineIds.isEmpty()) emptySet() else java.util.Collections.unmodifiableSet(onlineIds),
+                firstOnline = firstOnline,
+                firstOnlineScreenSharing = firstOnlineScreenSharing,
+                firstConfirmed = firstConfirmed,
+                onlineCount = online.size,
+            )
         }
-        return MachineIndex(
-            machinesRef = machines,
-            machinesSize = size,
-            byId = byId,
-            deduplicated = java.util.Collections.unmodifiableList(deduplicated),
-            onlineMachines = java.util.Collections.unmodifiableList(online),
-            onlineIds = if (onlineIds.isEmpty()) emptySet() else java.util.Collections.unmodifiableSet(onlineIds),
-            firstOnline = firstOnline,
-            firstOnlineScreenSharing = firstOnlineScreenSharing,
-            onlineCount = online.size,
-        ).also { machineIndexCache = it }
     }
 
     internal fun lifecyclePreferences(agentLifecycle: SpatialAgentLifecycleState): LifecyclePreferenceIndex {
@@ -1672,7 +2180,9 @@ class SpatialUiProjectionMemo {
         var assistantCount = 0
         var agentCount = 0
         val assistantKeys = sIdx.assistantKeys
-        for (interaction in sorted) {
+        val positionById = HashMap<String, Int>(sorted.size)
+        for ((index, interaction) in sorted.withIndex()) {
+            val _ = positionById.putIfAbsent(interaction.id, index)
             bySession.getOrPut(interaction.sessionKey) { ArrayList(2) }.add(interaction)
             val machineId = interaction.sessionKey.machineId
             countByMachine[machineId] = (countByMachine[machineId] ?: 0) + 1
@@ -1690,6 +2200,7 @@ class SpatialUiProjectionMemo {
             pendingSize = pendingSize,
             rawPendingSessionKeys = java.util.Collections.unmodifiableSet(rawPendingKeys),
             sorted = sorted,
+            positionById = positionById,
             bySession = immutableBySession,
             countBySession = countBySession,
             countByMachine = countByMachine,
@@ -1734,13 +2245,13 @@ class SpatialUiProjectionMemo {
         if (cached != null && cached.sessionsRef === sessions && cached.sessionsSize == size) {
             return cached.list
         }
-        val computed = sessions
-            .filter { it.assistant }
-            .map { it to (parseTime(it.updatedAt)?.toEpochMilli() ?: 0L) }
-            .sortedByDescending { it.second }
-            .map { it.first }
+        val computed = buildAssistantSessions(sessions)
         assistantListCache = AssistantListEntry(sessions, size, computed)
         return computed
+    }
+
+    internal fun putAssistantSessions(sessions: List<Session>, list: List<Session>) {
+        assistantListCache = AssistantListEntry(sessions, sessions.size, list)
     }
 
     internal fun agentSessions(
@@ -2026,7 +2537,9 @@ private fun collectAttachedUserPhotos(sorted: List<Item>, index: Int, raw: Strin
     if (paths.isEmpty() && !PhotoMessage.hasImageBlock(raw)) {
         return AttachedUserPhotos(0, emptyList(), emptyMap(), emptyList())
     }
-    fun isUserImage(i: Int) = sorted.getOrNull(i)?.let { it.role == "user" && it.kind == "image" } == true
+    fun isUserImage(i: Int) = sorted.getOrNull(i)?.let {
+        it.role == "user" && it.kind == "image" && it.toolUseId == null
+    } == true
     val indices = mutableListOf<Int>()
     var before = index - 1
     while (isUserImage(before)) { indices += before; before-- }
@@ -2044,13 +2557,6 @@ private fun collectAttachedUserPhotos(sorted: List<Item>, index: Int, raw: Strin
     )
 }
 
-private fun isSeqSorted(items: List<Item>): Boolean {
-    for (i in 1 until items.size) {
-        if (items[i].seq < items[i - 1].seq) return false
-    }
-    return true
-}
-
 /**
  * Projects raw wire items + optimistic local bubbles into UI rows while enforcing Super Rule 2:
  * tool calls, thinking, and folded runs collapse into a single summary row by default.
@@ -2065,16 +2571,29 @@ fun projectTranscriptRows(
 
     fun flushTools() {
         if (pendingSteps.isEmpty()) return
-        rows += TranscriptRow.ToolGroupRow(stableId = "tools-${pendingSteps.first().id}", steps = pendingSteps.toList())
+        // A folded replay uses fold:<first item id>. Keep the same disclosure while the live turn settles.
+        val first = pendingSteps.first()
+        val anchor = if (first.record?.kind == "fold") first.id.removePrefix("fold:") else first.id
+        rows += TranscriptRow.ToolGroupRow(stableId = "tools-$anchor", steps = pendingSteps.toList())
         pendingSteps.clear()
     }
 
-    val sorted = if (isSeqSorted(items)) items else items.sortedBy { it.seq }
+    // Keep withdrawn entries for echo reconciliation below, never for rendering, starring or photo grouping.
+    val hidden = WithdrawnMessages.hiddenItemIds(items)
+    val visible = if (hidden.isEmpty()) items else items.filterNot { it.id in hidden }
+    val sorted = withoutFoldedCopies(inTranscriptOrder(visible))
     val attachedPhotosByTextIndex = HashMap<Int, AttachedUserPhotos>()
     val absorbedImageIndices = HashSet<Int>()
+    var legacySupervisionByIndex: HashMap<Int, Injected>? = null
     for (index in sorted.indices) {
         val item = sorted[index]
         if (item.role == "user" && item.kind == "text") {
+            if (item.isSpatialSupervisionNotice()) continue
+            val legacy = legacySupervisionNoticeOf(item)
+            if (legacy != null) {
+                (legacySupervisionByIndex ?: HashMap<Int, Injected>().also { legacySupervisionByIndex = it })[index] = legacy
+                continue
+            }
             val attached = collectAttachedUserPhotos(sorted, index, item.text.orEmpty())
             if (attached.count > 0 || attached.absorbedIndices.isNotEmpty()) {
                 attachedPhotosByTextIndex[index] = attached
@@ -2085,31 +2604,29 @@ fun projectTranscriptRows(
 
     for (index in sorted.indices) {
         val item = sorted[index]
+        // A public update without any adjacent work is a reply in its own right. A later action will
+        // fold it into the disclosure, and the star eligibility rule below still excludes narration.
+        val publicUpdate = item.kind == "text" && item.role == "assistant" && item.narration == true &&
+            item.codexHeartbeatQuiet != true && pendingSteps.isEmpty() &&
+            sorted.getOrNull(index + 1).let { it == null || it.kind == "notice" || it.role == "user" && it.kind == "text" }
+        if (!publicUpdate && item.isSpatialWork()) {
+            item.spatialWorkStep()?.let(pendingSteps::add)
+            continue
+        }
         when (item.kind) {
-            "tool_use", "tool_result", "thinking", "fold" -> {
-                val count = item.fold?.let { maxOf(1, it.tools + it.thoughts + it.items) } ?: 1
-                val stepName = item.toolName?.takeIf(String::isNotBlank) ?: item.kind
-                val stepDetail = item.text?.trim()?.take(180).orEmpty()
-                if (item.kind == "fold" && count > 1) {
-                    repeat(count) { idx ->
-                        pendingSteps += ToolStepSummary(
-                            id = "${item.id}-$idx",
-                            name = stepName,
-                            detail = if (idx == 0) stepDetail else "",
-                            isError = item.isError == true,
-                        )
-                    }
-                } else {
-                    pendingSteps += ToolStepSummary(
-                        id = item.id,
-                        name = stepName,
-                        detail = stepDetail,
-                        isError = item.isError == true,
-                    )
-                }
-            }
             "text", "notice", "recap" -> {
                 val isUser = item.role == "user"
+                val legacyNotice = legacySupervisionByIndex?.get(index)
+                if (item.isSpatialSupervisionNotice() || legacyNotice != null) {
+                    flushTools()
+                    val displayLine = if (legacyNotice != null) {
+                        ProtocolCompatibility.stripSupervisionTags(legacyNotice.line).trim()
+                    } else {
+                        item.spatialSupervisionDisplayLine()
+                    }
+                    rows += TranscriptRow.SupervisionRow(item.id, displayLine)
+                    continue
+                }
                 val raw = item.text.orEmpty()
                 val shown = if (isUser && item.kind == "text") PhotoMessage.shown(raw) else null
                 val body = (shown?.text ?: raw).trim()
@@ -2119,7 +2636,7 @@ fun projectTranscriptRows(
                 flushTools()
                 val starEligible = item.kind == "text" &&
                     item.role in setOf("user", "assistant") &&
-                    item.injected == null &&
+                    item.effectiveSpatialInjected() == null &&
                     item.wake != true &&
                     item.narration != true &&
                     !item.id.startsWith("realtime-")
@@ -2170,6 +2687,7 @@ fun projectTranscriptRows(
                 isUser = true,
                 text = msg.text,
                 optimisticStatus = msg.status,
+                deliveryUnconfirmed = msg.error == "no_receipt",
                 imageCount = msg.photoPaths.size,
             )
         }

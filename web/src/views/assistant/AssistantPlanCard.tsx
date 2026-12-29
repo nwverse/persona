@@ -43,7 +43,7 @@ import { machineStartBlocked, planOffersUltracode, ULTRACODE_FEATURE } from "../
 import { CardHead, CardQuestion } from "../../ui/CardHead";
 import { Button, cx, Loading, toast } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
-import { UltracodeChip } from "../chat/Ultracode";
+import { UltracodeChip } from "../chat/UltracodeChip";
 import { formatList, t } from "../../i18n";
 import { lazyPage } from "../../lib/lazy-page";
 import { TaskWorkspaceEditor, TaskWorkspaceLine } from "./TaskWorkspace";
@@ -306,6 +306,10 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
     if (!plan.tasks[i]!.skipped && (c.certainty === "confirmed" || c.isPreSkipped)) skipIndices.push(i);
     if (c.suspected && activeOverrides[i]) allowOverlapIndices.push(i);
   });
+  const onDismiss = () => run(() => dismissPlan(plan));
+  const dismissLabel = partial
+    ? `${t("assistant-tasks.plan_dismiss")} (${plan.tasks.filter((task) => task.permission_deferred).length})`
+    : t("assistant-tasks.plan_dismiss");
   const startCount = activeIndicesSet.size;
   const hasAnySkipped = startCount < plan.tasks.length;
   const singleSuspected = plan.tasks.length === 1 && startCount === 0 && Boolean(classifications[0]?.suspected);
@@ -660,10 +664,10 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
             <button
               type="button"
               data-plan-overlap-dismiss
-              onClick={() => run(() => dismissPlan(plan))}
+              onClick={onDismiss}
               className="whitespace-nowrap font-semibold underline underline-offset-2 hover:opacity-80"
             >
-              {t("assistant-tasks.plan_dismiss")}
+              {dismissLabel}
             </button>
           </div>
         </div>
@@ -706,16 +710,16 @@ export function PlanCardView({ plan, remember, scheduleGrant, editing, ultraChoi
                   {t("assistant-tasks.plan_edit")}
                 </Button>
               )}
-              <Button tone="accent" testId="plan-primary" busy={busy} onClick={() => run(() => dismissPlan(plan))} className="whitespace-nowrap">
-                {t("assistant-tasks.plan_dismiss")}
+              <Button tone="accent" testId="plan-primary" busy={busy} onClick={onDismiss} className="whitespace-nowrap">
+                {dismissLabel}
               </Button>
             </div>
           </>
         ) : (
           <>
-            {!partial && <Button tone="quiet" disabled={busy} onClick={() => run(() => dismissPlan(plan))} className="whitespace-nowrap">
-              {t("assistant-tasks.plan_dismiss")}
-            </Button>}
+            <Button testId="plan-dismiss" tone="quiet" disabled={busy} onClick={onDismiss} className="whitespace-nowrap">
+              {dismissLabel}
+            </Button>
             <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
               <Button disabled={busy} onClick={() => setEditing(true)} className="whitespace-nowrap">
                 {preview?.blocked_count ? t("assistant-tasks.plan_permission_adjust") : t("assistant-tasks.plan_edit")}
@@ -850,13 +854,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
       } else if (recData) {
         if (recData.auto_machine_id) {
           const autoRec = recData.recommendations.find((r) => r.machine_id === recData.auto_machine_id);
-          const detail = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
-          if (recData.hub_fallback) {
-            placementTone = "warn";
-            placementNote = detail || t("assistant-tasks.plan_machine_hub_fallback", { name: autoName });
-          } else {
-            placementNote = detail;
-          }
+          placementNote = recData.auto_reason.trim() || formatRecommendationSummary(autoRec);
         } else {
           placementTone = "warn";
           placementNote = t("assistant-tasks.plan_machine_no_match");
@@ -898,7 +896,7 @@ function PlanTaskRow({ n, planId, taskIndex, conversation, open, task, permissio
           </span>
         ))}
         <span data-plan-task-permission className={cx("inline-flex h-6 items-center rounded-full px-2 text-label", permission?.reason ? "bg-orange-tint text-orange" : task.readonly ? "bg-accent-tint text-accent" : "bg-field text-ink-2")}>
-          {task.readonly ? t("assistant-tasks.readonly") : permission?.source === "native" ? t("assistant-tasks.plan_permission_native") : permissionMode ? agentApprovalModeTitle(permissionMode) : t("assistant-tasks.perm_default")}
+          {task.readonly ? t("assistant-tasks.readonly") : permission?.source === "native" ? t("assistant-tasks.plan_permission_native") : permissionMode ? agentApprovalModeTitle(permissionMode) : t("assistant-tasks.perm_inherited")}
         </span>
         {ultra && <UltracodeChip on={ultra.on} blocked={ultra.blocked} usesDefault={ultra.usesDefault} disabled={busy} onChange={onUltra} />}
       </div>

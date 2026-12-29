@@ -234,7 +234,7 @@ func TestStageSummaryShowsCurrentBlocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := SummaryOf(p); got.State != assistantwire.RolePipelineNeedsUser || got.LastFinding != "The computer is offline." {
+	if got := SummaryOf(p); got.State != assistantwire.RolePipelineNeedsUser || got.LastFinding == "" || got.LastFinding != got.HumanReason || !strings.Contains(got.TechnicalDetail, "The computer is offline.") {
 		t.Fatalf("blocked stage: %+v", got)
 	}
 }
@@ -404,6 +404,47 @@ func TestHandoffDraftPreservesBypassAcrossReadonlyRework(t *testing.T) {
 	}
 }
 
+func TestHandoffDraftInitialWriterAfterReadonlyStage(t *testing.T) {
+	p := testPipeline(t, 1)
+	p.Current = 1
+	p.StageSessions = []assistantwire.RolePipelineStageSession{
+		{StageIndex: 0, MachineID: "box", SessionID: "investigate-1", Cwd: "/code/task-1", ReadOnly: true},
+	}
+	prev := p.StageSessions[0]
+	lookup := func(machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
+		return assistantwire.ResolvedLaunchWire{
+			Machine: "box", Runtime: "claude", Todo: string(p.TodoID), Workdir: "/code/task-1",
+			Capability: "readonly", LegacyMode: "plan",
+		}, true
+	}
+
+	// Global full access granted by ConfirmedFn -> full / bypassPermissions.
+	fullDraft, _, _ := HandoffDraft(p, p.Stages[1], prev, "bypassPermissions", "full", lookup)
+	if fullDraft.Capability != "full" || fullDraft.LegacyPermissionMode != "bypassPermissions" {
+		t.Fatalf("full access handoff draft = %+v, want full/bypassPermissions", fullDraft)
+	}
+
+	// Restricted context / non-full tier returns ("", "workspace") -> stays workspace-bound.
+	restrictedDraft, _, _ := HandoffDraft(p, p.Stages[1], prev, "", "workspace", lookup)
+	if restrictedDraft.Capability != "workspace" || restrictedDraft.LegacyPermissionMode != "" {
+		t.Fatalf("restricted handoff draft = %+v, want workspace/empty", restrictedDraft)
+	}
+
+	// Explicit role lower mode returns ("", "") with no prior writer -> leaves Capability unset so role preset wins.
+	roleBoundDraft, _, _ := HandoffDraft(p, p.Stages[1], prev, "", "", lookup)
+	if roleBoundDraft.Capability != "" || roleBoundDraft.LegacyPermissionMode != "" {
+		t.Fatalf("role-bound handoff draft = %+v, want empty/empty", roleBoundDraft)
+	}
+
+	// WorkerDraft itself no longer hardcodes workspace for writable stages while keeping readonly/plan for readonly stages.
+	if w := WorkerDraft(p, p.Stages[1], "box", "/code/task-1"); w.Capability != "" || w.LegacyPermissionMode != "" {
+		t.Fatalf("writable WorkerDraft = %+v, want unset capability and mode", w)
+	}
+	if ro := WorkerDraft(p, p.Stages[0], "box", "/code/task-1"); !ro.ReadonlyWork || ro.Capability != "readonly" || ro.LegacyPermissionMode != "plan" {
+		t.Fatalf("readonly WorkerDraft = %+v, want readonly/plan", ro)
+	}
+}
+
 func TestIsReleasedReadonlyStageCandidate(t *testing.T) {
 	p := testPipeline(t, 2)
 	p.StageSessions = []assistantwire.RolePipelineStageSession{
@@ -545,5 +586,100 @@ func TestStageMessageNotesTruncationAndReworkChecklist(t *testing.T) {
 	roMsg := StageMessage(ro, 0, "en", "Audit", "notes")
 	if strings.Contains(roMsg, "combined boundary regression test") {
 		t.Fatalf("read-only stage rework prompt must not demand regression tests, got:\n%s", roMsg)
+	}
+}
+
+func TestStageMessageNilAndOutOfRangeSafe(t *testing.T) {
+	if got := StageMessage(nil, 0, "en", "Task", "notes"); got != "" {
+		t.Fatalf("StageMessage(nil, ...) = %q, want empty string", got)
+	}
+	p := testPipeline(t, 1)
+	for _, idx := range []int{-1, len(p.Stages), len(p.Stages) + 5} {
+		if got := StageMessage(p, idx, "en", "Task", "notes"); got != "" {
+			t.Fatalf("StageMessage(p, %d, ...) = %q, want empty string", idx, got)
+		}
+	}
+	if got := StageMessage(&assistantwire.RolePipeline{}, 0, "en", "Task", "notes"); got != "" {
+		t.Fatalf("StageMessage(empty, 0, ...) = %q, want empty string", got)
+	}
+}
+
+func TestPrepareResumeReworkExhaustedAndStageRetry(t *testing.T) {
+	now := time.Now()
+	p := testPipeline(t, 1)
+	head := strings.Repeat("a", 40)
+	p.Current = 2
+	p.ReworkRounds = 1
+	p.MaxReworkRounds = 1
+	p.State = assistantwire.RolePipelineNeedsUser
+	p.StageHeads = []string{"", head}
+	p.Attempts = append(p.Attempts, assistantwire.RolePipelineAttempt{
+		StageIndex: 2,
+		Role:       "@review",
+		Kind:       assistantwire.RoleReceiptDone,
+		Round:      2,
+		Head:       head,
+		Verdict:    assistantwire.RoleVerdictChanges,
+		Summary:    "still missing edge guard",
+		Findings:   []string{"guard nil pointer on retry"},
+		Accepted:   true,
+		Reason:     "rework budget exhausted",
+	})
+	rework, err := PrepareResume(p, now)
+	if err != nil || !rework {
+		t.Fatalf("PrepareResume rework exhausted: rework=%v err=%v", rework, err)
+	}
+	if p.State != assistantwire.RolePipelineStateRework || p.Current != 1 || p.ReworkRounds != 2 || p.MaxReworkRounds != 2 {
+		t.Fatalf("unexpected pipeline state after exhausted rework resume: %+v", p)
+	}
+	if len(p.Reworks) != 1 || len(p.Reworks[0].Findings) != 1 || p.Reworks[0].Findings[0] != "guard nil pointer on retry" {
+		t.Fatalf("expected rework findings preserved: %+v", p.Reworks)
+	}
+
+	parallel := testPipeline(t, 1)
+	parallel.Current = 2
+	parallel.ReworkRounds = 1
+	parallel.MaxReworkRounds = 1
+	parallel.State = assistantwire.RolePipelineNeedsUser
+	parallel.StageHeads = []string{"", head}
+	parallel.Stages[2].VerifySeats = []assistantwire.RolePipelineVerifySeat{
+		{Role: "@review", State: assistantwire.RolePipelineSeatStatePassed, Summary: "lgtm"},
+		{Role: "@qa", State: assistantwire.RolePipelineSeatStateChanges, Findings: []string{"flaky timing guard"}, Summary: "qa changes"},
+	}
+	rework, err = PrepareResume(parallel, now)
+	if err != nil || !rework || parallel.Current != 1 || parallel.ReworkRounds != 2 || parallel.MaxReworkRounds != 2 {
+		t.Fatalf("parallel exhausted resume failed: rework=%v err=%v state=%s cur=%d rounds=%d/%d", rework, err, parallel.State, parallel.Current, parallel.ReworkRounds, parallel.MaxReworkRounds)
+	}
+	if len(parallel.Reworks) != 1 || !strings.Contains(strings.Join(parallel.Reworks[0].Findings, "\n"), "flaky timing guard") {
+		t.Fatalf("parallel resume lost seat findings: %+v", parallel.Reworks)
+	}
+
+	retry := testPipeline(t, 2)
+	retry.Current = 1
+	retry.State = assistantwire.RolePipelineNeedsUser
+	retry.Attempts = append(retry.Attempts, assistantwire.RolePipelineAttempt{
+		StageIndex: 1, Role: "@dev", Kind: assistantwire.RoleReceiptBlocked, Summary: "worktree unavailable",
+	})
+	rework, err = PrepareResume(retry, now)
+	if err != nil || rework {
+		t.Fatalf("PrepareResume blocked stage retry: rework=%v err=%v", rework, err)
+	}
+	if retry.State != assistantwire.RolePipelineRunning || retry.Current != 1 || retry.ReworkRounds != 0 {
+		t.Fatalf("unexpected retry state: %+v", retry)
+	}
+
+	for _, invalidState := range []assistantwire.RolePipelineState{
+		assistantwire.RolePipelineReady,
+		assistantwire.RolePipelineRunning,
+		assistantwire.RolePipelineStateRework,
+		assistantwire.RolePipelinePendingReview,
+		assistantwire.RolePipelineCompleted,
+		assistantwire.RolePipelineCancelled,
+	} {
+		bad := testPipeline(t, 2)
+		bad.State = invalidState
+		if _, err := PrepareResume(bad, now); !errors.Is(err, ErrInvalid) {
+			t.Fatalf("expected ErrInvalid for state %s, got %v", invalidState, err)
+		}
 	}
 }

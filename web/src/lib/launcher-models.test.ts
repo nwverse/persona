@@ -43,6 +43,10 @@ describe("哪个启动器的列表", () => {
     expect(launcherAgent("wrapped", launchers)).toBe("traex");
     expect(launcherAgent("claude", launchers)).toBe("claude");
     expect(launcherAgent("unknown", launchers)).toBe("claude");
+    // one this computer doesn't list goes by its own name (#41717)
+    expect(launcherAgent("agy", launchers)).toBe("agy");
+    expect(launcherAgent("agy@work", launchers)).toBe("agy");
+    expect(launcherAgent("", launchers)).toBe("claude");
     expect(launcherAgent("claude", launchers, { agent: "codex", models: [] })).toBe("codex");
   });
 });

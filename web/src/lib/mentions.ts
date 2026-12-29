@@ -8,17 +8,30 @@ import { baseName } from "./format";
 import type { Item, Session } from "./types";
 
 export interface MentionToken {
-  /** Offset of the `@`. */
+  /** Offset of the `@` or `/`. */
   start: number;
   /** Offset just past the query (the caret). */
   end: number;
   query: string;
 }
 
+const TOKEN_BOUNDARY = String.raw`^|[\s\uFFFC\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]`;
+const AT_TOKEN_RE = new RegExp(`(${TOKEN_BOUNDARY})@([^\\s@\\uFFFC]*)$`, "u");
+const SLASH_SKILL_TOKEN_RE = new RegExp(`(${TOKEN_BOUNDARY})\\/([^\\s/\\uFFFC]+)$`, "u");
+
 /** A typed `@word` at a word boundary. Object replacement characters mark atomic editor tokens. */
 export function mentionAt(text: string, caret: number): MentionToken | null {
   const before = text.slice(0, caret);
-  const m = /(^|[\s\uFFFC\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])@([^\s@\uFFFC]*)$/u.exec(before);
+  const m = AT_TOKEN_RE.exec(before);
+  if (!m) return null;
+  const start = before.length - m[2].length - 1;
+  return { start, end: caret, query: m[2] };
+}
+
+/** A typed `/keyword` at a word boundary for inline skill lookup (non-empty, single segment without `/`). */
+export function slashSkillAt(text: string, caret: number): MentionToken | null {
+  const before = text.slice(0, caret);
+  const m = SLASH_SKILL_TOKEN_RE.exec(before);
   if (!m) return null;
   const start = before.length - m[2].length - 1;
   return { start, end: caret, query: m[2] };

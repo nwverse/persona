@@ -6,7 +6,7 @@ import type { Item } from "../../lib/types";
 import type { ChatActions } from "./chat-actions";
 
 const mocks = vi.hoisted(() => ({
-  addStar: vi.fn<(input: StarInput, loadText?: () => Promise<string>) => Promise<void>>(async () => {}),
+  addStar: vi.fn<(input: StarInput, loadText?: () => Promise<string>, loaded?: Item) => Promise<void>>(async () => {}),
   removeStar: vi.fn(async () => true),
   fullItem: vi.fn(),
 }));
@@ -38,6 +38,50 @@ beforeEach(() => {
 });
 
 describe("buildTurnStarControl", () => {
+  it("removes only the loaded numeric generation and lets a replacement be starred", async () => {
+    const item: Item = { id: "8#0", seq: 8, role: "user", kind: "text", text: "Train", input_generation: "a".repeat(32) };
+    const lines = chatLines([item]);
+    const tick: NavRailTick = { id: lines[0].id, lineId: lines[0].id, seq: 8, ordinal: 1, preview: "Train" };
+    const control = (generations: string[]) => buildTurnStarControl({
+      tick, mid: "m", sid: "s", lines, items: [item], chat: { ...chat, assistant: false },
+      starredRows: new Map(generations.map((generation) => [
+        starKey({ machine_id: "m", session_id: "s", item_id: item.id, conversation: "agent", input_generation: generation }),
+        { id: generation, seq: 8 },
+      ])),
+    })!;
+    const other = "b".repeat(32);
+    const add = control([other]);
+    expect(add.starred).toBe(false);
+    add.toggle();
+    await vi.waitFor(() => expect(mocks.addStar).toHaveBeenCalledWith(expect.objectContaining({ input_generation: item.input_generation }), undefined, item));
+    const remove = control([item.input_generation!, other]);
+    expect(remove.starred).toBe(true);
+    remove.toggle();
+    await vi.waitFor(() => expect(mocks.removeStar).toHaveBeenCalledWith(expect.objectContaining({ id: item.input_generation, input_generation: item.input_generation })));
+    expect(mocks.removeStar).toHaveBeenCalledOnce();
+  });
+
+  it("uses a legacy time only when it agrees and gives a verified generation priority", async () => {
+    const ts = "2026-12-01T09:00:00Z";
+    const item: Item = { id: "8#0", seq: 8, role: "user", kind: "text", text: "Train", ts, input_generation: "a".repeat(32) };
+    const lines = chatLines([item]);
+    const tick: NavRailTick = { id: lines[0].id, lineId: lines[0].id, seq: 8, ordinal: 1, preview: "Train" };
+    const source = { machine_id: "m", session_id: "s", item_id: item.id, conversation: "agent", role: "user" } as const;
+    const rows = new Map<string, StarMark>();
+    const control = () => buildTurnStarControl({
+      tick, mid: "m", sid: "s", lines, items: [item], chat: { ...chat, assistant: false }, starredRows: rows,
+    })!;
+    rows.set(starKey({ ...source, role: undefined }), { id: "bare" });
+    rows.set(starKey({ ...source, written_at: "2026-12-01T09:01:00Z" }), { id: "replaced" });
+    expect(control().starred).toBe(false);
+    rows.set(starKey({ ...source, written_at: ts }), { id: "legacy" });
+    expect(control().starred).toBe(true);
+    rows.set(starKey({ ...source, input_generation: item.input_generation }), { id: "current" });
+    control().toggle();
+    await vi.waitFor(() => expect(mocks.removeStar).toHaveBeenCalledOnce());
+    expect(mocks.removeStar).toHaveBeenCalledWith(expect.objectContaining({ id: "current" }));
+  });
+
   it("stars a loaded turn with its sequence number and unstarring removes the resolved star record", async () => {
     const items: Item[] = [
       { id: "u1#0", seq: 1, ts: "2026-12-01T09:00:00Z", role: "user", kind: "text", text: "Keep option B." },
@@ -106,11 +150,13 @@ describe("buildTurnStarControl", () => {
     expect(await loadText?.()).toBe("Cold turn prompt");
   });
 
-  it("verifies source_fingerprint via fullItem before starring an unloaded positional turn", async () => {
+  it.each(["", "segment:s2:"])("checks the full item before starring an unloaded %s position", async (prefix) => {
+    const id = prefix + "line40#0";
+    const proof = prefix + "a".repeat(32);
     mocks.fullItem.mockResolvedValueOnce({
-      id: "line40#0", seq: 40, role: "user", kind: "text", text: "Complete positional prompt", source_fingerprint: "fp-40",
+      id, seq: 40, role: "user", kind: "text", text: "Complete positional prompt", source_fingerprint: proof,
     });
-    const tick: NavRailTick = { id: "seg:line40#0", seq: 40, ordinal: 20, preview: "Complete positional..." };
+    const tick: NavRailTick = { id: "seg:" + id, seq: 40, ordinal: 20, preview: "Complete positional..." };
     const ctl = buildTurnStarControl({
       tick, mid: "node-1", sid: "cold-agent", lines: [], items: [], starredRows: new Map(),
       chat: { ...chat, assistant: false },
@@ -118,11 +164,24 @@ describe("buildTurnStarControl", () => {
     ctl.toggle();
     await vi.waitFor(() => expect(mocks.addStar).toHaveBeenCalledOnce());
     expect(mocks.addStar.mock.calls[0][0]).toMatchObject({
-      item_id: "line40#0",
-      source_fingerprint: "fp-40",
+      item_id: id,
+      source_fingerprint: proof,
       seq: 40,
       text: "Complete positional prompt",
     });
+  });
+
+  it("ignores unverified segmented snapshots even if their sequence matches", () => {
+    const item_id = "segment:s2:line40#0";
+    const tick: NavRailTick = { id: "seg:" + item_id, seq: 40, ordinal: 20, preview: "Prompt" };
+    for (const source_fingerprint of [undefined, "a".repeat(32), "segment:s3:" + "a".repeat(32)]) {
+      const key = starKey({ machine_id: "m", session_id: "s", item_id, conversation: "assistant", source_fingerprint, id: "saved" });
+      const ctl = buildTurnStarControl({
+        tick, mid: "m", sid: "s", lines: [], items: [], chat,
+        starredRows: new Map([[key, { id: "saved", seq: 40 }]]),
+      });
+      expect(ctl?.starred).toBe(false);
+    }
   });
 
   it("matches unloaded cold-session stars by seq interval for one-click unstar", async () => {

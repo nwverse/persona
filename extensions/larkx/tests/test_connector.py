@@ -39,6 +39,20 @@ class Expired(Exception):
     pass
 
 
+class HTTPReactionError(Exception):
+    def __init__(self, status_code=None, status=None, code=None, response=None):
+        super().__init__("reaction request failed")
+        self.status_code = status_code
+        self.status = status
+        self.code = code
+        self.response = response
+
+
+class ReactionResponse:
+    def __init__(self, status_code):
+        self.status_code = status_code
+
+
 class Backend:
     Expired = Expired
 
@@ -153,6 +167,7 @@ class Hub:
         self.saved = None
         self.deleted = False
         self.events = []
+        self.logs = []
 
     def call(self, method, params):
         if method.endswith("load"):
@@ -168,7 +183,7 @@ class Hub:
         self.events.append((event, params))
 
     def log(self, line):
-        pass
+        self.logs.append(line)
 
 
 def message(msg_id, chat, position, sender="u_a", text="你好", kind="dm", at_me=False, msg_type="TEXT", at=None, root="", parent="", media=None, in_topic=False):
@@ -210,6 +225,18 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(self.backend.chat_info_calls, [])
         self.c.on_message(message("m2", "c1", 2, sender=ME, text="好"))
         self.assertEqual(self.thing("c1")["done"], "replied")
+
+    def test_group_agent_context_includes_verified_open_chat_id(self):
+        self.sign_in()
+        self.backend.chats["g1"] = {
+            "name": "项目群", "members": 3, "open_chat_id": "oc_group_123",
+        }
+        request = message("m1", "g1", 1, sender=ME, kind="group", text="/agent check")
+        self.c.on_message(request)
+        self.backend.chat_info_calls.clear()
+        context = self.c._agent_context(request)
+        self.assertIn("chat_id=g1 chat_kind=group open_chat_id=oc_group_123", context)
+        self.assertEqual(self.backend.chat_info_calls, ["g1"])
 
     def test_message_emotions_read_only_known_chat_rows_and_match_legacy_text(self):
         def lookup(ids):
@@ -416,6 +443,129 @@ class ConnectorTest(unittest.TestCase):
         self.backend.reaction_error = None
         self.backend.owner_reacted["m1"] = ["OK"]
         self.assertEqual(self.thing("c1")["owner_response"]["on"], "m1")
+
+    def test_recoverable_reaction_failures_back_off_with_a_cap(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        self.backend.reaction_error = HTTPReactionError(status_code=503)
+        start = time.time()
+        for offset in (0, 30, 90, 210, 510):
+            with mock.patch("larkx_persona.connector.time.time", return_value=start + offset):
+                self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 5)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 809):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 5)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 810):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 6)
+        self.assertIn("status=503 category=recoverable error=HTTPReactionError retry_in=30s", self.hub.logs[0])
+        self.assertIn("retry_in=300s suppressed=3", self.hub.logs[1])
+
+    def test_429_and_network_reaction_failures_are_recoverable(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        start = time.time()
+        self.backend.reaction_error = HTTPReactionError(status=429)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 29):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertIn("status=429 category=recoverable", self.hub.logs[0])
+        # A timeout or subclassed connection error without HTTP status also backs off as recoverable.
+        self.backend.reaction_error = TimeoutError("timed out")
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 30):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 59):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertIn("status=unknown category=recoverable error=TimeoutError retry_in=30s", self.hub.logs[-1])
+
+    def test_auth_reaction_failures_pause_until_login_changes(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        start = time.time()
+        self.backend.reaction_error = HTTPReactionError(code=401)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 1799):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.c.logout({})
+        self.backend.reaction_error = HTTPReactionError(response=ReactionResponse(403))
+        self.sign_in()
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 1):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertIn("status=401 category=auth", self.hub.logs[0])
+        self.assertIn("retry_in=1800s", self.hub.logs[0])
+        self.assertIn("status=403 category=auth", self.hub.logs[1])
+        # Refreshing credentials clears the cooldown without requiring a full logout/login cycle.
+        self.c._save_credentials({"token": "refreshed"})
+        self.backend.reaction_error = Expired("session expired")
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 2):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 3)
+        self.assertIn("status=unknown category=auth error=Expired retry_in=1800s", self.hub.logs[-1])
+
+    def test_non_recoverable_client_errors_pause_until_cooldown_expires(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        start = time.time()
+        self.backend.reaction_error = HTTPReactionError(status_code=404)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 1799):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertIn("status=404 category=non-recoverable", self.hub.logs[0])
+        self.assertIn("retry_in=1800s", self.hub.logs[0])
+        self.backend.reaction_error = HTTPReactionError(status_code=400)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 1800):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertIn("status=400 category=non-recoverable", self.hub.logs[1])
+
+    def test_reaction_failure_logs_are_merged_and_success_reports_recovery(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        start = time.time()
+        self.backend.reaction_error = HTTPReactionError(status=502)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 30):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.hub.logs), 1)
+        self.backend.reaction_error = None
+        self.backend.owner_reacted["m1"] = ["OK"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 90):
+            thing = self.thing("c1")
+        self.assertEqual(len(self.backend.reaction_lookups), 3)
+        self.assertEqual(thing["owner_response"]["on"], "m1")
+        self.assertIn("recovered", self.hub.logs[-1])
+        self.assertIn("suppressed=1", self.hub.logs[-1])
+        self.assertIsNone(self.c._reaction_failure)
+
+    def test_reaction_error_status_falls_back_to_unknown_and_backs_off_when_repeated(self):
+        self.sign_in()
+        self.c.on_message(message("m1", "c1", 1))
+        start = time.time()
+        self.backend.reaction_error = RuntimeError("gateway")
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        self.assertIn("status=unknown category=unknown error=RuntimeError", self.hub.logs[0])
+        # Second consecutive unknown error happens immediately (legacy compatibility) and then triggers backoff.
+        with mock.patch("larkx_persona.connector.time.time", return_value=start):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertEqual(len(self.hub.logs), 1)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 29):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        with mock.patch("larkx_persona.connector.time.time", return_value=start + 30):
+            self.c.inbox_collect({})
+        self.assertEqual(len(self.backend.reaction_lookups), 3)
 
     def test_reaction_reads_are_bounded_per_poll(self):
         self.sign_in()
@@ -679,9 +829,206 @@ class ConnectorTest(unittest.TestCase):
         thing = self.thing("g1:q1")
         self.assertEqual(thing["kind"], "mention")
         self.assertEqual(thing["preview"], text)
-        self.assertIn("提及：@Owner", thing["context"])
+        self.assertIn("小明（@了我）（", thing["context"])
+        self.assertNotIn("提及", thing["context"])
         # The hub requires the preview at the end of the context to rule out a clipped preview.
         self.assertTrue(thing["context"].strip().endswith(thing["preview"].strip()))
+
+    def group_message(self, msg_id, position, text, mentions=(), **fields):
+        """A group message as the backend decodes it: each of mentions is an (id, label) that text contains."""
+        m = message(msg_id, "g1", position, kind="group", text=text, **fields)
+        m["mentions"] = [{"id": user, "start": text.index(label), "end": text.index(label) + len(label), "label": label}
+                         for user, label in mentions]
+        m["at_me"] = any(user == ME for user, _ in mentions)
+        m["at_all"] = any(user == "all" for user, _ in mentions)
+        return m
+
+    def context_line(self, m, marks, sender="小明"):
+        return "%s%s（%s）：%s" % (sender, marks, connector_mod.local_time(m["at"]), m["text"])
+
+    def test_group_context_marks_whom_each_message_mentions(self):
+        self.sign_in()
+        me, bob, carol, everyone = (ME, "@Owner"), ("u_b", "@Bob"), ("u_c", "@Carol"), ("all", "@所有人")
+        cases = [
+            ("nobody", "Please confirm the plan", [], "group", ""),
+            ("plain @ text", "@Owner please confirm the plan", [], "group", ""),
+            ("somebody else", "@Bob please confirm the plan", [bob], "group", "（提及他人 @Bob）"),
+            ("several others", "@Bob @Carol please confirm", [bob, carol], "group", "（提及他人 @Bob、@Carol）"),
+            ("the same person twice", "@Bob please confirm, thanks @Bob", [bob, bob], "group", "（提及他人 @Bob）"),
+            ("the user", "@Owner please confirm the plan", [me], "mention", "（@了我）"),
+            ("the user and others", "@Bob @Owner @Carol please confirm", [bob, me, carol], "mention",
+             "（@了我）（提及他人 @Bob、@Carol）"),
+            ("everyone", "@所有人 fill in the report", [everyone], "group", "（@所有人）"),
+            ("everyone and somebody else", "@所有人 ask @Bob", [everyone, bob], "group", "（@所有人）（提及他人 @Bob）"),
+            ("everyone and the user", "@所有人 ask @Owner", [everyone, me], "mention", "（@了我）（@所有人）"),
+            ("all three", "@所有人 ask @Bob or @Owner", [everyone, bob, me], "mention",
+             "（@了我）（@所有人）（提及他人 @Bob）"),
+        ]
+        # A topic and an opted-in group set the newest message apart; a group's main chat lists its messages.
+        for place, opted_in, root in (("topic", False, "q1"), ("opted-in group", True, ""), ("main chat", False, "")):
+            for name, text, mentions, kind, marks in cases:
+                with self.subTest(place=place, case=name):
+                    self.c.store._db.execute("DELETE FROM messages")
+                    self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                    self.c.inbox_triage_chats = {"g1"} if opted_in else set()
+                    m = self.group_message("q1", 1, text, mentions, root=root)
+                    self.c.on_message(m)
+                    thing = self.thing("g1:q1" if root else "g1")
+                    self.assertEqual(thing["kind"], kind)
+                    line = self.context_line(m, marks)
+                    heading = "最新消息：\n" if root or (opted_in and kind == "group") else ""
+                    self.assertEqual(thing["context"], heading + line)
+                    self.assertEqual(thing["extra"]["rule_tier"], "action" if kind == "mention" else "noise")
+                    # The hub splits a line at its first colon into sender and text, looks for the user's mark in
+                    # the sender's part, and requires the preview at the very end.
+                    before, body = line.split("：", 1)
+                    self.assertEqual("@了我" in before, kind == "mention")
+                    self.assertEqual(body, text)
+                    self.assertTrue(thing["context"].endswith(thing["preview"]))
+
+    def test_each_context_message_keeps_its_own_marks(self):
+        self.sign_in()
+        for root in ("q1", ""):
+            with self.subTest(root=root):
+                self.c.store._db.execute("DELETE FROM messages")
+                self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                asked = self.group_message("q1", 1, "@Owner can you check the report?", [(ME, "@Owner")], root=root)
+                handed = self.group_message("q2", 2, "@Bob you can confirm it", [("u_b", "@Bob")], root=root)
+                plain = self.group_message("q3", 3, "Any news?", root=root)
+                for m in (asked, handed, plain):
+                    self.c.on_message(m)
+                thing = self.thing("g1:q1" if root else "g1")
+                self.assertEqual(thing["kind"], "mention")
+                lines = [self.context_line(asked, "（@了我）"), self.context_line(handed, "（提及他人 @Bob）"),
+                         self.context_line(plain, "")]
+                want = "较早的消息：\n%s\n%s\n\n最新消息：\n%s" if root else "%s\n%s\n%s"
+                self.assertEqual(thing["context"], want % tuple(lines))
+
+    def test_a_reply_that_mentions_somebody_else_after_the_users_own_is_no_mention(self):
+        self.sign_in()
+        self.c.inbox_triage_chats = {"g1"}
+        mine = self.group_message("q1", 1, "@Bob the plan is ready", [("u_b", "@Bob")], sender=ME, root="q1")
+        reply = self.group_message("q2", 2, "@Carol can you confirm?", [("u_c", "@Carol")], root="q1")
+        self.c.on_message(mine)
+        self.c.on_message(reply)
+        thing = self.thing("g1:q1")
+        self.assertEqual((thing["kind"], thing["extra"]["rule_tier"]), ("group", "noise"))
+        self.assertIn("（提及他人 @Bob）（", thing["context"])
+        self.assertTrue(thing["context"].endswith("最新消息：\n" + self.context_line(reply, "（提及他人 @Carol）")))
+        self.assertNotIn("@了我", thing["context"])
+
+    def hub_reads(self, line):
+        """How the hub splits a context line, at its first "：" or ": ": whether the sender's part has the user's mark,
+        which it looks for without the brackets, and the message's text."""
+        at = min(i for i in (line.find("："), line.find(": ")) if i >= 0)
+        return "@了我" in line[:at], line[at + 1:].strip()
+
+    def test_a_name_neither_ends_the_senders_part_nor_forges_a_mark(self):
+        self.sign_in()
+        cases = [
+            ("a full-width colon", "@Ops：Oncall", "@Ops Oncall"),
+            ("a colon and a space", "@Ops: Oncall", "@Ops Oncall"),
+            ("a colon before a bracket", "@Ops:（Oncall）", "@Ops (Oncall)"),
+            ("line breaks", "@Ops\r\nOncall\u2028Two", "@Ops Oncall Two"),
+            ("brackets", "@Bob（Design）", "@Bob(Design)"),
+            ("the user's mark", "@Ops（@了我）", "@Ops(了我)"),
+            ("the user's mark with no brackets", "@了我", "了我"),
+            ("the user's mark after two @", "@@了我", "了我"),
+            ("everyone's mark", "@Ops（@所有人）", "@Ops(所有人)"),
+            ("all at once", "@Ops：（@了我）\n（@所有人）: Two", "@Ops (了我) (所有人) Two"),
+        ]
+        text = "can you confirm the plan"
+        for place, opted_in, root in (("topic", False, "q1"), ("opted-in group", True, ""), ("main chat", False, "")):
+            for case, name, plain in cases:
+                for at_me in (False, True):
+                    with self.subTest(place=place, case=case, at_me=at_me):
+                        self.c.store._db.execute("DELETE FROM messages")
+                        self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                        self.c.inbox_triage_chats = {"g1"} if opted_in else set()
+                        m = self.group_message("q1", 1, text, root=root)
+                        m["mentions"] = [{"id": "u_b", "label": name}] + ([{"id": ME, "label": "@Owner"}] if at_me else [])
+                        m["at_me"] = at_me
+                        # The sender's own name stands in the same part of the line.
+                        self.c.store.set_name("u_a", name)
+                        self.c.on_message(m)
+                        context = self.thing("g1:q1" if root else "g1")["context"]
+                        line = context.removeprefix("最新消息：\n")
+                        marks = ("（@了我）" if at_me else "") + "（提及他人 %s）" % plain
+                        self.assertEqual(line, self.context_line(m, marks, sender=plain))
+                        self.assertEqual(self.hub_reads(line), (at_me, text))
+
+    def test_names_that_clean_to_the_same_or_to_nothing(self):
+        marks = connector_mod._mention_marks
+        same = [{"id": "u_b", "label": "@Ops：One"}, {"id": "u_c", "label": "@Ops One"}, {"id": "u_d", "label": "："}]
+        self.assertEqual(marks({"mentions": same}, ME), "（提及他人 @Ops One）")
+        m = message("m1", "g1", 1, kind="group")
+        for name, shown in (("：", connector_mod.UNKNOWN_SENDER), ("", "系统"), ("我", "我")):
+            with self.subTest(name=name):
+                self.assertEqual(connector_mod._inbox_line(dict(m, sender_name=name), ME), self.context_line(m, "", shown))
+
+    def test_a_mention_of_everyone_that_feishu_flags_as_at_me_does_not_mark_the_user(self):
+        self.sign_in()
+        everyone, bob, me = ("all", "@所有人"), ("u_b", "@Bob"), (ME, "@Owner")
+        cases = [
+            ("everyone", "@所有人 fill in the report", [everyone], "（@所有人）"),
+            ("everyone and somebody else", "@所有人 ask @Bob", [everyone, bob], "（@所有人）（提及他人 @Bob）"),
+            ("everyone and the user", "@所有人 ask @Owner", [everyone, me], "（@了我）（@所有人）"),
+            # Without everyone's mention, nothing but the user's own explains the flag.
+            ("somebody else only", "@Bob please confirm", [bob], "（@了我）（提及他人 @Bob）"),
+        ]
+        for root in ("q1", ""):
+            for case, text, mentions, marks in cases:
+                with self.subTest(root=root, case=case):
+                    self.c.store._db.execute("DELETE FROM messages")
+                    self.backend.chats["g1"] = {"name": "Example group", "last_position": 0, "mute": "normal"}
+                    m = self.group_message("q1", 1, text, mentions, root=root)
+                    m["at_me"] = True
+                    self.c.on_message(m)
+                    thing = self.thing("g1:q1" if root else "g1")
+                    line = thing["context"].removeprefix("最新消息：\n")
+                    self.assertEqual(line, self.context_line(m, marks))
+                    self.assertEqual(self.hub_reads(line), ("@了我" in marks, text))
+                    # The item itself still goes by Feishu's flag, as before.
+                    self.assertEqual((thing["kind"], thing["extra"]["rule_tier"]), ("mention", "action"))
+        # With no way to tell whether the user is among the mentions, the flag counts.
+        marks = connector_mod._mention_marks
+        only_all = [{"id": "all", "label": "@所有人"}]
+        both = "（@了我）（@所有人）"
+        self.assertEqual(marks({"at_me": True, "at_all": True, "mentions": []}, ME), both)
+        self.assertEqual(marks({"at_me": True, "mentions": only_all}, ""), both)
+        self.assertEqual(marks({"at_me": True, "mentions": only_all + [{"label": "@Owner"}]}, ME), both)
+
+    def test_direct_and_bot_chats_carry_no_mention_marks(self):
+        self.sign_in()
+        self.backend.chats["b1"] = {"name": "Example bot", "last_position": 0, "kind": "bot", "bot": True}
+        for chat, kind in (("c1", "dm"), ("b1", "bot")):
+            with self.subTest(chat=chat):
+                m = message("m_" + chat, chat, 1, kind=kind, text="@Bob will join us")
+                m["mentions"] = [{"id": "u_b", "start": 0, "end": 4, "label": "@Bob"}]
+                self.c.on_message(m)
+                thing = self.thing(chat)
+                self.assertEqual(thing["kind"], kind)
+                self.assertEqual(thing["context"], self.context_line(m, ""))
+
+    def test_mention_marks_go_by_account_id_and_not_by_name(self):
+        marks = connector_mod._mention_marks
+
+        def mention(user, label):
+            return {"id": user, "label": label}
+        owner, namesake = mention(ME, "@Alex"), mention("u_x", "@Alex")
+        self.assertEqual(marks({"at_me": False, "mentions": [namesake]}, ME), "（提及他人 @Alex）")
+        self.assertEqual(marks({"at_me": True, "mentions": [owner, namesake]}, ME), "（@了我）（提及他人 @Alex）")
+        self.assertEqual(marks({"at_me": False, "mentions": [owner]}, ME), "（@了我）")
+        # Feishu flags the message, but its text could not be matched to its mentions.
+        self.assertEqual(marks({"at_me": True, "mentions": []}, ME), "（@了我）")
+        self.assertEqual(marks({"at_all": True, "mentions": []}, ME), "（@所有人）")
+        self.assertEqual(marks({"mentions": [mention("ou_all", "@All")]}, ME), "（@所有人）")
+        # A mention with no id is somebody else's only in a message that does not mention the user.
+        self.assertEqual(marks({"at_me": False, "mentions": [{"label": "@Bob"}]}, ME), "（提及他人 @Bob）")
+        self.assertEqual(marks({"at_me": True, "mentions": [{"label": "@Bob"}]}, ME), "（@了我）")
+        # The same while it is unknown who is signed in.
+        self.assertEqual(marks({"at_me": True, "mentions": [owner]}, ""), "（@了我）")
+        self.assertEqual(marks({"mentions": [mention("u_b", "")]}, ME), "")
 
     def test_last_text_keeps_a_keyword_that_the_preview_cuts_off(self):
         self.sign_in()
@@ -1275,8 +1622,139 @@ class ConnectorTest(unittest.TestCase):
         tools = {t["name"]: t for t in self.c.tools_list({})["tools"]}
         self.assertIn("id", tools["larkx_messages"]["description"])
         self.assertIn("reply_to", tools["larkx_messages"]["description"])
+        self.assertIn("my_reactions", tools["larkx_messages"]["description"])
+        self.assertIn("larkx_message_emotions", tools["larkx_messages"]["description"])
+        self.assertIn("my_reactions", tools["larkx_context"]["description"])
+        self.assertIn("No participant identities", tools["larkx_message_emotions"]["description"])
         actions = {a["name"]: a for a in self.c.actions_list({})["tools"]}
         self.assertIn("larkx_messages", actions["larkx_send"]["input_schema"]["properties"]["reply_to"]["description"])
+        instructions_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assistant", "instructions.md")
+        with open(instructions_path, encoding="utf-8") as fh:
+            instructions = fh.read()
+        self.assertIn("my_reactions", instructions)
+        self.assertIn("larkx_message_emotions", instructions)
+
+    def test_larkx_messages_shows_owner_reactions_and_reuses_fresh_cache(self):
+        self.sign_in()
+        self.backend.chats["c1"] = {"name": "小明", "last_position": 0}
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        self.c.on_message(message("m2", "c1", 2, text="补充说明", root="m1", parent="m1", at=now - 20))
+        self.c.on_message(message("m3", "c1", 3, text="好的", at=now - 10))
+        self.c.on_message(message("m4", "c1", 4, msg_type="SYSTEM", text="加入了会话", at=now - 5))
+        self.backend.owner_reacted["m1"] = ["OK"]
+        self.backend.owner_reacted["m2"] = ["OK", "THUMBSUP", "OK"]
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(len(lines), 4)
+        self.assertTrue(lines[0].startswith("[id=m1 my_reactions=OK] 小明（"))
+        self.assertTrue(lines[1].startswith("[id=m2 root=m1 my_reactions=OK,THUMBSUP] 小明（"))
+        self.assertTrue(lines[2].startswith("[id=m3] 小明（"))
+        self.assertNotIn("my_reactions=", lines[2])
+        self.assertTrue(lines[3].startswith("[id=m4] 系统（"))
+        self.assertNotIn("my_reactions=", lines[3])
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertEqual(set(self.backend.reaction_lookups[0]), {"m1", "m2", "m3"})
+
+        # A second read within the freshness TTL hits the SQLite cache with no extra network lookup.
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 30):
+            cached_lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(cached_lines, lines)
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+
+        # Once stale, online refresh picks up added and removed reactions.
+        self.backend.owner_reacted["m1"] = []
+        self.backend.owner_reacted["m3"] = ["DONE"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 1000):
+            refreshed = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertTrue(refreshed[0].startswith("[id=m1] 小明（"))
+        self.assertNotIn("my_reactions=", refreshed[0])
+        self.assertTrue(refreshed[2].startswith("[id=m3 my_reactions=DONE] 小明（"))
+
+    def test_larkx_messages_degrades_gracefully_offline_and_on_reaction_lookup_errors(self):
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="先确认一下", at=now - 60))
+        self.c.on_message(message("m2", "c1", 2, text="还有一条", at=now - 30))
+        self.c.store.set_owner_reactions("m1", ["OK"], now - 300)
+
+        # Signed out: reads local SQLite cache without calling the backend.
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            offline = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(self.backend.reaction_lookups, [])
+        self.assertTrue(offline[0].startswith("[id=m1 my_reactions=OK] "))
+        self.assertTrue(offline[1].startswith("[id=m2] "))
+        self.assertNotIn("my_reactions=", offline[1])
+
+        # Signed in with upstream failure: degrades to cached reactions and honors shared backoff.
+        self.sign_in()
+        self.backend.reaction_error = HTTPReactionError(status_code=503)
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            degraded = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertTrue(degraded[0].startswith("[id=m1 my_reactions=OK] "))
+        self.assertTrue(degraded[1].startswith("[id=m2] "))
+
+        # Immediate retry stays inside backoff window with no second network call.
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 10):
+            during_backoff = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertTrue(during_backoff[0].startswith("[id=m1 my_reactions=OK] "))
+
+        # Once backoff elapses and upstream recovers, the new reaction appears.
+        self.backend.reaction_error = None
+        self.backend.owner_reacted["m1"] = ["OK"]
+        self.backend.owner_reacted["m2"] = ["THUMBSUP"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 30):
+            recovered = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+        self.assertEqual(len(self.backend.reaction_lookups), 2)
+        self.assertTrue(recovered[1].startswith("[id=m2 my_reactions=THUMBSUP] "))
+
+    def test_larkx_messages_caps_reaction_refresh_and_hides_other_participants(self):
+        self.sign_in()
+        now = time.time()
+        for i in range(1, 26):
+            self.c.on_message(message("m%02d" % i, "c1", i, text="msg %d" % i, at=now - 100 + i))
+        self.backend.owner_reacted["m25"] = ["OK", "bad key]", "u_other:THUMBSUP"]
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            text = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1", "limit": 50}})["text"]
+        self.assertEqual(len(self.backend.reaction_lookups), 1)
+        self.assertEqual(len(self.backend.reaction_lookups[0]), 20)
+        # Prioritizes the newest 20 messages within the per-call cap.
+        self.assertIn("m25", self.backend.reaction_lookups[0])
+        self.assertNotIn("m01", self.backend.reaction_lookups[0])
+        # Only valid owner reaction keys appear; unsafe tokens and participant IDs never leak.
+        last_line = text.splitlines()[-1]
+        self.assertTrue(last_line.startswith("[id=m25 my_reactions=OK] "))
+        self.assertNotIn("bad key", last_line)
+        self.assertNotIn("u_other", last_line)
+        self.assertNotIn("u_a", last_line)
+        self.assertNotIn(ME, last_line)
+
+    def test_larkx_context_shows_owner_reactions_consistently(self):
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="前文", at=now - 30))
+        self.c.on_message(message("m2", "c1", 2, text="请确认方案", at=now - 20))
+        self.c.on_message(message("m3", "c1", 3, text="后续", at=now - 10))
+        self.c.on_message(message("t1", "c1", 0, text="话题回复", root="m2", parent="m2", in_topic=True, at=now - 5))
+        self.backend.owner_reacted["m2"] = ["OK"]
+        self.backend.owner_reacted["t1"] = ["DONE"]
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            ctx = self.c.tools_call({"name": "larkx_context", "args": {"chat": "c1", "message_id": "m2", "before": 1, "after": 1}})["text"].splitlines()
+        self.assertEqual(len(ctx), 3)
+        self.assertTrue(ctx[0].startswith("    [id=m1] "))
+        self.assertNotIn("my_reactions=", ctx[0])
+        self.assertTrue(ctx[1].startswith(">>> [id=m2 my_reactions=OK] "))
+        self.assertTrue(ctx[2].startswith("    [id=m3] "))
+
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            topic_ctx = self.c.tools_call({"name": "larkx_context", "args": {"chat": "c1", "message_id": "t1"}})["text"].splitlines()
+        self.assertTrue(any(line.startswith(">>> [id=t1 root=m2 my_reactions=DONE] ") for line in topic_ctx))
+        self.assertTrue(any(line.startswith("    [id=m2 my_reactions=OK] ") for line in topic_ctx))
 
     def test_a_dm_to_a_person_opens_their_chat(self):
         self.sign_in()
@@ -1560,6 +2038,54 @@ class ConnectorTest(unittest.TestCase):
         self.backend.older = {2: message("m2", "c1", 2), 3: message("m3", "c1", 3)}
         self.c.catch_up()
         self.assertEqual([m["id"] for m in self.c.store.messages("c1", 0, 10)], ["m1", "m2", "m3"])
+
+    def feed(self, **chats):
+        """What Feishu's feed says of each chat, and its newest message with it, as the real one answers."""
+        items = [dict({"kind": "dm", "mute": "normal", "unread": 0, "last_at": time.time()}, id=cid, **chat)
+                 for cid, chat in chats.items()]
+        newest = [self.said[i["id"]][-1] for i in items if self.said.get(i["id"])]
+        self.backend.feed_cards = lambda **_: {"chats": items, "messages": newest}
+        self.backend.history = lambda chat, positions: [m for m in self.said[chat] if m["position"] in positions]
+
+    def test_the_newest_message_of_the_feed_does_not_hide_the_ones_before_it(self):
+        self.sign_in()
+        self.said = {"d1": [message("d1-%d" % i, "d1", i) for i in range(1, 5)],
+                     "g1": [message("g1-%d" % i, "g1", i, kind="group", at_me=i == 2) for i in range(1, 5)],
+                     "new": [message("new-%d" % i, "new", i) for i in range(1, 4)],
+                     "read": [message("read-%d" % i, "read", i) for i in range(1, 4)]}
+        self.c.on_message(self.said["d1"][0])
+        self.c.on_message(self.said["g1"][0])
+        self.feed(d1={"last_position": 4, "unread": 3}, new={"last_position": 3, "unread": 3},
+                  g1={"last_position": 4, "unread": 3, "kind": "group", "mute": "muted"},
+                  read={"last_position": 3, "read_position": 3})
+        self.c.catch_up()
+        kept = {chat: [m["position"] for m in self.c.store.messages(chat, 0, 10)] for chat in self.said}
+        # Chats heard from before (muted or not) and unread direct chats are complete. One already read is not fetched.
+        self.assertEqual(kept, {"d1": [1, 2, 3, 4], "g1": [1, 2, 3, 4], "new": [1, 2, 3], "read": [3]})
+        things = {t["thread"]: t["kind"] for t in self.c.inbox_collect({})["things"] if not t.get("done")}
+        self.assertEqual(things, {"d1": "dm", "new": "dm", "g1": "mention"})
+
+    def test_a_gap_that_could_not_be_fetched_is_closed_on_the_next_connection(self):
+        self.sign_in()
+        self.said = {"d1": [message("d1-%d" % i, "d1", i) for i in range(1, 4)]}
+        self.c.on_message(self.said["d1"][0])
+        self.feed(d1={"last_position": 3, "unread": 2})
+        with mock.patch.object(self.backend, "history", side_effect=RuntimeError("offline")):
+            self.c.catch_up()
+        self.assertEqual([m["position"] for m in self.c.store.messages("d1", 0, 10)], [1])
+        self.c.catch_up()
+        self.assertEqual([m["position"] for m in self.c.store.messages("d1", 0, 10)], [1, 2, 3])
+
+    def test_catching_up_is_not_limited_to_the_chats_that_moved_last(self):
+        self.sign_in()
+        ids = ["d%d" % i for i in range(connector_mod.CATCH_UP_CHATS + 10)]
+        self.said = {cid: [message("%s-%d" % (cid, i), cid, i) for i in (1, 2, 3)] for cid in ids}
+        for cid in ids:
+            self.c.on_message(self.said[cid][0])
+        self.feed(**{cid: {"last_position": 3, "unread": 2} for cid in ids})
+        self.c.catch_up()
+        behind = [cid for cid in ids if [m["position"] for m in self.c.store.messages(cid, 0, 10)] != [1, 2, 3]]
+        self.assertEqual(behind, [])
 
     def test_the_mute_refresh_fetches_a_group_message_the_connection_never_pushed(self):
         self.sign_in()

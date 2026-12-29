@@ -271,9 +271,16 @@ type View struct {
 	Target          *Target      `json:"target,omitempty"` // saved default destination, with the channel default when unset
 	ThreadMode      ThreadMode   `json:"thread_mode,omitempty"`
 	ThreadIdleHours int          `json:"thread_idle_hours,omitempty"`
-	Features        []Feature    `json:"features,omitempty"`
-	Revision        string       `json:"revision,omitempty"` // opaque version of the committed channel settings
-	Bind            Bind         `json:"bind"`
+	// PrivatePolicy and GroupPolicy are the orthogonal routing choices added alongside ThreadMode. Empty means the
+	// legacy thread_mode drives routing; older hubs ignore these unknown fields. channelroute.DisplayPolicy fills
+	// them for routing-capable channels so clients can tell a new hub from an older one; the stored prefs stay empty
+	// until an explicit policy write, keeping the legacy revision stable.
+	PrivatePolicy  PrivatePolicy   `json:"private_policy,omitzero"`
+	GroupPolicy    GroupPolicy     `json:"group_policy,omitzero"`
+	GroupOverrides []GroupOverride `json:"group_overrides,omitempty"`
+	Features       []Feature       `json:"features,omitempty"`
+	Revision       string          `json:"revision,omitempty"` // opaque version of the committed channel settings
+	Bind           Bind            `json:"bind"`
 	// Surfaces are the app channel's ends (iOS, Mac, …), for people.
 	Surfaces    []string  `json:"surfaces,omitempty"`
 	LastEventAt time.Time `json:"last_event_at,omitzero"`
@@ -471,6 +478,7 @@ const Namespace = "channel"
 // Methods the program calls on the hub, and the hub on the program.
 const (
 	MReceive = "receive" // program → hub: ReceiveParams
+	MPress   = "press"   // program → hub: wire.ChannelPressParams → wire.ChannelPressResult
 	MStatus  = "status"  // program → hub: StatusParams (a channel without a connector)
 	MSend    = "send"    // hub → program: SendParams → SendResult
 	MTyping  = "typing"  // hub → program: TypingParams
@@ -480,33 +488,29 @@ const (
 // CodeCannotSend: there is nowhere to send to yet (WeChat before the owner's first message).
 const CodeCannotSend = "cannot_send"
 
-// ModelOverride carries an optional per-message execution override (launcher, runtime, model, reasoning effort,
-// execution channel) for a channel message.
-type ModelOverride struct {
-	Launcher string `json:"launcher,omitempty"`
-	Runtime  string `json:"runtime,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Effort   string `json:"effort,omitempty"`
-	Channel  string `json:"channel,omitempty"`
-}
+// CodeNoButtons: the chat app took no buttons and nothing was sent: the question goes in text (ErrNoButtons here).
+const CodeNoButtons = wire.ChannelErrorCodeNoButtons
 
-// Normalized returns a trimmed copy of o, or nil when every field is empty.
-func (o *ModelOverride) Normalized() *ModelOverride {
+// NormalizedModelOverride is a trimmed copy of o, or nil when o names nothing.
+func NormalizedModelOverride(o *wire.ChannelModelOverride) *wire.ChannelModelOverride {
 	if o == nil {
 		return nil
 	}
-	n := ModelOverride{
+	n := wire.ChannelModelOverride{
 		Launcher: strings.TrimSpace(o.Launcher),
 		Runtime:  strings.TrimSpace(o.Runtime),
 		Model:    strings.TrimSpace(o.Model),
 		Effort:   strings.TrimSpace(o.Effort),
 		Channel:  strings.TrimSpace(o.Channel),
 	}
-	if n.Launcher == "" && n.Runtime == "" && n.Model == "" && n.Effort == "" && n.Channel == "" {
+	if n == (wire.ChannelModelOverride{}) {
 		return nil
 	}
 	return &n
 }
+
+// VerifiedOwner requires an explicit attestation, even for legacy IM messages.
+func (m Message) VerifiedOwner() bool { return m.Guest == nil && m.Owner != nil && *m.Owner }
 
 // Message is the owner's message, as a channel hands it to the hub.
 type Message struct {
@@ -518,8 +522,10 @@ type Message struct {
 	ChatKind    ChatKind `json:"chat_kind,omitempty"`
 	ChatMembers int      `json:"chat_members,omitempty"` // the chat's members, the owner included; 0 unknown
 	TopicID     string   `json:"topic_id,omitempty"`
-	Context     string   `json:"context,omitempty"`
-	Owner       *bool    `json:"owner,omitempty"`
+	// TopicRoot is the verified group-topic root for a visitor request; routing metadata, never owner context.
+	TopicRoot string `json:"topic_root,omitempty"`
+	Context   string `json:"context,omitempty"`
+	Owner     *bool  `json:"owner,omitempty"`
 	// Guest is an opt-in private-DM visitor descriptor. The manager verifies it; it is not owner authority.
 	Guest          *wire.ChannelGuestIdentity `json:"guest,omitempty"`
 	Images         []Blob                     `json:"images,omitempty"`
@@ -531,12 +537,16 @@ type Message struct {
 	DefaultTags    []string                   `json:"default_tags,omitempty"`
 	Tier           string                     `json:"tier,omitempty"`
 	Purpose        string                     `json:"purpose,omitempty"`
-	ModelOverride  *ModelOverride             `json:"model_override,omitempty"`
+	ModelOverride  *wire.ChannelModelOverride `json:"model_override,omitempty"`
 	TargetOverride *Target                    `json:"target_override,omitempty"`
 	Unsupported    []string                   `json:"unsupported,omitempty"`
 
 	MachineID         string   `json:"machine_id,omitempty"`
 	CandidateMachines []string `json:"candidate_machines,omitempty"`
+	// GuestWindowRoute is an in-process routing hint set only by the assistant's full-session guest binder. It pairs the
+	// stable private-chat window key with the answer topic so one binding covers both. It never crosses the wire and a
+	// plugin payload cannot set it (json:"-").
+	GuestWindowRoute bool `json:"-"`
 }
 
 // Blob is a picture or a file (Data is base64 on the wire).
@@ -587,6 +597,8 @@ type (
 		ReplyTo string `json:"reply_to,omitempty"`
 		// Images are sent after Text, only to a channel with ImagesOut.
 		Images []Blob `json:"images,omitempty"`
+		// Ask is a question's buttons, only to a channel with asks: buttons.
+		Ask *wire.ChannelAsk `json:"ask,omitempty"`
 	}
 	SendResult struct {
 		MessageID string `json:"message_id,omitempty"`
@@ -609,6 +621,9 @@ func InPlugin(method string) string { return Namespace + "." + method }
 
 // ErrCannotSend is what a program's Send says when there is nowhere to send to yet: the hub hears cannot_send.
 var ErrCannotSend = errors.New("nowhere to send to yet")
+
+// ErrNoButtons is what a send of a question with buttons says when nothing was sent since the chat app takes none.
+var ErrNoButtons = errors.New("the chat app takes no buttons")
 
 // Transport is a channel program's connector, as the hub calls it: Send, and Typing / Edit when it can.
 type Transport interface {

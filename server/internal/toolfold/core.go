@@ -102,34 +102,20 @@ var sceneCores = map[Scene][]string{
 	},
 }
 
-// SupervisingCoreTools join an ordinary or Space conversation's core while it supervises an open task (#36518): every
-// supervision wake-up reads its Agents and ends with supervision_finish, and folded, each call went through
-// persona_tool_call, often after a persona_tools_search. Main and Leader cores hold them already.
-var SupervisingCoreTools = []string{"agent_read", "agent_send", "agents_list", "ask_escalate", "interaction_answer", "supervision_finish"}
-
-// SupervisingSupplement reports whether scene's core takes SupervisingCoreTools while its conversation supervises an
-// open task.
-func SupervisingSupplement(scene Scene) bool { return scene == SceneOrdinary || scene == SceneSpace }
-
-// CoreFor is Core with SupervisingCoreTools added when supervising and the scene takes the supplement, sorted by name.
-func CoreFor(scene Scene, supervising bool) []string {
-	out := Core(scene)
-	if out == nil || !supervising || !SupervisingSupplement(scene) {
-		return out
-	}
-	for _, name := range SupervisingCoreTools {
-		if !slices.Contains(out, name) {
-			out = append(out, name)
-		}
-	}
-	slices.Sort(out)
-	return out
+// foldCallableCoreTools are direct core tool names that remain dispatchable through persona_tool_call as well.
+// Supervision tools stay reachable through the fold catalog in every scene: whether a call is allowed is decided by
+// real-time task authorization, never by which tools happen to be advertised in the session's static tools/list
+// (#41245). report_to_supervisor is fold-callable so agent sessions whose client deferred direct MCP tools behind
+// tool search can always discover it through persona_tools_search and invoke it via persona_tool_call (#39513).
+var foldCallableCoreTools = map[string]bool{
+	"agent_read": true, "agent_send": true, "agents_list": true, "ask_escalate": true,
+	"interaction_answer": true, "supervision_finish": true, "report_to_supervisor": true,
 }
 
-// FoldCallableCore reports whether persona_tool_call still dispatches a direct core tool: the supervising supplement
-// comes and goes with the conversation's open tasks, and a client that listed tools before it came keeps its list
-// (Antigravity refuses a name missing from it), so the fold stays its way to these tools (#36518).
-func FoldCallableCore(name string) bool { return slices.Contains(SupervisingCoreTools, name) }
+// FoldCallableCore reports whether persona_tool_call dispatches a tool that the fixed scene core also advertises
+// directly. The advertised list is static for the session; the fold channel keeps these operations reachable and
+// the per-call authorization layer decides each invocation.
+func FoldCallableCore(name string) bool { return foldCallableCoreTools[name] }
 
 // Core returns the fixed direct-connect core set for a folding scene, sorted by name. It returns nil for scenes
 // without a new core (Background, Aside, Guest), whose existing narrow semantics are unchanged (a side chat's listing
@@ -165,7 +151,6 @@ type Input struct {
 	guide        bool            // the Work Guide lab is active for this reply
 	cleanRound   bool            // this is a clean scheduled grant round
 	deferring    bool            // legacy rule: the caller's deferring flag after load_all clearing
-	supervising  bool            // the conversation supervises an open task (the supervising supplement, #36518)
 }
 
 // Option configures an Input.
@@ -204,12 +189,6 @@ func WithCleanRound(on bool) Option { return func(in *Input) { in.cleanRound = o
 
 // WithDeferring sets the legacy caller deferring flag (after load_all clearing, as the old loop used).
 func WithDeferring(on bool) Option { return func(in *Input) { in.deferring = on } }
-
-// WithSupervising marks a conversation that supervises at least one open task, as the to-do book's
-// OwnsOpenSupervision reports it; a failed read keeps the scene's own core (#36518).
-func WithSupervising(owns bool, err error) Option {
-	return func(in *Input) { in.supervising = owns && err == nil }
-}
 
 // WithSizes supplies per-tool compact definition byte sizes for the folding budget gate.
 func WithSizes(sizes map[string]int) Option { return func(in *Input) { in.sizes = sizes } }
@@ -312,7 +291,7 @@ func Decide(in Input) Plan {
 	p.fold = !fits
 	var core map[string]bool
 	if !fits {
-		core = toSet(CoreFor(in.scene, in.supervising))
+		core = toSet(Core(in.scene))
 	}
 	for i, name := range in.names {
 		eager := fits || applySpecialCases(name, core[name] || (in.pageRoutine && name == PageToolName), in, true)

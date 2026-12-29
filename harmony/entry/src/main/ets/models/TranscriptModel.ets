@@ -8,7 +8,7 @@ import type { Request } from '../core/rustcore/WireTypes';
 import { ConversationPlanReplay, samePlanSummary } from '../core/ConversationPlan';
 import type { ConversationPlan } from '../core/ConversationPlan';
 import type { TailBranchSummary } from '../core/RewindEdit';
-import { parseTailBranches } from '../core/RewindEdit';
+import { currentEditBranches, parseTailBranches } from '../core/RewindEdit';
 import { HubRepository, segment } from './HubRepository';
 import { ResourceRow, Wire } from './Wire';
 import { LocalStore } from '../platform/LocalStore';
@@ -17,6 +17,9 @@ import {
   BoundedFeedMemoryCache,
   MAX_CACHED_CATCHUP_PAGES,
   feedMemoryCacheFor,
+  predatesConversationClear,
+  publishConversationClear,
+  startsAtClearFloor,
   validateCachedDeltaBatch
 } from '../core/FeedCacheSync';
 import { chatTrace, SnapshotIndexCache } from '../core/ChatDiagnostics';
@@ -27,6 +30,11 @@ import {
   isServerBackgroundFold,
   type ExpandedBackgroundFold,
 } from '../core/UnifiedBackgroundFold';
+import {
+  transcriptFoldModeKey,
+  transcriptFoldQueryParams,
+  type TranscriptTimelineQuery,
+} from '../core/TimelinePolicy';
 import type { ItemsLoadFailure } from '../core/ItemsLoadRecovery';
 import {
   classifyItemsError,
@@ -54,6 +62,12 @@ export interface TranscriptModelOptions {
    * to true; an older hub simply ignores the unknown query parameter.
    */
   readonly backgroundFold?: boolean;
+  /**
+   * Adopted timeline read query (`timeline_meta=1` / `fold_classes=...`) for `latest` and `before_seq`
+   * pages. When `foldClasses` is defined, `fold_background=1` is never sent; incremental `after_seq`
+   * reads and `from_seq..through_seq` range expansions never send either fold parameter.
+   */
+  readonly timeline?: TranscriptTimelineQuery;
 }
 
 // One full provider snapshot. The Hub transport's own connection state is tracked separately.
@@ -214,6 +228,8 @@ export class TranscriptModel {
   // Default folded list reads ask the hub for server background folds (#35466). A temporary full-log
   // read disables it; incremental/range reads never use it. Unknown param is ignored by old hubs.
   private backgroundFoldEnabled: boolean = true;
+  private timelineQuery: TranscriptTimelineQuery | undefined = undefined;
+  private foldPolicyEpoch: number = 0;
   // Session-memory-only expansion cache for scope="background" placeholders (never persisted).
   private readonly backgroundFoldCache: BackgroundFoldSessionCache = new BackgroundFoldSessionCache();
   private readonly backgroundFoldOps: Map<string, Promise<ExpandedBackgroundFold>> = new Map();
@@ -235,6 +251,7 @@ export class TranscriptModel {
     this.autoRetryEnabled = options?.autoRetry ?? true;
     this.retryDelaysMs = options?.retryDelaysMs ?? ITEMS_AUTO_RETRY_DELAYS_MS;
     this.backgroundFoldEnabled = options?.backgroundFold ?? true;
+    this.timelineQuery = options?.timeline;
     const chatScope = row.machine + '/' + (row.session || row.id);
     this.driver = new CoreContinuityDriver(chatScope, {
       clientFactory: options?.continuityCoreFactory,
@@ -559,16 +576,59 @@ export class TranscriptModel {
     return '/api/v1/sessions/' + segment(this.row.machine) + '/' + segment(this.row.session || this.row.id) + '/items?' + query;
   }
   /**
-   * `fold_background=1` is only for default-folded list reads (latest page and before_seq pages).
-   * It is intentionally absent from after_seq increments, from_seq..through_seq range expansion
-   * (which carries fold_work=1) and from export/full-log reads. Older hubs ignore unknown params.
+   * Fold parameters (`fold_classes=...` when an adopted timeline policy is active, otherwise
+   * `fold_background=1` in legacy default-folded mode) apply only to `latest` and `before_seq` list
+   * reads. Incremental `after_seq` reads, `from_seq..through_seq` range expansions, and full-log
+   * reads never send fold parameters.
    */
   private backgroundFoldParam(): string {
-    return this.backgroundFoldEnabled ? '&fold_background=1' : '';
+    return transcriptFoldQueryParams(this.backgroundFoldEnabled, this.timelineQuery);
+  }
+  private currentFoldModeKey(): string {
+    return transcriptFoldModeKey(this.backgroundFoldEnabled, this.timelineQuery);
+  }
+  private resetForFoldModeChange(): void {
+    this.foldPolicyEpoch++;
+    this.historyEpoch++;
+    this.fillOpId++;
+    this.bufferedOlder = undefined;
+    this.warmedBefore = -1;
+    this.backgroundFoldCache.clear();
+    this.backgroundFoldOps.clear();
+    this.settlePendingEffectWaiters();
+    this.clearPersistTimer();
+    this.persistDirty = false;
+    this.memoryCache().delete(this.key);
+    this.cachedStamp = '';
+    this.lastPersistedPayload = '';
+    this.persistSequence++;
+    this.clearUnanchoredOverlay();
+    this.pendingAuthoritativeReplace = true;
   }
   /** Temporarily switch list reads to the full-log shape (e.g. an explicit full transcript view). */
   setBackgroundFoldEnabled(enabled: boolean): void {
+    const prevKey = this.currentFoldModeKey();
     this.backgroundFoldEnabled = enabled;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
+    }
+  }
+  /** Update the read-only timeline fold query; resets & fences loaded/cached transcript state on policy change. */
+  setTimelineQuery(timeline: TranscriptTimelineQuery | undefined): void {
+    const prevKey = this.currentFoldModeKey();
+    this.timelineQuery = timeline;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
+    }
+  }
+  /** Atomically update both legacy fold flag and timeline query for an open transcript. */
+  setBackgroundFoldMode(enabled: boolean, timeline: TranscriptTimelineQuery | undefined): void {
+    const prevKey = this.currentFoldModeKey();
+    this.backgroundFoldEnabled = enabled;
+    this.timelineQuery = timeline;
+    if (prevKey !== this.currentFoldModeKey()) {
+      this.resetForFoldModeChange();
+    }
   }
   getBackgroundFoldExpansion(foldId: string): ExpandedBackgroundFold | undefined {
     return this.backgroundFoldCache.get(foldId);
@@ -631,6 +691,16 @@ export class TranscriptModel {
     this.emit(true, true);
     return true;
   }
+  private isClearSnapshot(data: Record<string, Object>, batch: TranscriptBatch): boolean {
+    return this.row.kind === 'conversation' && startsAtClearFloor(data) &&
+      (this.driver.covered <= (batch.fromSeq ?? 0) || !!batch.history && this.driver.history !== batch.history);
+  }
+  private beforeClear(data: Record<string, Object>): boolean {
+    return this.row.kind === 'conversation' && predatesConversationClear(this.repository, this.key, data);
+  }
+  private publishClear(data: Record<string, Object>): void {
+    if (this.row.kind === 'conversation') publishConversationClear(this.repository, this.key, data);
+  }
   private batch(data: Record<string, Object>): TranscriptBatch {
     // Presence matters: an older server omitted sequencing and has_more rather than returning zero/false.
     const canonical: Record<string, Object> = {};
@@ -650,21 +720,33 @@ export class TranscriptModel {
     try {
       const epoch = this.historyEpoch;
       const gen = this.driver.generation;
+      const expectedFoldMode = this.currentFoldModeKey();
       const memCached = this.memoryCache().get(this.key);
       const cached = memCached ? memCached : await this.local.get('transcript:' + this.key);
       if (!this.active) return;
+      let restored = false;
       if (cached && this.currentRead(epoch, gen)) {
         try {
           const snapshot = JSON.parse(cached) as TranscriptSnapshot;
+          const snapshotFoldMode = snapshot.foldMode ?? transcriptFoldModeKey(true, undefined);
           this.observeHistory(snapshot.history);
           await this.driver.openChat(snapshot);
           this.pendingHistory = null;
-          this.lastPersistedPayload = cached;
+          if (snapshotFoldMode === expectedFoldMode) {
+            this.lastPersistedPayload = cached;
+          } else {
+            // Keep the cached transcript visible for offline reading, but replace it wholesale
+            // once the first authoritative network page arrives under the new fold mode.
+            this.lastPersistedPayload = '';
+            this.pendingAuthoritativeReplace = true;
+          }
           this.emit();
+          restored = true;
         } catch (_) {
           this.memoryCache().delete(this.key);
         }
-      } else if (this.currentRead(epoch, gen)) {
+      }
+      if (!restored && this.currentRead(epoch, gen)) {
         await this.driver.openChat(null);
       }
       if (!this.active) return;
@@ -679,6 +761,7 @@ export class TranscriptModel {
     if (this.refreshing) { this.refreshAgain = true; release(); return; }
     this.refreshing = true;
     let epoch = this.historyEpoch;
+    const policyEpoch = this.foldPolicyEpoch;
     const gen = this.driver.generation;
     const coveredBefore = this.driver.covered;
     const historyBefore = this.effectiveHistory();
@@ -686,6 +769,8 @@ export class TranscriptModel {
       // Keep commentary in chronological order. A legacy work fold can contain several public paragraphs.
       const data = await this.repository.call(this.path('limit=80&lazy_images=1' + this.backgroundFoldParam()));
       if (!this.active || gen !== this.driver.generation) return;
+      if (this.beforeClear(data)) return;
+      if (policyEpoch !== this.foldPolicyEpoch) { this.refreshAgain = true; return; }
       // An unscoped latest page can still be current if a push established the same history in the meantime.
       if (epoch !== this.historyEpoch && Wire.text(data, 'history') !== this.effectiveHistory()) { this.refreshAgain = true; return; }
       const batch = this.batch(data);
@@ -714,13 +799,21 @@ export class TranscriptModel {
         await this.driver.resetToHistory(batch.history ?? null);
         if (!this.currentRead(epoch, gen)) return;
       }
-      await this.driver.latest(batch);
+      // A cold clear span starts at the exclusive floor. Applying it as a normal
+      // delta with covered=0 would ask for the very same latest page forever.
+      const completeSegment = this.isClearSnapshot(data, batch);
+      if (completeSegment) {
+        await this.driver.reloaded(batch.items, batch.history ?? null, batch.toSeq ?? null, false);
+      } else {
+        await this.driver.latest(batch);
+      }
       if (this.currentRead(epoch, gen)) {
+        this.publishClear(data);
         this.pendingHistory = null;
         const hadUnanchoredGapDuring = this.hasUnanchoredItemsAfter(batch.history ?? null, batch.toSeq ?? null);
         if (hadUnanchoredGapBefore || hadUnanchoredGapDuring) this.fillRequested = true;
         this.lastVerifiedHistory = Date.now();
-        this.historyReady = Wire.has(data, 'has_more');
+        this.historyReady = completeSegment || Wire.has(data, 'has_more');
         if (!this.fillRunning) this.catchupPages = 0;
         this.markAuthoritativeAnchored();
         this.emit();
@@ -802,6 +895,7 @@ export class TranscriptModel {
       if (typeof data['text'] === 'string') this.receivePreview(Wire.text(data, 'text'));
       return;
     }
+    if (this.beforeClear(data)) return;
     const batch = this.batch(data), previouslyCovered = this.currentCovered();
     if (batch.fallback === true) {
       const overlay = this.ensureUnanchoredOverlay();
@@ -814,7 +908,8 @@ export class TranscriptModel {
       this.scheduleAutoRetry();
       return;
     }
-    const isReplace = msgType === 'items_replace';
+    const completeSegment = this.isClearSnapshot(data, batch);
+    const isReplace = msgType === 'items_replace' || completeSegment;
     const authoritativeReplay = isReplace || ((batch.backlog === true || batch.fromSeq === 0) && batch.moreAfter !== true);
     const followsInFlightReplay = !authoritativeReplay && !this._anchored &&
       this.pendingAuthoritativeHistory !== null &&
@@ -837,16 +932,20 @@ export class TranscriptModel {
     if (authoritativeReplay) {
       this.pendingAuthoritativeHistory = batch.history || this.effectiveHistory();
     }
-    if (rewritten) this.historyReady = batch.fromSeq === 0 || (batch.backlog === true && batch.hasMore !== undefined);
+    // A clear bridge can be the whole new history. The Go push omits GET
+    // pagination fields; from_seq is the transcript floor rather than zero.
+    if (completeSegment) this.historyReady = true;
+    else if (rewritten) this.historyReady = batch.fromSeq === 0 || (batch.backlog === true && batch.hasMore !== undefined);
     if (wasAnchored && rewritten && batch.fromSeq === 0 && batch.moreAfter === true) {
       this.rewritingAnchoredHistory = true;
     }
+    this.publishClear(data);
     this.observeTailBranches(data, isReplace);
     const epoch = this.historyEpoch;
     const gen = this.driver.generation;
     if (isReplace) {
       this.bufferedOlder = undefined; this.warmedBefore = -1;
-      const done = this.driver.reloaded(batch.items, batch.history || null, batch.toSeq || null, batch.hasMore === true);
+      const done = this.driver.reloaded(batch.items, batch.history || null, batch.toSeq ?? null, batch.hasMore === true);
       if (this.driver.usesRustCore) {
         void this.enqueueRustReceive(async (): Promise<void> => {
           await done;
@@ -1159,6 +1258,8 @@ export class TranscriptModel {
       effectiveAfter = Math.max(afterSeq, this.driver.covered);
       const data = await this.repository.call(this.path('after_seq=' + effectiveAfter + '&lazy_images=1'));
       if (!this.currentRead(epoch, gen)) return;
+      if (this.beforeClear(data)) { await this.driver.fillFailed(); return; }
+      this.publishClear(data);
       const batch = this.batch(data);
       const batchRec = batch as Object as Record<string, Object>;
       const validation = validateCachedDeltaBatch(effectiveAfter, this.effectiveHistory(), {
@@ -1264,6 +1365,8 @@ export class TranscriptModel {
         return;
       }
       this.bufferedOlder = undefined;
+      if (this.beforeClear(data)) { await this.driver.olderFailed(); return; }
+      this.publishClear(data);
       const batch = this.batch(data);
       if (await this.cursorWasReplaced(batch)) {
         await this.driver.olderFailed();
@@ -1342,7 +1445,7 @@ export class TranscriptModel {
       this.persistTimer = -1;
     }
   }
-  private writeSnapshotPayload(payload: string, sequence: number): Promise<void> {
+  private writeSnapshotPayload(payload: string, sequence: number, live: () => boolean = (): boolean => true): Promise<void> {
     if (sequence !== this.persistSequence) return Promise.resolve();
     if (payload === this.lastPersistedPayload) return Promise.resolve();
     this.lastPersistedPayload = '';
@@ -1359,14 +1462,14 @@ export class TranscriptModel {
       ? this.local.put(fullKey, payload, epoch)
       : this.local.put(fullKey, payload);
     return writePromise.then(() => {
-      if (sequence === this.persistSequence) {
+      if (live() && sequence === this.persistSequence) {
         this.lastPersistedPayload = payload;
         if (cacheable && (!hasEpoch || this.local.accepts(fullKey, epoch))) {
           this.memoryCache().set(this.key, payload);
         }
       }
     }, (error: Error) => {
-      if (sequence === this.persistSequence) {
+      if (live() && sequence === this.persistSequence) {
         this.persistDirty = true;
         this.cachedStamp = '';
         if (this.active) this.failure(error);
@@ -1376,22 +1479,33 @@ export class TranscriptModel {
   private persistSnapshot(): Promise<void> {
     this.clearPersistTimer();
     this.persistDirty = false;
-    if (!this.liveSubscription) return Promise.resolve();
+    if (!this.liveSubscription || this.pendingAuthoritativeReplace) return this.pendingPersist;
     const sequence = ++this.persistSequence;
-    const snapshot = this.currentSnapshot();
+    const base = this.currentSnapshot();
+    const snapshot: TranscriptSnapshot = {
+      items: base.items,
+      covered: base.covered,
+      history: base.history,
+      hasMore: base.hasMore,
+      loadedOnce: base.loadedOnce,
+      foldMode: this.currentFoldModeKey()
+    };
     const packer = TranscriptModel.snapshotPacker;
+    const cache = this.memoryCache(), writer = cache.beginWrite(this.key);
+    const publish = (payload: string): Promise<void> => writer.submit(
+      (): Promise<void> => this.writeSnapshotPayload(payload, sequence, (): boolean => writer.live));
     let operation: Promise<void>;
     if (packer) {
       operation = packer(snapshot).then(
-        (payload: string): Promise<void> => this.writeSnapshotPayload(payload, sequence),
-        (): Promise<void> => this.writeSnapshotPayload(boundedTranscriptCache(snapshot), sequence)
+        publish,
+        (): Promise<void> => writer.live ? publish(boundedTranscriptCache(snapshot)) : Promise.resolve()
       );
     } else {
       const payload = boundedTranscriptCache(snapshot);
-      operation = this.writeSnapshotPayload(payload, sequence);
+      operation = publish(payload);
     }
-    this.pendingPersist = operation;
-    return operation;
+    this.pendingPersist = operation.finally((): void => cache.endWrite(this.key, writer));
+    return this.pendingPersist;
   }
   private emit(immediate: boolean = true, allowUnanchoredPersist: boolean = false): void {
     if (!this.active) return;
@@ -1402,11 +1516,14 @@ export class TranscriptModel {
       this.publishedVersion = ver;
     }
     if ((this.liveText || this.pacer.pendingText(this.deltaPacerKey()) !== undefined) && this.previewLanded()) this.clearPreview();
+    // Use the merged transcript. A delta omits the anchor and may replay
+    // old rows, so the delta by itself cannot validate or retire an edit.
+    this.latestTailBranches = currentEditBranches(this.publishedItems, this.latestTailBranches);
     this.publish(this.publishedItems, this.currentHasMore() === true, this.historyReady);
     if (!this.liveSubscription) return; // The visible chat owns its cache and WebSocket subscription.
-    if (this.deferringCatchupPersist || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, or mid-catch-up views.
+    if (this.deferringCatchupPersist || this.pendingAuthoritativeReplace || ((!this._anchored || this._partial) && !allowUnanchoredPersist)) return; // Never persist unanchored, fallback, mismatched-mode, or mid-catch-up views.
     // Serialize the snapshot only when what it would hold changed, and write it at most every throttle period.
-    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce()]);
+    const stamp = JSON.stringify([this.publishedVersion, this.currentHistory(), this.currentCovered(), this.currentHasMore(), this.currentLoadedOnce(), this.currentFoldModeKey()]);
     if (stamp === this.cachedStamp && !this.persistDirty) return;
     this.cachedStamp = stamp;
     this.persistDirty = true;
@@ -1420,14 +1537,16 @@ export class TranscriptModel {
       const delay = Math.max(100, TranscriptModel.PERSIST_THROTTLE_MS - elapsed);
       this.persistTimer = setTimeout(() => {
         this.persistTimer = -1;
-        if (this.active && this.persistDirty && this._anchored && !this._partial) this.persistSnapshot().catch(() => {});
+        if (this.active && this.persistDirty && this._anchored && !this._partial && !this.pendingAuthoritativeReplace) {
+          this.persistSnapshot().catch(() => {});
+        }
       }, delay);
     }
   }
   flush(): Promise<void> {
     this.clearPersistTimer();
     if (!this.liveSubscription) return Promise.resolve();
-    if (!this._anchored || this._partial) return this.pendingPersist;
+    if (!this._anchored || this._partial || this.pendingAuthoritativeReplace) return this.pendingPersist;
     if (!this.persistDirty) return this.pendingPersist;
     return this.persistSnapshot();
   }
@@ -1436,7 +1555,9 @@ export class TranscriptModel {
     this.clearAutoRetryTimer();
     this._autoRetryPending = false;
     this._retrying = false;
-    if (this.liveSubscription && this.pendingItems && this._anchored && !this._partial) this.persistDirty = true;
+    if (this.liveSubscription && this.pendingItems && this._anchored && !this._partial && !this.pendingAuthoritativeReplace) {
+      this.persistDirty = true;
+    }
     const flushed = this.flush().catch(() => {});
     this.active = false;
     this.driver.close();

@@ -10,22 +10,28 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import persona.core.contracts.api.AgentCreationService
 import persona.core.contracts.api.AgentWorkspace
+import persona.core.domain.sort.groupedProject
 import persona.core.domain.sort.inRepositoryCatalog
 import persona.core.domain.sort.isPinnedOrcaWorktree
 
 /**
  * One pairing's read-only repository workspace catalog. An incomplete read keeps the last source state. Beside it, the
  * computers' Orca worktrees ([orcaRows], #17054): what the worktree actions resolve their exact target against. They never
- * join [rows], so the repository grouping is unchanged; only the ones pinned in Orca join what the list reads ([listed],
- * #19323), for their pins.
+ * join [rows]. The list reads native pins and project groups from the same catalog as the worktree actions.
  */
 internal class AgentsWorkspaceCatalog {
     private val _rows = MutableStateFlow<List<AgentWorkspace>>(emptyList())
     val rows = _rows.asStateFlow()
     private val _orcaRows = MutableStateFlow<List<AgentWorkspace>>(emptyList())
     val orcaRows = _orcaRows.asStateFlow()
-    /** What the Agents list reads: [rows] and the worktrees pinned in Orca. */
-    val listed: Flow<List<AgentWorkspace>> = combine(rows, orcaRows) { rows, orca -> rows + orca.filter { it.isPinnedOrcaWorktree } }
+    /** Pin visibility is independent of project membership. Only unique identities can supply additional group rows. */
+    val listed: Flow<List<AgentWorkspace>> = combine(rows, orcaRows) { rows, orca ->
+        val pinned = orca.filter { it.isPinnedOrcaWorktree }
+        val grouped = orca.groupBy { it.machineId to it.sourceId }.values.mapNotNull { entries ->
+            entries.singleOrNull()?.takeIf { !it.isPinnedOrcaWorktree && it.groupedProject != null }
+        }
+        rows + pinned + grouped
+    }
     private var generation = 0
     private var scope: String? = null
 
@@ -59,13 +65,21 @@ internal class AgentsWorkspaceCatalog {
                     merged.values.toList()
                 }
                 // Orca's rows as the catalog has them now; a read that could not reach Orca keeps the last ones.
-                val orcaFailed = result.unscopedFailure || "orca" in result.failedSources
-                val orca = if (orcaFailed) oldOrca[machine].orEmpty() else result.workspaces
-                    .filter { it.machineId == machine && it.source == ORCA_KIND && it.sourceId.isNotEmpty() }
-                    .distinctBy { it.sourceId }
+                val orcaFailed = result.unscopedFailure || ORCA_KIND in result.failedSources ||
+                    (!result.complete && result.failedSources.isEmpty())
+                val incomingOrca = result.workspaces.filter {
+                    it.machineId == machine && it.source == ORCA_KIND && it.sourceId.isNotBlank() && it.cwd.isNotBlank()
+                }
+                // A warm pin stays visible through a failed refresh. Never authorize a mutation from
+                // a cached row or hide an ambiguous identity from the worktree gate by deduplicating it.
+                val orca = if (orcaFailed) {
+                    oldOrca[machine].orEmpty().ifEmpty { incomingOrca }.map { it.copy(available = false) }
+                } else incomingOrca
                 rows to orca
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { old[machine].orEmpty() to oldOrca[machine].orEmpty() }
+            catch (_: Exception) {
+                old[machine].orEmpty() to oldOrca[machine].orEmpty().map { it.copy(available = false) }
+            }
             fun List<AgentWorkspace>.offline() = if (online) this else map { it.copy(online = false, available = false) }
             rows.offline() to orca.offline()
         } }.awaitAll()

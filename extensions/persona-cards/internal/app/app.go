@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	_ "time/tzdata" // the hub names the owner's time zone; its host may have no zoneinfo database
 
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/i18n"
 	"github.com/nwverse/persona-extensions/extensions/persona-cards/internal/store"
@@ -112,7 +113,9 @@ type Plugin struct {
 	job     *scanJob
 	refresh *scanJob // a running proposals refresh
 
-	pendingMu sync.Mutex // one follower of the pending saves at a time
+	pendingMu sync.Mutex // serializes saves, proposal decisions, and pending refresh
+	propMu    sync.Mutex // short file RMW lock for proposals.json (lock order: pendingMu -> propMu)
+	wmMu      sync.Mutex // short file RMW lock for watermarks.json
 }
 
 // New is a run with nothing set yet: initialize sets it up.
@@ -192,6 +195,7 @@ type state struct {
 	cfg     Config
 	granted map[string]bool
 	styleOK bool
+	now     func() time.Time
 }
 
 func (p *Plugin) state() (state, error) {
@@ -200,7 +204,15 @@ func (p *Plugin) state() (state, error) {
 	if p.st == nil || p.hub == nil {
 		return state{}, errors.New("not started")
 	}
-	return state{ctx: p.ctx, hub: p.hub, st: p.st, lang: p.lang, tz: p.tz, cfg: p.cfg, granted: p.granted, styleOK: p.styleOK}, nil
+	return state{ctx: p.ctx, hub: p.hub, st: p.st, lang: p.lang, tz: p.tz, cfg: p.cfg, granted: p.granted, styleOK: p.styleOK, now: p.now}, nil
+}
+
+// nowTime returns the plugin clock when set, falling back to wall time.
+func (s state) nowTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 // t is a text in the owner's language.

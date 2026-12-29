@@ -328,7 +328,7 @@ func TestRuntimeSummaryKeepsTheUsageLimitReset(t *testing.T) {
 // slice forms would otherwise pick Session's promoted MarshalJSONTo.
 func TestRuntimeSummaryOriginCompatibility(t *testing.T) {
 	summary := RuntimeSummary(proto.Session{StartedByPersona: true, Host: "paseo", Background: []proto.BackgroundTask{{ID: "bg"}}})
-	for _, v := range []any{summary, &summary, []RuntimeRowSummary{summary}} {
+	for _, v := range []any{summary, &summary, []runtimeRowSummary{summary}} {
 		raw, err := json.Marshal(v)
 		if err != nil {
 			t.Fatal(err)
@@ -463,6 +463,28 @@ func TestRuntimeSummaryKeepsAwaitingFirstMessage(t *testing.T) {
 	}
 	if _, ok := cleanFields["awaiting_first_message"]; ok {
 		t.Fatalf("summary should omit awaiting_first_message when false: %s", cleanRaw)
+	}
+}
+
+func TestRuntimeSummaryKeepsBotMark(t *testing.T) {
+	home := proto.Session{SessionID: "home"}
+	home.SetBot(&proto.BotRef{ID: "bot-1", Name: "Helper", Home: true})
+	rawHome, err := json.Marshal(RuntimeSummary(home))
+	if err != nil || !strings.Contains(string(rawHome), `"bot":{"id":"bot-1","name":"Helper","home":true}`) {
+		t.Fatalf("home summary = %s, %v", rawHome, err)
+	}
+
+	side := proto.Session{SessionID: "side"}
+	side.SetBot(&proto.BotRef{ID: "bot-1", Name: "Helper", Home: false})
+	rawSide, err := json.Marshal(RuntimeSummary(side))
+	if err != nil || !strings.Contains(string(rawSide), `"bot":{"id":"bot-1","name":"Helper","home":false}`) {
+		t.Fatalf("side summary = %s, %v", rawSide, err)
+	}
+
+	plain := proto.Session{SessionID: "plain"}
+	rawPlain, err := json.Marshal(RuntimeSummary(plain))
+	if err != nil || strings.Contains(string(rawPlain), `"bot"`) {
+		t.Fatalf("non-bot summary should omit bot: %s, %v", rawPlain, err)
 	}
 }
 

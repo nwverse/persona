@@ -171,6 +171,7 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
     'task_plan', 'task_review', 'leader_progress', 'todo_create',
   ].sort();
   const toolBytes = (tool) => Buffer.byteLength(JSON.stringify({ name: tool.name, description: tool.description, inputSchema: tool.inputSchema }));
+  const weight = (tools) => tools.reduce((sum, tool) => sum + toolBytes(tool) + 256, 0);
 
   const META_SEARCH = {
     name: 'persona_tools_search',
@@ -217,18 +218,19 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
    * Spawn the proxy in front of a realistic folded upstream server that enforces fold.go's core-tool refusal
    * and answers persona_tools_search / work_tools_search / persona_call from a separate server-folded set.
    */
-  function proxiedFoldedServer(t, lists, foldedTools, { proxyArgs = [], env = {} } = {}) {
+  function proxiedFoldedServer(t, lists, foldedTools, { proxyArgs = [], env = {}, searchCore = false } = {}) {
     const dir = mkdtempSync(join(tmpdir(), 'persona-mcp-proxy-25770-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const cfgPath = join(dir, 'cfg.json');
     const serverPath = join(dir, 'server.mjs');
-    writeFileSync(cfgPath, JSON.stringify({ lists, foldedTools }));
+    writeFileSync(cfgPath, JSON.stringify({ lists, foldedTools, searchCore }));
     writeFileSync(serverPath, `
       import { readFileSync } from 'node:fs';
       import { createInterface } from 'node:readline';
-      const { lists, foldedTools } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
+      const { lists, foldedTools, searchCore } = JSON.parse(readFileSync(process.argv[2], 'utf8'));
       let listIdx = 0;
       let coreNames = new Set();
+      let currentTools = [];
       const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n');
       const rank = (tool, q, words) => {
         const n = tool.name.toLowerCase();
@@ -243,6 +245,14 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
         const names = Array.isArray(args.names) ? args.names : [];
         const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
         const lim = Number.isInteger(args.limit) && args.limit > 0 ? Math.min(args.limit, 10) : 5;
+        const byName = new Map(foldedTools.map((ft) => [ft.name, ft]));
+        if (searchCore) {
+          for (const tool of currentTools) {
+            if (tool.name !== 'persona_tool_call' && tool.name !== 'persona_tools_search' && !byName.has(tool.name)) {
+              byName.set(tool.name, { ...tool, direct: true });
+            }
+          }
+        }
         if (!names.length && !q) {
           const idx = {};
           for (const ft of foldedTools) {
@@ -253,25 +263,25 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
           return { result: { content: [{ type: 'text', text: JSON.stringify(idx) }] } };
         }
         if (names.length) {
-          const byName = new Map(foldedTools.map((ft) => [ft.name, ft]));
           const tools = [];
           for (const n of names) {
             if (tools.length >= lim) break;
             const ft = byName.get(n);
-            if (ft) tools.push({ name: ft.name, description: ft.description, inputSchema: ft.inputSchema });
+            if (ft) tools.push({ name: ft.name, description: ft.description, inputSchema: ft.inputSchema, ...(ft.direct === true ? { direct: true } : {}) });
           }
           return { result: { content: [{ type: 'text', text: JSON.stringify({ tools, more: 0 }) }] } };
         }
         const words = q.split(/\\s+/).filter(Boolean);
-        const hits = foldedTools.map((ft) => ({ r: rank(ft, q, words), ft })).filter((x) => x.r >= 0)
+        const hits = [...byName.values()].map((ft) => ({ r: rank(ft, q, words), ft })).filter((x) => x.r >= 0)
           .sort((a, b) => a.r - b.r || (a.ft.name < b.ft.name ? -1 : 1));
-        const tools = hits.slice(0, lim).map((x) => ({ name: x.ft.name, description: x.ft.description, inputSchema: x.ft.inputSchema }));
+        const tools = hits.slice(0, lim).map((x) => ({ name: x.ft.name, description: x.ft.description, inputSchema: x.ft.inputSchema, ...(x.ft.direct === true ? { direct: true } : {}) }));
         return { result: { content: [{ type: 'text', text: JSON.stringify({ tools, more: Math.max(0, hits.length - tools.length) }) }] } };
       };
       createInterface({ input: process.stdin }).on('line', (line) => {
         const msg = JSON.parse(line);
         if (msg.method === 'tools/list') {
           const tools = lists[Math.min(listIdx++, lists.length - 1)];
+          currentTools = tools;
           coreNames = new Set(tools.map((x) => x.name).filter((n) => n !== 'persona_tool_call' && n !== 'persona_tools_search'));
           send({ jsonrpc: '2.0', id: msg.id, result: { tools } });
         } else if (msg.method === 'tools/call') {
@@ -343,21 +353,31 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
   });
 
   it('keeps task_plan declared in an oversized main conversation without leader tools (#28225)', async (t) => {
-    // A large send definition competes with the real planning schema for the declaration budget.
+    // Fill the budget without task_plan so agent_send fits only if planning loses priority.
     const agentSend = realAssistantTool('agent_send');
-    agentSend.description = agentSend.description.repeat(13);
-    const catalog = [
-      agentSend, realAssistantTool('ask_user'), realAssistantTool('task_plan'), META_SEARCH, META_CALL,
-    ];
+    const askUser = realAssistantTool('ask_user');
+    const withoutPlan = [agentSend, askUser, META_SEARCH, META_CALL];
+    const remaining = 26_000 - weight(withoutPlan);
+    assert.ok(remaining >= 0, 'agent_send must fit alongside ask_user and the meta-tools');
+    agentSend.description += 'x'.repeat(remaining);
+    const catalog = [agentSend, askUser, realAssistantTool('task_plan'), META_SEARCH, META_CALL];
+    assert.ok(weight(catalog) > 26_000, 'fixture must require budget trimming');
     const { call } = proxiedFoldedServer(t, [catalog], UPSTREAM_FOLDED);
 
     const { result: { tools } } = await call('tools/list', {});
     assert.deepEqual(tools.map((tool) => tool.name), ['ask_user', 'task_plan', META_SEARCH.name, META_CALL.name]);
-    const weighted = tools.reduce((sum, tool) => sum + toolBytes(tool) + 256, 0);
+    const weighted = weight(tools);
     assert.ok(weighted <= 26_000, `main declarations (${weighted} B) must stay within 26 KB weighted budget`);
     const [ask, plan, search, dispatch] = tools;
     const metaMax = Math.max(toolBytes(search), toolBytes(dispatch));
     assert.ok(toolBytes(plan) > metaMax && toolBytes(ask) > metaMax, 'meta-tools remain strictly smallest (#10756)');
+
+    const args = { machine: 'test', session_id: 'worker', text: 'Continue' };
+    const reply = await call('tools/call', {
+      name: META_CALL.name, arguments: { name: 'agent_send', arguments: args },
+    });
+    assert.ok(reply.result && !reply.result.isError, `expected direct dispatch, got ${JSON.stringify(reply)}`);
+    assert.deepEqual(JSON.parse(reply.result.content[0].text), { direct: true, name: 'agent_send', args });
   });
 
   it('protects planning and review in oversized non-leader assistant catalogs (#28419)', async (t) => {
@@ -372,7 +392,6 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
       ordinary: [realAssistantTool('todo_list')],
       space: [realAssistantTool('todo_list'), bigTool('space_state_update')],
     };
-    const weight = (tools) => tools.reduce((sum, tool) => sum + toolBytes(tool) + 256, 0);
     for (const [scene, extras] of Object.entries(sceneTools)) {
       await t.test(scene, async (t) => {
         const catalog = [
@@ -591,6 +610,45 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
     assert.equal(errSearch.result.content[0].text, 'search failed upstream');
   });
 
+  it('keeps direct markers aligned with the client list when upstream search includes core tools', async (t) => {
+    const { call } = proxiedFoldedServer(t, [realLeaderCatalog()], UPSTREAM_FOLDED, { searchCore: true });
+    const listed = await call('tools/list', {});
+    const declared = new Set(listed.result.tools.map((tool) => tool.name));
+    assert.ok(declared.has('task_plan') && declared.has('task_review'), 'visible core tools must stay declared');
+    assert.ok(!declared.has('schedule_followup'), 'fixture needs a proxy-hidden core tool');
+
+    const search = async (args) => JSON.parse((await call('tools/call', {
+      name: 'persona_tools_search', arguments: args,
+    })).result.content[0].text);
+
+    // Exact-name merging keeps visible core markers and strips them from proxy-hidden core tools.
+    const named = await search({ names: ['task_plan', 'schedule_followup', 'mail_search'], limit: 3 });
+    assert.deepEqual(named.tools.map((tool) => tool.name), ['task_plan', 'schedule_followup', 'mail_search']);
+    assert.equal(named.tools[0].direct, true);
+    assert.equal(named.tools[1].direct, undefined);
+    assert.equal(named.tools[2].direct, undefined);
+
+    // A hidden-only query must not pass the upstream direct marker through when no merge was otherwise needed.
+    const hidden = await search({ query: 'schedule_followup' });
+    assert.equal(hidden.tools[0].name, 'schedule_followup');
+    assert.equal(hidden.tools[0].direct, undefined);
+
+    // Compact query rewriting preserves direct on genuinely advertised core tools, including mixed hidden hits.
+    const mixed = await search({ query: 'task', limit: 10 });
+    const byName = new Map(mixed.tools.map((tool) => [tool.name, tool]));
+    assert.equal(byName.get('task_plan')?.direct, true);
+    assert.equal(byName.get('task_review')?.direct, true);
+    assert.equal(byName.get('task_retry')?.direct, undefined);
+
+    // The full-schema and persona_call query paths follow the same hidden-tool rule.
+    const full = await search({ query: 'schedule_followup', full: true });
+    assert.equal(full.tools[0].direct, undefined);
+    const alias = JSON.parse((await call('tools/call', {
+      name: 'persona_call', arguments: { query: 'schedule_followup' },
+    })).result.content[0].text);
+    assert.equal(alias.tools[0].direct, undefined);
+  });
+
   it('prioritizes supervision_finish and agent_read alongside task/todo leader tools when they exceed metaMax (#26405)', async (t) => {
     const sized = (name, repeats = 140) => ({
       name,
@@ -724,7 +782,6 @@ describe('MCP proxy folded-upstream budget enforcement and proxy-hidden routing 
   // agy 1.5.26 and later load an ACP server's tools lazily through call_mcp_tool and refuse a name missing from
   // tools/list ("tool kb_search is not enabled for server persona_<hex>"), so trimming there only hides tools.
   it('passes an oversized folded list through whole for agy 1.5.26 and later', async (t) => {
-    const weight = (tools) => tools.reduce((sum, tool) => sum + toolBytes(tool) + 256, 0);
     for (const version of ['1.5.26', '1.5.29', '1.6.0', '2.0.0']) {
       await t.test(version, async (t) => {
         const catalog = realLeaderCatalog();

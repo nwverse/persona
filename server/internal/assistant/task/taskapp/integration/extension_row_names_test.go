@@ -106,7 +106,7 @@ func TestExtensionRowsNameTodosTheExtensionIsShown(t *testing.T) {
 	_, err = database.LinkTaskBriefTodo(ctx, db.TaskBriefTodoRow{TodoID: "row_brief", BriefID: "brief_1", LinkedAt: at})
 	must("link brief", err)
 
-	svc := assistant.New(assistant.Options{ID: "assistant", Hub: rowNamesHub{}, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
+	svc := newService(assistant.Options{ID: "assistant", Hub: rowNamesHub{}, Store: func() assistant.Store { return store }, Modules: []modapi.Module{}})
 	get := func(role, path string) (int, map[string]any) {
 		t.Helper()
 		r := httptest.NewRequest(http.MethodGet, path, nil)
@@ -210,8 +210,8 @@ func TestExtensionRowsNameTodosTheExtensionIsShown(t *testing.T) {
 	if got := at0(extension["row_handoff"], "wait", "kind"); got != "todo_handoff" {
 		t.Errorf("the wait's kind = %v", got)
 	}
-	if line := at0(extension["row_superseded"], "view", "line"); fmt.Sprint(line) != "map[key:superseded]" {
-		t.Errorf("the superseded line = %v, want its key alone", line)
+	if line := at0(extension["row_superseded"], "view", "line"); fmt.Sprint(line) != "map[args:map[todo_id: todo_title:Related to-do] key:superseded]" {
+		t.Errorf("the superseded line = %v, want it to say a related to-do", line)
 	}
 	if list, _ := at0(extension["row_after"], "prerequisites").([]any); len(list) != 1 || at0(list[0], "title") != "Related to-do" || at0(list[0], "todo_id") != "" {
 		t.Errorf("the prerequisite = %v, want it counted without its name", list)

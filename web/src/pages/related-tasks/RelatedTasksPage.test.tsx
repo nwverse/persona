@@ -10,9 +10,9 @@ import { stateName } from "../../lib/state-labels";
 import { getState, reset } from "../../lib/store";
 import type { TaskSummary } from "../../lib/task-core-wire";
 import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
-import type { Todo } from "../../lib/todos";
+import { TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
-import { RelatedTasksPage, REREAD_AFTER_MS, REREAD_RETRY_MS, REREAD_WITHIN_MS } from "./RelatedTasksPage";
+import { RelatedTasksPage, REREAD_AFTER_MS, REREAD_RETRY_MS, REREAD_WITHIN_MS, withLive } from "./RelatedTasksPage";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 beforeAll(() => loadPages(), 60_000);
@@ -72,6 +72,16 @@ describe("a conversation's All tasks page (#32798)", () => {
     expect(titles()).toEqual(["ask"]);
     await act(async () => filter("done").click());
     expect(titles()).toEqual(["done"]);
+  });
+
+  it("turns a mark only while an Agent is being started", async () => {
+    await draw([todo("rest", "Book the venue"), todo("start", "Compare three caterers", { plan_id: "p1" })]);
+    const drawn = (id: string) => {
+      const row = host.querySelector(`[data-conversation-task="${id}"]`)!;
+      return [!!row.querySelector("[data-shape='arc']"), row.querySelector("[data-task-status]")!.textContent];
+    };
+    expect(drawn("rest")).toEqual([false, TODO_STATUS_INFO.not_started.label]);
+    expect(drawn("start")).toEqual([true, t("assistant-tasks.status_starting")]);
   });
 
   it("lists open work in the hub's order: its sections first, then its rank, whatever moved last", async () => {
@@ -140,6 +150,16 @@ describe("a conversation's All tasks page (#32798)", () => {
     await act(async () => root.render(<RelatedTasksPage route={{ ...route, direction: "release" }} manager={manager} rows={[]} />));
     expect(titles()).toEqual(["here"]);
     expect(host.textContent).not.toContain(t("todos-split.legacy_readonly"));
+  });
+
+  it("joins live non-Core tasks attributed to this conversation by effective_direction_id or direction_id", async () => {
+    getState().todos = [
+      todo("eff-dir", "Effective direction follow-up", { origin: "main", effective_direction_id: conversation }),
+      todo("explicit-dir", "Explicit direction follow-up", { origin: "main", direction_id: conversation }),
+      todo("other-dir", "Other direction work", { origin: "main", effective_direction_id: "other-dir" }),
+    ];
+    await draw([going]);
+    expect(titles()).toEqual(["going", "eff-dir", "explicit-dir"]);
   });
 
   // A hub with Core Tasks builds the store's rows from the narrow GET /api/v1/tasks summaries: no view, agents,
@@ -472,5 +492,81 @@ describe("a conversation's All tasks page (#32798)", () => {
     await drawWith([shipped], quiet, getState().todos);
     await waitOut();
     expect(quiet).not.toHaveBeenCalled();
+  });
+
+  it("propagates TaskSummary lifecycle fields in withLive and clears stale closure fields across transitions", () => {
+    const readDone = todo("life", "Ship release", {
+      done_at: "2026-12-01T08:00:00Z",
+      done_by: "auto",
+      done_reason: "All checks passed",
+    });
+
+    // Propagates done_by, done_reason, cancelled_reason, and reopened_at when carried by a live summary.
+    const updatedDone = withLive(
+      readDone,
+      summary("life", "Ship release", "done", {
+        done_at: "2026-12-01T09:00:00Z",
+        done_by: "review",
+        done_reason: "Accepted by reviewer",
+        reopened_at: "2026-12-01T08:30:00Z",
+      }),
+    );
+    expect(updatedDone.done_by).toBe("review");
+    expect(updatedDone.done_reason).toBe("Accepted by reviewer");
+    expect(updatedDone.reopened_at).toBe("2026-12-01T08:30:00Z");
+
+    // Reopening omits closure metadata on the wire; stale closure fields must clear while reopened_at updates.
+    const reopened = withLive(
+      { ...readDone, cancelled_at: "2026-12-01T08:00:00Z", cancelled_reason: "Superseded" },
+      summary("life", "Ship release", "working", { reopened_at: "2026-12-01T09:10:00Z" }),
+    );
+    expect(reopened.done_at).toBeUndefined();
+    expect(reopened.cancelled_at).toBeUndefined();
+    expect(reopened.done_by).toBeUndefined();
+    expect(reopened.done_reason).toBeUndefined();
+    expect(reopened.cancelled_reason).toBeUndefined();
+    expect(reopened.reopened_at).toBe("2026-12-01T09:10:00Z");
+
+    // Transitioning done -> cancelled clears stale done_reason/done_by when omitted, and applies cancelled_reason.
+    const cancelled = withLive(
+      readDone,
+      summary("life", "Ship release", "cancelled", {
+        cancelled_at: "2026-12-01T09:20:00Z",
+        cancelled_reason: "Replaced by v2",
+      }),
+    );
+    expect(cancelled.done_reason).toBeUndefined();
+    expect(cancelled.done_by).toBeUndefined();
+    expect(cancelled.cancelled_reason).toBe("Replaced by v2");
+
+    // Transitioning cancelled -> done clears stale cancelled_reason and done_by: "cancelled".
+    const readCancelled = todo("life", "Ship release", {
+      done_at: "2026-12-01T08:00:00Z",
+      cancelled_at: "2026-12-01T08:00:00Z",
+      done_by: "cancelled",
+      cancelled_reason: "No longer needed",
+    });
+    const redone = withLive(
+      readCancelled,
+      summary("life", "Ship release", "done", { done_at: "2026-12-01T09:30:00Z" }),
+    );
+    expect(redone.cancelled_reason).toBeUndefined();
+    expect(redone.done_by).toBeUndefined();
+
+    // Older hub omitting lifecycle fields on the same closed phase preserves the read row's values.
+    const sameDoneOlderHub = withLive(
+      readDone,
+      summary("life", "Ship release", "done", { done_at: "2026-12-01T08:00:00Z" }),
+    );
+    expect(sameDoneOlderHub.done_by).toBe("auto");
+    expect(sameDoneOlderHub.done_reason).toBe("All checks passed");
+
+    const sameCancelledOlderHub = withLive(
+      { ...readCancelled, done_reason: "No longer needed" },
+      summary("life", "Ship release", "cancelled", { cancelled_at: "2026-12-01T08:00:00Z" }),
+    );
+    expect(sameCancelledOlderHub.done_by).toBe("cancelled");
+    expect(sameCancelledOlderHub.done_reason).toBe("No longer needed");
+    expect(sameCancelledOlderHub.cancelled_reason).toBe("No longer needed");
   });
 });

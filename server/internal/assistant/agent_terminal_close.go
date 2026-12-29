@@ -33,8 +33,7 @@ type endedSeen map[[2]string]bool
 
 // closeEndedTerminals: assistant.close_ended_terminals is on (off by default).
 func (s *Service) closeEndedTerminals(ctx context.Context) bool {
-	v := s.settings(ctx).CloseEndedTerminals
-	return v != nil && *v
+	return s.settings(ctx).Closing.ClosesEnded()
 }
 
 // closeEndedTerminal asks machine's node to close session's terminal: the running, idle Agent and its tab, or with
@@ -60,30 +59,7 @@ func (s *Service) closeEndedTerminal(ctx context.Context, machine, session strin
 	return out.Closed, nil
 }
 
-// endedOnItsOwn: c, an Agent Persona started that was running, stopped because it quit (told to or by itself), not
-// because the user stopped it, it was idle or a restart cut it off; and nothing in it is still going on.
-func endedOnItsOwn(c proto.Session) bool {
-	switch {
-	case c.Assistant, c.SourceKind != "", !c.StartedByPersona, c.Starting:
-		return false
-	case c.Status != proto.StatusOffline || c.PaneID != "" || c.Capabilities == nil:
-		return false
-	case c.PendingInteractions > 0 || archiveread.CloseBusy(c):
-		return false
-	}
-	switch c.Agent {
-	case "", "claude", "codex", "traex":
-	default:
-		return false
-	}
-	switch c.Capabilities.StopCause {
-	case proto.StopUnknown, proto.StopExit:
-		return true
-	}
-	return false
-}
-
-// closeEndedAgentTerminals closes, with the setting on, the terminals Agents left when they quit (endedOnItsOwn):
+// closeEndedAgentTerminals closes, with the setting on, the terminals Agents left when they quit (archiveread.EndedOnItsOwn):
 // each once, after seen saw it running in a pane. Off, it forgets what it saw and asks nothing.
 func (s *Service) closeEndedAgentTerminals(ctx context.Context, seen endedSeen) {
 	if !s.closeEndedTerminals(ctx) {
@@ -117,7 +93,7 @@ func (s *Service) closeEndedAgentTerminals(ctx context.Context, seen endedSeen) 
 				continue
 			}
 			delete(seen, key) // one end, one attempt
-			if !endedOnItsOwn(c) {
+			if !archiveread.EndedOnItsOwn(c) {
 				continue
 			}
 			if c.Capabilities.StopCause == proto.StopUnknown {

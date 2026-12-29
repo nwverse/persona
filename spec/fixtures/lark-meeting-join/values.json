@@ -104,6 +104,20 @@
       }
     },
     {
+      "name": "failed_ai_summary_off",
+      "description": "The meeting's AI Summary is off, so Feishu lets no agent in.",
+      "expected": {
+        "definition": "LarkMeetingJoin",
+        "value": {
+          "state": "failed",
+          "reason": "ai_summary_off",
+          "message": "AI Summary is off in this meeting, so Persona can't join. Ask the host to turn on AI Summary in the meeting, then try again.",
+          "retryable": true,
+          "action": "none"
+        }
+      }
+    },
+    {
       "name": "cancelled",
       "description": "The owner stopped the wait.",
       "expected": {
@@ -156,6 +170,24 @@
           "calendar": "needs_grant",
           "events": []
         }
+      }
+    },
+    {
+      "name": "calendar_grant_request_with_redirect",
+      "description": "The web client supplies its return URL for browser OAuth.",
+      "expected": {
+        "definition": "LarkCalendarGrantRequest",
+        "value": {
+          "redirect_uri": "https://example.com/lark-oauth"
+        }
+      }
+    },
+    {
+      "name": "calendar_grant_request_empty",
+      "description": "The hub derives the return URL from its public URL.",
+      "expected": {
+        "definition": "LarkCalendarGrantRequest",
+        "value": {}
       }
     },
     {

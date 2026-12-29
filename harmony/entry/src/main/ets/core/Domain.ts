@@ -189,6 +189,7 @@ export interface TranscriptFold extends JsonObject {
 
 export interface TranscriptItem extends JsonObject {
   readonly model_switch?: string;
+  readonly turn_model?: string;
   readonly id: string;
   readonly seq: number;
   readonly kind: string;
@@ -245,6 +246,8 @@ export interface TranscriptSnapshot {
   readonly history: string | null;
   readonly hasMore: boolean | null;
   readonly loadedOnce: boolean;
+  /** Fold/timeline query fingerprint under which this snapshot was fetched. Absent on legacy snapshots. */
+  readonly foldMode?: string;
 }
 
 function cloneJson(value: JsonValue): JsonValue {

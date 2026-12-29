@@ -1,5 +1,61 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## Check both sides of an enforced read-only launch (#48865)
+
+A runtime can enforce a sandbox and still treat `default` as writable. Check the launcher's advertised modes,
+the exact start and follow-up requests, and the mode the node accepts back. Exercise a resume with only
+`resume` on the wire. Supplying a fresh `session_id` in the fixture can hide a second worker and lost history.
+
+An effort-only `session.modes` reply can echo that same lock. Exercise both the direct and Assistant routes,
+including a mismatched reply and a stale acknowledgement, before treating the update as successful (#49020).
+
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
+## A Codex startup review can precede the first user message (#48770)
+
+In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
+After the owner chose to continue without trust, the CLI submitted its original argument once. Pasting it again
+would duplicate the task. A prepared thread follows a different path and still needs its first turn after review.
+Test both paths with the owner acting in the terminal while an app answer is in flight.
+
+## A history refresh cannot update a saved address (#48658)
+
+Test a changed item ID against both the browser's reading anchors and the manager's saved snapshots.
+Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
+original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
+An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
+Test a cached preview against a newer full read in both directions. An existing token must match, while
+an older compact star needs its own original time before the client can mark a numeric block (#48859).
+When an undated item has no generation, the loaded object can still own its pending Star feedback.
+Replace it with an identical row while the request is open and check that the spinner stays behind (#48930).
+
+## A submitted Orca row can move after handover (#48621)
+
+A single quoted answer had one accepted send and one delivered prompt, yet its journal row changed position twice.
+A fresh page showed only the last position. The live chat kept both visible positions as separate turns and marked
+the first one unanswered. Test a read between handovers and replay the catch-up over it. Keep the row identity
+and block index stable across moves so independent answers with identical words stay distinct.
+
+## A waiting Orca chat can have no blocking requests (#48553)
+
+Check the main agent's state alongside the journal. A Codex asynchronous question leaves the turn running and
+can sit several pages behind newer tool calls. Test a live structured block, a later owner reply and a dismissal
+that changes only the waiting state. Keep the owner's quoted reply separate from approvals restricted to Orca.
+
+## A partial Cursor login line can follow a ready composer (#39457)
+
+Cursor can leave its composer text in the PTY output before drawing a login prompt. A quiet period can end after
+only `Pr` has arrived. Treat a partial login prompt on the last visible line as pending before sending `/usage`,
+and cover the pause in a PTY fixture that records every byte. The composer shortcut `Ctrl+P` is a separate readiness case.
+
 ## An agy prompt can finish before its checkpoint reaches disk (#38891)
 
 An export index can advance during the next prompt even if that prompt produced nothing. Use the
@@ -44,11 +100,21 @@ The CLI can still refuse access and paint its usual footer. Look for the current
 confirming an unacknowledged submission. A refused start and an uncertain paste need different recovery text.
 Never include the account diagnostic in that text.
 
+## A runtime launcher can have no shell command (#48874)
+
+Without `caps.check`, a health probe uses the login shell even when the runtime owns starts. A missing
+command can then exclude a working launcher from retries. Exercise the registered name with an authenticated
+model turn and check that the probe leaves no conversation, worker or active provider request behind.
+
 ## Run companion fixtures with and without the runtime package (#34520)
 
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
 For an origin or availability check, give the simulated companion the current package hash. Keep a different
 instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+Run `bash scripts/ci/dist_budget_check.sh` for companion changes, including small fixes (#48870).
+The release check measures all packed runtimes together. Moving self-contained helpers from the runtime
+entry point into the existing source build can save space while keeping their implementation readable.
 
 ## Reconnect a fresh node when testing the first message (#34460)
 
@@ -853,11 +919,17 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - AskUserQuestion: a PermissionRequest hook returning `decision.behavior: allow` + `updatedInput.answers` answers on the user's behalf (real pty on 2.1.319). Persona's PreToolUse lets the terminal dialog open and PermissionRequest waits for the phone; AskUserQuestion keys use only `questions` because an answered input can also carry `annotations` or other extra fields (#19630). PostToolUse completes every waiter of its exact `tool_use_id` in the same session, subagent and tool, even when the event omits the questions. Don't complete by question text or an empty-id wildcard: a late receipt would cancel the next identical question. Keep the PreToolUse pairing by hook attempt: a resume must reuse its assignment, not consume a newer pending id, and overlapping first / resumed requests need the same binding. After a Node replacement, recover only an unambiguous recent transcript tool_use / tool_result; several possible calls hand that ambiguous generation to the terminal and withdraw its restored cards until each PostToolUse arrives, rather than guess or wait for an unmatchable Post. Standby replay must restore Pre / Permission / Post even when stale event reports are filtered, retained for the hook + reconnect lifetime, not the two-minute `hook.decided` dedup window. Don't route receipts through `decisions.decide`: after a phone answer they would be saved for and wrongly suppress that next question (#2382).
 - ExitPlanMode: uses PermissionRequest, not PreToolUse. `allow` must carry `updatedInput` + `updatedPermissions:[{type:setMode,...}]`
   to work; plain `{behavior:allow}` still shows the TUI dialog. `deny` + `message` delivers feedback to the model as tool_result.
+- Ordinary `PermissionRequest` allows must NOT echo back an unmodified `tool_input` as `updatedInput` (#43204, measured on Claude Code 2.1.353):
+  Claude Code re-runs `safetyCheck` / `dangerousRemoval` when `updatedInput` is present and rejects the approved call even if the input is unchanged.
+  Return `{behavior: "allow"}` (with optional `updatedPermissions`) for unmodified ordinary tool, MCP and folded meta-tool allows; reserve
+  `updatedInput` for `AskUserQuestion` (`answers`), `ExitPlanMode` (`PlanAllowDecision`), and edited `PreToolUse` commands (`larkgate_edit.go`).
 - A recorded post-plan mode must reach the interaction, not only the node's session state: the clients' legacy primary actions hard-code different modes. Put `plan_then` on the card, show that one mode, and normalize the answer in the manager as well as the hook so old clients cannot make history disagree with Claude's actual `setMode` (#3784). Terminal decisions use `answered_by: "terminal"`; a dismissal alone also covers other hand-backs and does not prove the source.
 - Every `enforce_readonly` Claude dispatch launches in `default` (ask) mode with `PERSONA_DISPATCH_READONLY=1` and a dedicated wildcard `onFailure: "block"` `PreToolUse` hook (`claude-hooks/readonly` or merged `launcher-settings/readonly-*.json`; older Claude versions that ignore `onFailure` fall back to the hook client's fail-closed denial and the `PermissionRequest` second gate), refusing `EnterPlanMode` and `session.modes` → `plan`, keeping persisted `AppMode: "plan"` for older-node rollback safety, and clamping both `SourcePermission` and reported session rows to `plan`, while the hub keeps sending wire `permission_mode: "plan"` (#4864, #34501). Keeping Claude in Plan Mode contradicts `readonlyguard` because Plan Mode requires writing a plan file (`plansDirectory` cannot leave the workspace root per #32759) and calling `ExitPlanMode` (which cannot be allowed because leaving Plan Mode lifts read-only). Using `bypassPermissions` would drop Claude's `PermissionRequest` → hub capability-rule/card second gate, whereas `default` mode avoids Plan Mode while preserving that second gate (`--allowedTools` pre-allows `assistantwire.AgentOwnTools` plus built-in skill no-ask Bash rules, so `file_transfer`, folded `persona_tool_call`, and any tool reaching `PermissionRequest` if hooks fail or are disabled by project settings are still checked or denied by the hub). As the first gate, `PERSONA_DISPATCH_READONLY=1` / `--dispatch-readonly` routes `PowerShell` to the node and fails closed on invalid JSON, unreachable node, or standby; `readonlyguard` is default-deny (allowing only known read-only built-ins, provably read-only `Bash`, and Persona's exact MCP namespace, deliberately denying `Skill`, `Task`, `Agent` including `Agent(Explore)`, and internal task/output tools such as `TodoWrite`, `TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`, and `TaskOutput` because the node cannot verify nested skill, subagent, or local task-file side effects pre-execution); `dispatchReadonlyDecision` runs before muted-session/folder early returns; non-readonly sessions never load the wildcard `onFailure: "block"` hook and never fail closed on missing state; and `DispatchReadonly` is propagated across resume, herdr backfill (including non-plugin merged settings), engine switch, fork/aside, session clear, and secret-ticket wrapping (`withSecretTicket` before `PERSONA_DISPATCH_READONLY=1`), keeping one-shot `fastMode` out of the persisted resume spec. Codex read-only tasks keep the plan-mode sandbox; TRAE CLI and omp start with no mode at all, so the hub must not send `plan`, a default mode or a tier's effort to them, or the node refuses the start (#7559); the work agents pi, cursor and agy (`proto.WorkAgentTypes`) get none either, but the node ignores rather than refuses one, so the hub drops a caller's instead of refusing it (#8151); a read-only task for one of them is refused when it is planned instead, since sending no mode would bypass the node's `plan` refusal and leave only the prompt line (#8316). Name the agents that take no modes (`proto.NoModeAgentTypes`, `proto.WorkAgentTypes`) rather than the ones that do: Paseo providers report the agent `paseo` and take `bypassPermissions` through their bridge (#8141), and an allow-list of Claude and Codex would drop it. If a read-only task is already in plan mode, resolve its `ExitPlanMode` request with a denial and instructions to return findings before registering a card; allowing the exit would lift that constraint. Look up the task's saved `readonly` value, including a reused topic to-do whose plan carries its binding instead of `Todo.PlanID` (#3985).
 - After approving a plan in `herdr`, the `PermissionRequest` hook may not exit promptly, and `interaction.cancel` may not reach hub (2026-11-01: the transcript already had a successful `ExitPlanMode` tool_result, session working, phone still needs_you). On sessions / revs changes, hub reads bounded transcript pages for pending plans and ends them using the matching tool_use_id's tool_result. For old hooks without an id, accept only a unique ExitPlanMode call within 30 seconds before creation, with a result no earlier than card creation. Ambiguous matches, offline nodes, "working" alone, or model text never clear it. A 30-second timer covers lost events; per-card rate limiting and single-flight avoid duplicate disk reads.
   Cleanup only removes stale cards, broadcasts `interaction_resolved`, and records dismissed history; it doesn't fabricate phone approval, permission mode, or answers. A still-waiting hook receives only Dismiss, not allow. New plans, questions / tool permissions aren't affected by old plan results. Regressions: `assistant/fleet_cards_test.go` (missing tool_use_id, cross-page matching, local deny / interrupt, fake approval text, old/new card races, App push and persistence).
 - Tool permissions have the same issue (#3563): answering the terminal permission dialog doesn't end PermissionRequest, leaving the phone card until timeout. Permission cards likewise end from the tool_use_id's tool_result, but require an exact id (don't guess for id-less cards); don't collect phone-answered (claimed) cards, to avoid rewriting resolved as dismissed.
+- Parallel tool calls of one Claude message are written one by one, some after the first call's permission card is up (#45661). They do not show that the agent moved on.
+  A card without a `tool_use_id` ends on its call's own result, or on an item of a later message (`assistant_round`); with a round missing, only the result counts.
 - TRAE startup, identity and history are separate checks (#7559). A new task can work while SQLite-only history remains unreadable.
   Test both retained rollouts and paginated-only history; exclude existing thread IDs before a fresh start, and do not preallocate a Claude ID.
   An Orca workspace can merely contain a terminal that changed directory: derive the TRAE session cwd from its metadata and preserve the real container separately.
@@ -940,7 +1012,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   the model saw the picture but had no file to copy or resize. A line starting with a word (`path: <path>`) stays text, so the node adds one per path for Claude (`keepImagePaths`).
   The apps take only block lines starting with `/` or `~` as photos; reading `path:` lines as photos would show each picture twice next to the transcript's image item.
   The `path:` lines and the block's tags make a message with words more than the two line breaks Claude shows inline (2.1.316 folds a paste with more into `[Pasted text #n +k lines]`, or one over 800 characters),
-  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`ensureSubmitted`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
+  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`claude.Confirm`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
 - Startup submission needs the same placeholder recognition as ordinary sends (#4794, Claude Code 2.1.322):
   `stillPrompted` removes `[Image #n]` and `[Pasted text #n +k lines]`; a chip-only draft has no visible words left,
   so using it alone both skips recovery Enter and reports the owned draft as someone else's. Use `pendingPrompt`
@@ -963,7 +1035,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   after readiness waits before re-pasting. The normal and swallowed-Enter real tests must both record exactly
   one image prompt.
 - An image message once remained unsent in Claude's input box (2026-10-31, Claude Code 2.1.206: `[Image #1]` and text in the box, Agent `done`, Enter on the computer sent it).
-  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`ensureSubmitted`): 2 seconds after sending,
+  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`claude.Confirm`): 2 seconds after sending,
   read the input box once; if it's still the just-sent text (strip `[Image #n]` / `[Pasted text #n]`, compare the first few words), press Enter once more. If empty or different, press nothing.
   Use only that post-wait read: the first version read immediately and gave up on a mismatch, which missed the 11-01 case (right after pasting the box may not yet contain this text).
 - Codex app-server integration (2026-11-02): Unix sockets carry WebSocket, not JSON-lines; external stdio has no second attach port. Directory discovery doesn't resume; control goes only to the original loaded owner. Unknown / cancelled requests must not send error / decline, which could consume the desktop approval callback. `serverRequest/resolved` withdraws cards as dismissed without fabricating approval; deduplicate using generation and typed request ID together. Generic server errors after send admission aren't "definitely not sent" and must not auto-retry; old outbox operation ids don't expire after one day (`docs/integrations/codex-app-server.md`).
@@ -987,6 +1059,11 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
 - Codex image generation (`scripts/assets/make_persona.py generate`): `codex exec`'s built-in `image_gen` can create transparent PNGs using Codex's own ChatGPT login,
   but its HTTP client doesn't accept `socks5h://` proxies (chat requests do); use an HTTP CONNECT proxy. `-i` takes multiple values, prompts come from stdin; ChatGPT login supports only some models.
   If generation hangs (over ten minutes per image, all parallel work stopped), measure proxy tunnel throughput before blaming rate limits: on 2026-10-31 the hub machine's outbound bandwidth was only 11 KB/s; opening `ssh -D` on a faster internet machine produced four avatars in 6 minutes (`docs/apple/persona.md`).
+- Orca chat reads (#41291). A successful `agentSession.acknowledgeAttention` retires notifications but leaves conversation
+  marks unchanged on 1.4.322. Check `agentActivity.marks` even after an unchanged worktree snapshot. Compare a read
+  with the start of the completed state. A title edit can move `updatedAt` long after the result was read.
+  Include the receipt target and manual unread flag in the node's list key (#41376). Both can change while the
+  session stays `done` at the same revision. A bridge push alone then leaves the manager with a stale receipt target.
 - Orca host (`docs/integrations/orca.md` ("Orca source")): `terminal.send`'s `client` requires `id`; providing only `type` returns `invalid_argument` on every send
   (the first version did this; fake runtime didn't validate parameters, so all tests passed; `orcarttest` now validates Orca's schema). If Orca can't recognize the foreground Agent, it types the "prompt" straight into
   the shell and presses Enter; `accepted:false` exists only with `requireAgentStatus`. Before sending, verify the Agent is foreground using the process table + `terminal.agentStatus`;
@@ -998,6 +1075,12 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   An Orca pane key is not a terminal's identity (#5547): a terminal made in a worktree Orca's window is not showing is not adopted by the UI, and about 2 s after `terminal.create` it turns `orphaned` with `tabId` / `leafId` rewritten to `pty:<worktreeId>@@…`, the same handle and incarnation. Starts from a directory in no worktree went to the first worktree listed, so the node lost the pane it had just typed into: `Run` said "replaced", the readiness wait said "is the machine busy?" for 3 minutes while claude had started in 2 s, and the empty tab was never closed. Fall back to the active worktree, and find a terminal the host made by handle + incarnation under the key creation gave (`orcaHost.made`); the opposite case, a new handle under the same key (#972), stays refused. `orcarttest.Fake.Orphan` reproduces it.
   Claude with background tasks (#5463): Orca's `terminal.agentStatus` says `isRunningAgent: false` while Claude Code has background Bash tasks, though its input box takes text; requiring it refused every send to such a session with nothing logged. The process scan is the foreground gate. A `tmux new-session -d` an agent runs inherits the pane's `ORCA_PANE_KEY`, and each process in it is "in front" of tmux's own pty: a `claude -p` worker with a lower pid took the pane and its manager dropped to interrupted. Without Orca's check, "in front" must mean in front of the pane's own pty: a candidate whose pty owner (first ancestor on another terminal) carries the same pane key is nested (tmux, zellij, script…) and not the pane's. Not by `TMUX=`: Orca's agent teams set it in a real pane. A refusal and a pane changing sessions are logged since.
   A pane variable is not ownership (2026-11-08): a claude whose environment carried `ORCA_PANE_KEY` was skipped as "its engine lists it" even on a node that did not enable Orca, or when the macOS scan missed it, so every running claude in Orca's terminals showed as offline. The outside-claude list now defers to an engine only when an engine in use lists that pane with a claude in it.
+  A fake runtime that writes what the reader expects tests nothing (#41189): the fake put an Orca chat's tool calls inside messages, as the reader looked for them, while every Orca since 1.4.277 writes each as a journal row of its own. The tests passed and no Codex chat ever showed a command. Compare a fake with the live one's shapes: `orcarttest.Journal` now keeps Orca's rules, and asking live chats read-only found one more it had missed (a cursor past the journal's end is refused).
+  A record that writes a line again where it stands needs two more rules (#41189), which a test that opens the chat after every step of a turn found at once. An item that may come again stays out of a fold: every app drops a fold when one of its steps comes again, with all the others (a thought Orca was still writing did that). And a catch-up brings only lines the app has the place of: it takes one from before for the start of what it loaded, and the next older page leaves out what lies between.
+  Pushing what a poll finds has traps a page read now and then hides (#41424). An id made from a row's place is only as steady as the place: Orca moves the row of a message when the agent gets it, so a quick poll showed
+  every message twice; watch a real record at full speed before trusting its ids. A row may also come to show less: half of the line that asks for a page is words, the whole line is the page, and apps that merge by id kept both
+  until the id was taken back. Two rules that are right alone can be wrong together: "leave out what was sent already" took a step out of an exchange that was sent whole
+  so that an app could give up its fold for the steps. The random test found that after 6,378 runs and not in the usual 100, so give a new property thousands of runs once before believing it.
   An agent Orca finds installed is not a chat it can open (#17684): on a fresh Orca 1.4.277 `preflight.installedAgents` named Claude Code and Codex, yet `agent.launch` refused both chats (`agent_launch_surface_unavailable`, "its chat runtime isn't installed on this host"), while `agentSession.create` took the chat and it failed at its first turn ("Claude wasn't found on the computer running this chat"). Orca resolves a chat's program apart from the installed-agent scan (its own runtime under its data folder, or the CLI where it launches chats), and reports the result only on streaming methods the local socket refuses (`agentSession.subscribeAvailability`); `agentSession.agents`' `managedRuntime` reads the same before and after the install. Learn it from the launch refusal and stop offering that chat; never retry through `agentSession.create`. An isolated runtime (empty HOME) reproduces it, and `managedRuntime.install {agent: "claude"}` there (a 400 MB download) makes the launch succeed.
 - Launchers (`docs/integrations/launchers.md`, 2026-11-01): discovery once only read `_claude_launchers` helper output; a machine with all aliases in `~/.zshrc` (41 for one user)
   listed only `claude`. Let zsh tokenize aliases (`${(@Q)${(z)value}}`), not Go quote parsing. Aliases defined by a script in `zsh -c` don't expand within that
@@ -1075,7 +1158,7 @@ Measured in `-p --input-format stream-json` against a local mock of the model AP
 - **Not busy is not idle**: before replacing a headless claude for a reason of the node's own, check everything a new process would lose, not just the turn flag and background tasks. The user's `/compact` runs with no busy flag (`assistantCompact`), and a turn's `result` clears busy while a message Claude Code queued behind that turn (`command_lifecycle` `queued`) has not started yet: a restart in that gap ends the compaction unfinished or drops a message Claude Code already accepted, which only the old process's input list knew about. Silence is not idle either: Claude Code says `queued` within a millisecond of a write, so remember a message before writing it (a lifecycle line for an id the node does not know yet is dropped), and count it until a lifecycle line says what became of it; and while the line reader handles a slow line (a `result`'s transcript refresh), the lines behind it, a turn's `init` among them, wait unread, so measure the quiet from when the reader is back at the pipe. Whatever cancels and rewrites a process's input (the queue edit) holds the same lock as whatever lets the process go (`assistantLife`), or the process is let go between the cancel and the rewrite. The round's checks share one definition (`workingLocked`).
 - **A turn starts before anything streams**: in `-p` stream-json, Claude Code says `command_lifecycle` `started` 3 ms after the previous turn's `result`, prints a `system/init` as every turn begins, and its first `message_start` comes only once the model answers, seconds later. A turn it starts by itself for a finished background task's notification has no lifecycle line at all: its `init` comes 7 ms after a `result`, or 26 ms after `background_tasks_changed` emptied the list. A node that counts a turn only from `message_start` sees an idle process for seconds while a turn runs, and a restart then cuts it. So `started` and every `init` after the first mark the process busy. Since nothing announces Claude Code's own turn before its `init`, the three stops a supervision round brings about wait until the process is not working and printed nothing for a second (`assistantSettle`), then take the last look and stop it in one step under the lock the line reader marks turns with (`stopSettled`): a fresh round stopping the conversation's process, a message that needs every tool replacing a round's process, and a retired round's process being let go (`roundSettled`); a round's process also reports itself working until then. No other node action waits for the settle: the idle reaper and idle compaction keep their own checks after minutes without activity, and a restart for a model, mode or instructions change still goes by the busy flag and background tasks (measured on 2.1.322 against a local mock of the model API; `TestAStartedTurnIsNotCut`, `TestLaterInitIsATurn`).
 - **One field of another type fails the whole stream line** (2026-11-25, #14351): `json.Unmarshal` returns an `UnmarshalTypeError` for a field it cannot convert (a gateway's token count sent as a string) but still decodes the rest; `readAssistant` used to drop such a line, and a dropped `result` left the turn working, so a `result` with a mismatched field is now applied (`TestAssistantResultWithAnUnreadableFieldStillEndsTheTurn`).
-- **Resume cost grows with the file**: the first request came 0.24 s after the process started with a 0.4 MB transcript, 0.47 s at 32 MiB and about 0.8 s at 128 MiB (synthetic lines of about 4 KiB; real transcripts that large were not measured and may parse slower; the node's anchor scan 0.09 s and 0.35 s). The file only grows (a compaction appends to it too) and every round now restarts the process, which reads all of it, so the background supervisor is replaced past 32 MiB (`backgroundTranscriptLimit`).
+- **Resume cost grows with the file**: the first request came 0.24 s after the process started with a 0.4 MB transcript, 0.47 s at 32 MiB and about 0.8 s at 128 MiB (synthetic lines of about 4 KiB; real transcripts that large were not measured and may parse slower; the node's anchor scan 0.09 s and 0.35 s). The file only grows (a compaction appends to it too) and every round now restarts the process, which reads all of it, so the background supervisor is replaced past 32 MiB (`background.TranscriptLimit`).
 
 ## `ANTHROPIC_BASE_URL` is the gateway root: Claude Code adds `/v1/messages` (2026-11-12, #4886)
 
@@ -1236,6 +1319,16 @@ A synthetic real-Claude check on 2.1.322 also rejected a plausible but wrong eve
 a variable and expanding it as the command did not emit `PermissionRequest` in bypass mode and the command ran. Do not infer
 the prompt's command from elapsed time; capture the hook event or use a known bypass-immune call.
 
+## A box whose text survives ctrl+k ctrl+u may hold Claude's suggestion (2026-12-28, #46483)
+
+Under `NO_COLOR` Claude Code draws its suggested next message exactly like typed text, so the color check called it a
+draft and refused every message. Clear and Send could not help: `ctrl+k` `ctrl+u` empty a draft but do nothing to a
+suggestion, and the refusal offered the same clear again. Don't answer a new look of the suggestion with only another
+color rule. When colors say nothing, or a clear changes nothing, ask the box (`node/boxprobe.go`): a typed character
+replaces a suggestion and joins a draft. Ask only for a message someone sends: a restart that retries in the background would
+keep typing into a box its owner may be using. Forget a remembered draft after clearing it, since a suggestion taken with Tab
+and then cleared comes back with the same words.
+
 ## `--setting-sources project` still reads `~/.claude` as the home's project files (2026-11-12, #5786)
 
 A guest conversation's `--tools ""` and `--strict-mcp-config` take away tools, not context: an extension's guest on the
@@ -1375,6 +1468,8 @@ status would miss real local servers.
 - **The model service returns 200 with empty content, and the turn ends silently** (measured 2026-11-05, one gateway upstream account): the transcript contains no assistant item and no `isApiErrorMessage`, error, or `stop_reason`;
   Claude Code inserts an `isMeta` "[Your previous response had no visible output. Please continue…]" and retries once; another empty response ends the turn without terminal error, so there is no `turn_error`.
   Tasks once wrote "completed" receipts, sent done notifications, and auto-closed (#2349). Now inspect the turn's items: no reply, tool call, or image counts as interrupted.
+  A turn that did work first and then ended the same way is no failure to that rule, and the page says only "No response returned". Its reason is in the node's `turn_end_without_text` line
+  (`docs/server/server.md` ("A turn that ended without a reply")): start there, not in the transcript.
   A verdict that only reaches the receipt is not enough: the Agent's row still said done, so the task read "done, not seen" on every client, in the snapshot and in `agents_list` (#10187). Everything that counts a task interrupted keys on the row's `turn_error`, so the hub puts its own verdict there (`turn_error_kind` `no_output` / `stopped`, `silent_turns.go`) and keeps Session Triage from treating it as a model error.
   Persona's own Stop (`stopReporting`'s Esc to a task Agent mid first request) can end a turn with no output and no "[Request interrupted by user]" line, so the transcript alone reads it as a model failure; the hub notes the agents it interrupts and calls such a turn stopped.
 - **Codex writes no reply when interrupted by the model service** (measured 2026-11-05, Codex 0.166, fake service returning 503): rollout has only this turn's `task_complete`, with `last_agent_message`
@@ -1689,6 +1784,31 @@ Recorded screens: `server/internal/screen/testdata/claude-2.1.318-rewind-*`; par
 - Clear input: single-line uses `ctrl+k ctrl+u` (no notice); multiline needs one `ctrl+c`, which shows `Press Ctrl-C again to exit` below. Press once only, and only after confirming the box holds that message.
 - Tests: `claudeSim` in `node/rewind_sim_test.go` renders the recorded screens, and `TestClaudeSimMatchesRecordedScreens` compares each row, so flow tests use actual screen appearances. Its restore gate can hold the prompt back after the panel closes, making the late-restore race deterministic instead of relying on a sleep.
   Live testing runs only in a disposable session (`go test -tags herdrlive -run TestLiveRewind`, `PERSONA_LIVE_PANE` / `PERSONA_LIVE_PROMPT`), with an isolated herdr server and a fresh directory, never the agent's working herdr or a real conversation.
+
+## Where print mode can resume (2026-12-24, #40310, 2.1.353)
+
+Measured with the CLI against a local stand-in for the model API that logs each request, so what the model gets is known, not guessed.
+
+- `--resume-session-at <uuid>` takes any line of the latest chain after the last compaction: a reply, a tool result, the user's message, an
+  attachment. A line before the last `compact_boundary` exits with `No message found with message.uuid of: …`, in a small file too.
+- **A model message is several lines** (thinking, text, each tool call), with one `message.id`. Resumed at its text, before its calls, the
+  model gets the text alone. The next plain `--resume` then joins the message's lines by that id again, and **the calls and their results
+  that were gone back over are in the context again**. Cut only where a model message starts (`transcript/rewind_point.go`).
+- Resumed at a tool call without its result, the CLI adds `[Tool result missing due to internal error]` itself.
+- **A refused turn** is, in order: the user line, `system/informational`, an `isMeta` user line asking the model to go on once,
+  `system/model_refusal_no_fallback`, and a `<synthetic>` reply with `stop_reason: "refusal"`. The session row is then `done` with
+  `turn_error` and no kind: nothing about it is busy. The CLI leaves the refused message out of the next request by itself, but when the
+  cause is an earlier turn every later one is refused, and only going back before the cause helps.
+- **A refusal with words** is written under the model's own name with `stop_reason: "refusal"`, once before and once after that `isMeta` line; the
+  `<synthetic>` line follows. Telling a refusal by `<synthetic>` alone missed it, and the refused message stayed in the context.
+- Pruning a refused turn off the file (`PruneClaudeRefusalFile`) must not run while a rewind waits for its next message: the line to resume at
+  may be inside that turn, and without it every send fails.
+- A cut in the middle of a turn, or before a message the owner did not type, cannot be read off the file later: the tree rule needs two of the
+  user's messages under one parent. The node remembers those cuts (`rewind_cuts`).
+- Messages Claude Code holds in its queue die with the process. `cancel_async_message` before the stop says for each whether it had started.
+  "Not cancelled" is no reason to drop it: the stop cuts it off right after.
+- A message sent over stream-json keeps its `uuid` as its line's uuid. One taken into a running turn is no user line but an `attachment` of type
+  `queued_command` with a uuid of its own and the sent one in `source_uuid`.
 
 ## Paseo's rewind of a Claude Code agent forks its session (2026-11-12, #6293, Paseo 0.14)
 
@@ -2078,6 +2198,9 @@ worker while the foreground releases on verified export evidence or at the sixte
 from attributable foreground progress. Log growth, transport activity, and a steer write leave it in place. An
 unconfirmed result needs reconciliation before replay. Classifying it as a transient error would send an automatic
 Continue through Assistant recovery (#25841).
+
+Do not take open ACP requests as proof that agy still works (#41373). A turn that messages joined holds several, and a
+model error can end it with one never answered. The record and agy's summary say that the turn is over.
 
 In compact replies, agy inserts one newline on each side of `<truncated N bytes>` (#33494). Counting them adds
 two bytes and prevents the five-second foreground check from matching the stream. Remove only that pair before
@@ -2751,6 +2874,11 @@ passing once capacity is available.
 - When a preflight draft or dialog refusal parks an interrupt attempt, a newly queued answer gets a new interrupt
   channel and a cleared request flag. Otherwise the replacement delivery silently loses its recovery action.
 
+- An action the card offers must work in every delivery state the card is shown in. Skip was offered on queued,
+  unconfirmed and unlisted native questions while the resolve path answered "queued" or refused, so the card could
+  not be closed (#43890). A skip and a delivery attempt take turns on one slot, held until the node's result is
+  applied: a skip is refused while an answer is at the node and never saved around one.
+
 - Keep the delivery phase and accepted-at time in one closed value. Preserve legacy flat JSON through an adapter;
   old undated queued records stay undated, and unknown phases must never reopen an uncertain answer.
 
@@ -3081,7 +3209,7 @@ published idle row. Include that change in the session list key even when no rec
 - **herdr's blocked status lags the screen.** After an interrupt's Esc closed the picker, the next instruction passed
   the node's screen check and was then refused by herdr's `agent.prompt` as `agent_blocked`. When the host refuses a
   Claude prompt as blocked and the screen shows no dialog, read the screen again and retry for a few seconds
-  (`promptPastStaleBlock`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
+  (`claude.Type`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
 - To see the real picker, start `claude` in a throwaway `tmux` session in an empty directory and type `/effort`. Its
   footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
   cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in
@@ -3095,3 +3223,10 @@ counted as "not ready yet". The session stayed listed as blocked by a dialog no 
 screen card. A send from the phone worked, because it falls back to the plain screen. So a check that waits on
 `readPaneANSI` asks `plainScreen(pane)` first and reads the plain screen there, where any text in the box but the
 new-session tip counts as a draft.
+
+## A message was in the conversation and its queue stayed paused for days (2026-12-25)
+
+Two Antigravity queues each held one message as unconfirmed, though both had been answered. One had two zero-width spaces
+that Antigravity left out of its record, so the texts differed. The other had been recorded under the very step number
+that was saved as "the last step before the write". Supervision for both conversations waited behind them. So recognize a
+message by what it says and when, not by its place or number, and let one in doubt hold nothing else back.

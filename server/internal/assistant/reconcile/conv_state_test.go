@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/undelivered"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -68,7 +69,7 @@ func TestDeriveConversationStateMatrix(t *testing.T) {
 		},
 		{
 			name:              "paused_unknown_manager_queue_falls_back_to_queued_relayed",
-			row:               proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"督办消息"}, QueuedRelayed: 1},
+			row:               proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"来自「Peer」：sync"}, QueuedRelayed: 1},
 			managerQueueKnown: false,
 			wantState:         reconcile.StatePaused,
 			wantReason:        "manager_queue_waiting",
@@ -221,8 +222,21 @@ func TestDeriveConversationStateMatrix(t *testing.T) {
 			wantReadSuffix: " · execution=paused, queued=1, reason=runtime_queue_paused",
 		},
 		{
+			name: "unconfirmed_runtime_message_holds_nothing_back",
+			row: proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"written, not confirmed"},
+				Hierarchy: &proto.SessionHierarchy{QueuedUnconfirmed: []int{0}}},
+			wantState:      reconcile.StateIdle,
+			wantQueued:     1,
+			wantRuntimeQ:   1,
+			wantSwitchBlk:  true,
+			wantBusySwitch: true,
+			wantDrain:      true,
+			wantListMark:   "",
+			wantReadSuffix: "",
+		},
+		{
 			name:              "paused_manager_queue_only_still_accepts_drain",
-			row:               proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"督办消息"}, QueuedRelayed: 1},
+			row:               proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Queued: []string{"来自「Peer」：sync"}, QueuedRelayed: 1},
 			managerQueued:     1,
 			managerQueueKnown: true,
 			wantState:         reconcile.StatePaused,
@@ -339,5 +353,64 @@ func TestDeriveConversationStateMatrix(t *testing.T) {
 				t.Fatalf("ReadHeaderSuffix(%q) = %q, want %q", tc.row.State, got, tc.wantReadSuffix)
 			}
 		})
+	}
+}
+
+// Messages that wait for something only a change of the conversation can bring do not keep it from being switched; anything
+// else that holds it still does, and what is queued is still counted.
+func TestHeldQueueDoesNotBlockASwitch(t *testing.T) {
+	idle := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle}
+	starting, queued := idle, idle
+	starting.Starting = true
+	queued.Queued = []string{"typed"}
+	for name, tc := range map[string]struct {
+		row        proto.Session
+		held, want bool
+	}{
+		"queued": {idle, false, true}, "held": {idle, true, false}, "held, and it starts": {starting, true, true}, "held, and typed input waits": {queued, true, true},
+	} {
+		view := reconcile.DeriveConversationState(reconcile.NewConversationSignals(tc.row, false, 2, true, false, false, false, false, "").Held(tc.held))
+		if view.SwitchBlocked() != tc.want || view.ManagerQueued() != 2 {
+			t.Errorf("%s: switch blocked %v, want %v; %d queued", name, view.SwitchBlocked(), tc.want, view.ManagerQueued())
+		}
+	}
+}
+
+func TestKeptInputAfterDeliveryFailure(t *testing.T) {
+	kept := undelivered.KeptMessage{ID: "input", State: proto.UndeliveredFailed}
+	check := func(want reconcile.ExecutionState, reason string, messages ...proto.UndeliveredMessage) {
+		t.Helper()
+		row := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle, Undelivered: &messages}
+		view := reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, false, 0, true, false, false, false, false, ""))
+		if view.State() != want || view.Reason() != reason || view.AcceptsDrain() || view.QueuedTotal() != 0 {
+			t.Fatalf("unexpected delivery state: %s, drain=%t", view.ReadHeaderSuffix(row.State), view.AcceptsDrain())
+		}
+	}
+	check(reconcile.StateBlocked, "input_delivery_failed", kept.Shown())
+	check(reconcile.StateRecovering, "input_delivery_pending", kept.Shown(), proto.UndeliveredMessage{ID: "next", State: proto.UndeliveredWaiting})
+	kept.State = proto.UndeliveredWaiting
+	check(reconcile.StateRecovering, "input_delivery_pending", kept.Shown())
+}
+
+func TestSuppressDirectOrYieldGuardsNonQueueBlockersAndInterjects(t *testing.T) {
+	idle := proto.Session{Status: proto.StatusIdle, State: proto.StateIdle}
+	needsYou := proto.Session{Status: proto.StatusIdle, State: proto.StateNeedsYou, PendingInteractions: 1}
+	blocked := proto.Session{Status: proto.StatusBlocked, State: proto.StateIdle}
+
+	evIdle := reconcile.DeriveConversationState(reconcile.NewConversationSignals(idle, false, 1, true, false, false, false, false, "").Held(true))
+	calls := 0
+	if !evIdle.SuppressDirectOrYield(false, func() bool { calls++; return true }) || calls != 1 {
+		t.Fatalf("idle held should yield: calls=%d", calls)
+	}
+	calls = 0
+	if evIdle.SuppressDirectOrYield(true, func() bool { calls++; return true }) || calls != 0 {
+		t.Fatalf("skipYield=true must not yield or invoke callback: calls=%d", calls)
+	}
+	for name, row := range map[string]proto.Session{"needs_you": needsYou, "blocked": blocked} {
+		ev := reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, name == "needs_you", 1, true, false, false, false, false, "").Held(true))
+		calls = 0
+		if ev.SuppressDirectOrYield(false, func() bool { calls++; return true }) || calls != 0 {
+			t.Fatalf("%s must not yield when SwitchBlocked=true: calls=%d", name, calls)
+		}
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -116,6 +117,10 @@ func TestLeaseHandleLiveSwapInRenewal(t *testing.T) {
 }
 
 func TestLeaseWakeGuardHotPathWallJumpAndMonoStallSingleflight(t *testing.T) {
+	synctest.Test(t, leaseWakeGuardHotPathWallJumpAndMonoStall)
+}
+
+func leaseWakeGuardHotPathWallJumpAndMonoStall(t *testing.T) {
 	handle := NewLeaseHandle(&db.ManagerWriterLease{Holder: "mgr-1", Token: "tok-1", Epoch: 4})
 	gate := rpc.NewSideEffectGate()
 	gate.SetMode(rpc.GateModeEnforce)
@@ -125,7 +130,6 @@ func TestLeaseWakeGuardHotPathWallJumpAndMonoStallSingleflight(t *testing.T) {
 	wall := mono
 
 	var reclaimCalls atomic.Int32
-	reclaimEntered := make(chan struct{})
 	reclaimRelease := make(chan struct{})
 	var sawPoolLease atomic.Bool
 
@@ -135,7 +139,6 @@ func TestLeaseWakeGuardHotPathWallJumpAndMonoStallSingleflight(t *testing.T) {
 		}
 		n := reclaimCalls.Add(1)
 		if n == 1 {
-			close(reclaimEntered)
 			<-reclaimRelease
 		}
 		return nil
@@ -177,11 +180,8 @@ func TestLeaseWakeGuardHotPathWallJumpAndMonoStallSingleflight(t *testing.T) {
 			errs <- gate.Pass(t.Context())
 		}()
 	}
-	select {
-	case <-reclaimEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for coalesced wake reclaim")
-	}
+	// Every caller has to wait on the one reclaim before it ends: a caller that comes later starts another.
+	synctest.Wait()
 	close(reclaimRelease)
 	wg.Wait()
 	close(errs)
@@ -531,5 +531,114 @@ func TestWriterLeaseSessionTriggerLostEndsFenceAndStopAndReleaseDrainsWake(t *te
 	case <-releasedCh:
 	default:
 		t.Fatal("StopAndRelease did not call ReleaseManagerWriterLease")
+	}
+}
+
+func TestRenewTickFallsThroughToRenewOnObserveTransientError(t *testing.T) {
+	handle := NewLeaseHandle(&db.ManagerWriterLease{Holder: "mgr-1", Token: "tok-1", Epoch: 5})
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	mono := base
+	wall := base
+
+	var reclaimCalls atomic.Int32
+	reclaim := func(_ context.Context, _ *db.ManagerWriterLease, _ time.Duration) error {
+		reclaimCalls.Add(1)
+		return errors.New("stale lease pool socket after wake")
+	}
+	guard := NewLeaseWakeGuard(handle, reclaim, 60*time.Millisecond, nil, nil, nil)
+	guard.SetMode(WakeReverifyModeObserve)
+	guard.setClocks(
+		func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return mono },
+		func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return wall },
+	)
+	guard.NoteHealthy()
+
+	var renewCalls atomic.Int32
+	renewedAfterReclaim := make(chan struct{})
+	var once sync.Once
+	renew := func(_ context.Context, _ *db.ManagerWriterLease, _ time.Duration) error {
+		renewCalls.Add(1)
+		if reclaimCalls.Load() > 0 {
+			once.Do(func() { close(renewedAfterReclaim) })
+		}
+		return nil
+	}
+
+	stop, _ := RenewWriterLeaseHandle(t.Context(), renew, reclaim, handle, 60*time.Millisecond, guard, nil, nil)
+	defer stop()
+
+	// Trigger a wall-clock jump (> 5s) so the next renewal tick invokes wake verification.
+	clockMu.Lock()
+	wall = wall.Add(10 * time.Second)
+	clockMu.Unlock()
+
+	select {
+	case <-renewedAfterReclaim:
+	case <-time.After(1 * time.Second):
+		t.Fatalf("renew tick skipped renew() after observe-mode transient wake verify failure: reclaimCalls=%d renewCalls=%d",
+			reclaimCalls.Load(), renewCalls.Load())
+	}
+}
+
+func TestPauseRenewalCancelsInFlightWakeVerify(t *testing.T) {
+	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	mono := base
+	wall := base
+
+	reclaimStarted := make(chan struct{})
+	reclaimRelease := make(chan struct{})
+	var startOnce sync.Once
+	t.Cleanup(func() { close(reclaimRelease) })
+
+	store := &stubSessionStore{
+		reclaim: func(ctx context.Context, _ *db.ManagerWriterLease, _ time.Duration) error {
+			startOnce.Do(func() { close(reclaimStarted) })
+			select {
+			case <-reclaimRelease:
+			case <-ctx.Done():
+			}
+			return ctx.Err()
+		},
+	}
+
+	sess := StartAdoptedWriterLeaseSession(
+		t.Context(), store, &db.ManagerWriterLease{Holder: "mgr-1", Token: "tok-1", Epoch: 1},
+		false, 3*time.Second, time.Second, nil, nil,
+	)
+	defer sess.StopWithoutRelease()
+
+	sess.WakeGuard().setClocks(
+		func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return mono },
+		func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return wall },
+	)
+	sess.WakeGuard().NoteHealthy()
+
+	// Trigger a wall jump so the next renew tick enters guard.verifyOnceCoalesced while holding renewMu.
+	clockMu.Lock()
+	wall = wall.Add(10 * time.Second)
+	clockMu.Unlock()
+
+	select {
+	case <-reclaimStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for renew tick to enter wake verification")
+	}
+
+	pauseDone := make(chan struct{})
+	start := time.Now()
+	go func() {
+		sess.PauseRenewal()
+		close(pauseDone)
+	}()
+
+	select {
+	case <-pauseDone:
+		if elapsed := time.Since(start); elapsed >= 500*time.Millisecond {
+			t.Fatalf("PauseRenewal blocked %s waiting for wake verify budget instead of cancelling it", elapsed)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("PauseRenewal stalled waiting for in-flight wake verification instead of cancelling vctx")
 	}
 }

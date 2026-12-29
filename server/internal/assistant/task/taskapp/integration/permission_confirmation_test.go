@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -30,6 +31,7 @@ type permTestHub struct {
 	failStart      error
 	nextSeq        int
 	decisionReply  string
+	workerSends    int
 	loseRetryReply bool
 }
 
@@ -50,6 +52,12 @@ func newPermTestHub(launchers ...proto.Launcher) *permTestHub {
 
 func (h *permTestHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
 	switch p.Method {
+	case w.DeviceSessionSend, w.DeviceSessionSendOnce:
+		if p.Device == "box" {
+			h.mu.Lock()
+			h.workerSends++
+			h.mu.Unlock()
+		}
 	case w.DeviceSessionGet:
 		var in struct {
 			SessionID string `json:"session_id"`
@@ -152,7 +160,7 @@ func (h *permTestHub) startedList() []map[string]any {
 	return out
 }
 
-func setupPermService(t *testing.T, hub assistant.Hub) (*assistant.Service, *db.DB) {
+func setupPermService(t *testing.T, hub assistant.Hub, fleet ...assistant.Devices) (*assistant.Service, *db.DB) {
 	t.Helper()
 	database := openIsolatedManagerDB(t)
 	if err := database.PutSetting(t.Context(), "assistant", map[string]any{
@@ -162,11 +170,15 @@ func setupPermService(t *testing.T, hub assistant.Hub) (*assistant.Service, *db.
 	}); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{
+	opts := assistant.Options{
 		Hub:   hub,
 		Store: func() assistant.Store { return database },
 		Logf:  safeTestLogf(t),
-	})
+	}
+	if len(fleet) > 0 {
+		opts.Devices = fleet[0]
+	}
+	svc := newService(opts)
 	t.Cleanup(svc.Close)
 	return svc, database
 }
@@ -551,8 +563,10 @@ func TestTaskPermissionPreviewNativeOnlyWithoutIntent(t *testing.T) {
 	}
 }
 
-func TestExecutionPermissionDecision(t *testing.T) {
+func executionDecisionFixture(t *testing.T) (*permTestHub, *assistant.Service, *db.DB, string, string, *w.TodoExecutionPermission) {
+	t.Helper()
 	hub := newPermTestHub()
+	hub.devices[1].Home = "/code"
 	svc, database := setupPermService(t, hub)
 	if err := database.PutSetting(t.Context(), models.ModelRecordKey("agent.new"), models.ModelRecord{
 		Revision: 1,
@@ -621,14 +635,131 @@ func TestExecutionPermissionDecision(t *testing.T) {
 		t.Fatalf("unexpected offer: %+v", offer)
 	}
 
+	return hub, svc, database, todoID, ask.AskedAt, offer
+}
+
+func TestExecutionPermissionDecision(t *testing.T) {
+	_, svc, _, todoID, askedAt, offer := executionDecisionFixture(t)
 	// Missing mode/revision -> 409.
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": ask.AskedAt, "option": "Repair"}, "", http.StatusConflict)
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": askedAt, "option": "Repair"}, "", http.StatusConflict)
 	// Bogus mode -> 409.
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": ask.AskedAt, "option": "Repair", "execution_mode": "bogus", "execution_revision": offer.Revision}, "", http.StatusConflict)
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": askedAt, "option": "Repair", "execution_mode": "bogus", "execution_revision": offer.Revision}, "", http.StatusConflict)
 	// Valid accept -> 200 + idempotent replay 200 + different mode replay 409.
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": ask.AskedAt, "option": "Repair", "execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "", http.StatusOK)
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": ask.AskedAt, "option": "Repair", "execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "", http.StatusOK)
-	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": ask.AskedAt, "option": "Repair", "execution_mode": proto.ModeBypass, "execution_revision": offer.Revision}, "", http.StatusConflict)
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": askedAt, "option": "Repair", "execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "", http.StatusOK)
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": askedAt, "option": "Repair", "execution_mode": proto.ModeDefault, "execution_revision": offer.Revision}, "", http.StatusOK)
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": askedAt, "option": "Repair", "execution_mode": proto.ModeBypass, "execution_revision": offer.Revision}, "", http.StatusConflict)
+}
+
+func TestReadonlyGrantContinuation(t *testing.T) {
+	for _, existing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("existing=%t", existing), func(t *testing.T) {
+			hub, svc, database, todoID, askedAt, offer := executionDecisionFixture(t)
+			hub.mu.Lock()
+			before := hub.workerSends
+			hub.mu.Unlock()
+			answer := map[string]string{"asked_at": askedAt, "option": "Repair", "execution_mode": proto.ModeBypass, "execution_revision": offer.Revision}
+			for range 2 {
+				permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", answer, "", http.StatusOK)
+			}
+			hub.mu.Lock()
+			sent := hub.workerSends - before
+			hub.mu.Unlock()
+			rows, err := database.ListTodoDecisions(t.Context(), todoID, false)
+			if err != nil || len(rows) != 1 || sent != 0 {
+				t.Fatalf("decisions=%+v sends=%d err=%v", rows, sent, err)
+			}
+			var asks map[string]struct {
+				Receipt struct{ Delivery string } `json:"answer_receipt"`
+			}
+			if ok, err := database.Setting(t.Context(), "assistant.acceptance", &asks); !ok || err != nil || asks[todoID].Receipt.Delivery != "none" {
+				t.Fatalf("receipt: %+v (%v)", asks[todoID], err)
+			}
+			var relay json.RawMessage
+			if ok, err := database.Setting(t.Context(), "assistant.relay", &relay); !ok || err != nil || !strings.Contains(string(relay), "decision_id="+rows[0].ID) || !strings.Contains(string(relay), proto.ModeBypass) {
+				t.Fatalf("handoff: %s (%v)", relay, err)
+			}
+			scope, err := runToolOn(t, svc, "server", "conv1", "task_scope", map[string]any{"todo_id": todoID, "work_mode": "execute", "decision_id": rows[0].ID, "change": "Apply the approved fix.", "why": "Owner authorized the repair."})
+			if err != nil || !strings.Contains(scope, proto.ModeBypass) || !strings.Contains(scope, offer.Workspace) || !strings.Contains(scope, "Omit permission") {
+				t.Fatalf("scope %q: %v", scope, err)
+			}
+			task := map[string]any{"title": "Repair", "prompt": "Apply the approved repair and verify it.", "role": "worker", "cwd": "~/app", "continues": todoID, "continues_why": "Apply approved fix.", "user_requested": true, "runtime": "claude", "channel": proto.NativeChannel("claude")}
+			if existing {
+				task["workspace"] = map[string]string{"mode": "existing", "existing": "~/app"}
+				task["machine"] = "box"
+			}
+			plan := func() (string, error) {
+				return runToolOn(t, svc, "server", "conv1", "task_plan", map[string]any{"tasks": []any{task}})
+			}
+			for field, invalid := range map[string]string{"channel": "other-channel", "runtime": "codex", "permission": "default", "cwd": "~/other", "machine": "server"} {
+				saved, present := task[field]
+				task[field] = invalid
+				text, err := plan()
+				if err == nil || !strings.Contains(text, permconfirm.ErrExecutionPermissionChanged.Error()) || len(hub.startedList()) != 0 {
+					t.Fatalf("%s: %s; %v", field, text, err)
+				}
+				if present {
+					task[field] = saved
+				} else {
+					delete(task, field)
+				}
+			}
+			if existing {
+				delete(task, "cwd")
+			}
+			planID := createPlanID(t, svc, []map[string]any{task})
+			endpoint := "/api/v1/task-plans/" + planID
+			preview := permHTTP(t, svc, http.MethodPost, endpoint+"/permission-preview", map[string]any{}, "", http.StatusOK)
+			var review w.PlanPermissionReview
+			if err := json.Unmarshal(preview, &review); err != nil || review.ReadyCount != 1 || review.Permissions[0].Effective != proto.ModeBypass {
+				t.Fatalf("preview: %s (%v)", preview, err)
+			}
+			permHTTP(t, svc, http.MethodPost, endpoint+"/permission-start", map[string]any{"permissions": review.Permissions}, "", http.StatusOK)
+			waitWorkspaceCond(t, "approved continuation", func() bool { return len(hub.startedList()) > 0 })
+			starts := hub.startedList()
+			if len(starts) != 1 || starts[0]["permission_mode"] != proto.ModeBypass || starts[0]["cwd"] != offer.Workspace || starts[0]["launcher"] != offer.Launcher {
+				t.Fatalf("starts=%+v; offer=%+v", starts, offer)
+			}
+		})
+	}
+}
+
+func TestKeepFindingHandoff(t *testing.T) {
+	const todoID = "todo_keep"
+	svc, database := setupPermService(t, newPermTestHub())
+	now := time.Now().UTC()
+	if err := database.CreateTodo(t.Context(), db.TodoRow{ID: todoID, Title: "Review logs", Origin: "conv1", ItemType: db.ItemTypeTask, CreatedAt: now, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	report := json.RawMessage(fmt.Sprintf(`{"version":1,"round":0,"reported_at":%q,"worker":{"machine_id":"box","session_id":"rev00001"},"items":[{"id":"logs","summary":"Missing log","next":"Check logs","source":"report#logs"}]}`, now.Format(time.RFC3339Nano)))
+	if err := database.PutTodoSupervision(t.Context(), db.TodoSupervisionRow{TodoID: todoID, Supervisor: "conv1", State: "pending_review", Reviews: json.RawMessage(`[]`), InvestigationFindings: report, UpdatedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runToolOn(t, svc, "server", "conv1", "task_review", map[string]any{
+		"todo_id": todoID, "verdict": "needs_user", "why_owner": "priority", "prior_decision": "none", "new_context": "The log is missing.", "headline": "Keep investigating?", "recommend": "Keep", "cost_of_waiting": "Investigation paused.",
+		"options": []map[string]any{{"label": "Keep", "leads_to": "Continue investigating"}, {"label": "Stop", "leads_to": "Discard this finding", "drops_findings": []string{"logs"}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var asks map[string]struct {
+		AskedAt string `json:"asked_at"`
+	}
+	if ok, err := database.Setting(t.Context(), "assistant.acceptance", &asks); !ok || err != nil {
+		t.Fatal(err)
+	}
+	permHTTP(t, svc, http.MethodPost, "/api/v1/todos/"+todoID+"/accept", map[string]string{"asked_at": asks[todoID].AskedAt, "option": "Keep"}, "", http.StatusOK)
+	rows, err := database.ListTodoDecisions(t.Context(), todoID, false)
+	if err != nil || len(rows) != 1 || len(rows[0].DropsFindings) != 0 || rows[0].SourceMessage != "" {
+		t.Fatalf("keep decision: %+v %v", rows, err)
+	}
+	var relay json.RawMessage
+	if ok, err := database.Setting(t.Context(), "assistant.relay", &relay); !ok || err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"logs", "Keep", rows[0].ID, "cannot be used as owner_drop_decision_id", "task_review verdict=findings"} {
+		if !strings.Contains(string(relay), part) {
+			t.Fatalf("missing %q: %s", part, relay)
+		}
+	}
 }
 
 func TestAgentStartConfirmedPlanRetry(t *testing.T) {
@@ -779,4 +910,241 @@ func TestConfirmedEngineWorktreeRetry(t *testing.T) {
 			})
 		}
 	}
+}
+
+type runtimeOpusPermHub struct {
+	*permTestHub
+	modelProbes  []string
+	claudeModels []proto.AgentModel
+	failLaunch   bool
+}
+
+func (h *runtimeOpusPermHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	switch p.Method {
+	case w.DeviceLaunchersModels:
+		var in struct {
+			Name string `json:"name"`
+		}
+		_ = json.Unmarshal(p.Params, &in)
+		h.mu.Lock()
+		h.modelProbes = append(h.modelProbes, in.Name)
+		modelsList := slices.Clone(h.claudeModels)
+		h.mu.Unlock()
+		if in.Name == "claude" {
+			return json.Marshal(proto.LauncherModels{Agent: "claude", Models: modelsList})
+		}
+		return nil, errors.New("not logged in")
+	case w.DeviceLaunchersList:
+		h.mu.Lock()
+		fail := h.failLaunch
+		h.mu.Unlock()
+		if fail {
+			return json.Marshal(map[string]any{"launchers": []proto.Launcher{}})
+		}
+	}
+	return h.permTestHub.DeviceCall(ctx, p)
+}
+
+func TestContinuationRuntimeClaudeOpusXHighReady(t *testing.T) {
+	hub := &runtimeOpusPermHub{
+		permTestHub: newPermTestHub(
+			proto.Launcher{Name: "claude", Agent: "claude", Source: "builtin"},
+			proto.Launcher{Name: "codex", Agent: "codex", Source: "builtin"},
+			proto.Launcher{Name: "cursor", Agent: "cursor", Source: "builtin"},
+		),
+		claudeModels: []proto.AgentModel{
+			{ID: "opus", Name: "Opus 5.5", Resolved: "claude-opus-5-5", Efforts: []string{"low", "medium", "high", "xhigh"}},
+		},
+	}
+	svc, _ := setupPermService(t, hub)
+	now := time.Now().UTC()
+	hub.setSessions("box", proto.Session{
+		SessionID: "ro-opus-1", MachineID: "box", Agent: "claude", Launcher: "claude",
+		Cwd: "/home/me/proj", PermissionMode: proto.ModePlan, Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: now,
+	})
+	if _, err := runToolOn(t, svc, "server", "conv1", "agent_send", map[string]any{
+		"machine": "box", "session_id": "ro-opus-1", "text": "Inspect repository",
+		"task": map[string]any{"title": "Inspect repository", "readonly": true, "done_when": []string{"findings posted"}},
+	}); err != nil {
+		t.Fatalf("agent_send: %v", err)
+	}
+	rawTodos := permHTTP(t, svc, http.MethodGet, "/api/v1/todos", nil, "", http.StatusOK)
+	var todoList struct {
+		Todos []struct {
+			ID string `json:"id"`
+		} `json:"todos"`
+	}
+	if err := json.Unmarshal(rawTodos, &todoList); err != nil || len(todoList.Todos) != 1 {
+		t.Fatalf("todos: %v (%s)", err, rawTodos)
+	}
+	predTodoID := todoList.Todos[0].ID
+	// Continuation with explicit machine/cwd/workspace=none/runtime=claude/model=opus/effort=xhigh/capability=full/permission=bypassPermissions and no launcher.
+	planID := createPlanID(t, svc, []map[string]any{{
+		"title":         "Follow-up implementation",
+		"prompt":        "Apply the verified fix.",
+		"machine":       "box",
+		"cwd":           "/home/me/proj",
+		"workspace":     "none",
+		"runtime":       "claude",
+		"model":         "opus",
+		"effort":        "xhigh",
+		"capability":    "full",
+		"permission":    proto.ModeBypass,
+		"continues":     predTodoID,
+		"continues_why": "Follow up after read-only investigation.",
+	}})
+
+	// Simulate the Claude opus alias advancing to a newer concrete version before preview refreshes.
+	hub.mu.Lock()
+	hub.claudeModels = []proto.AgentModel{
+		{ID: "opus", Name: "Opus 5.6", Resolved: "claude-opus-5-6", Efforts: []string{"low", "medium", "high", "xhigh"}},
+	}
+	hub.mu.Unlock()
+
+	raw := permHTTP(t, svc, http.MethodPost, "/api/v1/task-plans/"+planID+"/permission-preview", map[string]any{}, "", http.StatusOK)
+	var review w.PlanPermissionReview
+	if err := json.Unmarshal(raw, &review); err != nil {
+		t.Fatalf("decode review: %v (%s)", err, raw)
+	}
+	if review.ReadyCount != 1 || review.BlockedCount != 0 || len(review.Permissions) != 1 {
+		t.Fatalf("review = %+v, want ready_count=1 blocked_count=0", review)
+	}
+	row := review.Permissions[0]
+	if row.Reason != "" || row.Effective != proto.ModeBypass || row.Agent != "claude" || row.Machine != "box" {
+		t.Fatalf("row = %+v, want ready bypassPermissions claude on box", row)
+	}
+	hub.mu.Lock()
+	probes := slices.Clone(hub.modelProbes)
+	hub.mu.Unlock()
+	for _, name := range probes {
+		if name != "claude" {
+			t.Fatalf("probed unrelated launcher %q when runtime=claude was explicit (probes=%v)", name, probes)
+		}
+	}
+}
+
+func TestPreviewLaunchFailureReportsLaunchFailedNotTargetUnresolved(t *testing.T) {
+	hub := newPermTestHub(proto.Launcher{Name: "claude", Agent: "claude", Source: "builtin"})
+	svc, database := setupPermService(t, hub)
+	planID := createPlanID(t, svc, []map[string]any{{
+		"title":      "Check launch failure cause",
+		"prompt":     "Run check.",
+		"machine":    "box",
+		"cwd":        "/home/me/proj",
+		"workspace":  "none",
+		"runtime":    "claude",
+		"model":      "claude-opus-5-5",
+		"capability": "full",
+		"permission": proto.ModeBypass,
+	}})
+
+	// Drift the persisted preflight resolved snapshot to a different concrete model so resolvePlanTask fails on preview.
+	row, err := database.TaskPlan(t.Context(), planID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tasks []map[string]any
+	if err := json.Unmarshal(row.Tasks, &tasks); err != nil {
+		t.Fatal(err)
+	}
+	resolved, _ := tasks[0]["resolved"].(map[string]any)
+	resolved["model"] = "claude-sonnet-5-5"
+	resolved["wire_model"] = "claude-sonnet-5-5"
+	drifted := *row
+	drifted.ID = planID + "d"
+	if drifted.Tasks, err = json.Marshal(tasks); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.CreateTaskPlan(t.Context(), drifted); err != nil {
+		t.Fatal(err)
+	}
+
+	raw := permHTTP(t, svc, http.MethodPost, "/api/v1/task-plans/"+drifted.ID+"/permission-preview", map[string]any{}, "", http.StatusOK)
+	var review w.PlanPermissionReview
+	if err := json.Unmarshal(raw, &review); err != nil {
+		t.Fatalf("decode review: %v (%s)", err, raw)
+	}
+	if review.ReadyCount != 0 || review.BlockedCount != 1 || len(review.Permissions) != 1 {
+		t.Fatalf("review = %+v, want ready=0 blocked=1", review)
+	}
+	p := review.Permissions[0]
+	if p.Reason != "unverified" || p.UnverifiedCause != w.PlanUnverifiedCauseLaunchFailed || p.OwnerConfirmable {
+		t.Fatalf("preview = %+v, want reason=unverified cause=launch_failed owner_confirmable=false", p)
+	}
+	if p.UnverifiedCause == w.PlanUnverifiedCauseTargetUnresolved {
+		t.Fatalf("launch failure degraded into target_unresolved: %+v", p)
+	}
+	if p.UnverifiedDetail == "" || p.Machine != "box" {
+		t.Fatalf("preview = %+v, want non-empty unverified_detail and machine=box", p)
+	}
+}
+
+func TestTaskPlanRefusesExplicitOnlineMachineLaunchFailure(t *testing.T) {
+	// First resolvePlanTask during taskPlanFrom gets a transient model-list error (catalog unknown, passthrough ok);
+	// on the subsequent support review inside refuseUnstartableCard, the online machine reports a locked catalog
+	// lacking the requested model so previewTaskPermission hits launch_failed and refuseUnstartableCard refuses to
+	// save a 0-startable dead Start card.
+	base := newPermTestHub(proto.Launcher{Name: "claude", Agent: "claude", Source: "builtin"})
+	var modelCalls int
+	hub := &modelSequencePermHub{
+		permTestHub: base,
+		onModels: func() (proto.LauncherModels, error) {
+			modelCalls++
+			if modelCalls == 1 {
+				return proto.LauncherModels{}, errors.New("temporary catalog timeout")
+			}
+			return proto.LauncherModels{
+				Agent:  "claude",
+				Models: []proto.AgentModel{{ID: "claude-opus-5-5", Efforts: []string{"low"}}},
+			}, nil
+		},
+	}
+	svc, _ := setupPermService(t, hub)
+	_, err := runToolOn(t, svc, "server", "conv1", "task_plan", map[string]any{
+		"tasks": []map[string]any{{
+			"title":      "Unstartable explicit target",
+			"prompt":     "Run check.",
+			"role":       "worker",
+			"done_when":  []string{"Verified"},
+			"machine":    "box",
+			"cwd":        "/home/me/proj",
+			"workspace":  "none",
+			"runtime":    "claude",
+			"model":      "claude-opus-5-5",
+			"effort":     "xhigh",
+			"capability": "full",
+			"permission": proto.ModeBypass,
+		}},
+	})
+	if err == nil || !strings.Contains(err.Error(), permconfirm.OutcomeNotSaved) {
+		t.Fatalf("task_plan error = %v, want refusal containing %q", err, permconfirm.OutcomeNotSaved)
+	}
+	body := permHTTP(t, svc, http.MethodGet, "/api/v1/task-plans", nil, "", http.StatusOK)
+	var list struct {
+		Plans []struct{ ID string } `json:"plans"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode plans: %v", err)
+	}
+	if len(list.Plans) != 0 {
+		t.Fatalf("expected no unstartable plan card to be saved, got %+v", list.Plans)
+	}
+}
+
+type modelSequencePermHub struct {
+	*permTestHub
+	onModels func() (proto.LauncherModels, error)
+}
+
+func (h *modelSequencePermHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method == w.DeviceLaunchersModels && h.onModels != nil {
+		h.mu.Lock()
+		res, err := h.onModels()
+		h.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(res)
+	}
+	return h.permTestHub.DeviceCall(ctx, p)
 }

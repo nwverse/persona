@@ -2,6 +2,10 @@
   "title_inbox_rules": "Inbox sorting rules",
   "title_agent_rules": "Inbox task-linking rules",
   "title_inbox_twin": "AI twin",
+  "title_inbox_twin_machine": "AI twin computer",
+  "inbox_twin_machine_default": "Follow the assistant’s default computer",
+  "inbox_twin_machine_value": "Choose one of your computers or follow the assistant’s default computer.",
+  "inbox_twin_machine_undo": "To undo, open Settings → Automation → AI twin and select “{before}”.",
   "title_inbox_twin_auto_start_agent": "AI twin auto-start Agent",
   "title_inbox_twin_auto_start_delay": "AI twin auto-start delay",
   "title_inbox_twin_auto_start_delay_seconds": "AI twin auto-start delay (seconds)",
@@ -38,5 +42,9 @@
   "servers_feishu": "Lark Mail’s servers",
   "auto": "auto",
   "add_mail": "Add mail account {email} ({servers}). After you enter the password it connects once before saving",
-  "remove_mail": "Remove mail account {email} (Persona stops receiving its mail; the mail in the mailbox isn’t affected)"
+  "remove_mail": "Remove mail account {email} (Persona stops receiving its mail; the mail in the mailbox isn’t affected)",
+  "title_account_language": "Account language",
+  "change_account_language": "Change account language for Persona assistant and server notices: {before} → {after}",
+  "title_manual_read": "Manual mark-as-read",
+  "change_manual_read": "Manual mark-as-read across sessions: {before} → {after}"
 }

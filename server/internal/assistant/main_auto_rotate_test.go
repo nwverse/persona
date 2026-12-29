@@ -14,6 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/mainchat"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -54,7 +57,7 @@ func TestIdleAutoRotateSettingsTool(t *testing.T) {
 			t.Fatalf("approval not shown for %s", key)
 		}
 		before, after := tc.before, tc.value
-		if tc.key == idleAutoRotateKey {
+		if tc.key == mainchat.RotateKey {
 			before = i18n.T("en", "assistant-settings_tool.off")
 			after = i18n.T("en", "assistant-settings_tool.on")
 		}
@@ -77,7 +80,7 @@ func idleRotationFixture(t *testing.T, s *Service, f *fakeHub, now time.Time) pr
 	t.Helper()
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MainMachineID = "conv1", "server"
-		v.IdleAutoRotate = new(true)
+		v.Rotation.Turn(true)
 	})
 	row := proto.Session{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusIdle, Rev: 42, UpdatedAt: now.Add(-4 * time.Hour)}
 	row.SetStartedAt(now.Add(-2 * 24 * time.Hour))
@@ -105,7 +108,7 @@ func TestMainAutoRotateGates(t *testing.T) {
 		}, want: true},
 		{name: "below both volume and age", turns: 99},
 		{name: "disabled", turns: 100, setup: func(t *testing.T, s *Service, _ *proto.Session, _ time.Time) {
-			setSettings(t, s, func(v *Settings) { v.IdleAutoRotate = nil })
+			setSettings(t, s, func(v *Settings) { v.Rotation = mainchat.RotationSettings{} })
 		}},
 		{name: "one second short", turns: 100, setup: func(_ *testing.T, _ *Service, row *proto.Session, _ time.Time) {
 			row.UpdatedAt = row.UpdatedAt.Add(time.Second)
@@ -132,11 +135,7 @@ func TestMainAutoRotateGates(t *testing.T) {
 				row.MachineID: {{SessionID: row.SessionID}}, "side-machine": {child},
 			}, nil)
 			s.fleet.foldMu.Unlock()
-			s.fleet.mu.Lock()
-			s.fleet.interactions = map[string]*pending{
-				"approval": {ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}},
-			}
-			s.fleet.mu.Unlock()
+			pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "approval", Kind: proto.IxPermission, MachineID: "side-machine", SessionID: "side"}})
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -155,9 +154,9 @@ func TestMainAutoRotateGates(t *testing.T) {
 				}
 				return proto.UserInputIndex{Total: tc.turns}, nil
 			})
-			old, err := ft.s.rotateMainIfIdle(t.Context(), now, &mainRotationHistory{})
-			if err != nil || (old == "conv1") != tc.want || ft.s.isArchived("conv1") != tc.want {
-				t.Fatalf("rotation = %q, archived = %v, err = %v, want rotated %v", old, ft.s.isArchived("conv1"), err, tc.want)
+			old, err := ft.s.mainConversation().RotateIfIdle(t.Context(), now, &mainchat.RotationHistory{})
+			if err != nil || (old == "conv1") != tc.want || ft.s.archive().Has("conv1") != tc.want {
+				t.Fatalf("rotation = %q, archived = %v, err = %v, want rotated %v", old, ft.s.archive().Has("conv1"), err, tc.want)
 			}
 			if !tc.want && ft.s.settings(t.Context()).Main != "conv1" {
 				t.Fatal("guarded main chat changed")
@@ -195,15 +194,15 @@ func TestMainAutoRotateCarriesSummaryTasksAndGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	readBack := probeProfileWrite(t, st)
-	old, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{})
-	if err != nil || old != row.SessionID || !s.isArchived(old) || s.settings(ctx).Main != "" {
+	old, err := s.mainConversation().RotateIfIdle(ctx, now, &mainchat.RotationHistory{})
+	if err != nil || old != row.SessionID || !s.archive().Has(old) || s.settings(ctx).Main != "" {
 		t.Fatalf("rotation: %q, %v, active main = %q", old, err, s.settings(ctx).Main)
 	}
 	if saved := readBack(); saved.Main != "" || saved.MainRotatedFrom == nil || saved.MainRotatedFrom.SessionID != old {
 		t.Fatal("rotation did not persist the former main")
 	}
 	checkProjection("idle rotation")
-	if _, _, err := s.newMain(ctx, true, old); rotationErrorCode(err) != "main_changed" {
+	if _, _, err := s.mainConversation().Renew(ctx, true, old); rotationErrorCode(err) != "main_changed" {
 		t.Fatalf("stale manual replacement: %v", err)
 	}
 	sess, err := s.start(ctx, StartParams{Main: true, Text: "Continue reviewing"})
@@ -226,7 +225,7 @@ func TestMainAutoRotateCarriesSummaryTasksAndGrants(t *testing.T) {
 	if from := s.view(ctx, false).MainRotatedFrom; from == nil || from.SessionID != old || from.MachineID != "server" {
 		t.Fatalf("archive link missing from new main: %+v", from)
 	}
-	if _, err := s.clearMain(ctx, sess.SessionID); err != nil || s.view(ctx, false).MainRotatedFrom != nil || s.loadHandoff(ctx).From != "" {
+	if _, err := s.mainConversation().Clear(ctx, sess.SessionID); err != nil || s.view(ctx, false).MainRotatedFrom != nil || leftMainHandoff(t, s).From != "" {
 		t.Fatalf("manual clear kept automatic rotation context: %v", err)
 	}
 	checkProjection("manual clear")
@@ -250,7 +249,10 @@ func TestMainAutoRotateYieldsToInputDuringHistoryRead(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	result := make(chan error, 1)
-	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{}); result <- err }()
+	go func() {
+		_, err := s.mainConversation().RotateIfIdle(ctx, now, &mainchat.RotationHistory{})
+		result <- err
+	}()
 	select {
 	case <-read:
 	case <-ctx.Done():
@@ -262,7 +264,7 @@ func TestMainAutoRotateYieldsToInputDuringHistoryRead(t *testing.T) {
 	if err != nil || params["text"] != "A new message" {
 		t.Fatalf("concurrent input was not admitted: %v %v", params, err)
 	}
-	if err := <-result; rotationErrorCode(err) != "busy" || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) {
+	if err := <-result; rotationErrorCode(err) != "busy" || s.settings(ctx).Main != row.SessionID || s.archive().Has(row.SessionID) {
 		t.Fatalf("rotation did not yield: %v", err)
 	}
 }
@@ -291,8 +293,12 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 	f.setSessions("server", row)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	mustDo(t, leaveMainHandoff(ctx, s, mainHandoff{From: "older"}))
 	result := make(chan error, 1)
-	go func() { _, err := s.rotateMainIfIdle(ctx, now, &mainRotationHistory{}); result <- err }()
+	go func() {
+		_, err := s.mainConversation().RotateIfIdle(ctx, now, &mainchat.RotationHistory{})
+		result <- err
+	}()
 	select {
 	case <-committing:
 	case <-ctx.Done():
@@ -309,12 +315,28 @@ func TestMainAutoRotateCommitRefusesInputWithNoDelivery(t *testing.T) {
 			t.Errorf("input refusal = %d %s", rec.Code, rec.Body)
 		}
 	}
-	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.isArchived(row.SessionID) || s.loadHandoff(ctx).From != "" {
+	if err := <-result; !errors.Is(err, writeErr) || s.settings(ctx).Main != row.SessionID || s.archive().Has(row.SessionID) || leftMainHandoff(t, s).From != "older" {
 		t.Fatalf("failed transaction left a partial rotation: %v", err)
 	}
 	if p, err := s.SendParams(ctx, message); err != nil || p["text"] != "Retry me" {
 		t.Fatalf("the same input could not be sent after the failure: %v %v", p, err)
 	}
+}
+
+func TestMainAutoRotateRefusesAnUnreadableArchive(t *testing.T) {
+	st := &memStore{}
+	st.FailKey(archive.Key, errors.New("archive unavailable"))
+	f := newFakeHub().withMachine()
+	s := newServiceOn(t, f, st)
+	now := time.Now().UTC().Truncate(time.Second)
+	row := idleRotationFixture(t, s, f, now)
+	row.SetStartedAt(now.Add(-8 * 24 * time.Hour))
+	f.setSessions("server", row)
+	before, puts := profileStoreSnapshot(st)
+	if old, err := s.mainConversation().RotateIfIdle(t.Context(), now, &mainchat.RotationHistory{}); old != "" || !errors.Is(err, archive.ErrUnread) {
+		t.Fatalf("rotation = %q, %v", old, err)
+	}
+	requireProfileStoreUnchanged(t, st, before, puts)
 }
 
 func rotationErrorCode(err error) string {

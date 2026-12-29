@@ -254,7 +254,10 @@ func TestJournal074LegacyOvernight(t *testing.T) {
 		saveSyntheticLine(t, s, x)
 	}
 	old := makeSegment(xs[25:50])
-	path := old.annotationPath(s.archive())
+	path, pathErr := old.annotationPath(s.archive())
+	if pathErr != nil {
+		t.Fatal(pathErr)
+	}
 	if err := writePrivate(path, map[string]any{"Label": "video", "Recap": digestNote{Keys: old.keys(), Scene: "chat", Summary: "旧版保存的总结", Title: "夜间植物观察"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -464,6 +467,9 @@ func checkJournalNodes(t *testing.T, v *wire.View) {
 		key(sec.Key)
 		for _, c := range sec.Items {
 			key(c.Key)
+			for _, tile := range c.Tiles {
+				key(tile.Key)
+			}
 		}
 	}
 	if count > 295 {

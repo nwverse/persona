@@ -3,6 +3,7 @@ package kb
 import (
 	"context"
 	"encoding/json"
+	"golang.org/x/text/unicode/norm"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -10,8 +11,10 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
-	"golang.org/x/text/unicode/norm"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
 // Searching for the app (docs/assistant/knowledge.md "Search"): results are entries, not lines. Every line containing all the
@@ -120,6 +123,8 @@ func searchable(rel string) bool {
 		return false
 	case len(parts) == 3 && parts[0] == KindProject && parts[2] == "moments-judged.json":
 		return false
+	case len(parts) >= 4 && parts[0] == KindProject && parts[2] == projectLogArchiveDir && !isProjectLogShardRel(slash):
+		return false
 	case len(parts) == 3 && parts[0] == KindTopic && parts[2] == topicPointsFile:
 		return false
 	case len(parts) == 3 && parts[0] == "moments" && parts[1] == "posts" && !strings.HasSuffix(parts[2], ".md"):
@@ -138,8 +143,14 @@ func searchable(rel string) bool {
 // ExtraDirs notes live outside Store.Dir and are handled separately.
 func kbSearchAllowed(rel string) bool {
 	slash := filepath.ToSlash(rel)
-	parts := strings.Split(slash, "/")
-	for _, p := range parts {
+	// Only the short non-entity forms below need the components.
+	var parts [3]string
+	n := 0
+	for p := range strings.SplitSeq(slash, "/") {
+		if n < len(parts) {
+			parts[n] = p
+		}
+		n++
 		if p == "" || strings.HasPrefix(p, ".") {
 			return false
 		}
@@ -150,33 +161,44 @@ func kbSearchAllowed(rel string) bool {
 	if slash == "README.md" {
 		return true
 	}
-	if len(parts) == 3 && parts[0] == "moments" && parts[1] == "posts" && strings.HasSuffix(parts[2], ".md") {
+	if n == 3 && parts[0] == "moments" && parts[1] == "posts" && strings.HasSuffix(parts[2], ".md") {
 		return true
 	}
-	if len(parts) == 3 && (parts[0] == KindProject || parts[0] == KindTopic) && parts[2] == agentNoteFile {
+	if n == 3 && (parts[0] == KindProject || parts[0] == KindTopic) && parts[2] == agentNoteFile {
 		return true
 	}
-	if len(parts) == 2 && parts[0] == KindDoc && strings.HasSuffix(parts[1], ".md") {
+	if n == 2 && parts[0] == KindDoc && strings.HasSuffix(parts[1], ".md") {
 		return true
 	}
 	return false
 }
 
+// SearchPathMatches accepts only canonical archive references for a filtered
+// semantic result. Provider-local opaque paths cannot widen a kind or message
+// filter.
+func SearchPathMatches(ref, kind string, messages bool) bool {
+	if ref == "" || strings.Contains(ref, `\`) || filepath.IsAbs(ref) || filepath.ToSlash(filepath.Clean(ref)) != ref || !kbSearchAllowed(ref) {
+		return false
+	}
+	return (kind == "" || strings.HasPrefix(ref, kind+"/")) &&
+		(messages || !strings.HasPrefix(ref, "chats/") || !strings.Contains(ref, "/messages/"))
+}
+
 // entryOf maps a path relative to the data dir to the entry it belongs to: chats/<id>/…, docs/<id>.json.
 func entryOf(rel string) (kind, id string, ok bool) {
-	parts := strings.Split(filepath.ToSlash(rel), "/")
-	if len(parts) < 2 {
+	kind, rest, found := strings.Cut(filepath.ToSlash(rel), "/")
+	if !found {
 		return "", "", false
 	}
-	switch parts[0] {
+	id, _, nested := strings.Cut(rest, "/")
+	switch kind {
 	case KindChat, KindPerson, KindProject, KindRecording, KindTopic:
-		if len(parts) < 3 {
-			return "", "", false
+		if nested {
+			return kind, id, true
 		}
-		return parts[0], parts[1], true
 	case KindDoc, KindMeeting, KindEvent:
-		if id, ok := strings.CutSuffix(parts[1], ".json"); ok && len(parts) == 2 {
-			return parts[0], id, true
+		if stem, ok := strings.CutSuffix(id, ".json"); ok && !nested {
+			return kind, stem, true
 		}
 	}
 	return "", "", false
@@ -193,6 +215,11 @@ func shown(kind, rel string) bool {
 	case KindChat, KindPerson, KindProject:
 		if rest == "summary.md" || rest == "log.md" || rest == "meta.json" {
 			return true
+		}
+		if kind == KindProject {
+			if shard, ok := strings.CutPrefix(rest, projectLogArchiveDir+"/"); ok {
+				return validProjectLogShardName(shard)
+			}
 		}
 		// Store.Days: the .md files directly in a chat's messages/.
 		day, ok := strings.CutPrefix(rest, "messages/")
@@ -221,9 +248,21 @@ func (e *Engine) isUntitledDocStub(rel string) bool {
 // isUntitledDocStubContent checks the already-loaded content of rel for an untitled docs/<id>.json stub,
 // avoiding an extra disk read during content scanning. Non-JSON fixtures return false.
 func isUntitledDocStubContent(rel, raw string) bool {
+	var decoded hitJSON
+	return isUntitledDocStubContentDecoded(rel, raw, &decoded)
+}
+
+// isUntitledDocStubContentDecoded shares the matched file's single Item decode. The narrow struct fallback keeps the
+// old answer when an unrelated field prevents a full Item decode.
+func isUntitledDocStubContentDecoded(rel, raw string, decoded *hitJSON) bool {
 	kind, _, ok := entryOf(rel)
 	if !ok || kind != KindDoc {
 		return false
+	}
+	if decoded != nil {
+		if it, fullOK := decoded.decode(raw); fullOK {
+			return it.ID != "" && strings.TrimSpace(it.Title) == ""
+		}
 	}
 	var it struct {
 		ID    string `json:"id"`
@@ -243,41 +282,82 @@ func (e *Engine) Find(query string, limit int) []Result {
 // FindContext is Find with foreground admission and cancellation. A context that ends while queued for a scan slot
 // or for the directory-walk lock returns no result; cancellation during the file scan stops at the next boundary.
 func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Result {
-	release, err := e.beginSearch(ctx)
+	out, _, _ := e.FindContextOutcome(ctx, query, limit)
+	return out
+}
+
+// FindContextOutcome is FindContext with the observed stop outcome and cause for the default ranked HTTP search and
+// its slow-search log. Unlike the tiered tool path, its hit count is the number of displayable result entries.
+func (e *Engine) FindContextOutcome(ctx context.Context, query string, limit int) (out []Result, reason, cause string) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			out, reason, cause = nil, kbwire.SearchStopIncomplete, kbwire.SearchCauseUnknown
+		}
+	}()
+	defer func() {
+		out = slices.DeleteFunc(out, func(r Result) bool { return e.ArchiveHidden(r.Entry.Kind, r.Entry.ID) })
+	}()
+	runStats := newSearchRunStats()
+	ctx = contextWithSearchStats(ctx, runStats)
+	ctx, release, err := e.beginSearchContext(ctx)
 	if err != nil {
-		return nil
+		reason, cause = classifySearchAdmission(ctx, err)
+		e.logSlowSearch(runStats, 0, 0, reason, cause)
+		return nil, reason, cause
 	}
 	defer release()
+	defer func() {
+		if reason == "" {
+			reason, cause = classifySearchStop(ctx.Err(), runStats.interrupted.Load(), len(out), false)
+		}
+		hitLines := 0
+		for i := range out {
+			hitLines += len(out[i].Hits)
+		}
+		e.logSlowSearch(runStats, hitLines, hitLines, reason, cause)
+	}()
+	stopped := func() bool {
+		if ctx.Err() == nil {
+			return false
+		}
+		runStats.noteInterrupted()
+		return true
+	}
 	match := matcher(query)
 	if match == nil || limit <= 0 {
-		return nil
+		return nil, "", ""
 	}
 	recording := e.Store.recordingSearchSourceContext(ctx)
+	recording.shared = &e.find
 	ws := words(query)
-	// A file whose text folds to itself (nearly every one) has lines that do too, so they are matched as written
-	// instead of folded one by one: lowercasing works rune by rune, and NFC neither composes nor reorders across a
-	// line break or a space (no canonical decomposition holds one), so trimming a line does not change how it folds.
-	// The two spaces NFC does change (U+2000, U+2001) cannot be in such a file: they would have changed its fold.
-	matchFolded := func(t string) bool { return hasAll(t, ws) }
+	// Lowercase and NFC do not compose across line breaks. Each line
+	// can reuse the file's ASCII change mask and still show its original text.
 	// read is what one file gives: its first lines that match and how many do.
 	read := func(c *findText, rel string) (found []Found, count int) {
-		if !hasAll(c.lower, ws) {
+		if !c.matchesWords(c.raw, ws, false) {
 			return nil, 0
 		}
-		m := match
-		if c.same {
-			m = matchFolded
-		}
-		return fileFound(c.raw, rel, m)
+		return fileFound(c.raw, rel, func(line string) bool {
+			return c.matchesWords(line, ws, false)
+		})
 	}
 	// Every file is looked at, in parallel: one stat each, which is all most of them cost. The search index
 	// (search_index.go) rules out the files that cannot hold every word, as long as they are as it read them; the
 	// others are read, through findCache (the app searches as the user types, so a file unchanged since the last
 	// search is not read again). Without an index, or for the files it does not have, that is every file.
+	walkStart := time.Now()
 	walk := e.filesContext(ctx)
-	if walk == nil || ctx.Err() != nil {
-		return nil
+	walkFiles := 0
+	if walk != nil {
+		walkFiles = len(walk.all)
 	}
+	runStats.walkDone(walkStart, walkFiles)
+	if stopped() || walk == nil {
+		return nil, "", ""
+	}
+	scanStart := time.Now()
+	defer runStats.scanDone(scanStart)
 	all := walk.all
 	filter := e.searchFilterContext(ctx, ws)
 	gen := e.find.begin()
@@ -297,7 +377,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 	// unread: a file that is there was not read, so its cached text was not seen by this search.
 	var unread atomic.Bool
 	each(len(all), workers, func(i int) {
-		if ctx.Err() != nil {
+		if stopped() {
 			return
 		}
 		f := all[i]
@@ -306,7 +386,9 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 		}
 		path := f.fullPath(e.Store.Dir)
 		if recordingViewFile(f.rel) {
-			c, st, ok := e.searchText(path, gen, recording)
+			readStart := time.Now()
+			c, st, ok := e.searchTextAtRel(path, f.rel, gen, recording, runStats)
+			runStats.readDone(readStart, ok)
 			stats[i], state[i] = st, findDone
 			if ok {
 				var fh fileHits
@@ -317,18 +399,20 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 			return
 		}
 		st := statFile(path)
+		runStats.noteStat()
 		if !st.ok {
 			return
 		}
 		stats[i] = fileStat{path: path, mod: st.mod, size: st.size}
 		if filter != nil && filter.skip(f.rel, st) {
+			runStats.noteIndexExcluded()
 			unread.Store(true)
 			return
 		}
 		state[i] = findRead
 	})
-	if ctx.Err() != nil {
-		return nil
+	if stopped() {
+		return nil, "", ""
 	}
 	// The entries the lists show depend only on the JSON files (meta.json, docs/<id>.json): kept while none changed.
 	var metas []fileStat
@@ -337,6 +421,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 			metas = append(metas, stats[i])
 		}
 	}
+	overBefore := e.find.knownOverBudget.Load()
 	known := e.find.entriesContext(ctx, metas, func() map[string]Entry {
 		known := map[string]Entry{}
 		for _, k := range []string{KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindTopic} {
@@ -349,8 +434,12 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 		}
 		return known
 	})
-	if ctx.Err() != nil {
-		return nil // do not prune or publish a partial read/entry view after cancellation
+	if after := e.find.knownOverBudget.Load(); after > overBefore && e.find.logKnownRejection(time.Now()) {
+		e.logf("find: known snapshot rejected entries=%d limit_bytes=%d",
+			len(known), e.find.knownLimit())
+	}
+	if stopped() {
+		return nil, "", "" // do not prune or publish a partial read/entry view after cancellation
 	}
 	// The files to read, by entry and in file order, so the lines kept for an entry are its profile's first, then
 	// the newest days'. Files of an entry the lists do not show (a doc without a title yet) are not read: there
@@ -408,8 +497,8 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 	var tasks []task
 	var hits []fileHits
 	for len(order) > 0 {
-		if ctx.Err() != nil {
-			return nil
+		if stopped() {
+			return nil, "", ""
 		}
 		tasks = tasks[:0]
 		for _, g := range order {
@@ -419,7 +508,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 		}
 		hits = append(hits[:0], make([]fileHits, len(tasks))...)
 		each(len(tasks), workers, func(n int) {
-			if ctx.Err() != nil {
+			if stopped() {
 				return
 			}
 			i := tasks[n].i
@@ -429,12 +518,15 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 				}
 				return
 			}
-			if c, ok := e.find.textAt(stats[i].path, gen, stats[i]); ok {
+			readStart := time.Now()
+			c, ok := e.find.textAtObserved(stats[i].path, gen, stats[i], runStats)
+			runStats.readDone(readStart, ok)
+			if ok {
 				hits[n].found, hits[n].count = read(c, all[i].rel)
 			}
 		})
-		if ctx.Err() != nil {
-			return nil // before seen/prune: partial rounds leave the cache's prior generation intact
+		if stopped() {
+			return nil, "", "" // before seen/prune: partial rounds leave the cache's prior generation intact
 		}
 		n := 0
 		left := order[:0]
@@ -473,7 +565,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 			by[key].InName = true
 		}
 	}
-	out := make([]Result, 0, len(by))
+	out = make([]Result, 0, len(by))
 	for _, r := range by {
 		r.Hits = sortHits(r.Hits)
 		out = append(out, *r)
@@ -506,7 +598,7 @@ func (e *Engine) FindContext(ctx context.Context, query string, limit int) []Res
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out
+	return out, "", ""
 }
 
 // files lists the profile files (summaries, metadata, timelines) and the message days, newest day first. What it
@@ -530,7 +622,7 @@ func (e *Engine) filesContext(ctx context.Context) *dirWalk {
 // child's relative path and kind, and the lists are gathered into scratch slices, copied only when something changed.
 func (e *Engine) walkLocked() *dirWalk {
 	c := &e.find
-	c.walkGen++
+	c.beginWalkLocked()
 	changed := false
 	files, days := c.scratch[0][:0], c.scratch[1][:0]
 	var walk func(dir, rel string)
@@ -552,12 +644,11 @@ func (e *Engine) walkLocked() *dirWalk {
 		}
 	}
 	walk(e.Store.Dir, "")
+	clear(files[len(files):cap(files)])
+	clear(days[len(days):cap(days)])
 	c.scratch = [2][]*dirEnt{files, days}
-	for d, l := range c.dirs {
-		if l.gen != c.walkGen {
-			delete(c.dirs, d)
-			changed = true
-		}
+	if c.pruneDirsLocked(c.walkGen) {
+		changed = true
 	}
 	if !changed && c.walked {
 		return c.walk
@@ -566,6 +657,7 @@ func (e *Engine) walkLocked() *dirWalk {
 	sort.SliceStable(w.days, func(i, j int) bool { return w.days[i].name > w.days[j].name })
 	w.all = append(slices.Clip(w.files), w.days...)
 	c.walk, c.walked = w, !changed
+	c.accountWalkLocked()
 	return w
 }
 
@@ -613,6 +705,7 @@ func (e *Engine) searchFilesContext(ctx context.Context) *searchOrder {
 	sort.Slice(o.days, func(i, j int) bool { return o.days[i].name > o.days[j].name })
 	sort.Slice(o.moments, func(i, j int) bool { return o.moments[i].rel > o.moments[j].rel }) // newer post ids first
 	w.search = o
+	c.accountWalkLocked()
 	return o
 }
 
@@ -641,7 +734,7 @@ func searchFileTier(rel string) int {
 	switch {
 	case strings.HasSuffix(slash, "/summary.md"), strings.HasSuffix(slash, "/minutes.md"), strings.HasSuffix(slash, "/"+recapMarkdown):
 		return base + 0
-	case strings.HasSuffix(slash, "/log.md"):
+	case strings.HasSuffix(slash, "/log.md") || isProjectLogShardRel(slash):
 		return base + 1
 	case strings.HasSuffix(slash, "/meta.json"):
 		return base + 2
@@ -656,7 +749,7 @@ func sortHits(h []Found) []Found {
 		switch {
 		case strings.HasSuffix(f.Path, "/summary.md"), strings.HasSuffix(f.Path, "/minutes.md"), strings.HasSuffix(f.Path, "/"+recapMarkdown):
 			return 0
-		case strings.HasSuffix(f.Path, "/log.md"):
+		case strings.HasSuffix(f.Path, "/log.md") || isProjectLogShardRel(f.Path):
 			return 1
 		case strings.Contains(f.Path, "/messages/"), strings.HasSuffix(f.Path, "/transcript.md"), strings.HasSuffix(f.Path, "/"+photosText), strings.HasSuffix(f.Path, "/"+artifactsText):
 			return 2

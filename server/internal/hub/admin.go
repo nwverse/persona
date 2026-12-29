@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
+	artifactapp "github.com/nwverse/persona/server/internal/hub/artifacts/app"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -46,7 +46,6 @@ type adminState struct {
 
 	failures       authLimiter // failed sign-ins per source
 	publicFailures authLimiter // failed sign-ins from outside the LAN, all together
-	doctorMu       sync.Mutex
 
 	ifCache       []ifacePrefix
 	ifCached      time.Time
@@ -140,7 +139,7 @@ func (h *Hub) adminRoutes(mux *http.ServeMux, api, web http.Handler) http.Handle
 	h.adminOwnerRoutes(closed)
 	h.sharing().RegisterAdminShareRoutes(closed)
 	h.sharing().RegisterAdminSessionRoutes(closed)
-	h.adminArtifactRoutes(closed)
+	artifactapp.RegisterAdminRoutes(closed, h.artifactAdminRoutesDeps())
 	h.adminCore().RegisterNetworkRoutes(closed)
 	h.adminExtensionRoutes(closed)
 	// Hub mesh (docs/archive/operations/plan-hub-mesh.md 2.7): /peers and /routes, from the mesh's own file.
@@ -241,9 +240,6 @@ func (h *Hub) adminPage(dir string) http.Handler {
 	return httpauth.AdminPage(dir, embedded)
 }
 
-// readAdminJSON decodes a small JSON body into v (an empty body is {}).
-var readAdminJSON = apierr.ReadAdminJSON
-
 // supervised is whether something restarts the hub when it exits: systemd (INVOCATION_ID), a container's restart
 // policy, or PERSONA_SUPERVISED=1 for anything else that does.
 func (h *Hub) supervised() bool {
@@ -313,6 +309,49 @@ func (h *Hub) adminDeps() httpauth.Deps {
 		PendingRestart: func(l i18n.Lang) httpauth.RestartView {
 			r := h.pendingRestart(l)
 			return httpauth.RestartView{Required: r.Required, Reasons: r.Reasons}
+		},
+		ConfiguredName: h.configuredHubName,
+		DefaultName:    h.defaultHubName,
+		StartedAt:      func() time.Time { return processStart.UTC() },
+		Supervised:     h.supervised,
+		Restart:        h.restartHub,
+		ApplyHubName: func(name string) {
+			h.adminInit()
+			h.admin.mu.Lock()
+			h.admin.name = &name
+			h.admin.mu.Unlock()
+		},
+		SendLinkEndpoints: h.sendLinkEndpoints,
+		AdminManagers: func(ctx context.Context) (string, []httpauth.AdminManager, error) {
+			def := h.defaultOwner(ctx)
+			list, err := h.adminManagerList(ctx, def)
+			if err != nil {
+				return def, nil, err
+			}
+			managers := make([]httpauth.AdminManager, len(list))
+			for i, m := range list {
+				managers[i] = httpauth.AdminManager{
+					ID: m.ID, Name: m.Name, Online: m.Online, Default: m.ID == def, Builtin: m.Builtin,
+					Host: m.Host, Version: m.Version, LastSeen: m.LastSeen,
+				}
+			}
+			return def, managers, nil
+		},
+		DoctorDir: func() string {
+			if h.cfg.dir != "" {
+				return h.cfg.dir
+			}
+			return dataDir()
+		},
+		Doctor: func(ctx context.Context, dir string, l i18n.Lang) httpauth.DoctorReport {
+			report := runDoctor(ctx, dir, l)
+			items := report.itemsOrEmpty()
+			next := report.nextOrEmpty()
+			out := make([]httpauth.DoctorItem, len(items))
+			for i, item := range items {
+				out[i] = httpauth.DoctorItem{Level: item.Level, Item: item.Item, Detail: item.Detail}
+			}
+			return httpauth.DoctorReport{Items: out, Next: next}
 		},
 		Prefixes: func() []httpauth.InterfacePrefix {
 			if h.admin.prefixes != nil {
@@ -442,6 +481,11 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 			return httpauth.RestartView{Required: r.Required, Reasons: r.Reasons}
 		},
 		RequestLang: h.requestLang,
+		DeviceCaller: func(r *http.Request) httpauth.DeviceCaller {
+			p := principalOf(r.Context())
+			return httpauth.DeviceCaller{Actor: trustActor(p), Full: mayTrust(p), Master: p.ID == ""}
+		},
+		SourceLoopback: func(r *http.Request) bool { return h.sourceOf(r) == sourceLoopback },
 
 		AddOwnedLocalMachine: func(ctx context.Context, mc *httpauth.MachineConfigView, manager string, raw json.RawMessage) error {
 			if len(raw) > 0 {
@@ -488,21 +532,21 @@ func (h *Hub) machineDeps() httpauth.MachineDeps {
 		IsMachineRevoked: h.isMachineRevoked,
 
 		MemberRefuses: h.memberRefuses,
-		IsMember:      h.isMember,
-		CenterID:      h.centerID,
+		IsMember:      h.peerComponent().IsMember,
+		CenterID:      h.peerComponent().CenterID,
 		HubNameOf:     h.hubNameOf,
 		ShortID:       shortID,
 
 		Revoked:         h.revoked,
-		SendRevocations: h.sendRevocations,
+		SendRevocations: func(to []string) { h.peerComponent().SendRevocations(to) },
 		NewlyReachable: func(old, v any) []string {
-			var ov *meshView
+			var ov *federation.TopologyView
 			if v != nil {
-				ov = v.(*meshView)
+				ov = v.(*federation.TopologyView)
 			}
-			return newlyReachable(nil, ov)
+			return federation.NewlyReachable(nil, ov)
 		},
-		MeshView: func() any { return h.meshView() },
+		MeshView: func() any { return h.topologyView() },
 	}
 }
 
@@ -513,11 +557,11 @@ func (h *Hub) drInstance() string  { return h.admin.dr.Instance() }
 func (h *Hub) loadDRStartup(ctx context.Context) { h.admin.dr.LoadStartup(ctx, h.store, h.logf) }
 
 func (h *Hub) drCenterInstance() string {
-	if h.isCenter() {
+	if h.peerComponent().IsCenter() {
 		return h.drInstance()
 	}
-	center := h.centerID()
-	if rec := h.recordOf(center); rec != nil && rec.Instance != "" {
+	center := h.peerComponent().CenterID()
+	if rec := h.peerComponent().RecordOf(center); rec != nil && rec.Instance != "" {
 		return rec.Instance
 	}
 	return h.admin.dr.KnownInstance(center)
@@ -538,7 +582,7 @@ func (h *Hub) checkDRPeerHello(peerHubID string, hello federation.Hello) error {
 	if h.drSelfFenced() {
 		return federation.ErrDRSelfFenced
 	}
-	if res := federation.EvaluateDRFence(h.hubID(), h.drInstance(), h.group(), false, peerHubID, string(hello.Center), hello.Term, hello.Instance); res.Action() == federation.DRFenceSelfFence {
+	if res := federation.EvaluateDRFence(h.hubID(), h.drInstance(), h.peerComponent().Group(), false, peerHubID, string(hello.Center), hello.Term, hello.Instance); res.Action() == federation.DRFenceSelfFence {
 		h.enterDRSelfFence(context.Background(), res.LocalTerm(), res.ObservedTerm(), res.ObservedFrom(), res.Reason())
 		return federation.ErrDRSelfFenced
 	}
@@ -555,13 +599,13 @@ func (h *Hub) applyDRPeerHello(l *federation.Link) error {
 	if l.Info.Center != "" && l.Info.Instance != "" {
 		h.admin.dr.RememberInstance(string(l.Info.Center), l.Info.Instance)
 	}
-	res := federation.EvaluateDRFence(h.hubID(), h.drInstance(), h.group(), h.drSelfFenced(), l.HubID, string(l.Info.Center), l.Info.Term, l.Info.Instance)
+	res := federation.EvaluateDRFence(h.hubID(), h.drInstance(), h.peerComponent().Group(), h.drSelfFenced(), l.HubID, string(l.Info.Center), l.Info.Term, l.Info.Instance)
 	switch res.Action() {
 	case federation.DRFenceSelfFence:
 		h.enterDRSelfFence(context.Background(), res.LocalTerm(), res.ObservedTerm(), res.ObservedFrom(), res.Reason())
 		return federation.ErrDRSelfFenced
 	case federation.DRFenceDemote, federation.DRFenceAdopt:
-		h.adoptPeerGroupInstance(l, meshGroup{Center: string(l.Info.Center), Term: l.Info.Term}, l.Info.Instance, "peer hello from "+shortID(l.HubID))
+		h.peerComponent().AdoptPeerGroupInstance(l, federation.Group{Center: string(l.Info.Center), Term: l.Info.Term}, l.Info.Instance, "peer hello from "+shortID(l.HubID))
 	}
 	return nil
 }
@@ -579,7 +623,7 @@ func (h *Hub) drHandlerDeps() httpauth.DRHandlerDeps {
 			h.devicesConfigChanged()
 			h.fleetRegroup()
 			h.peerComponent().ResumePeerDialers()
-			h.meshTouch()
+			h.peerComponent().MeshTouch()
 		},
 	}
 }

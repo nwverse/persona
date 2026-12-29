@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -296,8 +297,8 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 
 	// prettyBody must preserve duplicate keys verbatim rather than silently collapsing them on the approval card.
 	dup := `{"text":"evil","text":"hi"}`
-	if got := prettyBody(dup); got != dup {
-		t.Fatalf("prettyBody collapsed duplicate keys: got %q, want %q", got, dup)
+	if got := larkgate.PrettyBody(dup); got != dup {
+		t.Fatalf("PrettyBody collapsed duplicate keys: got %q, want %q", got, dup)
 	}
 
 	// Short @file ending in "…" and >4000-rune duplicate-key @file must both bind unmatchableGateBody (not wildcard),
@@ -319,7 +320,7 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 		{"long >4000-rune duplicate-key @file", longDup},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			clipped, truncated, ambiguous := readBodyFileMeta(tc.path, dir)
+			clipped, truncated, ambiguous := larkgate.ReadBodyFileMeta(tc.path, dir)
 			n.gates().grant("ex", "", larkCall{
 				Method: "POST", Path: "/messages", Body: clipped, BodyLiteral: true,
 				FileBody: true, FileBodyTruncated: truncated, FileBodyAmbiguous: ambiguous,
@@ -347,8 +348,8 @@ func TestGateGrantRejectsAmbiguousJSONAndPrettyBodyPreservesDuplicates(t *testin
 		`{"text":"hello","meta":{"k":1,"k":2}}`,
 		`{"text":"\uD800"}`,
 	} {
-		if _, _, ok := editableTextFields(bad); ok {
-			t.Fatalf("editableTextFields(%s) = ok, want false", bad)
+		if _, _, ok := larkgate.EditableTextFields(bad); ok {
+			t.Fatalf("EditableTextFields(%s) = ok, want false", bad)
 		}
 	}
 }
@@ -411,12 +412,12 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 		},
 	}}}
 	for _, body := range []string{`{"type":"group","type":"p2p"}`, `{"TYPE":"group"}`} {
-		if got := larkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: body, FileBody: true}); got != "deny" {
+		if got := larkgate.LarkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: body, FileBody: true}); got != "deny" {
 			t.Fatalf("auth-less @file %s = %q, want deny", body, got)
 		}
 	}
 	// Clean non-matching @file still returns confirm (not deny).
-	if got := larkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: `{"type":"p2p"}`, FileBody: true}); got != "confirm" {
+	if got := larkgate.LarkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/conversations", Body: `{"type":"p2p"}`, FileBody: true}); got != "confirm" {
 		t.Fatalf("auth-less clean @file = %q, want confirm", got)
 	}
 
@@ -429,9 +430,9 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 			{Method: "POST", Path: "/messages", Body: map[string]any{"receive_id": "oc_secret"}, Action: "deny"},
 		},
 	}
-	rule, ok := firstLarkForGate(attrGate, larkCall{Gate: 0, Method: "POST", Path: "/messages", Body: `{"type":"p2p","RECEIVE_ID":"oc_secret"}`})
+	rule, ok := larkgate.FirstLarkForGate(attrGate, larkCall{Gate: 0, Method: "POST", Path: "/messages", Body: `{"type":"p2p","RECEIVE_ID":"oc_secret"}`})
 	if !ok || len(rule.Body) != 0 {
-		t.Fatalf("firstLarkForGate attributed to %+v (ok=%v), want unconditional allow rule", rule, ok)
+		t.Fatalf("FirstLarkForGate attributed to %+v (ok=%v), want unconditional allow rule", rule, ok)
 	}
 
 	// In-process ServeHTTP 1-byte peek when ContentLength == 0:
@@ -462,26 +463,26 @@ func TestGateProxyNestedCaseVariantFileDenyPeekAndAttribution(t *testing.T) {
 }
 
 func TestLarkDecisionBodyMatchesAndOpaquePrecedence(t *testing.T) {
-	// Type-strict, missing-key-safe, exact-number bodyMatches.
-	if bodyMatches(map[string]any{"receive_id": nil}, `{}`) {
+	// Type-strict, missing-key-safe, exact-number BodyMatches.
+	if larkgate.BodyMatches(map[string]any{"receive_id": nil}, `{}`) {
 		t.Fatal("missing key matched nil rule")
 	}
-	if bodyMatches(map[string]any{"text": "<nil>"}, `{}`) {
+	if larkgate.BodyMatches(map[string]any{"text": "<nil>"}, `{}`) {
 		t.Fatal("missing key matched <nil> rule")
 	}
-	if bodyMatches(map[string]any{"type": "1"}, `{"type":1}`) {
+	if larkgate.BodyMatches(map[string]any{"type": "1"}, `{"type":1}`) {
 		t.Fatal("string rule matched JSON number")
 	}
-	if bodyMatches(map[string]any{"flag": "true"}, `{"flag":true}`) {
+	if larkgate.BodyMatches(map[string]any{"flag": "true"}, `{"flag":true}`) {
 		t.Fatal("string rule matched JSON bool")
 	}
-	if bodyMatches(map[string]any{"id": json.Number("9007199254740993")}, `{"id":9007199254740992}`) {
-		t.Fatal("64-bit integer precision lost in bodyMatches")
+	if larkgate.BodyMatches(map[string]any{"id": json.Number("9007199254740993")}, `{"id":9007199254740992}`) {
+		t.Fatal("64-bit integer precision lost in BodyMatches")
 	}
-	if !bodyMatches(map[string]any{"count": 1000000}, `{"count":1000000}`) {
+	if !larkgate.BodyMatches(map[string]any{"count": 1000000}, `{"count":1000000}`) {
 		t.Fatal("exact integer 1000000 did not match")
 	}
-	if !bodyMatches(map[string]any{"count": float64(1000000)}, `{"count":1000000}`) {
+	if !larkgate.BodyMatches(map[string]any{"count": float64(1000000)}, `{"count":1000000}`) {
 		t.Fatal("float64 1000000 from JSON config did not match")
 	}
 
@@ -498,7 +499,7 @@ func TestLarkDecisionBodyMatchesAndOpaquePrecedence(t *testing.T) {
 		`{"RECEIVE_ID":"oc_secret"}`,
 		`receive_id=oc_secret`,
 	} {
-		if got := larkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/messages", Body: bad, BodyLiteral: true}); got != "deny" {
+		if got := larkgate.LarkDecision(noAuth, larkCall{Gate: 0, Method: "POST", Path: "/messages", Body: bad, BodyLiteral: true}); got != "deny" {
 			t.Fatalf("auth-less gate with %q = %q, want deny", bad, got)
 		}
 	}
@@ -558,7 +559,7 @@ func TestLarkDecisionBodyMatchesAndOpaquePrecedence(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := proto.AssistantLark{Gates: []proto.CommandGate{{Command: "ex", Rules: tc.rules}}}
-			if got := larkDecision(cfg, tc.call); got != tc.want {
+			if got := larkgate.LarkDecision(cfg, tc.call); got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
@@ -636,8 +637,8 @@ func TestLarkCallCanBypassFailsClosedOnOpaqueOrAmbiguousBody(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			gates := []proto.CommandGate{{Command: "ex", Rules: tc.rules}}
-			if got := larkCallCanBypass(gates, tc.call); got != tc.want {
-				t.Fatalf("larkCallCanBypass = %v, want %v", got, tc.want)
+			if got := larkgate.LarkCallCanBypass(gates, tc.call); got != tc.want {
+				t.Fatalf("LarkCallCanBypass = %v, want %v", got, tc.want)
 			}
 		})
 	}

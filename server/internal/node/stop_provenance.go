@@ -8,32 +8,57 @@ import (
 	"os"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
 
-func (s *stateFile) stopped(id string, cause proto.StopCause) (at int64) {
+// stopped records cause and returns its version, and the cause it replaced.
+func (s *stateFile) stopped(id string, cause proto.StopCause) (at int64, was proto.StopCause) {
 	s.update(id, func(v *sessionState) bool {
-		v.StopCause = cause
+		was, v.StopCause = v.StopCause, cause
 		at = max(time.Now().UnixNano(), v.StopCauseAt+1)
 		v.StopCauseAt = at
 		return true
 	})
-	return at
+	return at, was
 }
 
-// clearStopAfterAssistantInput retires the Stop or Exit from before an accepted input.
-// An interrupt can be recorded before it takes the typing lock, so keep any newer mark.
-func (s *stateFile) clearStopAfterAssistantInput(id string, previousStopAt int64) {
-	s.update(id, func(st *sessionState) bool {
-		if st.StopCauseAt != previousStopAt || (st.StopCause != proto.StopUser && st.StopCause != proto.StopExit) {
+// restoreStopCause puts cause back over the stop written@at, unless the record has moved on since. The version still
+// goes forward: the hub keeps the stop with the later one, and an old version would leave it with written.
+func (s *stateFile) restoreStopCause(id string, cause, written proto.StopCause, at int64) {
+	s.update(id, func(v *sessionState) bool {
+		if v.StopCause != written || v.StopCauseAt != at {
 			return false
 		}
-		st.StopCause = proto.StopUnknown
-		st.StopCauseAt = max(time.Now().UnixNano(), st.StopCauseAt+1)
+		v.StopCause, v.StopCauseAt = cause, max(time.Now().UnixNano(), at+1)
 		return true
+	})
+}
+
+// clearStopBefore retires the Stop, Exit or restart from before an accepted input.
+// An interrupt can be recorded before it takes the typing lock, so keep any newer mark.
+func (st *sessionState) clearStopBefore(previousStopAt int64) bool {
+	if st.StopCauseAt != previousStopAt || (!st.StopCause.UserStopped() && st.StopCause != proto.StopRestart) {
+		return false
+	}
+	st.StopCause = proto.StopUnknown
+	st.StopCauseAt = max(time.Now().UnixNano(), st.StopCauseAt+1)
+	return true
+}
+
+// inputAccepted records in one write what the message ctx sends settles by going in: the stop before it, the rewind it went on
+// from (rewound) and, when it is a held one, its place among them. Two writes would let a restart between them send it twice.
+func (n *Node) inputAccepted(ctx context.Context, id string, previousStopAt int64, rewound bool) {
+	n.state.update(id, func(st *sessionState) bool {
+		stop := st.clearStopBefore(previousStopAt)
+		if rewound {
+			st.clearRewind()
+		}
+		held := runtimeextras.PopHeld(ctx, &st.RewindHeld)
+		return stop || rewound || held
 	})
 }
 
@@ -77,12 +102,15 @@ const (
 	restartWindow = 2 * ranAtEvery
 )
 
-// Verify the exact revision sent by state.put before changing the terminal or consuming a resume.
-func (n *Node) saveStopCause(ctx context.Context, id string, cause proto.StopCause) error {
+// Verify the exact revision sent by state.put before changing the terminal or consuming a resume. wrote gets it before that check.
+func (n *Node) saveStopCause(ctx context.Context, id string, cause proto.StopCause, wrote ...func(at int64, was proto.StopCause)) error {
 	if cause == proto.StopUser {
 		n.noteAgyStopped(id) // an agy pane's conversation is listed as stopped next (agystopped.go)
 	}
-	at := n.state.stopped(id, cause)
+	at, was := n.state.stopped(id, cause)
+	for _, f := range wrote {
+		f(at, was)
+	}
 	if _, known := n.state.get(id); (at == 0 && !known) || n.peer == nil {
 		return nil
 	}
@@ -208,7 +236,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		return refusal("resume_not_allowed", "Supervisor resume must keep the session's original launcher and permission mode.", nil)
 	}
 	if _, live := n.agent(id); live {
-		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", nil)
+		return refusal("resume_not_allowed", "The session is running again; refresh it before sending.", map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUnknown {
 		// A Codex thread archived in Codex itself was put away there, likely by the user: as an Agent archived in
@@ -222,7 +250,7 @@ func (n *Node) supervisorResumeAllowed(id, mode, launcher string) error {
 		// An earlier start of it ended uncertain (a line typed into a shell, a stalled Agent, an unanswered call): it may
 		// still come up, and a second resume must not start it twice (#8214).
 		return refusal("resume_not_allowed", fmt.Sprintf("An earlier resume of the session may still be starting; "+
-			"look again in %s, or check its terminal.", resumeSettle), nil)
+			"look again in %s, or check its terminal.", resumeSettle), map[string]any{"retryable": true})
 	}
 	if cause == proto.StopUsageLimit || cause == proto.StopTransientError {
 		st, _ := n.state.get(id)

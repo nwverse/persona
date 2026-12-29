@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func machineFallbackBatches(t *testing.T, s *Service) []convswitch.ConversationSwitchBatch {
@@ -191,7 +192,7 @@ func TestMachineFallbackReconnectNoSplitBrainAndEpochFenceProtectsManualChange(t
 
 func TestMachineFallbackRevalidation(t *testing.T) {
 	for _, change := range []string{
-		"missing history", "unproven tail", "gap", "unknown source", "unknown engine", "reconnected", "new outage",
+		"missing history", "unproven tail", "gap", "unknown source", "unknown engine", "reconnected", "new outage", "signed out",
 		"revoked", "unreachable", "policy", "unhealthy", "changed main", "moved main", "changed execution", "new tail", "during prepare", "before activation",
 	} {
 		t.Run(change, func(t *testing.T) {
@@ -209,12 +210,14 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 			default:
 				r.seedHistory(t, "server", id, "context")
 			}
-			method := cmp.Or(map[string]string{"policy": "assistant.segment.prepare", "during prepare": "assistant.segment.prepare", "before activation": "assistant.segment.retire"}[change], "assistant.segment.check")
+			method := cmp.Or(map[string]string{"signed out": "assistant.segment.prepare", "policy": "assistant.segment.prepare", "during prepare": "assistant.segment.prepare", "before activation": "assistant.segment.retire"}[change], "assistant.segment.check")
 			called := false
 			r.f.beforeNodeCall(method, func(context.Context, DeviceCall) error {
 				r.f.beforeNodeCall(method, nil)
 				called = true
 				switch change {
+				case "signed out":
+					return &rpc.Error{Code: proto.TurnErrorNotLoggedIn, Data: json.RawMessage(`{"delivered":"none"}`)}
 				case "unknown source":
 					r.f.mu.Lock()
 					r.f.devices = slices.DeleteFunc(r.f.devices, func(d Device) bool { return d.ID == "server" })
@@ -263,6 +266,11 @@ func TestMachineFallbackRevalidation(t *testing.T) {
 				}
 			} else if !called || len(state.Batches) != 1 || state.Batches[0].Items[0].Outcome != convswitch.Refused {
 				t.Fatalf("probe called=%v, batches=%+v", called, state.Batches)
+			} else if change == "signed out" {
+				r.s.machineFallbackSweep(ctx, time.Now().Add(time.Hour))
+				if batches := machineFallbackBatches(t, r.s); len(batches) != 2 || batches[1].Items[0].Target == batches[0].Items[0].Target {
+					t.Fatalf("expected a different backup after refusal: %+v", batches)
+				}
 			}
 		})
 	}
@@ -286,8 +294,7 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 		b.st.Queue[item.ConversationID] = []relayMsg{{Text: "pending"}}
 	}
 	b.st.Queue["neighbor"] = []relayMsg{{Text: "waiting", Due: time.Now().Add(time.Hour)}}
-	b.failedAt["neighbor"], b.placeholderWait["neighbor"] = time.Now(), true
-	b.failedAt["accepted"], b.failedAt["refused"] = time.Now(), time.Now()
+	b.tries.Restore(db.DeliveryTries{Wait: map[string]bool{"neighbor": true}, Failed: map[string]time.Time{"neighbor": time.Now(), "accepted": time.Now(), "refused": time.Now()}}, time.Time{}, 9, 9)
 	b.mu.Unlock()
 	state := convswitch.ConversationSwitchState{Batches: []convswitch.ConversationSwitchBatch{batch}}
 	before, _ := r.s.keptMessages().Views(ctx)
@@ -304,7 +311,7 @@ func TestMachineFallbackWakesOnlyAcceptedItems(t *testing.T) {
 	defer b.mu.Unlock()
 	for _, id := range []string{"accepted", "refused"} {
 		want := id == "accepted"
-		if !b.placeholderWait["neighbor"] || b.failedAt[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {
+		if !relayFacts(r.s).Wait["neighbor"] || relayFacts(r.s).Failed[id].IsZero() != want || after[id][0].NextAt.Before(before[id][0].NextAt) != want {
 			t.Fatalf("incorrect wake for %s", id)
 		}
 	}

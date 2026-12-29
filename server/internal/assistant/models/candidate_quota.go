@@ -475,7 +475,7 @@ func (a *launcherAvailability) headroom(ctx context.Context, c TierCandidate, st
 
 func (a *launcherAvailability) candidateCheck(ctx context.Context, c TierCandidate, status launcherAvailabilityResult, policy string) TierCandidateCheck {
 	check := TierCandidateCheck{Launcher: c.Launcher, Model: c.Model, Available: status.Available, Reason: status.reason,
-		agent: status.agent, label: status.label, QuotaReset: status.Reset, CapacityCooldown: status.capacityLimited, target: status.target}
+		startFailed: status.startFailed, agent: status.agent, label: status.label, QuotaReset: status.Reset, CapacityCooldown: status.capacityLimited, target: status.target}
 	if status.Available || status.modelLimited || !status.Reset.IsZero() {
 		check.headroom = a.headroom(ctx, c, status, policy)
 		if at := check.headroom.exhaustedUntil; a.taskDispatch && at.After(a.now) && at.After(check.QuotaReset) {
@@ -580,6 +580,7 @@ type launcherAvailabilityResult struct {
 	target          proto.Launcher
 	modelLimited    bool
 	capacityLimited bool
+	startFailed     bool
 	Reset           time.Time `json:"-"`
 }
 
@@ -649,6 +650,17 @@ func (a *launcherAvailability) CheckQuota(ctx context.Context, launcher string, 
 		} else if a.s.AgyDefaultModelExhausted(ctx, a.machine, launcher, result.agent) {
 			r, _ = a.s.LauncherHealth(ctx, a.machine, launcher)
 			bad = true
+		} else if defModel := cmp.Or(a.s.cachedLauncherDefaultModel(ctx, a.machine, launcher), strings.TrimSpace(target.Model)); defModel != "" {
+			now := a.now
+			if now.IsZero() {
+				now = time.Now()
+			}
+			if until, cooling := a.s.ModelCapacityCooldown(ctx, a.machine, launcher, target.QuotaScope, defModel, now); cooling {
+				result.capacityLimited = true
+				result.Reset = until
+				result.reason = launcher + " (" + defModel + ") is temporarily cooling down after capacity shortage (until " + until.UTC().Format(time.RFC3339) + ")"
+				return result
+			}
 		}
 	}
 	if bad {
@@ -663,6 +675,7 @@ func (a *launcherAvailability) CheckQuota(ctx context.Context, launcher string, 
 			}
 			reason += ")"
 		}
+		result.startFailed = r.Source == HealthSourceStart && startRecheckable(r)
 		result.modelLimited = r.AgyQuota()
 		if !r.AgyQuota() {
 			result.Reset, _ = r.LimitReset()

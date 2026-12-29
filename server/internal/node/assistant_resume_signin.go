@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // Resuming a conversation where its launcher is signed in (#11694).
@@ -41,7 +42,7 @@ func (n *Node) signedInResume(ctx context.Context, id, launcher, selected string
 	if n.sessionScope != nil || selected == "default" {
 		return selected
 	}
-	if _, managed := n.managedLauncher(launcher); managed {
+	if n.gatewayManaged(launcher) {
 		return selected
 	}
 	profile := n.assistantConfigPath(selected)
@@ -85,6 +86,9 @@ func (n *Node) isManagedCustomProfile(profile string) bool {
 	n.managed.mu.Lock()
 	entries := make([]proto.ManagedLauncher, 0, len(n.managed.byID))
 	for name, l := range n.managed.byID {
+		if l.Local {
+			continue // its directory is a sign-in of the computer's, as a shell launcher's is
+		}
 		if l.Withheld {
 			if f, pulled := n.managed.full[name]; pulled && f.Rev == l.Rev {
 				l = f
@@ -94,7 +98,7 @@ func (n *Node) isManagedCustomProfile(profile string) bool {
 	}
 	n.managed.mu.Unlock()
 	return nodekit.IsManagedCustomClaudeProfile(profile, entries, func(l proto.ManagedLauncher) string {
-		return literalConfigDir(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], n.home)
+		return shellcmd.LiteralPath(providerEnv(l, "", "", false)["CLAUDE_CONFIG_DIR"], n.home)
 	}, sameScopePath)
 }
 
@@ -111,7 +115,7 @@ func (n *Node) isOtherShellLauncherProfile(ctx context.Context, id, launcher, se
 		n.defaultClaudeDir(), n.userClaudeDir(), recordedLauncher,
 		func() (string, error) { return n.legacyAssistantProfile(ctx, launcher) },
 		sameScopePath, sessionScopeWithin, sameAssistantProfile, n.assistantConfigPath,
-		func(name string) bool { _, ok := n.managedCatalog(name); return ok },
+		func(name string) bool { l, ok := n.managedCatalog(name); return ok && !l.Local },
 		isDesktopLauncher, n.isManagedCustomProfile,
 		func(name string) (string, error) { return n.assistantLauncherProfile(ctx, name) },
 		func() ([]proto.Launcher, error) { return n.shellLaunchers(ctx) },
@@ -131,7 +135,7 @@ func (n *Node) signInCandidates(ctx context.Context, launcher, selected string) 
 // ClaudeNotLoggedIn or ClaudeAuthUnknown), kept for a while (resumeSignedInKeep, resumeOtherKeep).
 func (n *Node) profileSignIn(ctx context.Context, launcher, selected string) string {
 	key := [2]string{launcher, n.assistantConfigPath(selected)}
-	c := &n.resumeSignIn
+	c := &n.assistantState.resumeSignIn
 	c.mu.Lock()
 	if a, ok := c.seen[key]; ok {
 		keep := resumeOtherKeep

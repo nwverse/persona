@@ -294,7 +294,7 @@ func (s *importer) readerDay(start time.Time) ([]segment, error) {
 	}
 	var rows []line
 	dayStart := start.UnixMilli()
-	dayStop := start.AddDate(0, 0, 1).UnixMilli()
+	dayStop := localDayEnd(start).UnixMilli()
 	for _, f := range files {
 		id, ok := strings.CutSuffix(f.Name(), ".json")
 		if !ok || !hexKey.MatchString(id) {
@@ -350,7 +350,7 @@ func gatewaySessionSegments(rows []line) []segment {
 		lines := bySession[key]
 		slices.SortFunc(lines, compareLine)
 		g := segment{Key: key, Lines: lines, From: lines[0].At, To: lines[0].End,
-			Source: "官方传送门字段：Session、At、End、Text、Speaker。标题、摘要、章节为本地推导。"}
+			Source: "来自雷鸟官方智记；标题、总结与章节由本地整理。"}
 		for _, row := range lines {
 			if row.At < g.From {
 				g.From = row.At

@@ -221,6 +221,17 @@ func TestSessionAtRestSettlesTheLastReply(t *testing.T) {
 	}
 }
 
+// A push has no timeline_entries, so a round that failed while the app was open carries the mark instead (#45094).
+func TestLivePushMarksAFailedRound(t *testing.T) {
+	lab := newMarkLab(t, true)
+	failed := markText("a1", "The remote endpoint timed out.")
+	failed.IsError = true
+	lab.push(markInput("u1", proto.SourcePatrol), markCall("sync", "Bash"), markResult("r1", "sync", "504"), failed)
+	lab.wantMarks() // its turn may still go on
+	lab.c.settleReplyMarks("server", []proto.Session{{SessionID: "main", Status: proto.StatusIdle}})
+	lab.wantMarks("The remote endpoint timed out.")
+}
+
 // The settling push starts where the pushes ended: iOS 1.0.1 reads the whole page again for one behind its cursor.
 func TestSettlingPushStaysAtTheAppsCursor(t *testing.T) {
 	for name, trailing := range map[string]bool{"reply last": false, "a push without items after it": true} {
@@ -277,5 +288,27 @@ func TestLivePushStaysAsItCameWithoutFolding(t *testing.T) {
 				t.Fatalf("the push changed: %s", got)
 			}
 		})
+	}
+}
+
+func TestDedicatedRequestOnSplitLiveReply(t *testing.T) {
+	lab := newMarkLab(t, true)
+	input := markInput("u1", proto.SourceSupervision)
+	input.Source.TurnModel = "reviewer"
+	lab.push(input)
+	reply := markText("a1", "The review is ready.")
+	reply.Model = "reviewer"
+	lab.push(reply)
+	if got := lab.wantMarks().Items[0].TurnModel; got != "reviewer" {
+		t.Fatalf("stream request = %q", got)
+	}
+	lab.push(markClose("d1"))
+	if got := lab.wantMarks(reply.Text).Items[0].TurnModel; got != "reviewer" {
+		t.Fatalf("settled request = %q", got)
+	}
+	reply.ID = "a2"
+	lab.push(proto.Item{ID: "u2", Role: "user", Kind: proto.KindText, Text: "Next"}, reply)
+	if got := lab.wantMarks().Items[1].TurnModel; got != "" {
+		t.Fatalf("owner inherited %q", got)
 	}
 }

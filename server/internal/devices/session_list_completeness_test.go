@@ -215,6 +215,40 @@ func TestEarlyEventCompletenessSurvivesInitialListRevisionFence(t *testing.T) {
 	}
 }
 
+func TestSessionsChangedNullIsCompleteEmptyList(t *testing.T) {
+	d := newTestDevices(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	peer := rpc.New("m", a)
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	m.mu.Lock()
+	m.peer, m.online, m.initialListDone, m.sessionsListed = peer, true, true, true
+	m.mu.Unlock()
+	d.addEntry(m)
+
+	for _, tc := range []struct {
+		name     string
+		params   string
+		complete bool
+	}{
+		{name: "explicit null", params: `{"sessions":null}`, complete: true},
+		{name: "empty array", params: `{"sessions":[]}`, complete: true},
+		{name: "missing member", params: `{}`, complete: false},
+		{name: "null marked incomplete", params: `{"sessions":null,"incomplete":true}`, complete: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m.onEvent("sessions.changed", json.RawMessage(tc.params))
+			_, ok, complete := d.SessionsSnapshot("box")
+			if !ok {
+				t.Fatal("machine missing")
+			}
+			if complete != tc.complete {
+				t.Fatalf("SessionsSnapshot complete=%v, want %v", complete, tc.complete)
+			}
+		})
+	}
+}
+
 func TestSessionsSnapshotConcurrentReadWrite(t *testing.T) {
 	d := newTestDevices(t)
 	a, b := net.Pipe()
@@ -274,5 +308,60 @@ func TestSessionsSnapshotConcurrentReadWrite(t *testing.T) {
 	close(errCh)
 	for msg := range errCh {
 		t.Fatal(msg)
+	}
+}
+
+func TestAppendSessionsSnapshotStateSeparatesPreListPartialAndComplete(t *testing.T) {
+	d := newTestDevices(t)
+	a, b := net.Pipe()
+	t.Cleanup(func() { _ = a.Close(); _ = b.Close() })
+	peer := rpc.New("m", a)
+	m := newMachine(d, MachineConfig{ID: "box", Name: "box", Kind: "ssh"})
+	d.addEntry(m)
+
+	// Retained pre-reconnect snapshot before current connection lists: listed=false, complete=false.
+	m.mu.Lock()
+	m.peer, m.online = peer, true
+	m.sessions = []proto.Session{{SessionID: "stale-from-prev-conn"}}
+	m.sessionsListed, m.initialListDone, m.sessionsComplete = false, false, false
+	m.mu.Unlock()
+	list, found, listed, complete := d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete || len(list) != 1 || list[0].SessionID != "stale-from-prev-conn" {
+		t.Fatalf("pre-list state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", list, found, listed, complete)
+	}
+
+	// Current connection supplies an incomplete snapshot: listed=true, complete=false.
+	m.setSessionsState([]proto.Session{{SessionID: "partial-live"}}, true, false)
+	list, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || !listed || complete || len(list) != 1 || list[0].SessionID != "partial-live" {
+		t.Fatalf("partial state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=true complete=false", list, found, listed, complete)
+	}
+
+	// Warm or reload grace suppresses both listed and complete.
+	m.mu.Lock()
+	m.warmUntil = time.Now().Add(time.Minute)
+	m.mu.Unlock()
+	_, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete {
+		t.Fatalf("warm grace state = (found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", found, listed, complete)
+	}
+	m.mu.Lock()
+	m.warmUntil = time.Time{}
+	m.mu.Unlock()
+
+	// Complete snapshot enables both listed and complete.
+	m.setSessionsState([]proto.Session{{SessionID: "full-1"}, {SessionID: "full-2"}}, true, true)
+	list, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || !listed || !complete || len(list) != 2 {
+		t.Fatalf("complete state = (%+v, found=%v, listed=%v, complete=%v), want found=true listed=true complete=true", list, found, listed, complete)
+	}
+
+	// Disconnected machine reports listed=false, complete=false.
+	m.mu.Lock()
+	m.online = false
+	m.mu.Unlock()
+	_, found, listed, complete = d.AppendSessionsSnapshotState(nil, "box")
+	if !found || listed || complete {
+		t.Fatalf("offline state = (found=%v, listed=%v, complete=%v), want found=true listed=false complete=false", found, listed, complete)
 	}
 }

@@ -11,6 +11,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,7 +41,7 @@ func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	if v := todoViewsNow(e)[id]; v.Section != assistantwire.TodoListSectionWorking {
 		t.Fatalf("linked run: %+v", v)
 	}
-	gen := e.s.todoViewGen()
+	gen := e.s.viewBook.Gen()
 	var unlinked projection.Class
 	e.f.mu.Lock()
 	e.f.afterList = map[string]func(){"box": func() {
@@ -53,8 +56,10 @@ func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
 	if _, err := e.s.readTodoList(listHooked(t.Context()), false); err != nil {
 		t.Fatal(err)
 	}
-	if v := e.s.tview.listed[id].view; gen != e.s.todoViewGen() || v != unlinked {
-		t.Fatalf("an older projection restored the unlinked run: %+v", v)
+	var want projection.RevisionViews
+	want.Add(id, unlinked)
+	if got, _ := e.s.viewBook.Views(); gen != e.s.viewBook.Gen() || !reflect.DeepEqual(got, want) {
+		t.Fatalf("an older projection restored the unlinked run: %+v, want %+v", got, want)
 	}
 }
 
@@ -95,8 +100,8 @@ func TestProjectionFactsMatchTheList(t *testing.T) {
 	}
 }
 
-// fillForTest gives every exported field v reaches a value that is not zero (one element for a slice or map), at most
-// eight levels deep; n makes each time and number its own.
+// fillForTest gives every JSON-serialized exported field v reaches a value that is not zero (one element for a slice
+// or map), at most eight levels deep; n makes each time and number its own.
 func fillForTest(v reflect.Value, depth int, n *int) {
 	if depth > 8 {
 		return
@@ -138,7 +143,7 @@ func fillForTest(v reflect.Value, depth int, n *int) {
 		v.Set(m)
 	case reflect.Struct:
 		for i := range v.NumField() {
-			if v.Type().Field(i).IsExported() {
+			if f := v.Type().Field(i); f.IsExported() && f.Tag.Get("json") != "-" {
 				fillForTest(v.Field(i), depth+1, n)
 			}
 		}
@@ -194,10 +199,10 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 		{listedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
 		{listedTodo{Todo: formatTodo(concern)}, assistantwire.TodoReasonRest, ""},
 		{listedTodo{Todo: formatTodo(deployed)}, assistantwire.TodoReasonFinishedUnseen, "deployed"},
-		{asked("decide", outcomeDecide, false), assistantwire.TodoReasonOwnerDecides, "decision"},
-		{asked("cannot", outcomeCannot, false), assistantwire.TodoReasonOwnerDecides, "cannot"},
-		{asked("done", outcomeDone, false), assistantwire.TodoReasonFinishedUnseen, "finished"},
-		{asked("briefing", outcomeDecide, true), assistantwire.TodoReasonCanWait, "decision_default"},
+		{asked("decide", acceptance.OutcomeDecide, false), assistantwire.TodoReasonOwnerDecides, "decision"},
+		{asked("cannot", acceptance.OutcomeCannot, false), assistantwire.TodoReasonOwnerDecides, "cannot"},
+		{asked("done", acceptance.OutcomeDone, false), assistantwire.TodoReasonFinishedUnseen, "finished"},
+		{asked("briefing", acceptance.OutcomeDecide, true), assistantwire.TodoReasonCanWait, "decision_default"},
 	}
 	for _, r := range rows {
 		v := projection.View(projectionFacts(r.row, nil, nil), now)
@@ -241,10 +246,10 @@ func TestProjectionOfTheManagersList(t *testing.T) {
 	e.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Title: "Hedge trimming",
 		Status: proto.StatusWorking, State: proto.StateWorking, StateSince: began, UpdatedAt: began,
 		Activity: "measuring the hedge"})
-	// The failed start's earlier run moved ten hours after the failure (its session's times are what dates it).
+	// The failed start's own failed run moved ten hours after the failure (its session's times are what dates it).
 	moved := began.Add(10 * time.Hour)
 	e.f.setSessions("box", proto.Session{MachineID: "box", SessionID: "s2", Title: "Ferry booking",
-		Status: proto.StatusIdle, State: proto.StateIdle, StateSince: moved, UpdatedAt: moved})
+		Status: proto.StatusIdle, State: proto.StateIdle, StateSince: moved, UpdatedAt: moved, StartError: "The computer is offline"})
 	var created struct{ Todo Todo }
 	_ = json.Unmarshal(e.must("POST", "/api/v1/todos", `{"title":"Water the roses","project":"Garden"}`).Body.Bytes(), &created)
 	plain := created.Todo
@@ -442,14 +447,9 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 			ExpiresAt: began.Add(time.Hour), Cwd: "/home/user/.persona/health", Questions: []proto.Question{{
 				Question: "Which clinic?", Options: []proto.QuestionOption{{Label: "The one by the station"}}}}},
 	}
-	e.s.fleet.mu.Lock()
-	if e.s.fleet.interactions == nil {
-		e.s.fleet.interactions = map[string]*pending{}
-	}
 	for _, c := range cards {
-		e.s.fleet.interactions[c.ID] = &pending{ix: c}
+		pendCard(e.s, cardbooktest.Card{Ix: c})
 	}
-	e.s.fleet.mu.Unlock()
 
 	runAsk := func(body []byte) assistantwire.OwnerAsk {
 		t.Helper()
@@ -477,17 +477,13 @@ func TestProjectionAsksByTheRunsCard(t *testing.T) {
 		}
 	}
 
-	e.s.fleet.mu.Lock()
-	delete(e.s.fleet.interactions, "ix_visa")
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.cards.TakeID("ix_visa")
 	if a := runAsk(e.must("GET", "/api/v1/todos", "").Body.Bytes()); a.Kind != assistantwire.OwnerAskKindQuestion ||
 		a.Interaction != "ix_visa_q" || a.Risk != assistantwire.OwnerAskRiskOpen ||
 		a.Lockscreen != assistantwire.OwnerAskLockscreenOpenOnly {
 		t.Fatalf("the run's ask by a health conversation's question %+v", a)
 	}
-	e.s.fleet.mu.Lock()
-	delete(e.s.fleet.interactions, "ix_visa_q")
-	e.s.fleet.mu.Unlock()
+	e.s.fleet.cards.TakeID("ix_visa_q")
 	if a := runAsk(e.must("GET", "/api/v1/todos", "").Body.Bytes()); a.Kind != assistantwire.OwnerAskKindQuestion ||
 		a.Interaction != "" || a.Risk != assistantwire.OwnerAskRiskOpen {
 		t.Fatalf("the run's ask with its cards answered %+v", a)
@@ -574,15 +570,10 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	)
 
 	// Mark s-held's pending card as delegating (held by supervisor).
-	e.s.fleet.mu.Lock()
-	if e.s.fleet.interactions == nil {
-		e.s.fleet.interactions = map[string]*pending{}
-	}
-	e.s.fleet.interactions["ix_compat_held"] = &pending{ix: proto.Interaction{
+	pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{
 		ID: "ix_compat_held", MachineID: "mac", SessionID: "s-held", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Delegating: true,
 		CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
-	}}
-	e.s.fleet.mu.Unlock()
+	}})
 
 	lead := func(fns ...func(*Todo)) func(*Todo) {
 		return func(td *Todo) {
@@ -604,17 +595,28 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		td.Supervision.State = reviewNeedsUser
 		td.Supervision.Reviews = []TaskReview{{At: recent, Verdict: reviewNeedsUser, Reason: "Choose A or B"}}
 	}))
-	// can_wait deferred decision -> projection can_wait/can_wait <-> tree working (not urgent needs_you)
+	// The same choice needs the owner in To-dos throughout. Only a live briefing hold hides it in the tree.
 	deadline := now.Add(24 * time.Hour)
 	reversible := true
-	canWaitOptions := []DecisionOption{{Label: "Option A", LeadsTo: "Fast"}, {Label: "Option B", LeadsTo: "Slow"}}
-	idCanWait := e.task("Can wait decision", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
-		td.Supervision.State = reviewNeedsUser
-		td.Supervision.Reviews = []TaskReview{{
-			At: recent, Verdict: reviewNeedsUser, Reason: "Pick later", Recommend: "Option A",
-			Options: canWaitOptions, Deadline: &deadline, Reversible: &reversible,
-		}}
-	}))
+	options := []DecisionOption{{Label: "Option A", LeadsTo: "Fast"}, {Label: "Option B", LeadsTo: "Slow"}}
+	decisions := map[string]*acceptance.Ask{}
+	decision := func(title string, at time.Time, forBriefing bool) string {
+		id := e.task(title, lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
+			td.Supervision.State = reviewNeedsUser
+			td.Supervision.Reviews = []TaskReview{{
+				At: at, Verdict: reviewNeedsUser, Reason: "Pick later", Recommend: "Option A",
+				Options: options, Deadline: &deadline, Reversible: &reversible,
+			}}
+		}))
+		decisions[id] = &acceptance.Ask{
+			Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Pick later", Recommend: "Option A", Options: options,
+			AskedAt: at, Deadline: deadline, Reversible: true, ForBriefing: forBriefing,
+		}
+		return id
+	}
+	idOrdinary := decision("Ordinary decision", recent, false)
+	idCanWait := decision("Held for briefing", recent, true)
+	idAtSLA := decision("At the default SLA", ago(48*time.Hour), true)
 	idSupHeld := e.task("Supervisor held ask", lead(withAgent("mac", "s-held")))
 	idReview := e.task("Pending review", lead(withAgent("mac", "s-idle-recent"), func(td *Todo) {
 		td.Supervision.State = reviewPending
@@ -669,33 +671,12 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		td.PRURL = "https://github.com/example/app/pull/100"
 	}))
 
-	// Build listed rows the same way GET /api/v1/todos does, then evaluate both projection and direction tree.
-	e.s.todos.mu.Lock()
-	var listed []listedTodo
-	for _, td := range e.s.todos.todos {
-		listed = append(listed, listedTodo{Todo: formatTodo(*td)})
-	}
-	e.s.todos.mu.Unlock()
-	// Seed the open acceptAsk for idCanWait so both todoAsks() and directionTree() read the exact same deferred decision.
-	e.s.accept.mu.Lock()
-	e.s.accept.loaded = true
-	if e.s.accept.asks == nil {
-		e.s.accept.asks = map[string]*acceptAsk{}
-	}
-	e.s.accept.asks[idCanWait] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "Pick later", Recommend: "Option A", Options: canWaitOptions, AskedAt: recent,
-		Deadline: deadline, Reversible: true, ForBriefing: true,
-	}
-	e.s.accept.mu.Unlock()
+	acceptancetest.PutAll(e.s.accept, decisions)
 
-	asks := e.s.todoAsks(ctx)
-	for i := range listed {
-		if a, ok := asks[listed[i].ID]; ok {
-			a := a
-			listed[i].Ask = &a
-		}
+	listed, err := e.s.listedTodos(ctx, false)
+	if err != nil {
+		t.Fatal(err)
 	}
-
 	proj := e.s.todoProjectionOf(ctx, listed, now).byID()
 	tree := e.s.directionTree(ctx, now)
 	treeTasks := map[string]treeTask{}
@@ -712,7 +693,9 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	}{
 		{"agent_ask", idAgentAsk, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks, treeNeedsYou},
 		{"owner_decide", idOwnerDecide, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
-		{"can_wait", idCanWait, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait, treeNeedsYou},
+		{"can_wait_ordinary", idOrdinary, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
+		{"can_wait", idCanWait, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait, ""},
+		{"can_wait_at_sla", idAtSLA, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
 		{"supervisor_held", idSupHeld, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeWorking},
 		{"pending_review", idReview, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeReview},
 		{"pending_review_running", idReviewRunning, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
@@ -737,7 +720,8 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 			if v.Section != tc.wantSection || v.Reason != tc.wantReason {
 				t.Errorf("projection: got %s/%s, want %s/%s", v.Section, v.Reason, tc.wantSection, tc.wantReason)
 			}
-			if got := treeTasks[tc.id]; got.State != tc.wantTree || (got.Reason == assistantwire.TodoReasonQueued) != (tc.wantReason == assistantwire.TodoReasonQueued) {
+			got, present := treeTasks[tc.id]
+			if present != (tc.wantTree != "") || got.State != tc.wantTree || (got.Reason == assistantwire.TodoReasonQueued) != (tc.wantReason == assistantwire.TodoReasonQueued) {
 				t.Errorf("direction tree: got %q/%q, want %q with projection reason %q", got.State, got.Reason, tc.wantTree, tc.wantReason)
 			}
 		})
@@ -777,15 +761,9 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 		UpdatedAt: asked,
 	}
 	e.s.todos.mu.Unlock()
-	e.s.accept.mu.Lock()
-	e.s.accept.loaded = true
-	if e.s.accept.asks == nil {
-		e.s.accept.asks = map[string]*acceptAsk{}
-	}
-	e.s.accept.asks[openRow.ID] = &acceptAsk{
-		Conclusion: true, Outcome: outcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
-	}
-	e.s.accept.mu.Unlock()
+	acceptancetest.Put(e.s.accept, openRow.ID, acceptance.Ask{
+		Conclusion: true, Outcome: acceptance.OutcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
+	})
 
 	doneRow := e.create("Completed task")
 	e.s.todos.mu.Lock()

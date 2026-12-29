@@ -1,5 +1,8 @@
 import SwiftUI
 import Testing
+#if canImport(UIKit)
+import UIKit
+#endif
 @testable import Persona
 import PersonaWire
 
@@ -13,6 +16,10 @@ struct AssistantActionBarTests {
 
     private func decode<T: Decodable>(_ json: [String: Any]) -> T {
         try! JSON.decoder.decode(T.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    private func decodeJSON<T: Decodable>(_ text: String) throws -> T {
+        try JSON.decoder.decode(T.self, from: Data(text.utf8))
     }
 
     /// A task of the main conversation with one agent (`agent`), as the hub sends it.
@@ -57,40 +64,55 @@ struct AssistantActionBarTests {
 
     private func split(_ todos: [TodoItem], _ sessions: [Session] = [], asks: [Interaction] = [], plans: [TaskPlan] = [],
                        feed: [FeedItem] = [], conversation: String = "main", waits: ((FeedItem) -> Bool)? = nil,
-                       direct: Bool = false, hidden: ((TodoItem) -> Bool)? = nil) -> AssistantEntries.Result {
+                       direct: Bool = false, hidden: ((TodoItem) -> Bool)? = nil,
+                       views: [String: TodoSummary] = [:]) -> AssistantEntries.Result {
         AssistantEntries.split(conversation: conversation, main: "main", todos: todos, sessions: sessions, interactions: asks,
                                plans: Dictionary(uniqueKeysWithValues: plans.map { ($0.id, $0) }), feed: feed, now: now,
+                               views: views,
                                messageWaits: waits ?? AssistantEntries.messageWaits,
                                decisionHidden: hidden ?? { _ in false }, directUserOnly: direct)
     }
 
     private func ids(_ rows: [AssistantEntries.Row]) -> [String] { rows.map(\.id) }
 
-    /// Needs You and In Progress are always visible on the bar; To Verify appears while `user_check` rows exist (or its
-    /// tray is open); Finished appears on the bar only while its tray is open, reachable from any open tray's header.
+    /// Empty 0-count summary entries (`needsYou`, `running`, `verify`) stay hidden on the collapsed bar to maximize
+    /// chat density, appearing whenever they hold active items or while their tray is open; Finished appears on the
+    /// bar only while its tray is open, reachable from any open tray's header.
     @Test func finishedIsNotPersistentOnCollapsedBar() {
         #expect(ActionTray.allCases == [.needsYou, .running, .verify, .finished, .summary])
         let empty = ActionTrayContent(split([]))
-        #expect(empty.entries(open: nil) == [.needsYou, .running])
-        #expect(empty.entries(open: .running) == [.needsYou, .running])
-        #expect(empty.entries(open: .verify) == [.needsYou, .running, .verify])
-        #expect(empty.entries(open: .finished) == [.needsYou, .running, .finished])
+        #expect(empty.entries(open: nil) == [])
+        #expect(empty.entries(open: .running) == [.running])
+        #expect(empty.entries(open: .verify) == [.verify])
+        #expect(empty.entries(open: .finished) == [.finished])
         #expect(!empty.offersFinishedLink(for: .needsYou))
         #expect(!empty.offersFinishedLink(for: .running))
         #expect(!empty.offersFinishedLink(for: .verify))
         let finished = ActionTrayContent(split([todo("done", done: true)]))
-        #expect(finished.entries(open: nil) == [.needsYou, .running])
-        #expect(finished.entries(open: .needsYou) == [.needsYou, .running])
-        #expect(finished.entries(open: .running) == [.needsYou, .running])
-        #expect(finished.entries(open: .finished) == [.needsYou, .running, .finished])
+        #expect(finished.entries(open: nil) == [])
+        #expect(finished.entries(open: .needsYou) == [.needsYou])
+        #expect(finished.entries(open: .running) == [.running])
+        #expect(finished.entries(open: .finished) == [.finished])
         #expect(finished.offersFinishedLink(for: .needsYou))
         #expect(finished.offersFinishedLink(for: .running))
         #expect(finished.offersFinishedLink(for: .verify))
         #expect(!finished.offersFinishedLink(for: .finished))
         let verifying = ActionTrayContent(split([todo("check", supervision: "user_check")]))
-        #expect(verifying.entries(open: nil) == [.needsYou, .running, .verify])
+        #expect(verifying.entries(open: nil) == [.verify])
         #expect(verifying.count(.verify) == 1)
         #expect(verifying.count(.needsYou) == 0)
+        #expect(verifying.count(.running) == 0)
+        let active = ActionTrayContent(split([
+            todo("run", agent: "w"),
+            todo("review", agent: "r", supervision: "pending_review"),
+            todo("check", supervision: "user_check"),
+        ], [session("w", "working", todo: "run"), session("r", "idle", todo: "review")]))
+        #expect(active.entries(open: nil) == [.needsYou, .running, .verify])
+
+        // Keyboard-up summary chip hiding preserves scrollable message area while typing.
+        #expect(AssistantActionBar.showsSummaryChips(composerTyping: false, hasOpenTray: false))
+        #expect(!AssistantActionBar.showsSummaryChips(composerTyping: true, hasOpenTray: false))
+        #expect(AssistantActionBar.showsSummaryChips(composerTyping: true, hasOpenTray: true))
     }
 
     /// A task waiting for a decision or review is only in Needs You; once answered it is back in In Progress.
@@ -474,6 +496,107 @@ struct AssistantActionBarTests {
         #expect(ids(side.needsYou) == ["task:review"])
     }
 
+    /// #42750: the Core list summary already says `needs_you` / `ask_pending` even when the rich detail (`ask`,
+    /// `supervision`) has not been fetched yet, or its `updated_at` is frozen. The task must stay in Needs You in the
+    /// main conversation and in the task's owning/supervising conversation.
+    @Test func coreWaitingSummaryKeepsTaskInNeedsYouBeforeDetailLoads() throws {
+        let main = try coreWaitingTodo("core-main", origin: "main")
+        let mainResult = split([main], direct: true)
+        #expect(ids(mainResult.needsYou) == ["task:core-main"])
+
+        let owning = try coreWaitingTodo("core-origin", origin: "side")
+        let sideResult = split([owning], conversation: "side")
+        #expect(ids(sideResult.needsYou) == ["task:core-origin"])
+
+        // The supervisor identity (not origin) routes the task into the supervising conversation; its stale review
+        // state must not be required for the tray to hold it.
+        let supervised: TodoItem = try decodeJSON(#"""
+        {"id":"core-sup","title":"Supervised","origin":"main",
+         "phase":"needs_you","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(2))"},
+         "updated_at":"\#(iso(30))",
+         "supervision":{"supervisor":"side","state":"ongoing","round":1}}
+        """#)
+        let supervisorResult = split([supervised], conversation: "side")
+        #expect(ids(supervisorResult.needsYou) == ["task:core-sup"])
+    }
+
+    /// A later decision round with a new `needs.since` but unchanged `updated_at` and no loaded ask still stays.
+    @Test func nextDecisionRoundStaysInNeedsYouWithFrozenUpdatedAt() throws {
+        let secondRound = try coreWaitingTodo("core-round", sinceMinutesAgo: 2)
+        let result = split([secondRound], direct: true)
+        #expect(ids(result.needsYou) == ["task:core-round"])
+    }
+
+    /// The derived Needs-You view backs the legacy tray rule when the narrow row omits the Core scalars; the direct
+    /// main-conversation rule relies on the authoritative scalars rather than a runtime-card view.
+    @Test func awaitsDecisionHonorsCoreScalarsAndDerivedView() throws {
+        let scalars = try coreWaitingTodo("core-scalars")
+        #expect(AssistantEntries.awaitsDecision(scalars, now: now))
+        #expect(AssistantEntries.directUserDecision(scalars))
+
+        var viewOnly = todo("view-only")
+        viewOnly.corePhase = nil
+        viewOnly.askPending = nil
+        let needsYou = TodoSummary(phase: .needsYou, section: .needsYou, reason: .agentAsks)
+        let viewResult = split([viewOnly], views: ["view-only": needsYou])
+        #expect(ids(viewResult.needsYou) == ["task:view-only"])
+
+        // A calm user_check that the hub did not mark urgent stays in To Verify, out of Needs You.
+        var calm = todo("calm", supervision: "user_check")
+        calm.corePhase = "pending_review"
+        calm.askPending = false
+        #expect(!AssistantEntries.awaitsDecision(calm, now: now))
+        #expect(!AssistantEntries.directUserDecision(calm))
+        let result = split([calm], direct: true)
+        #expect(ids(result.needsYou).isEmpty)
+        #expect(ids(result.verify) == ["task:calm"])
+    }
+
+    /// #43128 follow-up P2: a cold Core summary, or a failed detail read, can carry `phase: pending_review` and
+    /// `ask_pending: true` before its supervision/ask detail loads. With no loaded review state or ask the row is the
+    /// calm To Verify bucket, never Needs You: the narrow pending scalar must not outrank the verify placement.
+    @Test func coldPendingReviewUserCheckStaysInVerifyBeforeDetail() throws {
+        let cold: TodoItem = try decodeJSON(#"""
+        {"id":"cold-check","title":"Cold check","origin":"main",
+         "created_at":"\#(iso(30))","updated_at":"\#(iso(30))",
+         "phase":"pending_review","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(2))"}}
+        """#)
+        #expect(cold.supervision == nil)
+        #expect(cold.ask == nil)
+        #expect(cold.reviewState == nil)
+
+        #expect(!AssistantEntries.coreAwaitsDecision(cold))
+        #expect(!AssistantEntries.awaitsDecision(cold, now: now))
+        #expect(AssistantEntries.isCalmUserCheck(cold))
+
+        for direct in [false, true] {
+            let result = split([cold], direct: direct)
+            #expect(ids(result.needsYou).isEmpty, "direct=\(direct) must not promote a cold verify row")
+            #expect(ids(result.verify) == ["task:cold-check"], "direct=\(direct)")
+        }
+
+        // The Core-derived view files this phase in To Verify as well; feeding it back keeps the same placement.
+        let derived = CoreTaskViewBuilder.view(for: cold)
+        #expect(derived.reason == .verify)
+        let viewed = split([cold], views: ["cold-check": derived])
+        #expect(ids(viewed.needsYou).isEmpty)
+        #expect(ids(viewed.verify) == ["task:cold-check"])
+    }
+
+    private func coreWaitingTodo(_ id: String, origin: String = "main",
+                                 sinceMinutesAgo: Double = 2) throws -> TodoItem {
+        var item: TodoItem = try decodeJSON(#"""
+        {"id":"\#(id)","title":"\#(id)","origin":"\#(origin)","updated_at":"\#(iso(30))",
+         "phase":"needs_you","ask_pending":true,
+         "needs":{"kind":"decision","since":"\#(iso(sinceMinutesAgo))"}}
+        """#)
+        item.ask = nil
+        item.supervision = nil
+        return item
+    }
+
     @Test func emptyConversationCountsNothing() {
         let content = ActionTrayContent(split([]))
         #expect(content.finished.isEmpty)
@@ -538,6 +661,11 @@ struct AssistantActionBarTests {
         serverSuperseded.title = "Rebuild search index"
         serverSuperseded.startError = "computer offline"
 
+        var scalarSuperseded = todo("f-scalar", at: 15)
+        scalarSuperseded.title = "Refresh project index"
+        scalarSuperseded.startError = "computer offline"
+        scalarSuperseded.failedStartSuperseded = true
+
         let views: [String: TodoSummary] = [
             "f-server": TodoSummary(
                 phase: .done,
@@ -551,7 +679,7 @@ struct AssistantActionBarTests {
         let result = AssistantEntries.split(
             conversation: "main",
             main: "main",
-            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded],
+            todos: [failedSameWork, activeReplacement, failedSibling, serverSuperseded, scalarSuperseded],
             sessions: [session("w1", "working", todo: "a-same")],
             interactions: [],
             plans: [:],
@@ -566,6 +694,7 @@ struct AssistantActionBarTests {
         #expect(result.finished.isEmpty)
         #expect(!result.starting.contains("f-same"))
         #expect(!result.starting.contains("f-server"))
+        #expect(!result.starting.contains("f-scalar"))
 
         // Covered/skipped plan tasks are never reported as startInFlight or failed.
         let coveredTask = PlanTask(
@@ -584,4 +713,524 @@ struct AssistantActionBarTests {
         #expect(!AssistantEntries.startInFlight(skippedTodo, plans: [skippedPlan.id: skippedPlan]))
         #expect(AssistantEntries.status(skippedTodo, lookup: nil, plans: [skippedPlan.id: skippedPlan]) == .notStarted)
     }
+
+    @Test func directionTrayAttributionMatchesEffectiveAndExplicitDirection() {
+        let needsUser: TodoItem = decode([
+            "id": "t-needs",
+            "title": "Approve rollout",
+            "origin": "main",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(20),
+            "updated_at": iso(5),
+            "supervision": ["supervisor": "main", "state": "needs_user"],
+            "ask": ["outcome": "decide", "verdict": "Choose rollout option", "asked_at": iso(5)],
+        ])
+        let userCheck: TodoItem = decode([
+            "id": "t-verify",
+            "title": "Verify release",
+            "origin": "other-chat",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(25),
+            "updated_at": iso(3),
+            "supervision": ["supervisor": "main", "state": "user_check"],
+            "ask": ["verdict": "Please verify", "asked_at": iso(3)],
+        ])
+        let explicitDir: TodoItem = decode([
+            "id": "t-explicit",
+            "title": "Explicit direction work",
+            "origin": "main",
+            "direction_id": "dir-2",
+            "created_at": iso(15),
+            "updated_at": iso(2),
+            "agents": [["machine_id": "mac", "session_id": "w1", "linked_at": iso(15)]],
+        ])
+
+        #expect(AssistantEntries.belongsToConversation(needsUser, conversation: "dir-1"))
+        #expect(AssistantEntries.belongsToConversation(userCheck, conversation: "dir-1"))
+        #expect(!AssistantEntries.belongsToConversation(needsUser, conversation: "dir-2"))
+        #expect(AssistantEntries.belongsToConversation(explicitDir, conversation: "dir-2"))
+        #expect(!AssistantEntries.belongsToConversation(explicitDir, conversation: ""))
+
+        let dir1 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-1")
+        #expect(ids(dir1.needsYou) == ["task:t-needs"])
+        #expect(ids(dir1.verify) == ["task:t-verify"])
+        #expect(dir1.running.isEmpty)
+
+        let dir2 = split([needsUser, userCheck, explicitDir], [session("w1", "working", todo: "t-explicit")], conversation: "dir-2")
+        #expect(dir2.needsYou.isEmpty)
+        #expect(dir2.verify.isEmpty)
+        #expect(ids(dir2.running) == ["task:t-explicit"])
+    }
+
+    @Test func tasksOfConversationMatchesDirectionAndSupervisorWithoutWideningMain() {
+        let byOrigin: TodoItem = decode([
+            "id": "t-origin",
+            "title": "Origin task",
+            "origin": "dir-1",
+            "created_at": iso(40),
+            "updated_at": iso(40),
+        ])
+        let bySupervisor: TodoItem = decode([
+            "id": "t-sup",
+            "title": "Supervised task",
+            "origin": "other",
+            "supervision": ["supervisor": "dir-1", "state": "accepted"],
+            "created_at": iso(30),
+            "updated_at": iso(30),
+        ])
+        let byEffectiveDir: TodoItem = decode([
+            "id": "t-eff",
+            "title": "Effective direction task",
+            "origin": "main",
+            "effective_direction_id": "dir-1",
+            "created_at": iso(20),
+            "updated_at": iso(20),
+        ])
+        let byExplicitDir: TodoItem = decode([
+            "id": "t-exp",
+            "title": "Explicit direction task",
+            "origin": "other",
+            "direction_id": "dir-1",
+            "created_at": iso(10),
+            "updated_at": iso(10),
+        ])
+        let otherDir: TodoItem = decode([
+            "id": "t-other",
+            "title": "Other direction task",
+            "origin": "dir-2",
+            "effective_direction_id": "dir-2",
+            "created_at": iso(5),
+            "updated_at": iso(5),
+        ])
+        let todoStore = TodoStore(
+            cachedTodos: [byOrigin, bySupervisor, byEffectiveDir, byExplicitDir, otherDir],
+            cacheWriter: nil,
+            hubListChanged: {}
+        )
+        let store = TasksStore(todoStore: todoStore, toast: { _ in })
+
+        // Newest first, covering origin, supervisor, effective_direction_id, and direction_id.
+        #expect(store.tasks(of: "dir-1").map(\.id) == ["t-exp", "t-eff", "t-sup", "t-origin"])
+        // Main keeps everyTodo = false: unrelated tasks in dir-2 do not leak into main.
+        #expect(store.tasks(of: "main").map(\.id) == ["t-eff"])
+        #expect(store.tasks(of: "").isEmpty)
+
+        // QuestionDock.cards includes direction/supervisor tasks' answerable cards, filters supervisor-held cards,
+        // and keeps ID deduplication intact.
+        let ownCard = DockCard(interaction: ask("ix-shared", session: "dir-1", at: 4))
+        let ownHeld = DockCard(interaction: card("ix-own-held", "permission", session: "dir-1", delegating: true))
+        let effAsk = ask("ix-eff", session: "w-eff", at: 3)
+        let supHeld = card("ix-sup-held", "permission", session: "w-sup", delegating: true)
+        let dupAsk = ask("ix-shared", session: "w-exp", at: 2)
+        let otherAsk = ask("ix-other", session: "w-other", at: 1)
+        let byTodo: [String: [Interaction]] = [
+            "t-eff": [effAsk],
+            "t-sup": [supHeld],
+            "t-exp": [dupAsk],
+            "t-other": [otherAsk],
+        ]
+
+        let dirCards = QuestionDock.cards(
+            own: [ownCard, ownHeld],
+            conversation: "dir-1",
+            store: store,
+            interactionsOf: { byTodo[$0.id] ?? [] }
+        )
+        #expect(dirCards.map(\.id) == ["ix-shared", "ix-eff"])
+        #expect(dirCards.first?.task == false)
+        #expect(dirCards.last?.from == "Effective direction task")
+        #expect(dirCards.last?.task == true)
+
+        let mainCards = QuestionDock.cards(
+            own: [],
+            conversation: "main",
+            store: store,
+            interactionsOf: { byTodo[$0.id] ?? [] }
+        )
+        #expect(mainCards.map(\.id) == ["ix-eff"])
+    }
+
+    // MARK: Multi-manager scoping
+
+    private func multiManagerRoster() throws -> ManagerRoster {
+        let json = #"""
+        {"default":"assistant","managers":[
+          {"id":"assistant","name":"Primary","online":true,"default":true,"builtin":true},
+          {"id":"m-second","name":"Secondary","online":true},
+          {"id":"m-third","name":"Third","online":true}]}
+        """#
+        return ManagerRoster(try JSON.decoder.decode(APIClient.ManagerList.self, from: Data(json.utf8)))
+    }
+
+    private func stampedTodo(_ id: String, manager: String?, origin: String, agent: String? = nil, done: Bool = false,
+                             supervision: String? = nil, at: Double = 30) -> TodoItem {
+        var wire: [String: Any] = [
+            "id": id,
+            "title": "task \(id)",
+            "origin": origin,
+            "created_at": iso(at),
+            "updated_at": iso(at),
+        ]
+        if let manager { wire["manager"] = manager }
+        if let agent { wire["agents"] = [["machine_id": "mac", "session_id": agent, "linked_at": iso(at)]] }
+        if done { wire["done_at"] = iso(1) }
+        if let supervision { wire["supervision"] = ["supervisor": origin, "state": supervision] }
+        return decode(wire)
+    }
+
+    private func stampedSession(_ id: String, manager: String?, state: String, todo: String? = nil,
+                                group: String? = nil) -> Session {
+        var wire: [String: Any] = [
+            "machine_id": "mac",
+            "session_id": id,
+            "title": id,
+            "cwd": "/home/user/project",
+            "state": state,
+            "status": state == "needs_you" ? "blocked" : state,
+            "updated_at": iso(5),
+            "state_since": iso(5),
+        ]
+        if let manager { wire["manager"] = manager }
+        if let todo { wire["todo"] = ["id": todo, "title": "task \(todo)"] }
+        if let group { wire["app_hub_group"] = group }
+        return decode(wire)
+    }
+
+    private func stampedAsk(_ id: String, session: String, manager: String?, at: Double = 3) -> Interaction {
+        var wire: [String: Any] = [
+            "id": id,
+            "machine_id": "mac",
+            "session_id": session,
+            "kind": "question",
+            "created_at": iso(at),
+            "questions": [["question": "Which one?", "options": [["label": "A"], ["label": "B"]]]],
+        ]
+        if let manager { wire["manager"] = manager }
+        return decode(wire)
+    }
+
+    /// Multi-manager scoping: switching to a secondary manager excludes the default manager's stamped and unstamped
+    /// items as well as other managers' todos, standalone agents, interactions, and open plans; switching back to the
+    /// default manager keeps both explicitly stamped and unstamped default items while excluding secondary items; a
+    /// single-manager call (`shown == nil`) retains all items unchanged.
+    @Test func multiManagerScopingIsolatesTraysAndGoingAgents() throws {
+        let roster = try multiManagerRoster()
+        let defaultRunning = stampedTodo("todo-def-run", manager: "assistant", origin: "assistant-main", agent: "s-def-task")
+        let unstampedDecision = stampedTodo("todo-unstamped-needs", manager: nil, origin: "assistant-main", supervision: "needs_user")
+        let defaultVerify = stampedTodo("todo-def-verify", manager: "assistant", origin: "assistant-main", supervision: "user_check")
+        let defaultFinished = stampedTodo("todo-def-done", manager: "assistant", origin: "assistant-main", done: true)
+        let unstampedFinished = stampedTodo("todo-unstamped-done", manager: nil, origin: "assistant-main", done: true)
+        let secondRunning = stampedTodo("todo-sec-run", manager: "m-second", origin: "m-second-main", agent: "s-sec-task")
+        let secondDecision = stampedTodo("todo-sec-needs", manager: "m-second", origin: "m-second-main", supervision: "needs_user")
+        let secondVerify = stampedTodo("todo-sec-verify", manager: "m-second", origin: "m-second-main", supervision: "user_check")
+        let secondFinished = stampedTodo("todo-sec-done", manager: "m-second", origin: "m-second-main", done: true)
+        let thirdRunning = stampedTodo("todo-third-run", manager: "m-third", origin: "m-third-main", agent: "s-third-task")
+
+        let todos = [
+            defaultRunning, unstampedDecision, defaultVerify, defaultFinished, unstampedFinished,
+            secondRunning, secondDecision, secondVerify, secondFinished, thirdRunning,
+        ]
+        let sessions = [
+            stampedSession("s-def-task", manager: "assistant", state: "working", todo: "todo-def-task"),
+            stampedSession("s-def-solo", manager: "assistant", state: "working"),
+            stampedSession("s-unstamped-solo", manager: nil, state: "needs_you"),
+            stampedSession("s-sec-task", manager: "m-second", state: "working", todo: "todo-sec-run"),
+            stampedSession("s-sec-solo", manager: "m-second", state: "working"),
+            stampedSession("s-sec-solo-ask", manager: "m-second", state: "needs_you"),
+            stampedSession("s-third-task", manager: "m-third", state: "working", todo: "todo-third-run"),
+            stampedSession("s-third-solo", manager: "m-third", state: "working"),
+        ]
+        let interactions = [
+            stampedAsk("ix-def", session: "s-def-solo", manager: "assistant"),
+            stampedAsk("ix-unstamped", session: "s-unstamped-solo", manager: nil),
+            stampedAsk("ix-sec", session: "s-sec-solo-ask", manager: "m-second"),
+            stampedAsk("ix-third", session: "s-third-solo", manager: "m-third"),
+        ]
+        var planDefault = TaskPlan(id: "p-def", conversation: "assistant-main", tasks: [], state: .open)
+        planDefault.manager = "assistant"
+        let planUnstamped = TaskPlan(id: "p-unstamped", conversation: "assistant-main", tasks: [], state: .open)
+        var planSecond = TaskPlan(id: "p-sec", conversation: "m-second-main", tasks: [], state: .open)
+        planSecond.manager = "m-second"
+        var planThird = TaskPlan(id: "p-third", conversation: "m-third-main", tasks: [], state: .open)
+        planThird.manager = "m-third"
+        let plans = Dictionary(uniqueKeysWithValues: [planDefault, planUnstamped, planSecond, planThird].map { ($0.id, $0) })
+
+        // Secondary manager: excludes default (stamped and unstamped) and third manager items across every bucket.
+        let secondShown = AssistantLists.Shown(roster: roster, manager: "m-second")
+        let second = AssistantEntries.split(
+            conversation: "m-second-main", main: "m-second-main", todos: todos, sessions: sessions,
+            interactions: interactions, plans: plans, feed: [], now: now, shown: secondShown
+        )
+        #expect(Set(ids(second.needsYou)) == ["agent:mac/s-sec-solo-ask", "plan:p-sec", "task:todo-sec-needs"])
+        #expect(ids(second.verify) == ["task:todo-sec-verify"])
+        #expect(Set(ids(second.running)) == ["task:todo-sec-run", "agent:mac/s-sec-solo"])
+        #expect(second.finished.map(\.id) == ["task:todo-sec-done"])
+
+        // Direct `entries` call with unfiltered `goingAgents` also filters `going` by `shown`.
+        let unfilteredGoing = DockAgent.going(sessions)
+        let secondDirect = AssistantEntries.entries(
+            conversation: "m-second-main", main: "m-second-main", group: "", todos: todos, sessions: sessions,
+            interactions: interactions, plans: plans, feed: [], now: now, restored: [:], going: unfilteredGoing,
+            views: [:], superseded: nil, messageWaits: AssistantEntries.messageWaits, decisionHidden: { _ in false },
+            directUserOnly: false, shown: secondShown
+        )
+        #expect(secondDirect == second)
+
+        // Default manager: keeps explicitly stamped "assistant" and unstamped legacy items; excludes secondary/third.
+        let primaryShown = AssistantLists.Shown(roster: roster, manager: "assistant")
+        let primary = AssistantEntries.split(
+            conversation: "assistant-main", main: "assistant-main", todos: todos, sessions: sessions,
+            interactions: interactions, plans: plans, feed: [], now: now, shown: primaryShown
+        )
+        #expect(Set(ids(primary.needsYou)) == ["agent:mac/s-unstamped-solo", "plan:p-def", "plan:p-unstamped", "task:todo-unstamped-needs"])
+        #expect(ids(primary.verify) == ["task:todo-def-verify"])
+        #expect(Set(ids(primary.running)) == ["task:todo-def-run", "agent:mac/s-def-solo"])
+        #expect(Set(primary.finished.map(\.id)) == ["task:todo-def-done", "task:todo-unstamped-done"])
+
+        // Single manager (`shown == nil`): preserves legacy unfiltered behavior across all passed items.
+        let single = AssistantEntries.split(
+            conversation: "m-second-main", main: "m-second-main", todos: todos, sessions: sessions,
+            interactions: interactions, plans: plans, feed: [], now: now
+        )
+        #expect(ids(single.needsYou).contains("task:todo-unstamped-needs"))
+        #expect(ids(single.needsYou).contains("plan:p-def"))
+        #expect(ids(single.running).contains("task:todo-def-run"))
+        #expect(ids(single.running).contains("task:todo-third-run"))
+    }
+
+    @Test func tasksStoreAndQuestionDockRespectShownManager() throws {
+        let roster = try multiManagerRoster()
+        let defTodo = stampedTodo("t-def", manager: "assistant", origin: "shared-conv", at: 30)
+        let unstampedTodo = stampedTodo("t-unstamped", manager: nil, origin: "shared-conv", at: 20)
+        let secTodo = stampedTodo("t-sec", manager: "m-second", origin: "shared-conv", at: 10)
+        let todoStore = TodoStore(cachedTodos: [defTodo, unstampedTodo, secTodo], cacheWriter: nil, hubListChanged: {})
+        let store = TasksStore(todoStore: todoStore, toast: { _ in })
+
+        let secondShown = AssistantLists.Shown(roster: roster, manager: "m-second")
+        let primaryShown = AssistantLists.Shown(roster: roster, manager: "assistant")
+
+        #expect(store.tasks(of: "shared-conv", shown: secondShown).map(\.id) == ["t-sec"])
+        #expect(store.tasks(of: "shared-conv", shown: primaryShown).map(\.id) == ["t-unstamped", "t-def"])
+        #expect(store.tasks(of: "shared-conv").map(\.id) == ["t-sec", "t-unstamped", "t-def"])
+
+        let byTodo: [String: [Interaction]] = [
+            "t-def": [stampedAsk("ix-def", session: "w-def", manager: "assistant")],
+            "t-unstamped": [stampedAsk("ix-unstamped", session: "w-un", manager: nil)],
+            "t-sec": [stampedAsk("ix-sec", session: "w-sec", manager: "m-second")],
+        ]
+        #expect(QuestionDock.cards(own: [], conversation: "shared-conv", store: store, shown: secondShown,
+                                   interactionsOf: { byTodo[$0.id] ?? [] }).map(\.id) == ["ix-sec"])
+        #expect(Set(QuestionDock.cards(own: [], conversation: "shared-conv", store: store, shown: primaryShown,
+                                       interactionsOf: { byTodo[$0.id] ?? [] }).map(\.id)) == ["ix-def", "ix-unstamped"])
+    }
+
+    @Test func serverEventAndTasksStoreStampPlanManager() throws {
+        let taskPlanData = Data(#"""
+        {"type":"task_plan","manager":"m-second","plan":{"id":"p-ws","conversation":"m-second-main","state":"open","tasks":[]}}
+        """#.utf8)
+        let event = try #require(ServerEvent.decode(taskPlanData))
+        guard case .taskPlan(let plan, let manager) = event else {
+            Issue.record("expected taskPlan event")
+            return
+        }
+        #expect(plan.id == "p-ws" && manager == "m-second")
+
+        let feedData = Data(#"""
+        {"type":"assistant_feed","manager":"m-second","item":{"id":"f-1","conversation":"m-second-main","at":"2026-11-10T08:00:00Z","kind":"plan","ref":"p-feed","body":{"plan":{"id":"p-feed","conversation":"m-second-main","state":"open","tasks":[]}}}}
+        """#.utf8)
+        let feedEvent = try #require(ServerEvent.decode(feedData))
+        guard case .assistantFeed(let item, let feedManager) = feedEvent else {
+            Issue.record("expected assistantFeed event")
+            return
+        }
+        #expect(feedManager == "m-second")
+        let store = TasksStore(todoStore: TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}), toast: { _ in })
+        store.received(item, group: "", manager: feedManager)
+        #expect(store.plans["p-feed"]?.manager == "m-second")
+    }
+
+    @Test func tasksStoreLoadStampsPlanManagerFromFeedClient() async throws {
+        let hub = FakeHub()
+        hub.on("GET", "/api/v1/assistant/conversations/m-second-main/feed", json: #"""
+        {"items":[],"plans":{"p-loaded":{"id":"p-loaded","conversation":"m-second-main","state":"open","tasks":[]}}}
+        """#)
+        let store = TasksStore(todoStore: TodoStore(cachedTodos: [], cacheWriter: nil, hubListChanged: {}), toast: { _ in })
+        await store.load("m-second-main", refreshTodos: false, api: hub.client.manager("m-second"))?.value
+        #expect(store.plans["p-loaded"]?.manager == "m-second")
+    }
+
+    @Test func viewedConversationManagerOverridesGlobalPickAcrossDockBoardAndMentions() async throws {
+        let saved = UserDefaults.standard.object(forKey: "assistant.current")
+        defer { UserDefaults.standard.set(saved, forKey: "assistant.current") }
+        let roster = try multiManagerRoster()
+        let hub = FakeHub()
+        let tz = TimeZone.current.identifier
+        hub.on("GET", "/api/v1/assistant", json: #"""
+        {"machine_id":"mac","launcher":"claude","cwd":"/w","main":"shared-conv","conversations":[],"timezone":"\#(tz)"}
+        """#)
+        let transport = try #require(hub.client.transport)
+        let model = AppModel(stateFolder: FileManager.default.temporaryDirectory.appending(path: "viewed-manager-" + UUID().uuidString))
+        model.linkHooksForTests = (transport: transport, socket: { SyncSocket() })
+        model.connectOnly(.demo)
+        defer { for link in model.links { link.live.disconnect() } }
+        model.managerRosters[""] = roster
+
+        // Configure primary manager ("assistant") as the global pick with a colliding main conversation ID.
+        await model.refreshAssistant()
+        #expect(model.assistantMain?.sessionID == "shared-conv")
+        let primaryConv = decode([
+            "machine_id": "mac", "session_id": "shared-conv", "status": "idle", "assistant": true, "manager": "assistant",
+        ]) as Session
+        let secondaryConv = decode([
+            "machine_id": "mac-2", "session_id": "shared-conv", "status": "idle", "assistant": true, "manager": "m-second",
+        ]) as Session
+        let spaceConv = decode([
+            "machine_id": "mac", "session_id": "health-conv", "status": "idle", "assistant": true, "space": "health", "manager": "m-second",
+        ]) as Session
+        let primarySolo = stampedSession("s-def-solo", manager: "assistant", state: "working")
+        let secondarySolo = decode([
+            "machine_id": "mac-2", "session_id": "s-sec-solo", "title": "s-sec-solo", "cwd": "/home/user/project",
+            "state": "working", "status": "working", "manager": "m-second", "updated_at": iso(5), "state_since": iso(5),
+        ]) as Session
+        model.applySessions([
+            primaryConv.machineRef: [primaryConv, spaceConv, primarySolo],
+            secondaryConv.machineRef: [secondaryConv, secondarySolo],
+        ])
+
+        let defTodo = stampedTodo("t-def", manager: "assistant", origin: "shared-conv", at: 30)
+        let unstampedTodo = stampedTodo("t-unstamped", manager: nil, origin: "shared-conv", at: 20)
+        let secTodo = stampedTodo("t-sec", manager: "m-second", origin: "shared-conv", at: 10)
+        // Bind TodoStore to `model` so unscoped `tasks(of:)` falls back to the global pick (`todoStore.scope`).
+        let todoStore = TodoStore(cachedTodos: [defTodo, unstampedTodo, secTodo], cacheWriter: nil, hubListChanged: {}, managers: .of(model))
+        let store = TasksStore(todoStore: todoStore, toast: { _ in })
+        #expect(store.tasks(of: "shared-conv").map(\.id) == ["t-unstamped", "t-def"],
+                "unscoped lookup reflects global pick (primary) before viewed manager is threaded")
+
+        let byTodo: [String: [Interaction]] = [
+            "t-def": [stampedAsk("ix-def", session: "w-def", manager: "assistant")],
+            "t-unstamped": [stampedAsk("ix-unstamped", session: "w-un", manager: nil)],
+            "t-sec": [stampedAsk("ix-sec", session: "w-sec", manager: "m-second")],
+        ]
+
+        // 1. Opening secondary manager's listed conversation without changing the global pick keeps secondary's manager.
+        let secKey = secondaryConv.key
+        #expect(model.assistantShown(for: secKey)?.manager == "m-second")
+        #expect(QuestionDock.cards(own: [], conversation: "shared-conv", key: secKey, store: store, model: model,
+                                   interactionsOf: { byTodo[$0.id] ?? [] }).map(\.id) == ["ix-sec"])
+        let secBoard = TaskBoardSheet.boardContent(conversation: "shared-conv", key: secKey, store: store, model: model)
+        #expect(secBoard.rows.map(\.todo.id) == ["t-sec"])
+        #expect(secBoard.agents.isEmpty, "another manager's conversation must not pick up the current manager's main solo agents")
+
+        let secFeed = MentionTaskFeed()
+        secFeed.follow("shared-conv", key: secKey, store: store, model: model)
+        #expect(secFeed.candidates.map(\.id) == ["t-sec"])
+        secFeed.stop()
+
+        // 2. Opening an unlisted conversation via explicit `itemManager` (e.g. inbox/extension route) keeps that manager.
+        let unlistedSecKey = SessionKey(group: "", machineID: "mac-unlisted", sessionID: "shared-conv")
+        #expect(model.assistantShown(for: unlistedSecKey, itemManager: "m-second")?.manager == "m-second")
+        #expect(QuestionDock.cards(own: [], conversation: "shared-conv", key: unlistedSecKey, itemManager: "m-second",
+                                   store: store, model: model, interactionsOf: { byTodo[$0.id] ?? [] }).map(\.id) == ["ix-sec"])
+        #expect(TaskBoardSheet.boardContent(conversation: "shared-conv", key: unlistedSecKey, itemManager: "m-second",
+                                            store: store, model: model).rows.map(\.todo.id) == ["t-sec"])
+        let unlistedFeed = MentionTaskFeed()
+        unlistedFeed.follow("shared-conv", key: unlistedSecKey, itemManager: "m-second", store: store, model: model)
+        #expect(unlistedFeed.candidates.map(\.id) == ["t-sec"])
+        unlistedFeed.stop()
+
+        // 3. Viewing the current manager's own main conversation shows its tasks and solo agents only.
+        let primaryBoard = TaskBoardSheet.boardContent(conversation: "shared-conv", key: primaryConv.key, store: store, model: model)
+        #expect(primaryBoard.rows.map(\.todo.id) == ["t-unstamped", "t-def"])
+        #expect(primaryBoard.agents.map(\.key.sessionID) == ["s-def-solo"])
+
+        // 4. Switching the global pick to secondary while viewing primary's conversation still keeps primary's manager.
+        model.selectAssistantManager("m-second")
+        #expect(store.tasks(of: "shared-conv").map(\.id) == ["t-sec"])
+        #expect(model.assistantShown(for: primaryConv.key)?.manager == "assistant")
+        #expect(Set(QuestionDock.cards(own: [], conversation: "shared-conv", key: primaryConv.key, store: store, model: model,
+                                       interactionsOf: { byTodo[$0.id] ?? [] }).map(\.id)) == ["ix-def", "ix-unstamped"])
+        #expect(TaskBoardSheet.boardContent(conversation: "shared-conv", key: primaryConv.key, store: store, model: model)
+            .rows.map(\.todo.id) == ["t-unstamped", "t-def"])
+        let primaryFeed = MentionTaskFeed()
+        primaryFeed.follow("shared-conv", key: primaryConv.key, store: store, model: model)
+        #expect(primaryFeed.candidates.map(\.id) == ["t-unstamped", "t-def"])
+        primaryFeed.stop()
+
+        // 5. Space conversations keep the default manager even while a secondary manager is picked.
+        #expect(model.assistantShown(for: spaceConv.key)?.manager == "assistant")
+    }
+
+    #if os(iOS)
+    @Test func openNeedsYouTrayWithExpandedDecisionAndRetryActionsLaysOutWithoutStackOverflow() throws {
+        // Regression test for physical iPhone Duo Debug crash in
+        // `AssistantActionBar.tray -> row -> entry -> opening -> actions` (`decodeMangledType` stack overflow).
+        let decisionTodo = try JSON.decoder.decode(TodoItem.self, from: Data("""
+        {
+          "id": "todo-decision-stack",
+          "title": "Choose deployment strategy",
+          "origin": "main-conv",
+          "asks": [{
+            "id": "ask-1",
+            "title": "Choose deployment strategy",
+            "verdict": "Needs owner decision",
+            "options": [
+              {"id": "opt-a", "label": "Keep open"},
+              {"id": "opt-b", "label": "Merge after green"}
+            ]
+          }]
+        }
+        """.utf8))
+        let failedTodo = try JSON.decoder.decode(TodoItem.self, from: Data("""
+        {
+          "id": "todo-failed-stack",
+          "title": "Retryable background task",
+          "origin": "main-conv",
+          "start_error": "Network timed out"
+        }
+        """.utf8))
+        var content = ActionTrayContent(
+            AssistantEntries.Result(
+                needsYou: [
+                    .task(id: decisionTodo.id, status: .needsYou, agents: 0),
+                    .task(id: failedTodo.id, status: .failed, agents: 0),
+                ]
+            ),
+            asks: []
+        )
+        content.summary = nil
+
+        var open: ActionTray? = .needsYou
+        var listHeight: CGFloat = 240
+        var removing: TodoItem? = nil
+        var acceptAllConfirmation: AcceptAllVerifications.Request? = nil
+        var expanded: Set<String> = ["task:\(decisionTodo.id)", "task:\(failedTodo.id)"]
+        var drawn: Set<String> = ["task:\(decisionTodo.id)", "task:\(failedTodo.id)"]
+        var planChoices: [String: PlanChoices] = [:]
+
+        let view = ActionTrayPanelView(
+            tray: .needsYou,
+            content: content,
+            conversation: "main-conv",
+            key: nil,
+            dock: nil,
+            pipelineActiveCount: 0,
+            pipelineNeedsCount: 0,
+            open: Binding(get: { open }, set: { open = $0 }),
+            listHeight: Binding(get: { listHeight }, set: { listHeight = $0 }),
+            removing: Binding(get: { removing }, set: { removing = $0 }),
+            acceptAllConfirmation: Binding(get: { acceptAllConfirmation }, set: { acceptAllConfirmation = $0 }),
+            acceptingAll: nil,
+            expanded: Binding(get: { expanded }, set: { expanded = $0 }),
+            drawn: Binding(get: { drawn }, set: { drawn = $0 }),
+            planChoices: Binding(get: { planChoices }, set: { planChoices = $0 })
+        )
+        .environment(AppModel.shared)
+
+        let host = UIHostingController(rootView: view)
+        host.view.frame = CGRect(x: 0, y: 0, width: 640, height: 420)
+        host.view.setNeedsLayout()
+        host.view.layoutIfNeeded()
+        #expect(host.view.bounds.width == 640)
+    }
+    #endif
 }

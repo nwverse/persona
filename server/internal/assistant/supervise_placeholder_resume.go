@@ -1,7 +1,6 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -251,13 +250,13 @@ func (s *Service) placeholderTargetState(ctx context.Context, t Todo, last proto
 			target, found = c, true
 			if c.Starting || c.State == proto.StateWorking || c.Status == proto.StatusWorking ||
 				c.State == proto.StateNeedsYou || c.PendingInteractions > 0 ||
-				len(c.Queued) > 0 || c.QueuedRelayed > 0 || logicalrow.HasPendingInput(&c) {
+				len(c.Queued) > 0 || c.QueuedRelayed > 0 || s.queuedFor(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
 				return proto.Session{}, placeholderDefer
 			}
 			continue
 		}
-		if !taskAgentSettledIn(t, active, c) || c.Starting ||
-			len(c.Queued) > 0 || c.QueuedRelayed > 0 || logicalrow.HasPendingInput(&c) {
+		if !s.taskAgentSettledIn(t, active, c) || c.Starting ||
+			len(c.Queued) > 0 || c.QueuedRelayed > 0 || s.queuedFor(c.SessionID) > 0 || logicalrow.HasPendingInput(&c) {
 			return proto.Session{}, placeholderDefer
 		}
 	}
@@ -383,8 +382,8 @@ func (s *Service) deliverPlaceholderResume(ctx context.Context, t Todo, target p
 	if target.ReadOnlyReason != "" || (target.SourceKind != "" && (target.Capabilities == nil || !target.Capabilities.Send)) {
 		return placeholderSendRefused, errors.New("agent session is read-only")
 	}
-	if am, ok := s.device(ctx, target.MachineID); !ok || !am.Reachable {
-		return placeholderSendTransient, machineOffline(cmp.Or(am.Name, target.MachineID))
+	if _, err := s.taskDevice(ctx, target.MachineID); err != nil {
+		return placeholderSendTransient, err
 	}
 	s.work.mu.Lock()
 	s.work.init()
@@ -411,9 +410,9 @@ func (s *Service) deliverPlaceholderResume(ctx context.Context, t Todo, target p
 // (resumeAllowed + resumeAndSend). Supervision-timeout stops are refused so automatic recovery never overrides
 // an explicit timeout stop.
 func (s *Service) resumeStoppedPlaceholderTarget(ctx context.Context, t Todo, target proto.Session, resumeID, text string) (placeholderSendResult, error) {
-	am, ok := s.device(ctx, target.MachineID)
-	if !ok || !am.Reachable {
-		return placeholderSendTransient, machineOffline(cmp.Or(am.Name, target.MachineID))
+	am, lookupErr := s.taskDevice(ctx, target.MachineID)
+	if lookupErr != nil {
+		return placeholderSendTransient, lookupErr
 	}
 	if target.Capabilities != nil && target.Capabilities.StopCause == proto.StopTimeout {
 		return placeholderSendRefused, fmt.Errorf("%s stopped on supervision timeout", agentLabel(target))

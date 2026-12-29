@@ -6,10 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexmodels"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -113,21 +113,7 @@ func (n *Node) checkCodexStartSpeed(ctx context.Context, launcher, model, tier s
 	if selected == "" {
 		selected = n.launcherDefaultModel(launcher)
 	}
-	var found *proto.AgentModel
-	if err == nil && catalog.Agent == "codex" {
-		for i := range catalog.Models {
-			m := &catalog.Models[i]
-			if selected != "" && (m.ID == selected || m.Resolved == selected || slices.Contains(m.Aliases, selected)) {
-				found = m
-				break
-			}
-			if selected == "" && m.Default {
-				found = m
-				break
-			}
-		}
-	}
-	if found != nil && slices.ContainsFunc(found.ServiceTiers, func(t proto.ServiceTier) bool { return t.ID == tier }) {
+	if err == nil && codexmodels.AdvertisesTier(catalog, selected, tier) {
 		return nil
 	}
 	name := selected
@@ -142,7 +128,7 @@ func (n *Node) checkCodexStartSpeed(ctx context.Context, launcher, model, tier s
 func (n *Node) claudeFastModeSettings(ctx context.Context, launcher, settings, cwd string) (string, error) {
 	fastBytes, _ := json.MarshalIndent(map[string]any{"fastMode": true}, "", "  ")
 	if settings == "" {
-		if managed, ok := n.managedLauncher(launcher); ok {
+		if managed, ok := n.managedLauncher(launcher); ok && !managed.Local {
 			ours, err := writeSettings(n.dir, "fast-mode-settings.json", fastBytes)
 			if err != nil {
 				return "", err
@@ -156,7 +142,7 @@ func (n *Node) claudeFastModeSettings(ctx context.Context, launcher, settings, c
 			}
 			return n.mergeLauncherSettings(launcher, own, ours, cwd)
 		}
-		if launcher != "claude" {
+		if launcher != "claude" && !n.localLauncher(launcher) {
 			// A function can append --settings after Persona's. Without seeing it, adding ours would discard the
 			// launcher's own settings because Claude Code keeps only the last one.
 			probe, err := n.launcherProbe(ctx, launcher)

@@ -55,6 +55,7 @@
     <string name="chat_chrome_actions_title">セッションの操作</string>
     <string name="chat_chrome_todo">ToDo · %1$s</string>
     <string name="chat_chrome_terminal">ターミナル</string>
+    <string name="chat_chrome_git">Git</string>
     <string name="chat_chrome_resume_in_terminal">ターミナルで再開</string>
     <string name="chat_chrome_resume_no_engine">%1$s ではターミナルエンジンが有効になっていません</string>
     <string name="chat_chrome_search">検索</string>
@@ -113,7 +114,6 @@
     <string name="chat_composer_attachment_gone">添付ファイルが無効になったか、読み取り権限がなくなりました。削除してもう一度選んでください</string>
     <string name="chat_composer_upload_failed">アップロードに失敗しました。もう一度お試しください。入力内容は残っています</string>
     <string name="chat_composer_add">添付ファイルとクイックメッセージを追加</string>
-    <string name="chat_composer_hide_keyboard">キーボードを閉じる</string>
     <string name="chat_composer_dictate">音声入力</string>
     <string name="chat_composer_interrupt_requested">中断をリクエストしました。待機中のメッセージは残ります</string>
     <string name="chat_composer_interrupt_unknown">中断の結果を確認中です。ターミナルを確認してから操作してください</string>
@@ -317,6 +317,7 @@
     <string name="chat_dictation_stop">音声入力を終了</string>
     <string name="chat_dictation_listening">聞き取り中…</string>
     <string name="chat_dictation_slide">左にスライドしてキャンセル</string>
+    <string name="chat_dictation_transcribing">文字起こし中…</string>
     <string name="chat_dictation_stopped">音声入力が停止しました。もう一度お試しください。</string>
     <string name="chat_dictation_permission">音声入力にはマイクの使用を許可してください。</string>
     <string name="chat_dictation_prompt">どうぞ。話した内容は入力欄に入ります</string>
@@ -343,7 +344,7 @@
     <string name="chat_extension_event_fallback">拡張機能イベント</string>
     <string name="chat_injected_view_request">タスクの依頼内容を見る</string>
     <string name="chat_read_only_history">過去のセッションは閲覧のみです。先にこのセッションを再開してください</string>
-    <string name="chat_modes_default">デフォルト権限</string>
+    <string name="chat_modes_default">リクエストごとに確認</string>
     <string name="chat_modes_default_detail">ファイルの編集やコマンドの実行前に毎回確認します</string>
     <string name="chat_modes_accept_edits">編集を自動承認</string>
     <string name="chat_modes_accept_edits_detail">ファイル編集は確認なし、コマンド実行は確認します</string>
@@ -436,7 +437,7 @@
     <string name="chat_queue_send_now_message_persona">%1$s は次のステップを待たずにすぐ受け取ります。今の作業は止まるか、できるものはバックグラウンドで続き、あなたのメッセージを含めてやり直します。</string>
     <string name="chat_queue_count">キュー%1$d件</string>
     <string name="chat_queue_relayed_from">「%1$s」から：%2$s</string>
-    <string name="chat_queue_relayed_note_no_wake">次のメッセージと一緒に届きます</string>
+    <string name="chat_queue_relayed_note_no_wake">自動返信せず、次のメッセージに含まれます</string>
     <plurals name="chat_queue_relayed_summary">
         <item quantity="other">別の会話からのメッセージが %1$d 件待機中</item>
     </plurals>

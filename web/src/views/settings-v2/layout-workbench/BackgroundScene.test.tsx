@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.hoisted(() => {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -17,7 +19,7 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
-import { initI18n } from "../../../i18n";
+import { initI18n, t } from "../../../i18n";
 import { setPairedToken } from "../../../lib/api";
 import { UI_PLACEMENTS_FEATURE } from "../../../lib/early-contract";
 import { chooseManager, setRosterDefault } from "../../../lib/manager-choice";
@@ -41,6 +43,7 @@ import {
   buildTimelinePreviewProjection,
   resolveTimelineWorkbenchState,
 } from "./background-scene-model";
+import { serverTimelinePlanChangeMeta } from "./adoption-format";
 
 const INSIDE_DEFAULTS = new Set<UIPlacementTimelineClassID>([
   "supervision",
@@ -76,8 +79,10 @@ function makeTimelineSnapshot(opts?: {
   adopted?: boolean;
   overrides?: UIPlacementTimelineBucket[];
   protectedUndo?: PublicPlacements["protected_undo"];
+  catalogIds?: readonly UIPlacementTimelineClassID[];
 }): PublicPlacements {
-  const catalog = UIPLACEMENT_TIMELINE_CLASS_IDS.map((class_id) => ({
+  const catalogIds = opts?.catalogIds ?? UIPLACEMENT_TIMELINE_CLASS_IDS;
+  const catalog = catalogIds.map((class_id) => ({
     class_id,
     hosts: ["web"],
     default_position: INSIDE_DEFAULTS.has(class_id) ? ("inside" as const) : ("outside" as const),
@@ -147,6 +152,12 @@ const flush = async (ticks = 8) => {
   }
 };
 
+// InterfaceLayoutPage loads this scene lazily (import("./layout-workbench/BackgroundScene")). Loaded here first, picking the
+// Timeline scene in a test draws it without waiting on a cold module load, which can outlast vi.waitFor's default second.
+beforeAll(async () => {
+  await import("./BackgroundScene");
+});
+
 describe("Background & Timeline independent workbench scene (#37328 Slice 3)", () => {
   let host: HTMLDivElement;
   let root: Root;
@@ -194,6 +205,69 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
     // Two consecutive supervision rows merge under same_class, while distinct classes stay separate groups.
     expect(projected.groups.some((g) => g.classId === "supervision" && g.entries.length === 2)).toBe(true);
     expect(projected.groups.every((g) => g.disclosure === "expanded" && g.style === "card")).toBe(true);
+  });
+
+  it("lists only the server catalog classes and drops retired samples from the preview", () => {
+    // New server catalog: mode_change and compaction_recap are retired; the other 16 classes remain.
+    const retired = new Set<UIPlacementTimelineClassID>(["mode_change", "compaction_recap"]);
+    const catalogIds = UIPLACEMENT_TIMELINE_CLASS_IDS.filter((id) => !retired.has(id));
+    const snap = makeTimelineSnapshot({ catalogIds });
+    const state = resolveTimelineWorkbenchState(snap, uIPlacementScope("web:regular"));
+    expect(state.classes).toHaveLength(16);
+    expect(state.classes.map((item) => item.classId)).not.toContain("mode_change");
+    expect(state.classes.map((item) => item.classId)).not.toContain("compaction_recap");
+
+    const projected = buildTimelinePreviewProjection(state);
+    const previewEntries = [
+      ...projected.groups.flatMap((group) => group.entries),
+      ...projected.outside,
+    ];
+    const previewClasses = previewEntries
+      .map((entry) => entry.input.data?.classId)
+      .filter((id): id is UIPlacementTimelineClassID => Boolean(id));
+    expect(previewClasses).not.toContain("mode_change");
+    expect(previewClasses).not.toContain("compaction_recap");
+    // The retained device handoff marker still demonstrates the divider archetype.
+    expect(previewClasses).toContain("device_handoff");
+  });
+
+  it("labels a recommendation change for a retired class with its localized name, not the class id", () => {
+    // Saved inside choices still produce baseline recommendation changes; the plan row must keep a human name.
+    const change = {
+      key: "timeline:mode_change:position",
+      class_id: "mode_change" as const,
+      write_scope: uIPlacementScope("global"),
+      current: "inside" as const,
+      target: "outside" as const,
+      state: "update" as const,
+    };
+    expect(serverTimelinePlanChangeMeta(change).title).toBe(t("settings-ui-layout.tl_class_mode_change"));
+    expect(serverTimelinePlanChangeMeta(change).title).not.toBe("mode_change");
+
+    const recapChange = {
+      ...change,
+      key: "timeline:compaction_recap:position",
+      class_id: "compaction_recap" as const,
+    };
+    expect(serverTimelinePlanChangeMeta(recapChange).title).toBe(
+      t("settings-ui-layout.tl_class_compaction_recap"),
+    );
+  });
+
+  it("keeps the localized names for retired classes when an older hub still lists them", () => {
+    // The web follows the catalog without client-side filtering, so an old server's 18-class catalog keeps rendering;
+    // names/descriptions stay available even though dedicated preview samples were removed.
+    const snap = makeTimelineSnapshot();
+    const state = resolveTimelineWorkbenchState(snap, uIPlacementScope("web:regular"));
+    expect(state.classes).toHaveLength(UIPLACEMENT_TIMELINE_CLASS_IDS.length);
+    const mode = state.classes.find((item) => item.classId === "mode_change");
+    const compaction = state.classes.find((item) => item.classId === "compaction_recap");
+    expect(mode?.meta?.titleKey).toBe("settings-ui-layout.tl_class_mode_change");
+    expect(compaction?.meta?.titleKey).toBe("settings-ui-layout.tl_class_compaction_recap");
+    expect(t(mode!.meta!.titleKey)).toBe("Mode changes");
+    expect(t(compaction!.meta!.titleKey)).toBe("Context compaction recaps");
+    expect(mode?.meta?.sampleTitleKey).toBeUndefined();
+    expect(compaction?.meta?.sampleTitleKey).toBeUndefined();
   });
 
   it("supports class toggles, scene strategy switches, baseline adoption, protected undo, scope switching, and isolated assistant behavior writes", async () => {
@@ -436,5 +510,87 @@ describe("Background & Timeline independent workbench scene (#37328 Slice 3)", (
       { manager: "assistant-main", body: { interject_background: true } },
     ]);
     expect(placementPatches).toHaveLength(patchCountBeforeBehavior);
+  });
+
+  it("renders the real chat shell preview (header, stream archetypes, composer, expandable protected rules) and supports fullscreen layout without shrinking cards", async () => {
+    const current = makeTimelineSnapshot({ revision: "rev-tl-chat-1", adopted: true });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const url = new URL(input, window.location.origin);
+        if (url.pathname === "/api/v1/navigation/placements") return Response.json(current);
+        if (url.pathname === "/api/v1/assistant") {
+          return Response.json({
+            manager: "assistant-main",
+            main_background_to_notifications: false,
+            main_tasks_quiet: true,
+            interject_background: false,
+          });
+        }
+        return Response.json({});
+      }),
+    );
+
+    connect();
+    MockSocket.last.onopen!();
+    MockSocket.last.push({
+      type: "hello",
+      features: [UI_PLACEMENTS_FEATURE, "ui_placements_entry_presentation_v1", "ui_placements_timeline_v1"],
+      ui_placements_owner: OWNER,
+    });
+
+    await act(async () => {
+      root.render(<InterfaceLayoutPage />);
+    });
+    await flush(12);
+
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-scene-trigger"]')!.click();
+    });
+    await flush(4);
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scene-btn="timeline"]')!.click();
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-testid="uil-timeline-chat-shell"]')).not.toBeNull();
+    });
+    await flush(12);
+
+    // 1. Real chat shell chrome: header, stream, and static composer shell.
+    expect(host.querySelector('[data-testid="uil-timeline-chat-header"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-timeline-preview-stream"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-timeline-chat-composer"]')?.getAttribute("data-composer-preview")).toBe("static");
+
+    // 2. Native chat message archetypes inside the stream: user bubble, approval card, alert card, cards, and hairline dividers.
+    expect(host.querySelector('[data-testid="uil-timeline-preview-protected-row"][data-lock-reason="owner_content"] .uil-tl-chat-user-bubble')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-timeline-preview-protected-row"][data-lock-reason="pending"] .uil-tl-chat-approval-actions')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-timeline-preview-protected-row"][data-lock-reason="failure_or_alert"].uil-tl-chat-alert')).not.toBeNull();
+    expect(host.querySelector('[data-testid="uil-timeline-preview-outside-row"][data-preview-class="today_briefing"]')?.getAttribute("data-outside-archetype")).toBe("card");
+    expect(host.querySelector('[data-testid="uil-timeline-preview-outside-row"][data-preview-class="device_handoff"]')?.getAttribute("data-outside-archetype")).toBe("divider");
+
+    // 3. Expandable protected rules disclosure starts collapsed and opens on click.
+    const protectedToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-timeline-protected-toggle"]')!;
+    expect(protectedToggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => protectedToggle.click());
+    await flush(4);
+    expect(protectedToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelectorAll('[data-protected-rule]').length).toBe(4);
+
+    // 4. Enter fullscreen workbench mode and confirm all three right-hand cards + strategy rows render in portal.
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-testid="uil-fullscreen-toggle"]')!.click();
+    });
+    await flush(10);
+    const fsScene = document.body.querySelector('[data-testid="uil-timeline-workbench"]');
+    expect(fsScene?.classList.contains("uil-tl-scene-fullscreen")).toBe(true);
+    expect(document.body.querySelectorAll('[data-timeline-scene-leaf]').length).toBe(3);
+    expect(document.body.querySelectorAll('[data-timeline-class-row]').length).toBe(UIPLACEMENT_TIMELINE_CLASS_IDS.length);
+    expect(document.body.querySelector('[data-testid="uil-timeline-behavior-section"]')).not.toBeNull();
+
+    // 5. Guard CSS scroll/non-shrinking contract so fullscreen cards can never collapse to 0px again.
+    const css = readFileSync(resolve(__dirname, "styles/background-scene.css"), "utf8");
+    expect(css).toMatch(/\.uil-tl-card\s*\{[^}]*flex:\s*0\s+0\s+auto;/s);
+    expect(css).toMatch(/\.uil-tl-preview-col\s*>\s*\*,\s*\.uil-tl-controls-col\s*>\s*\*\s*\{[^}]*flex:\s*0\s+0\s+auto;/s);
+    expect(css).toMatch(/\.uil-tl-scene-fullscreen\s+\.uil-tl-controls-col\s*\{[^}]*overflow-y:\s*auto;/s);
   });
 });

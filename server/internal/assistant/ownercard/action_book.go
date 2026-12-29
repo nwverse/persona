@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Owner-action approvals are exact, one-shot capabilities for operations the
@@ -30,6 +33,9 @@ const (
 	ownerActionMaxActive   = 128
 	ownerActionTerminalFor = 30 * 24 * time.Hour
 	ownerActionCASRetries  = 64
+	// maxDenyReasonRunes matches the built-in card's reason input cap. It bounds
+	// the text stored on a denial record and is never used by a decision.
+	maxDenyReasonRunes = 1000
 )
 
 var (
@@ -62,30 +68,39 @@ type ActionDocument struct {
 }
 
 type ActionBatch struct {
-	ID         string       `json:"id"`
-	Version    int          `json:"version"`
-	MachineID  string       `json:"machine_id"`
-	SessionID  string       `json:"session_id"`
-	CreatedAt  time.Time    `json:"created_at"`
-	Persistent bool         `json:"persistent,omitempty"`
-	FailedItem string       `json:"failed_item,omitempty"`
-	Failure    string       `json:"failure,omitempty"`
-	Items      []ActionItem `json:"items"`
+	ID             string       `json:"id"`
+	Version        int          `json:"version"`
+	MachineID      string       `json:"machine_id"`
+	SessionID      string       `json:"session_id"`
+	CreatedAt      time.Time    `json:"created_at"`
+	Persistent     bool         `json:"persistent,omitempty"`
+	CodeScriptHash string       `json:"code_script_hash,omitempty"`
+	FailedItem     string       `json:"failed_item,omitempty"`
+	Failure        string       `json:"failure,omitempty"`
+	Items          []ActionItem `json:"items"`
 }
 
 type ActionItem struct {
-	ID            string     `json:"id"`
-	Tool          string     `json:"tool"`
-	Canonical     string     `json:"canonical"`
-	Fingerprint   string     `json:"fingerprint"`
-	State         string     `json:"state"`
-	Display       string     `json:"display,omitempty"`
-	DisplayDigest string     `json:"display_digest,omitempty"`
-	Revision      *int64     `json:"revision,omitempty"`
-	Outcome       string     `json:"outcome,omitempty"`
-	DecisionEvent string     `json:"decision_event,omitempty"`
-	DecidedAt     *time.Time `json:"decided_at,omitempty"`
-	ConsumedAt    *time.Time `json:"consumed_at,omitempty"`
+	ID            string `json:"id"`
+	Tool          string `json:"tool"`
+	Canonical     string `json:"canonical"`
+	Fingerprint   string `json:"fingerprint"`
+	State         string `json:"state"`
+	Display       string `json:"display,omitempty"`
+	DisplayDigest string `json:"display_digest,omitempty"`
+	// DenyReason is the owner's text for a denial, stored with the item when the
+	// decision that changed it to denied is written. Older records omit it and
+	// read back empty; later events never replace it. It is text for the Agent,
+	// never parsed or used by any decision.
+	DenyReason    string              `json:"deny_reason,omitempty"`
+	Revision      *int64              `json:"revision,omitempty"`
+	Reason        string              `json:"reason,omitempty"`
+	OfferDigest   string              `json:"offer_digest,omitempty"`
+	DecisionClass proto.DecisionClass `json:"decision_class,omitempty"`
+	Outcome       string              `json:"outcome,omitempty"`
+	DecisionEvent string              `json:"decision_event,omitempty"`
+	DecidedAt     *time.Time          `json:"decided_at,omitempty"`
+	ConsumedAt    *time.Time          `json:"consumed_at,omitempty"`
 }
 
 // ownerActionDecision binds one authenticated owner event to one target and
@@ -103,6 +118,9 @@ type ActionDraft struct {
 	Display       string
 	DisplayDigest string
 	Revision      *int64
+	Reason        string
+	OfferDigest   string
+	DecisionClass proto.DecisionClass
 }
 
 // ReplyProof contains only facts established independently by an
@@ -116,6 +134,10 @@ type ReplyProof struct {
 	EventID            string
 	BatchID            string
 	ItemID             string
+	// Reason is the owner's deny text for this decision. It is text, not an
+	// authentication fact, and is stored on the item only when the decision
+	// actually changes a pending item to denied.
+	Reason string
 }
 
 type ActionDecisionResult struct {
@@ -148,6 +170,10 @@ func (book *ActionBook) Create(ctx context.Context, machine, session string, dra
 }
 
 func (book *ActionBook) CreatePersistent(ctx context.Context, machine, session string, drafts []ActionDraft, persistent bool) (ActionBatch, error) {
+	return book.CreatePlan(ctx, machine, session, drafts, persistent, "")
+}
+
+func (book *ActionBook) CreatePlan(ctx context.Context, machine, session string, drafts []ActionDraft, persistent bool, codeScriptHash string) (ActionBatch, error) {
 	if strings.TrimSpace(machine) == "" || strings.TrimSpace(session) == "" {
 		return ActionBatch{}, errors.New("owner-action batch needs its machine and conversation")
 	}
@@ -155,13 +181,14 @@ func (book *ActionBook) CreatePersistent(ctx context.Context, machine, session s
 		return ActionBatch{}, fmt.Errorf("owner-action batch must contain 1 to %d items", ownerActionMaxItems)
 	}
 	batch := ActionBatch{
-		ID:         "oab_" + randomHex(12),
-		Version:    ownerActionSchemaVersion,
-		MachineID:  machine,
-		SessionID:  session,
-		CreatedAt:  time.Now().UTC(),
-		Persistent: persistent,
-		Items:      make([]ActionItem, 0, len(drafts)),
+		ID:             "oab_" + randomHex(12),
+		Version:        ownerActionSchemaVersion,
+		MachineID:      machine,
+		SessionID:      session,
+		CreatedAt:      time.Now().UTC(),
+		Persistent:     persistent,
+		CodeScriptHash: codeScriptHash,
+		Items:          make([]ActionItem, 0, len(drafts)),
 	}
 	total := 0
 	for _, draft := range drafts {
@@ -194,6 +221,9 @@ func (book *ActionBook) CreatePersistent(ctx context.Context, machine, session s
 			Display:       draft.Display,
 			DisplayDigest: draft.DisplayDigest,
 			Revision:      revision,
+			Reason:        draft.Reason,
+			OfferDigest:   draft.OfferDigest,
+			DecisionClass: draft.DecisionClass,
 		})
 	}
 	for attempt := 0; attempt < ownerActionCASRetries; attempt++ {
@@ -254,6 +284,9 @@ func (book *ActionBook) Decide(ctx context.Context, proof ReplyProof, allow bool
 		batch := &doc.Batches[batchIndex]
 		itemIndexes := []int{}
 		if proof.ItemID != "" {
+			if batch.CodeScriptHash != "" {
+				return result, ErrOwnerActionProof
+			}
 			for i := range batch.Items {
 				if batch.Items[i].ID == proof.ItemID {
 					itemIndexes = append(itemIndexes, i)
@@ -269,15 +302,25 @@ func (book *ActionBook) Decide(ctx context.Context, proof ReplyProof, allow bool
 			}
 		}
 		now := time.Now().UTC()
+		denyReason := ""
+		if !allow {
+			denyReason = textfmt.Clip(strings.TrimSpace(proof.Reason), maxDenyReasonRunes)
+		}
 		for _, i := range itemIndexes {
 			item := &batch.Items[i]
 			if item.State != ActionPending {
 				continue // the first terminal decision wins; denial never revokes a grant
 			}
 			item.State = ActionDenied
+			item.DenyReason = denyReason // empty on an allow; later/repeated events never reach here
 			if allow {
-				item.State = ActionGranted
-				result.ItemIDs = append(result.ItemIDs, item.ID)
+				if batch.FailedItem != "" {
+					item.State = ActionStopped
+					item.Outcome = "stopped"
+				} else {
+					item.State = ActionGranted
+					result.ItemIDs = append(result.ItemIDs, item.ID)
+				}
 			}
 			item.DecisionEvent = proof.EventID
 			item.DecidedAt = &now
@@ -303,10 +346,14 @@ func (book *ActionBook) Decide(ctx context.Context, proof ReplyProof, allow bool
 	return result, ErrOwnerActionConflict
 }
 
-func (book *ActionBook) ProposalOutcome(ctx context.Context, batchID, itemID string) (allow, settled bool, err error) {
+// ProposalOutcome reads the effective settled outcome and the stored denial
+// reason (the item's own, or the batch's aggregated reasons for a batch card).
+// Reasons come from the same item records as the state; they never affect the
+// decision. It is the single state table for the outcome.
+func (book *ActionBook) ProposalOutcome(ctx context.Context, batchID, itemID string) (allow, settled bool, message string, err error) {
 	doc, err := book.Read(ctx)
 	if err != nil {
-		return false, false, err
+		return false, false, "", err
 	}
 	for _, batch := range doc.Batches {
 		if batch.ID != batchID {
@@ -319,25 +366,35 @@ func (book *ActionBook) ProposalOutcome(ctx context.Context, batchID, itemID str
 				}
 				switch item.State {
 				case ActionPending:
-					return false, false, nil
-				case ActionGranted, ActionConsumed:
-					return true, true, nil
+					return false, false, "", nil
+				case ActionGranted, ActionConsumed, ActionStopped:
+					return true, true, "", nil
 				case ActionDenied, ownerActionCancelled:
-					return false, true, nil
+					return false, true, item.DenyReason, nil
 				default:
-					return false, false, fmt.Errorf("owner-action item %s has unknown state %q", item.ID, item.State)
+					return false, false, "", fmt.Errorf("owner-action item %s has unknown state %q", item.ID, item.State)
 				}
 			}
-			return false, false, ErrOwnerActionProof
+			return false, false, "", ErrOwnerActionProof
 		}
 		var result ActionDecisionResult
 		batch.FillResult(&result)
 		if !result.Complete {
-			return false, false, nil
+			return false, false, "", nil
 		}
-		return result.Allow, true, nil
+		return result.Allow, true, batch.denyReasons(), nil
 	}
-	return false, false, ErrOwnerActionProof
+	return false, false, "", ErrOwnerActionProof
+}
+
+// DenyInstruction is the tool result text for a denied owner-action batch,
+// appending the owner's reason when the decision carried one.
+func DenyInstruction(reason string) string {
+	text := "The owner denied this exact batch. Do not execute any of its items."
+	if reason = strings.TrimSpace(reason); reason != "" {
+		text += " Reason: " + reason
+	}
+	return text
 }
 
 func (batch ActionBatch) FillResult(result *ActionDecisionResult) {
@@ -350,6 +407,8 @@ func (batch ActionBatch) FillResult(result *ActionDecisionResult) {
 		case ActionGranted, ActionConsumed:
 			result.Allow = true
 			result.ApprovedItemIDs = append(result.ApprovedItemIDs, item.ID)
+		case ActionStopped:
+			result.Allow = true
 		}
 	}
 }
@@ -487,6 +546,10 @@ func (book *ActionBook) Consume(ctx context.Context, machine, session, tool stri
 		return false, nil // not a prepared exact operation: use the ordinary card
 	}
 	fingerprint := ActionDigest(canonical)
+	if claim, ok := planClaimFrom(ctx); ok {
+		_, err := claim.consume(machine, session, tool, canonical)
+		return err == nil, err
+	}
 	for attempt := 0; attempt < ownerActionCASRetries; attempt++ {
 		doc, err := book.Read(ctx)
 		if err != nil {
@@ -495,7 +558,7 @@ func (book *ActionBook) Consume(ctx context.Context, machine, session, tool stri
 		found := false
 		for bi := range doc.Batches {
 			batch := &doc.Batches[bi]
-			if batch.MachineID != machine || batch.SessionID != session {
+			if batch.CodeScriptHash != "" || batch.MachineID != machine || batch.SessionID != session {
 				continue
 			}
 			for ii := range batch.Items {
@@ -560,6 +623,9 @@ func (book *ActionBook) ConsumeBuiltin(ctx context.Context, machine, session, to
 		// execute once here and again through an unconsumed exact grant.
 		return nil, fmt.Errorf("built-in owner-action input is not an unambiguous JSON object: %w", err)
 	}
+	if claim, ok := planClaimFrom(ctx); ok {
+		return claim.consume(machine, session, tool, canonical)
+	}
 	fingerprint := ActionDigest(canonical)
 	for attempt := 0; attempt < ownerActionCASRetries; attempt++ {
 		doc, err := book.Read(ctx)
@@ -567,9 +633,10 @@ func (book *ActionBook) ConsumeBuiltin(ctx context.Context, machine, session, to
 			return nil, err
 		}
 		var execution *ActionExecution
+		var blockedErr error
 		for bi := range doc.Batches {
 			batch := &doc.Batches[bi]
-			if batch.MachineID != machine || batch.SessionID != session {
+			if batch.CodeScriptHash != "" || batch.MachineID != machine || batch.SessionID != session {
 				continue
 			}
 			for ii := range batch.Items {
@@ -579,16 +646,27 @@ func (book *ActionBook) ConsumeBuiltin(ctx context.Context, machine, session, to
 					continue
 				}
 				if batch.FailedItem != "" {
-					return nil, fmt.Errorf("owner-action batch %s already stopped at %s: %s", batch.ID, batch.FailedItem, batch.Failure)
+					if blockedErr == nil {
+						blockedErr = fmt.Errorf("owner-action batch %s already stopped at %s: %s", batch.ID, batch.FailedItem, batch.Failure)
+					}
+					break
 				}
+				orderBlocked := false
 				for earlier := 0; earlier < ii; earlier++ {
 					if !BuiltinWrite(batch.Items[earlier].Tool) {
 						continue
 					}
 					state := batch.Items[earlier].State
 					if state == ActionGranted || state == ActionConsumed && batch.Items[earlier].Outcome == "running" {
-						return nil, fmt.Errorf("owner-action batch %s must execute item %d before item %d", batch.ID, earlier+1, ii+1)
+						if blockedErr == nil {
+							blockedErr = fmt.Errorf("owner-action batch %s must execute item %d before item %d", batch.ID, earlier+1, ii+1)
+						}
+						orderBlocked = true
+						break
 					}
+				}
+				if orderBlocked {
+					break
 				}
 				now := time.Now().UTC()
 				item.State = ActionConsumed
@@ -602,12 +680,15 @@ func (book *ActionBook) ConsumeBuiltin(ctx context.Context, machine, session, to
 			}
 		}
 		if execution == nil {
+			if blockedErr != nil {
+				return nil, blockedErr
+			}
 			// A built-in's ordinary direct path may not itself have a card (switch
 			// and rollback). Never let the exact call bypass a pending, denied,
 			// stopped or already consumed durable decision. A fresh batch is a new
 			// explicit operation and can grant the same canonical bytes again.
 			for _, batch := range doc.Batches {
-				if batch.MachineID != machine || batch.SessionID != session {
+				if batch.CodeScriptHash != "" || batch.MachineID != machine || batch.SessionID != session {
 					continue
 				}
 				for _, item := range batch.Items {
@@ -722,6 +803,7 @@ func ownerActionBatchActive(batch ActionBatch) bool {
 // TTL: expiring one would silently undo an owner's recorded decision.
 func pruneOwnerActionDocument(doc *ActionDocument, now time.Time) {
 	kept := doc.Batches[:0]
+	keptBatches := map[string]bool{}
 	liveEvents := map[string]bool{}
 	for _, batch := range doc.Batches {
 		terminal := !ownerActionBatchActive(batch)
@@ -737,6 +819,7 @@ func pruneOwnerActionDocument(doc *ActionDocument, now time.Time) {
 		}
 		if !old {
 			kept = append(kept, batch)
+			keptBatches[batch.ID] = true
 			for _, item := range batch.Items {
 				if item.DecisionEvent != "" {
 					liveEvents[item.DecisionEvent] = true
@@ -745,8 +828,8 @@ func pruneOwnerActionDocument(doc *ActionDocument, now time.Time) {
 		}
 	}
 	doc.Batches = kept
-	for event := range doc.Decisions {
-		if !liveEvents[event] {
+	for event, decision := range doc.Decisions {
+		if !liveEvents[event] && !keptBatches[decision.BatchID] {
 			delete(doc.Decisions, event)
 		}
 	}

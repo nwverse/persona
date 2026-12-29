@@ -93,8 +93,11 @@ func (d *Devices) QueryNodeTraces(ctx context.Context, q assistantwire.TraceQuer
 		limit = causaltrace.MaxQueryLimit
 	}
 	nodeReq := proto.CausalTraceQuery{
-		ID:    proto.CausalTraceQueryID(id),
-		Limit: limit,
+		Status:        q.Status,
+		MinDurationMS: q.MinDurationMS,
+		IncludeHealth: q.IncludeHealth,
+		ID:            proto.CausalTraceQueryID(id),
+		Limit:         limit,
 	}
 
 	outcomes := make([]nodeTraceOutcome, len(targets))
@@ -154,6 +157,7 @@ func queryOneNodeTraces(ctx context.Context, tgt nodeTraceTarget, req proto.Caus
 		spans: spans,
 		source: assistantwire.TraceSourceStatus{
 			Process: assistantwire.TraceProcessNode, Instance: tgt.machine, Outcome: assistantwire.TraceSourceOK, SpanCount: len(spans),
+			EarliestRetainedAt: res.EarliestRetainedAt, EvictedCount: res.EvictedCount,
 		},
 		truncated: res.Truncated,
 	}

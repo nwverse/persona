@@ -12,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -49,14 +51,17 @@ func (c *client) query(ctx context.Context, query string, out any) error {
 	req.Header.Set("Content-Type", "application/json")
 	res, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("%w: %v", errUnavailable, err)
+		return sanitizeTransportError(ctx, err, c.token)
 	}
 	defer res.Body.Close()
-	data, err = io.ReadAll(io.LimitReader(res.Body, 4<<20+1))
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
+	}()
+	data, err = io.ReadAll(io.LimitReader(res.Body, maxGraphQLBytes+1))
 	if err != nil {
-		return errUnavailable
+		return sanitizeTransportError(ctx, err, c.token)
 	}
-	if len(data) > 4<<20 {
+	if len(data) > maxGraphQLBytes {
 		return errors.New("monday returned an oversized response")
 	}
 	switch res.StatusCode {
@@ -70,12 +75,15 @@ func (c *client) query(ctx context.Context, query string, out any) error {
 	default:
 		return fmt.Errorf("monday returned HTTP %d", res.StatusCode)
 	}
+	if err := checkStrictJSONObject(data, maxGraphQLBytes, true); err != nil {
+		return errors.New("monday returned invalid GraphQL JSON")
+	}
 	var envelope graphqlResponse
 	if err := json.Unmarshal(data, &envelope); err != nil {
 		return errors.New("monday returned invalid GraphQL JSON")
 	}
 	if len(envelope.Errors) > 0 {
-		return errors.New("monday GraphQL rejected the operation: " + clipText(envelope.Errors[0].Message, 300))
+		return errors.New("monday GraphQL rejected the operation: " + clipText(redactSecrets(envelope.Errors[0].Message, c.token), 300))
 	}
 	if len(envelope.Data) == 0 || string(envelope.Data) == "null" {
 		return errors.New("monday returned no GraphQL data")
@@ -191,7 +199,13 @@ func (c *client) createItem(ctx context.Context, boardID int64, name string) (it
 	query := fmt.Sprintf(`mutation { create_item(board_id: %d, item_name: %s) { id name url } }`, boardID, nameJSON)
 	var out createPage
 	err := c.query(ctx, query, &out)
-	return out.CreateItem, err
+	if err != nil {
+		return item{}, err
+	}
+	if out.CreateItem.ID <= 0 {
+		return item{}, errors.New("monday returned no created item")
+	}
+	return out.CreateItem, nil
 }
 
 func (c *client) updateStatusColumn(ctx context.Context, boardID, itemID int64, columnID, label string) (item, error) {
@@ -203,12 +217,48 @@ func (c *client) updateStatusColumn(ctx context.Context, boardID, itemID int64, 
 	query := fmt.Sprintf(`mutation { change_multiple_column_values(board_id: %d, item_id: %d, column_values: %s) { id name url column_values { id text value } } }`, boardID, itemID, valueString)
 	var out updatePage
 	err := c.query(ctx, query, &out)
-	return out.ChangeMultipleColumnValues, err
+	if err != nil {
+		return item{}, err
+	}
+	if out.ChangeMultipleColumnValues.ID <= 0 {
+		return item{}, errors.New("monday returned no updated item")
+	}
+	return out.ChangeMultipleColumnValues, nil
 }
 
-func safeBoardLink(raw string) string {
+// safeBoardLink returns raw only when it is a clean HTTPS monday.com link that
+// carries no credentials, secret, or redaction trace. The optional token is
+// the configured monday API token; when present the link must be unchanged by
+// the shared redaction pipeline, and links containing userinfo, credential
+// query parameters, bare credentials or a redaction marker are always dropped.
+func safeBoardLink(raw string, tokens ...string) string {
+	token := ""
+	if len(tokens) > 0 {
+		token = tokens[0]
+	}
+	if raw == "" || len(raw) > 2048 || !utf8.ValidString(raw) || strings.TrimSpace(raw) != raw || strings.ContainsRune(raw, '\\') {
+		return ""
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) || isBiDiControl(r) || isInvisibleFormat(r) || isRemovableFormat(r) {
+			return ""
+		}
+	}
+	if cleanInlineText(raw) != raw || containsRedactionTrace(raw) {
+		return ""
+	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || (u.Hostname() != "monday.com" && !strings.HasSuffix(u.Hostname(), ".monday.com")) || u.User != nil {
+	if err != nil || u == nil || u.Opaque != "" || u.Scheme != "https" || u.User != nil || u.Host == "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	if host != "monday.com" && !strings.HasSuffix(host, ".monday.com") {
+		return ""
+	}
+	if port := u.Port(); port != "" && port != "443" {
+		return ""
+	}
+	if redactSecrets(raw, token) != raw {
 		return ""
 	}
 	return raw

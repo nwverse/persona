@@ -173,4 +173,35 @@ describe("coding Agents in the mixed feed", () => {
     expect(messagesTarget(["coding", "only-one"])).toBeUndefined();
     expect(targetKey({ kind: "coding", mid: "mac-1", sid: "sess-9" })).toBe(codingKey("mac-1", "sess-9"));
   });
+
+  it("omits a bot.home coding session when the bot is already shown in personal Agents (#42034)", () => {
+    const botAgent = agent("bot_1:endpoint", at(8), {
+      provider: "bot",
+      title: "Release bot",
+      bot: { machineId: "m1", sessionId: "home-1", status: "idle" },
+    });
+    const botHome = coding("m1", "home-1", 8, {
+      title: "Release home",
+      model: "claude-opus",
+      bot: { id: "bot_1", name: "Release bot", home: true },
+    });
+    const plain = coding("m1", "work-1", 7, { title: "Fix build" });
+    const base = input({
+      agents: [botAgent],
+      coding: [botHome, plain],
+      codingMix: true,
+    });
+
+    // Mixed feed with both personal Agents and coding Agents on: bot appears once (as agent), not twice.
+    const mixed = arrangeFeed(base);
+    expect(keys(mixed.rows)).toEqual(["agent:bot_1:endpoint", "coding:m1/work-1"]);
+
+    // Search matching both keeps only the personal Agent row; search matching only the coding session's model still finds it.
+    expect(keys(arrangeFeed({ ...base, query: "Release" }).rows)).toEqual(["agent:bot_1:endpoint"]);
+    expect(keys(arrangeFeed({ ...base, query: "claude-opus" }).rows)).toEqual(["coding:m1/home-1"]);
+
+    // When personal Agents are off or filtered to coding only, the bot's Home Chat stays reachable.
+    expect(keys(arrangeFeed({ ...base, mix: false }).rows)).toEqual(["coding:m1/home-1", "coding:m1/work-1"]);
+    expect(keys(arrangeFeed({ ...base, filter: "coding" }).rows)).toEqual(["coding:m1/home-1", "coding:m1/work-1"]);
+  });
 });

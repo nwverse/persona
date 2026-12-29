@@ -20,6 +20,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/claudemodels"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -142,7 +145,7 @@ func (n *Node) claudeModelAliasSettings(ctx context.Context, launcher, cwd, sett
 		launchEnv := managedEnv(managed)
 		defaults = managedClaudeModelDefaults(managed, launchEnv)
 		launcherDefault = claudeLauncherDefaultModelFor(managed.Model, launchEnv, disableSuffix)
-		preserveModelClears = managedClaudeUsesDefaultGatewayProfile(managed)
+		preserveModelClears = claudemodels.UsesDefaultProfile(managed)
 	}
 	settingsInherited, previous := claudeSettingsRouteHistory(env, model, launcherDefault)
 	explicit := aliases.Env()
@@ -477,30 +480,12 @@ func readModelSettingsKey(path string) ([]byte, error) {
 // that does gets the hooks as a plugin (hooksplugin.go), and nothing of the launcher's is replaced, a function's
 // --settings too, which no merge can see.
 
-// pluginWorktreeCwd identifies a working directory below the node's disposable plugin root. The scope helpers
-// resolve symlinks on both sides so a link out of the root keeps the user's normal startup behavior.
-func (n *Node) pluginWorktreeCwd(cwd string) bool {
-	return n.pluginWorktreeStartCwd(cwd) != ""
-}
-
-func (n *Node) pluginWorktreeStartCwd(cwd string) string {
-	if cwd == "" {
-		return ""
-	}
-	cwd = realPath(cwd)
-	rel, err := filepath.Rel(realPath(n.pluginWorktreesDir()), cwd)
-	if err != nil || rel == "." || !filepath.IsLocal(rel) {
-		return ""
-	}
-	return cwd
-}
-
 func (n *Node) pluginWorktreesDir() string {
 	root := n.dir
 	if root == "" {
 		root = identity.DataDir(n.home)
 	}
-	return filepath.Join(root, nodePluginsDir)
+	return filepath.Join(root, program.DirName)
 }
 
 func pluginCheckoutRoot(cwd, plugins string) string {
@@ -575,11 +560,11 @@ func claudeMdExcludes(s map[string]any) []string {
 // claudeSettings is the --settings a Claude Code launch passes. cwd is where Claude runs and resolves an alias's
 // relative settings path. Settings for a plugin worktree have their own filenames.
 func (n *Node) claudeSettings(ctx context.Context, launcher, ours, cwd string, configDir ...string) string {
-	return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, n.pluginWorktreeStartCwd(cwd), configDir...)
+	return n.mergeClaudeStartSettings(ctx, launcher, ours, cwd, claude.PluginWorktreeStartCwd(cwd, n.pluginWorktreesDir()), configDir...)
 }
 
 func (n *Node) mergeClaudeStartSettings(ctx context.Context, launcher, ours, cwd, worktreeCwd string, configDir ...string) string {
-	if m, ok := n.managedLauncher(launcher); ok {
+	if m, ok := n.managedLauncher(launcher); ok && !m.Local {
 		// A managed launcher has no settings file of its own, but its gateway and key must beat the user's global
 		// settings env (another gateway): put them in ours.
 		if path, err := n.mergeManagedStartSettings(launcher, m, ours, worktreeCwd, configDir...); err != nil {
@@ -591,7 +576,8 @@ func (n *Node) mergeClaudeStartSettings(ctx context.Context, launcher, ours, cwd
 	}
 	own := n.launcherOwnSettings(ctx, launcher)
 	if own == "" {
-		if worktreeCwd != "" && (launcher == "" || launcher == "claude") {
+		// A local launcher's settings are its program's: Persona's hooks and these exclusions only, as for plain claude.
+		if worktreeCwd != "" && (launcher == "" || launcher == "claude" || n.localLauncher(launcher)) {
 			if path, err := n.plainPluginWorktreeSettings(ours, worktreeCwd); err == nil {
 				return path
 			} else {
@@ -636,7 +622,10 @@ func (n *Node) launcherOwnSettings(ctx context.Context, launcher string) string 
 	if launcher == "" || launcher == "claude" {
 		return ""
 	}
-	if _, ok := n.managedLauncher(launcher); ok {
+	if l, ok := n.managedLauncher(launcher); ok {
+		if l.Local {
+			return settingsArg(l.Args) // registered: ours would replace it unless merged (its script's is not seen)
+		}
 		return "" // personad launch sets its environment and execs claude: no settings of its own
 	}
 	launcherCache.Lock()
@@ -680,16 +669,6 @@ func (n *Node) mergeLauncherStartSettings(launcher, own, ours, cwd, worktreeCwd 
 // "": the env alone, for a start whose hooks go in a plugin (hooksplugin.go).
 func (n *Node) mergeManagedSettings(launcher string, l proto.ManagedLauncher, ours string, configDir ...string) (string, error) {
 	return n.mergeManagedStartSettings(launcher, l, ours, "", configDir...)
-}
-
-// managedClaudeUsesDefaultGatewayProfile identifies custom gateways that leave profile selection to the node or shell.
-func managedClaudeUsesDefaultGatewayProfile(l proto.ManagedLauncher) bool {
-	if l.AgentType() != "claude" || anthropicEndpoint(managedBaseURL(l)) {
-		return false
-	}
-	return !slices.ContainsFunc(launcherEnvVars(l.Env), func(kv [2]string) bool {
-		return kv[0] == "CLAUDE_CONFIG_DIR"
-	})
 }
 
 func (n *Node) maskUserGatewayModelSettings(mine, env map[string]any, configDir ...string) {
@@ -790,7 +769,7 @@ func (n *Node) mergeManagedStartSettings(launcher string, l proto.ManagedLaunche
 		env[k] = ""
 		n.logf("launcher %s: the proxy in Claude's settings.json (%s) does not answer; it runs without it", launcher, k)
 	}
-	if managedClaudeUsesDefaultGatewayProfile(l) {
+	if claudemodels.UsesDefaultProfile(l) {
 		n.maskUserGatewayModelSettings(mine, env, configDir...)
 	}
 	if l.AgentType() == "claude" && !l.Withheld {
@@ -846,19 +825,9 @@ func writeSettings(dir, name string, out []byte) (string, error) {
 // readLauncherSettings reads what a launcher passes as --settings: a file (~ and $HOME are the home, a relative path
 // is from cwd) or, as Claude Code also takes it, the JSON itself.
 func readLauncherSettings(arg, cwd, home string) (map[string]any, error) {
-	s := strings.TrimSpace(arg)
-	var b []byte
-	if strings.HasPrefix(s, "{") {
-		b = []byte(s)
-	} else {
-		path := shellPath(s, home)
-		if !filepath.IsAbs(path) {
-			path = filepath.Join(cwd, path)
-		}
-		var err error
-		if b, err = os.ReadFile(path); err != nil {
-			return nil, err
-		}
+	b, err := launcherSettingsBytes(arg, cwd, home)
+	if err != nil {
+		return nil, err
 	}
 	var v map[string]any
 	if err := json.Unmarshal(b, &v); err != nil {
@@ -868,6 +837,18 @@ func readLauncherSettings(arg, cwd, home string) (map[string]any, error) {
 		v = map[string]any{}
 	}
 	return v, nil
+}
+
+func launcherSettingsBytes(arg, cwd, home string) ([]byte, error) {
+	s := strings.TrimSpace(arg)
+	if strings.HasPrefix(s, "{") {
+		return []byte(s), nil
+	}
+	path := shellPath(s, home)
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	return os.ReadFile(path)
 }
 
 // shellPath is a path from an alias's words (they come unexpanded) as the shell would read ~ and $HOME in it.

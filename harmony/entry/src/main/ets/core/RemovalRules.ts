@@ -23,6 +23,9 @@ export interface ConversationDeleteTarget {
   readonly isMain?: boolean;
   readonly isBackgroundSupervisor?: boolean;
   readonly isDirectionLead?: boolean;
+  readonly isPinned?: boolean;
+  readonly isGrouped?: boolean;
+  readonly archived?: boolean;
   readonly state?: string;
   readonly status?: string;
   readonly busy?: boolean;
@@ -122,6 +125,8 @@ export function canDeleteAssistantConversation(
   if (target.isMain === true) return false;
   if (target.isBackgroundSupervisor === true) return false;
   if (target.isDirectionLead === true) return false;
+  if (target.isPinned === true) return false;
+  if (target.isGrouped === true && target.archived !== true) return false;
   if (
     target.busy === true ||
     target.starting === true ||
@@ -232,7 +237,7 @@ export function mapRemovalError(
       isIdempotentSuccess: false
     };
   }
-  if (['main_conversation', 'background_supervisor', 'direction_lead', 'protected'].includes(normalized)) {
+  if (['main_conversation', 'background_supervisor', 'direction_lead', 'protected', 'conversation_protected'].includes(normalized)) {
     return {
       code: normalized,
       messageKey: 'conversation_delete_protected',

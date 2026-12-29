@@ -1,10 +1,12 @@
 package hub
 
 import (
-	"net/http"
-	"net/url"
+	"context"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/hubedge"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // The hub's update source (docs/operations/hub-update.md "Update source", #4522): where it reads latest.json and
@@ -12,29 +14,15 @@ import (
 // says otherwise without a new build, and update.proxy sends these requests alone through a proxy: the rest of what
 // the hub talks to never goes through it.
 
-const officialReleaseUpdateURL = updateprogram.OfficialReleaseUpdateURL
-
 // Where the update source came from (updateView.UpdateFrom).
 const (
 	updateFromConfig = updateprogram.UpdateFromConfig
 	updateFromBuild  = updateprogram.UpdateFromBuild
 )
 
-// updateSource is the effective release source and where it came from. Resolution lives in updateprogram; the root
-// keeps its lowercase fields for the channel selection and private-network tests.
-type updateSource struct {
-	url  string // where latest.json is, without a trailing slash; "" nowhere
-	from string // updateFromConfig or updateFromBuild; "" with no url
-	// proxy is update.proxy; nil: the environment's (HTTPS_PROXY…), as before there was a setting.
-	proxy *url.URL
-	// urlErr: update.url does not read, and there is no source (not the build's either: it is the one replaced).
-	// proxyErr: update.proxy does not read, and every check and download fails with it rather than going around it.
-	urlErr, proxyErr error
-}
-
-func (s updateSource) program() updateprogram.Source {
-	return updateprogram.Source{URL: s.url, From: s.from, Proxy: s.proxy, URLErr: s.urlErr, ProxyErr: s.proxyErr}
-}
+// updateSource is the effective release source and where it came from. Resolution and fields live in updateprogram;
+// the root keeps this short alias for its channel selection and tests.
+type updateSource = updateprogram.Source
 
 // updateSource is read again at every use: the tests give the hub its build after it was made.
 func (h *Hub) updateSource() updateSource {
@@ -46,12 +34,11 @@ func (h *Hub) updateSource() updateSource {
 	if h.cfg != nil {
 		in.ConfiguredURL, in.ConfiguredProxy = h.cfg.Update.URL, h.cfg.Update.Proxy
 	}
-	s := updateprogram.ResolveSource(in)
-	return updateSource{url: s.URL, from: s.From, proxy: s.Proxy, urlErr: s.URLErr, proxyErr: s.ProxyErr}
+	return updateprogram.ResolveSource(in)
 }
 
 // updateURL is where this hub looks for releases, or empty when there is no source.
-func (h *Hub) updateURL() string { return h.updateSource().url }
+func (h *Hub) updateURL() string { return h.updateSource().URL }
 
 // selfUpdates is Build.SelfUpdates with the update source hub.json may give.
 func (h *Hub) selfUpdates() bool {
@@ -60,13 +47,78 @@ func (h *Hub) selfUpdates() bool {
 	return b.SelfUpdates()
 }
 
-// proxyFor is the update client's Proxy: update.proxy for every request; one that does not read fails the request;
-// none, the environment's as before.
-func (u *updater) proxyFor(r *http.Request) (*url.URL, error) {
-	return updateprogram.ProxyFor(u.h.updateSource().program(), r)
+// hubPorts is all the updater sees of h.
+func (u *updater) hubPorts(h *Hub) updateprogram.HubPorts {
+	return updateprogram.HubPorts{
+		Activity: hubActivity{h}, Writers: hubWriters{h}, Notifier: hubNotifier{h}, Clients: h,
+		Store: func() updateprogram.SettingsStore { return h.store }, Config: func() updateprogram.HubConfig { return updateConfig(h.cfg) },
+		Version: func() string { return h.version }, Build: func() update.Build { return h.build }, Logf: h.logf, Lang: h.userLang,
+		RequestLang: h.requestLang, Requester: upgradeRequestedBy, CheckObjectKeys: checkUniqueObjectKeys, Lifetime: func() context.Context { return h.deployCtx }, Process: h.process, Layers: h.layerInputs,
+		Source: h.updateSource, SelfUpdates: h.selfUpdates, Admission: h.admissionPolicy,
+		ManagerPlatforms: h.developmentManagerPlatforms, ComputerPlatforms: h.developmentComputerPlatforms,
+		Slot: func() *hubedge.Slot { return h.slot }, ControlPath: ControlPath,
+		Stopping: u.cutoverShutdown.Store, Stop: func() context.CancelFunc { return u.requestCutoverStop },
+		CutoverRegistry: hubCutoverRegistry, CutoverPolicy: hubCutoverPolicy, CutoverCompatibility: hubCutoverCompatibility,
+		ManagerReady: h.builtinManagerReady, ChildFailed: h.bus.childProbation.WakeIf,
+		ChildStep: func(gen int64, deadline time.Time, dbOK bool) (bool, string) {
+			return h.bus.childProbation.EvaluateConfirmStep(time.Now(), gen, deadline, dbOK, h.busConnOf(busAssistant) != nil, h.bus.handover.IsHolding(busAssistant))
+		},
+		MirrorSent: func(ctx context.Context) error {
+			if h.push == nil {
+				return nil
+			}
+			return h.push.mirrorSent(ctx)
+		},
+		NodesDue: h.queueDevicesConfig, ReloadLocalNode: syncLocalNode,
+	}
 }
 
-// logSource says at the start what hub.json's update section changes, and what in it does not read.
-func (u *updater) logSource() {
-	updateprogram.LogSource(u.h.updateSource().program(), u.h.logf)
+func updateConfig(c *Config) updateprogram.HubConfig {
+	if c == nil {
+		return updateprogram.HubConfig{}
+	}
+	return updateprogram.HubConfig{
+		Present: true, Listen: c.Listen, PrivateOnly: c.Security.PrivateNetworkOnly, AutoUpdateNodes: c.AutoUpdateNodes, Development: c.Update.Development,
+		DatabaseConfig: updateprogram.DatabaseConfig{Dir: c.dir, DatabaseURL: c.DatabaseURL, AssistantExternal: c.Assistant.External,
+			AssistantStartsBuiltin: c.Assistant.StartsBuiltin(), AssistantServiceBound: c.Assistant.ServiceBound()},
+	}
+}
+
+type (
+	hubActivity struct{ h *Hub }
+	hubWriters  struct{ h *Hub }
+	hubNotifier struct{ h *Hub }
+)
+
+func (a hubActivity) Busy() []busyItem { return a.h.updateBusy() }
+func (a hubActivity) RefusalBusy(refusal error, shown []busyItem) []busyItem {
+	return a.h.idleRefusalBusy(refusal, shown)
+}
+func (a hubActivity) CheckIdle(reserve bool) error { return a.h.verifyIdleRoster(reserve) }
+func (a hubActivity) CheckAssistantIdle() error {
+	return a.h.assistantProc.Ask(func() error {
+		return a.h.verifyIdleOf(true, func(owner string) bool { return owner == busAssistant })
+	})
+}
+
+func (w hubWriters) PauseForSwitch(ctx context.Context) error { return w.h.pauseForSwitch(ctx) }
+func (w hubWriters) PauseAll(ctx context.Context) error       { return w.h.pauseDevelopmentWriters(ctx) }
+func (w hubWriters) Resume()                                  { w.h.resumeDevelopmentWriters() }
+
+func (n hubNotifier) Broadcast(view updateView) { n.h.broadcast(newHubUpdateEvent(view)) }
+func (n hubNotifier) Push(title, body string) {
+	n.h.push.send(map[string]any{"aps": map[string]any{
+		"alert": map[string]any{"title": title, "body": body}, "sound": "default", "thread-id": "hub_update",
+	}}, "hub_update", nil)
+}
+
+// nodesEnabled is false without an updater: the persisted deployment policy has not been read.
+func (u *updater) nodesEnabled() bool { return u != nil && u.Coordinator.NodesEnabled() }
+
+func (u *updater) start(ctx context.Context) { u.Coordinator.Start(ctx, u.controlledBoot != nil) }
+
+func (u *updater) freshRelease(ctx context.Context) {
+	if u != nil {
+		u.Coordinator.FreshRelease(ctx)
+	}
 }

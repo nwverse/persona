@@ -26,6 +26,9 @@
 # Then herdr (the default engine, docs/integrations/engines.md) if this computer has none: herdr's own installer puts it in
 # ~/.local/bin, where the node looks. PERSONA_SKIP_HERDR=1 leaves it out (Orca / Herdr App machines); a failed herdr
 # install only warns. scripts/deploy/ensure-herdr.sh does the same for deploy.sh: keep the two in step.
+# When this computer will run Agents (not a hub-only container where PERSONA_LOCAL_NODE=0), it also installs Claude Code
+# via https://claude.ai/install.sh when missing (PERSONA_SKIP_AGENT_CLIS=1 or PERSONA_SKIP_CLAUDE=1 skips it; failures only
+# warn). Set PERSONA_INSTALL_CODEX=1 to also install Codex CLI via npm into ~/.local when npm is present.
 set -eu
 
 # >>> install language (scripts/deploy.sh reads this block with admin access; keep it POSIX sh and self-contained)
@@ -41,7 +44,7 @@ install_language() {
 
 # install_text <key>: print the text for key in INSTALL_LANG. Keys and all three translations live in this block.
 # Catalog entries are printed as data: install_format, not this lookup, substitutes their placeholders.
-INSTALL_TEXT_KEYS="admin_help admin_choose admin_invalid_choice admin_cidrs admin_any_confirm admin_any_fallback admin_reminder admin_reminder_if_hub lang_invalid unknown_option pair_hub_conflict pair_listen_conflict role_invalid admin_access_invalid state_conflict python_required state_symlink_unavailable legacy_command_directory artifact_missing unsupported_os unsupported_arch gzip_required fetch_required checksum_tool_required download_failed checksum_missing checksum_mismatch unpack_failed empty_binary create_dest_failed write_failed install_failed release_program_required release_program_kept node_link_required unknown_version program_installed not_on_path herdr_already herdr_installing herdr_installed herdr_failed node_connect_help node_connect_choose node_pair_prompt mac_connector node_switch_warning node_stays_warning hub_found hub_one_only install_node_confirm run_hub_confirm connect_node_confirm hub_setup_next hub_setup_incomplete hub_upgraded hub_run_next messaging_connectors other_computers edition_kept edition_unknown"
+INSTALL_TEXT_KEYS="admin_help admin_choose admin_invalid_choice admin_cidrs admin_any_confirm admin_any_fallback admin_reminder admin_reminder_if_hub lang_invalid unknown_option option_value_required pair_hub_conflict pair_listen_conflict role_invalid admin_access_invalid state_conflict python_required state_symlink_unavailable legacy_command_directory artifact_missing unsupported_os unsupported_arch harmony_sign harmony_herdr gzip_required fetch_required checksum_tool_required download_failed checksum_missing checksum_mismatch unpack_failed empty_binary create_dest_failed write_failed install_failed release_program_required release_program_kept node_link_required unknown_version program_installed not_on_path herdr_already herdr_installing herdr_installed herdr_failed claude_already claude_installing claude_installed claude_failed codex_already codex_installing codex_installed codex_skipped_no_npm codex_failed node_connect_help node_connect_choose node_pair_prompt mac_connector node_switch_warning node_stays_warning hub_found hub_one_only install_node_confirm run_hub_confirm connect_node_confirm hub_setup_next hub_setup_incomplete hub_upgraded hub_run_next messaging_connectors other_computers edition_kept edition_unknown"
 # shellcheck disable=SC2183 # Catalog entries are format strings; install_format supplies their arguments.
 install_text() {
 	case "$INSTALL_LANG:$1" in
@@ -99,6 +102,9 @@ TEXT
 	en:unknown_option) printf '%s' 'personad: unknown option %s (--node [--pair <link> [--machine <id>] | --listen [addr] [--addr <host>]], --hub, --core | --full, --admin-access <loopback|lan|cidrs|any>, --admin-cidrs a,b, --lang <en|zh-Hans|ja>)' ;;
 	zh-Hans:unknown_option) printf '%s' 'personad：未知选项 %s（可用：--node [--pair <链接> [--machine <id>] | --listen [地址] [--addr <主机>]]、--hub、--core | --full、--admin-access <loopback|lan|cidrs|any>、--admin-cidrs a,b、--lang <en|zh-Hans|ja>）' ;;
 	ja:unknown_option) printf '%s' 'personad：不明なオプション %s（使用可能：--node [--pair <リンク> [--machine <id>] | --listen [アドレス] [--addr <ホスト>]]、--hub、--core | --full、--admin-access <loopback|lan|cidrs|any>、--admin-cidrs a,b、--lang <en|zh-Hans|ja>）' ;;
+	en:option_value_required) printf '%s' 'personad: %s requires a value' ;;
+	zh-Hans:option_value_required) printf '%s' 'personad：%s 需要参数值' ;;
+	ja:option_value_required) printf '%s' 'personad：%s には値が必要です' ;;
 	en:pair_hub_conflict) printf '%s' 'personad: --pair / --listen are for the node service, not --hub' ;;
 	zh-Hans:pair_hub_conflict) printf '%s' 'personad：--pair / --listen 用于 node 服务，不能和 --hub 一起使用' ;;
 	ja:pair_hub_conflict) printf '%s' 'personad：--pair / --listen は node サービス用で、--hub では使用できません' ;;
@@ -132,6 +138,12 @@ TEXT
 	en:unsupported_arch) printf '%s' 'personad: no build for %s' ;;
 	zh-Hans:unsupported_arch) printf '%s' 'personad：没有适用于 %s 的构建' ;;
 	ja:unsupported_arch) printf '%s' 'personad：%s 用のビルドはありません' ;;
+	en:harmony_sign) printf '%s' 'Could not sign %s on HarmonyOS. Run brew install ohos-selfsign or install binary-sign-tool from the SDK and try again.' ;;
+	zh-Hans:harmony_sign) printf '%s' '鸿蒙电脑无法为 %s 自签名。请运行 brew install ohos-selfsign 或安装 SDK 的 binary-sign-tool 后重试。' ;;
+	ja:harmony_sign) printf '%s' 'HarmonyOS で %s に署名できません。brew install ohos-selfsign を実行するか SDK の binary-sign-tool をインストールして再試行してください。' ;;
+	en:harmony_herdr) printf '%s' 'Install herdr in HiShell with brew install herdr before using Agents.' ;;
+	zh-Hans:harmony_herdr) printf '%s' '请先在 HiShell 运行 brew install herdr 再使用智能体。' ;;
+	ja:harmony_herdr) printf '%s' 'エージェントを使う前に HiShell で brew install herdr を実行してください。' ;;
 	en:gzip_required) printf '%s' 'personad: gzip is required to unpack the download' ;;
 	zh-Hans:gzip_required) printf '%s' 'personad：解压下载内容需要 gzip' ;;
 	ja:gzip_required) printf '%s' 'personad：ダウンロードしたファイルの展開には gzip が必要です' ;;
@@ -201,6 +213,33 @@ TEXT
 	en:herdr_failed) printf '%s' 'personad: warning: could not install herdr; install it yourself (https://herdr.dev) before using Agents on this computer' ;;
 	zh-Hans:herdr_failed) printf '%s' 'personad：警告：无法安装 herdr；在这台电脑上使用 Agents 前，请自行安装（https://herdr.dev）' ;;
 	ja:herdr_failed) printf '%s' 'personad：警告：herdr をインストールできませんでした。このコンピュータで Agents を使う前に https://herdr.dev からインストールしてください' ;;
+	en:claude_already) printf '%s' 'claude: already installed' ;;
+	zh-Hans:claude_already) printf '%s' 'claude：已经安装' ;;
+	ja:claude_already) printf '%s' 'claude：インストール済みです' ;;
+	en:claude_installing) printf '%s' 'claude: not found, installing Claude Code (PERSONA_SKIP_AGENT_CLIS=1 skips this)' ;;
+	zh-Hans:claude_installing) printf '%s' 'claude：未找到，正在安装 Claude Code（PERSONA_SKIP_AGENT_CLIS=1 可跳过）' ;;
+	ja:claude_installing) printf '%s' 'claude：見つからないため Claude Code をインストールします（PERSONA_SKIP_AGENT_CLIS=1 で省略できます）' ;;
+	en:claude_installed) printf '%s' 'claude: installed' ;;
+	zh-Hans:claude_installed) printf '%s' 'claude：安装完成' ;;
+	ja:claude_installed) printf '%s' 'claude：インストールしました' ;;
+	en:claude_failed) printf '%s' 'personad: warning: could not install Claude Code; install it from Persona or run curl -fsSL https://claude.ai/install.sh | bash' ;;
+	zh-Hans:claude_failed) printf '%s' 'personad：警告：无法安装 Claude Code；可稍后在 Persona 内一键安装，或运行 curl -fsSL https://claude.ai/install.sh | bash' ;;
+	ja:claude_failed) printf '%s' 'personad：警告：Claude Code をインストールできませんでした。後で Persona から自動インストールするか curl -fsSL https://claude.ai/install.sh | bash を実行してください' ;;
+	en:codex_already) printf '%s' 'codex: already installed' ;;
+	zh-Hans:codex_already) printf '%s' 'codex：已经安装' ;;
+	ja:codex_already) printf '%s' 'codex：インストール済みです' ;;
+	en:codex_installing) printf '%s' 'codex: not found, installing Codex CLI via npm into ~/.local' ;;
+	zh-Hans:codex_installing) printf '%s' 'codex：未找到，正在通过 npm 安装 Codex CLI 到 ~/.local' ;;
+	ja:codex_installing) printf '%s' 'codex：見つからないため npm で Codex CLI を ~/.local にインストールします' ;;
+	en:codex_installed) printf '%s' 'codex: installed' ;;
+	zh-Hans:codex_installed) printf '%s' 'codex：安装完成' ;;
+	ja:codex_installed) printf '%s' 'codex：インストールしました' ;;
+	en:codex_skipped_no_npm) printf '%s' 'codex: skipped (npm not found; install Node.js 22+ and then install Codex CLI from Persona)' ;;
+	zh-Hans:codex_skipped_no_npm) printf '%s' 'codex：已跳过（未找到 npm；安装 Node.js 22+ 后可在 Persona 内一键安装 Codex CLI）' ;;
+	ja:codex_skipped_no_npm) printf '%s' 'codex：スキップしました（npm が見つかりません。Node.js 22+ を入れた後 Persona からインストールできます）' ;;
+	en:codex_failed) printf '%s' 'personad: warning: could not install Codex CLI; install it later from Persona or run npm install -g @openai/codex' ;;
+	zh-Hans:codex_failed) printf '%s' 'personad：警告：无法安装 Codex CLI；可稍后在 Persona 内安装，或运行 npm install -g @openai/codex' ;;
+	ja:codex_failed) printf '%s' 'personad：警告：Codex CLI をインストールできませんでした。後で Persona からインストールするか npm install -g @openai/codex を実行してください' ;;
 	en:node_connect_help) printf '%s' 'How should this computer connect to the hub?\n  1) This computer connects to the hub: run personad hub pair --machine <this computer id> --add on the hub and paste the link here (laptops and computers behind NAT)\n  2) The hub connects here: listen on this computer and paste the printed link into Hub Admin > Computers > Add Computer > Hub connects here (servers with a stable address)' ;;
 	zh-Hans:node_connect_help) printf '%s' '这台电脑怎么和 hub 连？\n  1) 我去连 hub：在 hub 机器上运行 personad hub pair --machine <这台的 id> --add，把拿到的链接粘贴过来（笔记本、在 NAT 后面的电脑）\n  2) 让 hub 来连：这台监听一个端口，打印一条链接粘贴到 hub 管理界面「电脑 › 添加电脑 › hub 来连」（服务器、地址固定的电脑）' ;;
 	ja:node_connect_help) printf '%s' 'このコンピュータを hub にどう接続しますか？\n  1) このコンピュータから hub へ接続：hub で personad hub pair --machine <このコンピュータの id> --add を実行し、リンクを貼り付けます（ノート PC、NAT 内のコンピュータ）\n  2) hub からこのコンピュータへ接続：ここでポートを待ち受け、表示されたリンクを hub 管理画面の「コンピュータ › コンピュータを追加 › hub から接続」に貼り付けます（固定アドレスのサーバー）' ;;
@@ -387,24 +426,44 @@ LISTEN_SET="${PERSONA_LISTEN:+1}"
 EDITION="${PERSONA_EDITION:-}"
 while [ $# -gt 0 ]; do
 	case "$1" in
-	--admin-access) ADMIN_ACCESS="${2:-}" && shift ;;
-	--admin-access=*) ADMIN_ACCESS="${1#*=}" ;;
-	--admin-cidrs) ADMIN_CIDRS="${2:-}" && shift ;;
-	--admin-cidrs=*) ADMIN_CIDRS="${1#*=}" ;;
+	--admin-access)
+		[ $# -ge 2 ] && [ -n "$2" ] || { warn option_value_required "$1" && exit 2; }
+		ADMIN_ACCESS="$2"; shift ;;
+	--admin-access=*)
+		[ -n "${1#*=}" ] || { warn option_value_required "${1%%=*}" && exit 2; }
+		ADMIN_ACCESS="${1#*=}" ;;
+	--admin-cidrs)
+		[ $# -ge 2 ] && [ -n "$2" ] || { warn option_value_required "$1" && exit 2; }
+		ADMIN_CIDRS="$2"; shift ;;
+	--admin-cidrs=*)
+		[ -n "${1#*=}" ] || { warn option_value_required "${1%%=*}" && exit 2; }
+		ADMIN_CIDRS="${1#*=}" ;;
 	--node) ROLE=node ;;
 	--hub) ROLE=hub ;;
 	--core) EDITION=core ;;
 	--full) EDITION=full ;;
-	--pair) PAIR="${2:-}" && shift ;;
-	--pair=*) PAIR="${1#*=}" ;;
-	--machine) MACHINE="${2:-}" && shift ;;
-	--machine=*) MACHINE="${1#*=}" ;;
+	--pair)
+		[ $# -ge 2 ] && [ -n "$2" ] || { warn option_value_required "$1" && exit 2; }
+		PAIR="$2"; shift ;;
+	--pair=*)
+		[ -n "${1#*=}" ] || { warn option_value_required "${1%%=*}" && exit 2; }
+		PAIR="${1#*=}" ;;
+	--machine)
+		[ $# -ge 2 ] && [ -n "$2" ] || { warn option_value_required "$1" && exit 2; }
+		MACHINE="$2"; shift ;;
+	--machine=*)
+		[ -n "${1#*=}" ] || { warn option_value_required "${1%%=*}" && exit 2; }
+		MACHINE="${1#*=}" ;;
 	--listen)
 		LISTEN_SET=1
-		case "${2:-}" in '' | -*) ;; *) LISTEN="$2" && shift ;; esac ;;
-	--listen=*) LISTEN_SET=1 && LISTEN="${1#*=}" ;;
-	--addr) ADDRS="${ADDRS:-} ${2:-}" && LISTEN_SET=1 && shift ;;
-	--addr=*) ADDRS="${ADDRS:-} ${1#*=}" && LISTEN_SET=1 ;;
+		case "${2:-}" in '' | -*) ;; *) LISTEN="$2"; shift ;; esac ;;
+	--listen=*) LISTEN_SET=1; LISTEN="${1#*=}" ;;
+	--addr)
+		[ $# -ge 2 ] && [ -n "$2" ] || { warn option_value_required "$1" && exit 2; }
+		ADDRS="${ADDRS:-} $2"; LISTEN_SET=1; shift ;;
+	--addr=*)
+		[ -n "${1#*=}" ] || { warn option_value_required "${1%%=*}" && exit 2; }
+		ADDRS="${ADDRS:-} ${1#*=}"; LISTEN_SET=1 ;;
 	--lang) shift ;;
 	--lang=*) ;;
 	*) warn unknown_option "$1" && exit 2 ;;
@@ -438,6 +497,16 @@ lexical_path() {
 
 DL="${PERSONA_DL:-@PERSONA_DL@}"
 HERDR_INSTALL="${PERSONA_HERDR_INSTALL:-https://herdr.dev/install.sh}"
+CLAUDE_INSTALL="${PERSONA_CLAUDE_INSTALL:-https://claude.ai/install.sh}"
+system=$(uname -s)
+harmony=
+case "$system" in
+HarmonyOS | OpenHarmony)
+	harmony=1
+	PATH="$PATH:$HOME/.harmonybrew/bin:$HOME/.harmonybrew/sbin:/data/app/bin:/data/service/hnp/bin"
+	export PATH
+	;;
+esac
 STATE="${PERSONA_HOME:-}"
 if [ -z "$STATE" ]; then
     if { [ -e "$HOME/.persona" ] || [ -L "$HOME/.persona" ]; } && { [ -e "$LEGACY_ROOT" ] || [ -L "$LEGACY_ROOT" ]; }; then
@@ -448,7 +517,9 @@ fi
 # The published installer embeds the same credential-free service resolver used by deploy.sh.
 IDENTITY_CODE='@PERSONA_IDENTITY@'
 identity_script="$(dirname "$0")/../persona_identity.py"
-if [ -f "$identity_script" ]; then
+if [ -n "$harmony" ]; then
+    : # HiShell has no service profiles to resolve and may lack Python.
+elif [ -f "$identity_script" ]; then
     resolved=$(python3 "$identity_script" --service "${ROLE:-auto}") || exit $?
     STATE="$resolved"
 elif [ "$IDENTITY_CODE" != '@''PERSONA_IDENTITY@' ]; then
@@ -511,8 +582,8 @@ artifact_name() {
     fail artifact_missing "$current.gz"
 }
 
-case "$(uname -s)" in
-Linux) os=linux ;;
+case "$system" in
+Linux | HarmonyOS | OpenHarmony) os=linux ;;
 Darwin) os=darwin ;;
 *) fail unsupported_os "$(uname -s)" ;;
 esac
@@ -521,6 +592,19 @@ x86_64 | amd64) arch=amd64 ;;
 arm64 | aarch64) arch=arm64 ;;
 *) fail unsupported_arch "$(uname -m)" ;;
 esac
+if [ -n "$harmony" ] && [ "$arch" != arm64 ]; then fail unsupported_arch "$(uname -m)"; fi
+
+# Sign the verified temporary file before publication or any version probe.
+sign_download() {
+	[ -n "$harmony" ] || return 0
+	if command -v selfsign >/dev/null 2>&1; then
+		selfsign "$1" || fail harmony_sign "${1##*/}"
+	elif command -v binary-sign-tool >/dev/null 2>&1; then
+		binary-sign-tool sign -selfSign 1 -inFile "$1" -outFile "$1" || fail harmony_sign "${1##*/}"
+	else
+		fail harmony_sign "${1##*/}"
+	fi
+}
 name="personad-$os-$arch"
 archive="$name.gz"
 command -v gzip >/dev/null 2>&1 || fail gzip_required
@@ -592,6 +676,7 @@ fetch_checked() {
 	[ "$(sum "$tmp/$archive")" = "$want" ] || fail checksum_mismatch "$archive"
 	gzip -dc "$tmp/$archive" > "$tmp/$1" || fail unpack_failed "$archive"
 	[ -s "$tmp/$1" ] || fail empty_binary "$archive"
+	sign_download "$tmp/$1"
 }
 
 # place <name> <installed as>: puts $tmp/<name> (fetch_checked) in $DEST.
@@ -720,6 +805,10 @@ else
 	version="$("$DEST/personad" version 2>/dev/null || install_text unknown_version)"
 	say program_installed personad "$version" "$DEST/personad"
 fi
+# Older releases run the sandbox through the installed server.
+if [ "$os" = linux ] && in_release "persona-sandbox-init-$os-$arch"; then
+	get "persona-sandbox-init-$os-$arch" persona-sandbox-init
+fi
 # What is installed here is this edition from now on (EDITION_MARK).
 if [ "$EDITION" = core ]; then
 	printf 'core\n' > "$EDITION_MARK" || fail write_failed "$EDITION_MARK"
@@ -743,12 +832,59 @@ if [ "${PERSONA_SKIP_HERDR:-}" = 1 ]; then
 	:
 elif has_herdr; then
 	say herdr_already
+elif [ -n "$harmony" ]; then
+	if command -v brew >/dev/null 2>&1 && brew install herdr && has_herdr; then
+		say herdr_installed
+	else
+		warn harmony_herdr
+	fi
 else
 	say herdr_installing
 	if fetch "$HERDR_INSTALL" "$tmp/herdr-install.sh" && sh "$tmp/herdr-install.sh" && has_herdr; then
 		say herdr_installed
 	else
 		warn herdr_failed
+	fi
+fi
+
+# Best-effort cold-start Agent CLI setup (never blocks install.sh; skipped on hub-only Docker
+# images with PERSONA_LOCAL_NODE=0, HarmonyOS HiShell, or when PERSONA_SKIP_AGENT_CLIS=1).
+has_cli() {
+	command -v "$1" >/dev/null 2>&1 && return 0
+	for d in "$HOME/.local/bin" "$HOME/bin" "$HOME/.claude/local" /opt/homebrew/bin /usr/local/bin; do
+		[ -x "$d/$1" ] && return 0
+	done
+	return 1
+}
+if [ "${PERSONA_SKIP_AGENT_CLIS:-}" != 1 ] && [ "${PERSONA_LOCAL_NODE:-1}" != 0 ] && [ -z "$harmony" ]; then
+	if [ "${PERSONA_SKIP_CLAUDE:-}" = 1 ] || { [ "${PERSONA_SKIP_HERDR:-}" = 1 ] && [ "${PERSONA_INSTALL_CLAUDE:-}" != 1 ]; }; then
+		:
+	elif has_cli claude; then
+		say claude_already
+	elif command -v bash >/dev/null 2>&1; then
+		say claude_installing
+		if fetch "$CLAUDE_INSTALL" "$tmp/claude-install.sh" && bash "$tmp/claude-install.sh" && has_cli claude; then
+			say claude_installed
+		else
+			warn claude_failed
+		fi
+	else
+		warn claude_failed
+	fi
+	if [ "${PERSONA_INSTALL_CODEX:-}" = 1 ]; then
+		if has_cli codex; then
+			say codex_already
+		elif command -v npm >/dev/null 2>&1; then
+			say codex_installing
+			mkdir -p "$HOME/.local/bin"
+			if npm install -g --prefix "$HOME/.local" --no-audit --no-fund @openai/codex && has_cli codex; then
+				say codex_installed
+			else
+				warn codex_failed
+			fi
+		else
+			say codex_skipped_no_npm
+		fi
 	fi
 fi
 # fetch_link puts persona-link (the connector, Persona Link) at $DEST/persona-link, checked against SHA256SUMS like
@@ -762,6 +898,7 @@ fetch_link() {
 	[ -n "$lwant" ] || { warn checksum_missing "$larchive" && return 1; }
 	[ "$(sum "$tmp/$larchive")" = "$lwant" ] || { warn checksum_mismatch "$larchive" && return 1; }
 	gzip -dc "$tmp/$larchive" > "$tmp/$lname" && [ -s "$tmp/$lname" ] || { warn unpack_failed "$larchive" && return 1; }
+	sign_download "$tmp/$lname"
 	cp "$tmp/$lname" "$DEST/.persona-link.new" && chmod 755 "$DEST/.persona-link.new" && mv -f "$DEST/.persona-link.new" "$DEST/persona-link" ||
 		{ warn install_failed "$DEST/persona-link" && return 1; }
     compat_command persona-link
@@ -826,6 +963,7 @@ install_node() {
 		return 0
 	fi
 	"$DEST/persona-link" install "$@" || return 1
+	[ -z "$harmony" ] || return 0 # HiShell runs the two foreground commands printed by install.
 	switch_node
 }
 

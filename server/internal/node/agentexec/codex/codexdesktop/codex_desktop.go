@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -283,6 +284,22 @@ func (n *Driver) InterruptCodexDesktop(ctx context.Context, src Source) error {
 	}
 	n.notifyCodex()
 	return nil
+}
+
+// chatTurn interrupts the turn of one chat of the App.
+type chatTurn struct {
+	driver *Driver
+	chat   Source
+}
+
+// ChatTurn is the interrupter of the chat src. The App answers that it took the request, not that the turn ended.
+func (n *Driver) ChatTurn(src Source) agentexec.Interrupter { return chatTurn{n, src} }
+
+func (t chatTurn) Interrupt(ctx context.Context, _ agentexec.Binding, _ agentexec.InterruptRequest) (agentexec.InterruptOutcome, error) {
+	if err := t.driver.InterruptCodexDesktop(ctx, t.chat); err != nil {
+		return 0, err
+	}
+	return agentexec.InterruptRequested, nil
 }
 
 // The Codex App's threads are listed like its sidebar: grouped by its projects, newest first, and those of the last
@@ -987,26 +1004,32 @@ func AppThreadOrigin(t AppThread) Origin {
 	return appThreadCodexOrigin(t)
 }
 
+// AppThreadOriginParts classifies a row from its raw thread_source, source and
+// originator columns, for callers that do not hold the AppThread DTO.
+func AppThreadOriginParts(threadSource, source, originator string) Origin {
+	ts := strings.TrimSpace(threadSource)
+	src := strings.TrimSpace(source)
+	o := codexOrigin{
+		desktop:      true,
+		agentCreated: ts == "agent_created_thread",
+		exec:         src == "exec" || originator == "codex_exec" || strings.HasPrefix(originator, "codex_sdk"),
+		sub:          ts == "subagent",
+	}
+	if !strings.HasPrefix(src, "{") {
+		o.sub = o.sub || src == "subagent"
+		return o
+	}
+	var sub bool
+	o.parent, o.guardian, sub = CodexSourceObject(json.RawMessage(src))
+	o.sub = o.sub || sub
+	return o
+}
+
 // origin keeps the moved bodies' lowercase codexOrigin surface for an App row.
 func (t AppThread) origin() codexOrigin { return appThreadCodexOrigin(t) }
 
 func appThreadCodexOrigin(t AppThread) codexOrigin {
-	threadSource := strings.TrimSpace(t.threadSource)
-	source := strings.TrimSpace(t.source)
-	o := codexOrigin{
-		desktop:      true,
-		agentCreated: threadSource == "agent_created_thread",
-		exec:         source == "exec" || t.originator == "codex_exec" || strings.HasPrefix(t.originator, "codex_sdk"),
-		sub:          threadSource == "subagent",
-	}
-	if !strings.HasPrefix(source, "{") {
-		o.sub = o.sub || source == "subagent"
-		return o
-	}
-	var sub bool
-	o.parent, o.guardian, sub = CodexSourceObject(json.RawMessage(source))
-	o.sub = o.sub || sub
-	return o
+	return AppThreadOriginParts(t.threadSource, t.source, t.originator)
 }
 
 // The model and effort a chat of the Codex App runs its next turn with, changed from the phone (#5575) as with the
@@ -1146,13 +1169,7 @@ func (n *Driver) CodexDesktopModes(ctx context.Context, id string, src Source, m
 		return err
 	}
 	if n.state != nil && (pending.desktopPendingModel != "" || pending.desktopPendingEffort != "") {
-		n.state.Update(id, func(cur *DesktopPending) bool {
-			if cur.desktopPendingModel != pending.desktopPendingModel || cur.desktopPendingEffort != pending.desktopPendingEffort {
-				return false
-			}
-			cur.desktopPendingModel, cur.desktopPendingEffort = "", ""
-			return true
-		})
+		n.state.ConfirmSettings(id, pending.desktopPendingModel, pending.desktopPendingEffort)
 	}
 	return nil
 }
@@ -1411,7 +1428,10 @@ func (n *Driver) submitDesktopQuestion(ctx context.Context, session string, t *T
 	}
 	if len(t.held) != 0 || t.recentlyStarted(mark) || (working && turn == "") {
 		if canWait {
-			return codexAnswerWaiting("Waiting for the Codex App to receive this answer.", "native_unavailable")
+			if len(t.held) != 0 {
+				return codexAnswerWaiting("Another delivery is using this Agent.", "delivery_busy")
+			}
+			return codexAnswerWaiting("Waiting for the current Codex turn.", "working")
 		}
 		return refusal("codex_busy", "Codex is still working. Wait for this turn to finish, then answer again.", nil)
 	}
@@ -1438,8 +1458,11 @@ func (n *Driver) submitDesktopQuestion(ctx context.Context, session string, t *T
 		if turn != "" {
 			params.ExpectedTurnID = turn
 		} else if c != nil && allowNative {
-			if c != owner || (thread.status != proto.StatusIdle && thread.status != proto.StatusDone) {
-				return codexAnswerWaiting("Waiting for the current Codex turn.", "native_unavailable")
+			if c != owner {
+				return codexAnswerWaiting("The writer changed.", "protocol_unavailable")
+			}
+			if thread.status != proto.StatusIdle && thread.status != proto.StatusDone {
+				return codexAnswerWaiting("Waiting for the current Codex turn.", "working")
 			}
 			// Start on this same, verified idle owner. General chat sending may
 			// switch to a follower or enqueue if the owner changes.

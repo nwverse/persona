@@ -1,7 +1,6 @@
 package persona.core.contracts
 
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.encodeToJsonElement
@@ -9,6 +8,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -16,7 +16,7 @@ import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantConfigUpdateSerializer
 
 /**
- * Regression for #36078: AssistantConfigUpdate's 88-field generated serializer was one
+ * Regression for #36078: AssistantConfigUpdate's 89-field generated serializer was one
  * >10k-code-unit deserialize() that ART leaves interpreted. It is now split into nine small
  * projection groups behind [AssistantConfigUpdateSerializer]. The split must not lose,
  * rename or reorder a wire field, so the flattened descriptor is pinned to the exact wire
@@ -29,6 +29,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "main_tasks_quiet", "main_background_folded", "recent_task_chats",
         "conversation_tag_filters", "conversation_groups", "next_suggestions",
         "main_supervises_own_tasks", "close_ended_terminals", "default_permission_mode",
+        "permission_tier",
         "agent_card_supervision", "agent_cards_to_owner", "owner_reply_approval",
         "persistent_owner_action_cards", "owner_reply_approval_phrases",
         "conversation_order", "dashboards", "auto_supervision_messages",
@@ -37,8 +38,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "supervision_dedup_window_minutes", "memory_extension_standing_bytes",
         "memory_dreaming", "orchestration_policy", "prompt_runtime_slim",
         "prompt_context_dedup", "prompt_worker_slim", "schedule_conclusion_relay",
-        "schedule_launcher_fallback", "confirm_autonomous", "tasks_kernel",
-        "expected_tasks_kernel", "timeline_highlights", "expected_timeline_highlights",
+        "schedule_launcher_fallback", "confirm_autonomous", "timeline_highlights", "expected_timeline_highlights",
         "agents_highlights", "expected_agents_highlights", "collaboration_roles",
         "expected_collaboration_roles", "visual_answers_density",
         "expected_visual_answers_density", "intelligent_ui_v1",
@@ -50,6 +50,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "delivery_gate", "task_lessons", "agent_auto_naming", "agent_auto_naming_max",
         "agent_auto_naming_interval_hours", "cache_keepalive", "cache_keepalive_minutes",
         "cache_keepalive_max", "task_workspace_preference",
+        "agent_reply_wake_default",
         "fold_routine_relay_replies", "agent_tasks", "inbox_signals",
         "inbox_todo_forward", "idle_close_hours", "archive_closed_days",
         "claude_interactive", "wait_until", "accept_goal_landing_check",
@@ -60,7 +61,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         "idle_release_minutes",
     )
 
-    @Test fun flattenedDescriptorKeepsAll88WireNamesInOrder() {
+    @Test fun flattenedDescriptorKeepsAllWireNamesInOrder() {
         val descriptor = AssistantConfigUpdateSerializer.descriptor
         assertEquals(88, descriptor.elementsCount)
         val actual = (0 until descriptor.elementsCount).map { descriptor.getElementName(it) }
@@ -79,6 +80,7 @@ class AssistantConfigUpdateSplitSerializerTest {
             machineId = "machine-1",
             mainTasksQuiet = true,
             defaultPermissionMode = "plan",
+            permissionTier = persona.core.contracts.api.PermissionTier.AcceptEdits,
             agentCardSupervision = "all",
             agentCardsToOwner = false,
             supervisionBatchMinutes = 15,
@@ -86,7 +88,6 @@ class AssistantConfigUpdateSplitSerializerTest {
             orchestrationPolicy = persona.core.contracts.api.OrchestrationPolicy.Autonomous,
             promptRuntimeSlim = true,
             confirmAutonomous = true,
-            tasksKernel = persona.core.contracts.api.FieldUpdate.Clear,
             timelineHighlights = true,
             visualAnswersDensity = "compact",
             intelligentUiV1 = true,
@@ -97,6 +98,7 @@ class AssistantConfigUpdateSplitSerializerTest {
             agentAutoNaming = true,
             cacheKeepalive = false,
             taskWorkspacePreference = "ws",
+            agentReplyWakeDefault = "none",
             idleCloseHours = 6,
             waitUntil = true,
             acceptGoalLandingCheck = true,
@@ -107,9 +109,7 @@ class AssistantConfigUpdateSplitSerializerTest {
             conversationOrder = listOf("a", "b"),
         )
         val json = JsonCodec.encodeToJsonElement(AssistantConfigUpdateSerializer, update).jsonObject
-        // Clear writes explicit JSON null even with explicitNulls=false semantics.
-        assertTrue("tasks_kernel must be present as null for FieldUpdate.Clear", json.containsKey("tasks_kernel"))
-        assertEquals(JsonNull, json["tasks_kernel"])
+        assertFalse("tasks_kernel must no longer be serialized", json.containsKey("tasks_kernel"))
         assertEquals("machine-1", json.getValue("machine_id").jsonPrimitive.content)
         assertEquals("autonomous", json.getValue("orchestration_policy").jsonPrimitive.content)
 
@@ -151,7 +151,7 @@ class AssistantConfigUpdateSplitSerializerTest {
         }
         try {
             val _ = strict.decodeFromJsonElement(AssistantConfigUpdateSerializer, json)
-            fail("strict Json must reject a key absent from the flattened 88-name descriptor")
+            fail("strict Json must reject a key absent from the flattened 89-name descriptor")
         } catch (expected: kotlinx.serialization.SerializationException) {
             assertTrue(expected.message.orEmpty().contains("unknown_future_flag"))
         }

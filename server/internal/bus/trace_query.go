@@ -56,18 +56,25 @@ func (c *Client) handleTraceQuery(ctx context.Context, params json.RawMessage) (
 	if ring == nil {
 		ring = causaltrace.Default()
 	}
-	local, truncated := ring.Query(id, limit)
+	filter := causaltrace.QueryFilter{ErrorsOnly: q.Status == "error", MinDurationMS: q.MinDurationMS, IncludeHealth: q.IncludeHealth}
+	local, truncated, earliest, evicted := ring.QueryFiltered(id, limit, filter)
 	spans := spansToWire(local)
 	sources := []assistantwire.TraceSourceStatus{{
-		Process:   assistantwire.TraceProcessManager,
-		Instance:  c.InstanceTag(),
-		Outcome:   assistantwire.TraceSourceOK,
-		SpanCount: len(spans),
+		Process:            assistantwire.TraceProcessManager,
+		Instance:           c.InstanceTag(),
+		Outcome:            assistantwire.TraceSourceOK,
+		EarliestRetainedAt: earliest,
+		EvictedCount:       evicted,
+		SpanCount:          len(spans),
 	}}
 
 	if q.IncludeNodes && c.QueryNodeTraces != nil {
 		nodeSpans, nodeSources, nodeTrunc := c.QueryNodeTraces(ctx, q)
-		spans = append(spans, nodeSpans...)
+		for _, span := range nodeSpans {
+			if filter.Matches(id, span.Component, span.Method, string(span.Status), span.DurationMS) {
+				spans = append(spans, span)
+			}
+		}
 		sources = append(sources, nodeSources...)
 		truncated = truncated || nodeTrunc
 	}

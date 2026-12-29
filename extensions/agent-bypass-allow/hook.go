@@ -25,7 +25,7 @@ import (
 //     push, a permission change. A deletion or overwrite whose targets are all scratch (scratch.go) goes through,
 //     and the allow_destructive setting permits other deletions and overwrites, not protected deletion targets;
 //   - the node program is running (its heartbeat file is fresh): an extension that was switched off, stopped or
-//     uninstalled without the chance to remove the entry allows nothing;
+//     uninstalled, or whose entries were retained across process exit, allows nothing once the heartbeat is stale;
 //   - no ask or deny rule of the user's that the hook can read could be about the call (rules.go): those prompts are
 //     the user's own and stay.
 //
@@ -263,6 +263,10 @@ type auditEntry struct {
 // defaults.
 const optionsFile = "options.json"
 
+// codexStateFile records the last reconciled Codex/TRAE directories with their hook paths, so a node process
+// restart caused by a configuration change can remove groups from directories the new configuration dropped.
+const codexStateFile = "codex-state.json"
+
 type options struct {
 	AllowDestructive   bool     `json:"allow_destructive"`
 	AssistantWrites    bool     `json:"assistant_writes,omitempty"`
@@ -360,6 +364,8 @@ var secretPatterns = []struct {
 }{
 	// NAME=value where the name says what it is: API_KEY=…, GITHUB_TOKEN=…, PASSWORD='…'
 	{regexp.MustCompile(`(?i)\b([A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|AUTH|CREDENTIALS?|COOKIE|SESSION)[A-Z0-9_]*)=("[^"]*"|'[^']*'|\S+)`), "$1=***"},
+	// HTTP auth / API-key headers (including short tokens and Proxy-Authorization)
+	{regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|x-api-key|api-key|x-auth-token)(\s*:\s*(?:(?:bearer|basic|token)\s+)?)([^\s"';&|]+)`), "$1$2***"},
 	// Authorization: Bearer …, token …, Basic …
 	{regexp.MustCompile(`(?i)\b(bearer|token|basic)(\s+)[A-Za-z0-9._~+/=-]{8,}`), "$1$2***"},
 	// --password=…, --token …: flags that carry one
@@ -369,14 +375,49 @@ var secretPatterns = []struct {
 	{regexp.MustCompile(`(\bsshpass\b[^|;&\n]*?\s-p\s*)("[^"]*"|'[^']*'|\S+)`), "$1***"},
 	// curl -u user:password, --user user:password: the part after the colon
 	{regexp.MustCompile(`(\bcurl\b[^|;&\n]*?\s(?:-u\s*|--user[= ])['"]?[^\s:'"]*:)([^\s'"]+)`), "$1***"},
-	// user:password@ in a URL
-	{regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`), "://***@"},
 	// long opaque strings: keys, tokens, hashes
 	{regexp.MustCompile(`[A-Za-z0-9_\-+/=]{32,}`), "***"},
 }
 
+func isURLAuthorityEnd(b byte) bool {
+	switch b {
+	case '/', '?', '#', ' ', '\t', '\r', '\n', '"', '\'', ';', '|', '&', '(', ')', '<', '>', '`', '\\':
+		return true
+	default:
+		return false
+	}
+}
+
+// redactURLUserInfo scrubs userinfo (including passwords containing '@') up to
+// the last '@' before the end of each URL authority.
+func redactURLUserInfo(cmd string) string {
+	if !strings.Contains(cmd, "://") {
+		return cmd
+	}
+	var b strings.Builder
+	b.Grow(len(cmd))
+	for i := 0; i < len(cmd); {
+		if i+3 <= len(cmd) && cmd[i:i+3] == "://" {
+			start := i + 3
+			stop := start
+			for stop < len(cmd) && !isURLAuthorityEnd(cmd[stop]) {
+				stop++
+			}
+			if at := strings.LastIndexByte(cmd[start:stop], '@'); at >= 0 {
+				b.WriteString("://***@")
+				i = start + at + 1
+				continue
+			}
+		}
+		b.WriteByte(cmd[i])
+		i++
+	}
+	return b.String()
+}
+
 // redact masks what looks like a secret and cuts the command to commandShown characters.
 func redact(cmd string) string {
+	cmd = redactURLUserInfo(cmd)
 	for _, p := range secretPatterns {
 		cmd = p.re.ReplaceAllString(cmd, p.with)
 	}

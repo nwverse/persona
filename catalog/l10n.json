@@ -1,4 +1,24 @@
 {
+  "feishu-oncall": {
+    "en": {
+      "name": "Feishu On-Call",
+      "description": "Route Feishu incidents to Persona, review evidence and deliver follow-up cards.",
+      "tags": [
+        "Feishu",
+        "On-call",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Feishu オンコール",
+      "description": "Feishu のアラートを Persona に送り、調査結果を確認してカードで返信します。",
+      "tags": [
+        "Feishu",
+        "オンコール",
+        "アラート"
+      ]
+    }
+  },
   "rsi-collect": {
     "en": {
       "name": "RSI Collect",
@@ -20,7 +40,7 @@
   "larkx": {
     "en": {
       "name": "Feishu (LarkAgentX)",
-      "description": "Use LarkAgentX to handle Feishu as yourself: scan to log in, get every message into your inbox and knowledge base, and send after confirmation on your phone. Hand chats to the assistant with a trigger prefix (default /agent) or by @mentioning yourself. Uses the reverse-engineered web protocol, not an official API.",
+      "description": "Use LarkAgentX to handle Feishu as yourself: scan to log in, get every message into your inbox and knowledge base, and send after confirmation on your phone. Hand chats to the assistant with a trigger prefix (default /agent) or by @mentioning yourself, or authorize trusted senders by scoped rules to trigger the full assistant. Set visitor triggers, topics and reply modes by sender and group. Uses the reverse-engineered web protocol, not an official API.",
       "tags": [
         "Feishu",
         "Messaging"
@@ -28,7 +48,7 @@
     },
     "ja": {
       "name": "Feishu（LarkAgentX）",
-      "description": "LarkAgentX で自分の身分のまま Feishu を使えます。QR ログインで全メッセージを受信トレイとナレッジベースに取り込み、送信はスマホ確認後に行います。トリガー接頭辞（既定 /agent）または自分への @ でアシスタントに任せられます。非公式の Web 版プロトコルを使用します。",
+      "description": "LarkAgentX で自分の身分のまま Feishu を使えます。QR ログインで全メッセージを受信トレイとナレッジベースに取り込み、送信はスマホ確認後に行います。トリガー接頭辞（既定 /agent）や自分への @ でアシスタントに任せられるほか、信頼済み送信者ルールで対象範囲を絞ってフルアシスタント起動を許可できます。訪客の起動条件、話題、返信モードを送信者やグループごとに設定できます。非公式の Web 版プロトコルを使用します。",
       "tags": [
         "Feishu",
         "メッセージ"
@@ -86,7 +106,7 @@
   "feishu-bots": {
     "en": {
       "name": "Feishu Multi-Bot",
-      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
+      "description": "Publish and manage multiple independent Feishu/Lark bots inside one Persona: one-click Feishu device-code app creation, auto-configuration and publishing, per-bot dedicated system prompt and isolated non-main conversations, 4-tier proactive group rules (L1 shadow research, L2 owner confirm card, L2.5 smart triage NO_REPLY, L3 auto reply), wildcard dynamic groups, non-owner permit cards, and rule-based Feishu VC meeting auto-join.",
       "tags": [
         "Feishu",
         "Bots",
@@ -97,13 +117,31 @@
     },
     "ja": {
       "name": "Feishu マルチボット",
-      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
+      "description": "1 つの Persona 上で複数の独立した Feishu/Lark ボットを公開・管理します。ワンクリックの Feishu デバイスコード認証によるアプリ自動作成・長接続イベント設定・公開、ボットごとの専用システムプロンプトとメイン会話から分離されたセッション、L1/L2/L2.5/L3 のプロアクティブ振り分け、動的グループ、非オーナー承認カード、Feishu 会議への自動参加に対応します。",
       "tags": [
         "Feishu",
         "ボット",
         "マルチボット",
         "会議",
         "振り分け"
+      ]
+    }
+  },
+  "feishu-doc-comments": {
+    "en": {
+      "name": "Feishu document comments",
+      "description": "Monitor selected Feishu documents for trusted commenters. Observe, review drafts or reply automatically in separate conversations per document.",
+      "tags": [
+        "Feishu",
+        "Documents"
+      ]
+    },
+    "ja": {
+      "name": "Feishu ドキュメントのコメント",
+      "description": "指定した文書で信頼するユーザーのコメントを監視し、文書ごとに確認または自動返信します。",
+      "tags": [
+        "Feishu",
+        "ドキュメント"
       ]
     }
   },
@@ -1263,6 +1301,26 @@
       ]
     }
   },
+  "meeting-times": {
+    "en": {
+      "name": "Meeting Times",
+      "description": "Find shared time across cities, check a proposed start and prepare a private calendar file. Uses only the schedules you provide.",
+      "tags": [
+        "Meetings",
+        "Time zones",
+        "Planning"
+      ]
+    },
+    "ja": {
+      "name": "時差を考慮した日程調整",
+      "description": "指定した予定から都市間で共通の空き時間を探し、候補を確認して非公開のカレンダーファイルを作成します。",
+      "tags": [
+        "会議",
+        "タイムゾーン",
+        "日程調整"
+      ]
+    }
+  },
   "memos": {
     "en": {
       "name": "Memos Notes",
@@ -1516,7 +1574,7 @@
   "linear": {
     "en": {
       "name": "Linear Work Items",
-      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments after confirmation on your phone. A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
+      "description": "Work with Linear in Persona: your in-progress assigned items with statuses and priorities by team workflow, plus details and discussions. Create items, change status or assignee and post comments; whether the assistant asks first follows your autonomy setting. Optionally keep your Persona to-dos in step with a team, and bind projects to directions (off by default). A personal API key is encrypted in the Hub; it runs no arbitrary GraphQL.",
       "tags": [
         "Linear",
         "Projects",
@@ -1526,7 +1584,7 @@
     },
     "ja": {
       "name": "Linear 課題",
-      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿はスマホ確認後です。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
+      "description": "Persona で Linear の作業を処理します。自分に割り当てられた進行中項目をチームのワークフローに沿った状態・優先度で確認し、詳細とディスカッションを読めます。項目作成、状態・担当者変更、コメント投稿ができ、アシスタントが事前に確認するかは自律性の設定に従います。Persona の ToDo とチームの課題を同期し、プロジェクトを方向に結び付けることもできます（初期設定はオフ）。個人 API キーは Hub に暗号化保存され、任意の GraphQL は実行しません。",
       "tags": [
         "Linear",
         "プロジェクト",
@@ -2242,7 +2300,7 @@
   "cloud-hosts": {
     "en": {
       "name": "Cloud Hosts",
-      "description": "Puts your rented servers and serverless containers on the computers' page: lists the instances and services of your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
+      "description": "Puts your rented servers and serverless containers on the computers' page: lists your AWS (EC2, Lightsail, App Runner), Google Cloud (Compute Engine, Cloud Run), Oracle Cloud, Fly.io Machines, Render, Lightning AI Studios and common VPS panels (Pterodactyl / Pelican, SolusVM, Virtualizor, Proxmox VE, Hetzner Cloud, DigitalOcean, Vultr) and servers without an API, shows whether each is running, starts, stops, restarts or redeploys them, reads their addresses back, takes snapshots and opens their console. Credentials are kept in the Hub's sealed secrets and never leave this extension.",
       "tags": [
         "Cloud",
         "Servers",
@@ -2256,7 +2314,7 @@
     },
     "ja": {
       "name": "クラウドホスト",
-      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
+      "description": "レンタルサーバーとサーバーレスコンテナをコンピューターページにまとめます。AWS（EC2・Lightsail・App Runner）、Google Cloud（Compute Engine・Cloud Run）、Oracle Cloud、Fly.io Machines、Render、Lightning AI Studios、主要 VPS パネル（Pterodactyl/Pelican、SolusVM、Virtualizor、Proxmox VE、Hetzner Cloud、DigitalOcean、Vultr）、API のないサーバーのインスタンスとサービスを一覧し、稼働状態表示、起動・停止・再起動・再デプロイ、アドレス読取、スナップショット、コンソール表示ができます。認証情報は Hub の封印シークレットに保管され、この拡張の外に出ません。",
       "tags": [
         "クラウド",
         "サーバー",
@@ -2292,7 +2350,7 @@
   "whatsapp": {
     "en": {
       "name": "WhatsApp",
-      "description": "Use your own WhatsApp account over the multi-device protocol with proxy support: QR scan or 8-digit phone pairing, silent online presence with local real-time indexing and full-text search, on-demand history backfill from the primary device, an inbox for unread private chats and group @mentions and replies with direct reply, knowledge-base archiving, an in-app conversation page and assistant tools. Sending, replying, reacting and marking read all need phone confirmation. Device state and keys are encrypted in the Hub database, never plaintext in the extension directory.",
+      "description": "Use your own WhatsApp account over the multi-device protocol (with proxy support): QR or 8-digit pairing, quiet presence, local real-time indexing and full-text search, on-demand history backfill, inbox for unread DMs and group @mentions/replies, knowledge-base archiving, in-app threads, assistant tools, and opt-in /agent mode (short-command routing, model aliases, retry/fallback, trusted sender rules, and quoted AI-marked replies). Writes require phone confirmation; keys stay encrypted in the Hub database.",
       "tags": [
         "Chat",
         "Inbox",
@@ -2302,7 +2360,7 @@
     },
     "ja": {
       "name": "WhatsApp",
-      "description": "マルチデバイスプロトコルの純粋 Go 実装で自分の WhatsApp アカウントを使います（HTTPS_PROXY/ALL_PROXY 対応）。QR スキャンまたは8桁の電話番号ペアリング、既定オンライン状態とローカルのリアルタイム索引・全文検索、メイン端末からの履歴オンデマンド補填、未読個人チャットとグループの @メンション/返信の受信トレイ（直接返信可）、ナレッジベースへのアーカイブ、アプリ内会話ページ、アシスタントツールを提供。送信・返信・リアクション・既読化はすべてスマホ確認。端末状態と鍵は Hub データベースに暗号化保存され、拡張ディレクトリに平文保存しません。",
+      "description": "マルチデバイスプロトコルの純粋 Go 実装で自分の WhatsApp アカウントを使います（HTTPS_PROXY/ALL_PROXY 対応）。QR スキャンまたは8桁の電話番号ペアリング、既定オフライン表示とローカルのリアルタイム索引・全文検索、メイン端末からの履歴オンデマンド補填、未読個人チャットとグループの @メンション/返信の受信トレイ（直接返信可）、ナレッジベースへのアーカイブ、アプリ内会話ページ、アシスタントツール、さらに任意のチャットで /agent または @自分 から呼び出せるオプトイン /agent モード（短縮コマンド振り分け、モデル別名、自動リトライ・フォールバック、信頼済み送信者ルール、AI 代答表記付き引用返信対応）を提供。送信・返信・リアクション・既読化はすべてスマホ確認。端末状態と鍵は Hub データベースに暗号化保存され、拡張ディレクトリに平文保存しません。",
       "tags": [
         "チャット",
         "受信トレイ",
@@ -2964,6 +3022,176 @@
         "検索",
         "読み取り専用",
         "スキル"
+      ]
+    }
+  },
+  "hindsight-memory": {
+    "en": {
+      "name": "Hindsight Memory",
+      "description": "Connect explicitly authorized project memory to a self-managed Hindsight service with isolated recall and experimental memory lifecycle operations. Disabled by default; credentials are managed by Persona.",
+      "tags": [
+        "Hindsight",
+        "Memory",
+        "Self-hosted"
+      ]
+    },
+    "ja": {
+      "name": "Hindsight メモリ",
+      "description": "明示的に許可されたプロジェクトの記憶を自主管理の Hindsight サービスに接続し、分離された検索と実験的なライフサイクル操作を利用できます。既定では無効で、認証情報は Persona が管理します。",
+      "tags": [
+        "Hindsight",
+        "メモリ",
+        "セルフホスト"
+      ]
+    }
+  },
+  "recording": {
+    "en": {
+      "name": "Meeting recording",
+      "description": "Record meetings and all-day audio with live and final transcription, meeting rooms, minutes, daily recaps, titles, and speaker labels.",
+      "tags": [
+        "Meetings",
+        "Recording",
+        "Minutes",
+        "Transcription"
+      ]
+    },
+    "ja": {
+      "name": "会議録音",
+      "description": "会議や終日の音声を録音し、リアルタイム・最終文字起こし、会議室での質問応答、議事録、1日の振り返り、タイトル生成、話者ラベル付けを行います。",
+      "tags": [
+        "会議",
+        "録音",
+        "議事録",
+        "文字起こし"
+      ]
+    }
+  },
+  "graft": {
+    "en": {
+      "name": "Graft Conflict Radar",
+      "description": "Inspect self-hosted Graft pull requests in Persona: browse deterministic PR mergeability (never UNKNOWN), merge proofs, delivery gates, cross-PR Conflict Radar overlaps/hotspots, and rolling shadow telemetry. Post comments only after explicit confirmation. An API token is encrypted in the Hub. Never merges, closes, or deletes PRs.",
+      "tags": [
+        "Graft",
+        "Conflict Radar",
+        "PR",
+        "Self-hosted"
+      ]
+    },
+    "ja": {
+      "name": "Graft 競合レーダー",
+      "description": "Persona でセルフホスト Graft のプルリクエストを確認します。確定的なマージ可否（UNKNOWN なし）、マージ証明、配信ゲート、PR 間の競合レーダー、シャドウ観測レポートを閲覧できます。コメント投稿は明示的な確認後のみ実行されます。トークンは Hub に暗号化保存され、PR のマージ・クローズ・削除は行いません。",
+      "tags": [
+        "Graft",
+        "競合レーダー",
+        "PR",
+        "セルフホスト"
+      ]
+    }
+  },
+  "direction-workspace": {
+    "en": {
+      "name": "Direction workspace",
+      "description": "Keep a brief, decisions and selected files for each direction. Review suggestions and choose what to share.",
+      "tags": [
+        "Planning",
+        "Decisions",
+        "Handoffs"
+      ]
+    },
+    "ja": {
+      "name": "方針ワークスペース",
+      "description": "方針ごとに概要、決定事項、選んだファイルを整理します。提案を確認し、共有する内容を選べます。",
+      "tags": [
+        "計画",
+        "決定事項",
+        "引き継ぎ"
+      ]
+    }
+  },
+  "model-vitals": {
+    "en": {
+      "name": "Model Vitals",
+      "description": "Compare local model speed (TTFT and estimated step TPS), reasoning behavior (reasoning tokens vs visible thinking proxy), and tool usage across Codex, Claude Code, and Antigravity runtimes on your selected computers. Read-only derived numeric telemetry; no prompts or transcripts leave your computer.",
+      "tags": [
+        "Telemetry",
+        "Speed",
+        "Reasoning",
+        "Tools",
+        "Models"
+      ]
+    },
+    "ja": {
+      "name": "モデルバイタル",
+      "description": "選択したコンピューター上の Codex、Claude Code、Antigravity を横断し、モデル別の応答速度（TTFT・ステップ全体からの推定 TPS）、推論挙動（推論トークンと可視推論プロキシ）、ツール利用と並列重複率を比較します。派生数値のみを集計し、プロンプトや会話本文は送信しません。",
+      "tags": [
+        "テレメトリ",
+        "速度",
+        "推論",
+        "ツール",
+        "モデル"
+      ]
+    }
+  },
+  "hub-backup": {
+    "en": {
+      "name": "Hub Backup",
+      "description": "Run scheduled and on-demand Persona Hub backups directly inside the extension (verified PostgreSQL dumps, hardlinked ~/.persona snapshots, optional off-site SSH rsync, retention pruning) with live status, redacted logs, and Inbox alerts; also supports external mode for persona_backup.py and systemd units.",
+      "tags": [
+        "Backup",
+        "Operations",
+        "Alerts"
+      ]
+    },
+    "ja": {
+      "name": "Hub バックアップ",
+      "description": "拡張機能内で Persona Hub の定期・手動バックアップ（PostgreSQL 検証付きダンプ、~/.persona ハードリンクスナップショット、任意の SSH オフサイト同期、世代管理）を直接実行し、マスク済みログや異常時の受信トレイ通知を提供します。persona_backup.py や systemd と連携する外部モードにも対応します。",
+      "tags": [
+        "バックアップ",
+        "運用",
+        "アラート"
+      ]
+    }
+  },
+  "project-hub": {
+    "en": {
+      "name": "Project Hub",
+      "description": "Coordinate multi-session projects on a causal evolution topology board with a sandbox-safe leader drawer, two-tier causal/inferred edges, time-budgeted Feishu/Lark minutes sync, and controlled KB write-back.",
+      "tags": [
+        "Project Management",
+        "Topology",
+        "Workspace",
+        "Automation"
+      ]
+    },
+    "ja": {
+      "name": "プロジェクトワークベンチ",
+      "description": "サンドボックス安全なリーダー会話ドロワー、全体の因果トポロジー可視化、因果/推論の二層エッジ、Feishu/Lark 議事録の時間予算付き同期、制御された KB 書き戻しを備えたプロジェクト推進ワークベンチです。",
+      "tags": [
+        "プロジェクト管理",
+        "因果トポロジー",
+        "ワークスペース",
+        "自動化"
+      ]
+    }
+  },
+  "doubao-asr": {
+    "en": {
+      "name": "Doubao ASR",
+      "description": "Transcribe meetings, dictation and audio files through the non-official private speech endpoint used by the Doubao IME Android client. Audio is sent to Doubao servers; the built-in fixed client identifier is not an account or device secret. No official stability is promised; for personal learning and local use only.",
+      "tags": [
+        "Speech",
+        "Transcription",
+        "Doubao"
+      ]
+    },
+    "ja": {
+      "name": "Doubao ASR",
+      "description": "Doubao IME Android クライアントが使う非公式のプライベート音声エンドポイントで、会議・音声入力・音声ファイルを文字起こしします。音声は Doubao サーバーへ送信されます。内蔵の固定クライアント ID はアカウントや端末の秘密情報ではありません。公式の安定性保証はなく、個人の学習・ローカル利用のみを目的とします。",
+      "tags": [
+        "音声",
+        "文字起こし",
+        "Doubao"
       ]
     }
   }

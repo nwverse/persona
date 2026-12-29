@@ -39,14 +39,14 @@ func (d *DB) FinishStandingInteraction(ctx context.Context, setting, grant strin
 		if decision.TodoID != "" {
 			var open bool
 			var updated time.Time
-			if err := tx.QueryRow(ctx, `SELECT done_at IS NULL,updated_at FROM todos WHERE id = $1 FOR UPDATE`, decision.TodoID).Scan(&open, &updated); err != nil {
+			if err := tx.QueryRow(ctx, `SELECT done_at IS NULL,updated_at FROM `+todosTable+` WHERE id = $1 FOR UPDATE`, decision.TodoID).Scan(&open, &updated); err != nil {
 				return err
 			}
 			if !open || !updated.Equal(taskUpdatedAt) {
 				return errors.New("standing authorization task changed or closed")
 			}
 		}
-		payload, err := json.Marshal(ix)
+		payload, err := interactionPayload(ix)
 		if err != nil {
 			return err
 		}
@@ -73,7 +73,7 @@ func (d *DB) FinishStandingInteraction(ctx context.Context, setting, grant strin
 		if err := insertDecisionAudit(ctx, tx, decision); err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `UPDATE todos SET updated_at=$2 WHERE id=$1`, decision.TodoID, decision.CreatedAt)
+		_, err = tx.Exec(ctx, `UPDATE `+todosTable+` SET updated_at=$2 WHERE id=$1`, decision.TodoID, decision.CreatedAt)
 		return err
 	})
 }

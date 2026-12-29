@@ -31,6 +31,7 @@ type ModelGroupPreparation struct {
 	inheritedAfter               bool
 	unchanged                    bool
 	apiWarning                   string
+	saved                        func(context.Context) // after a batch of settings wrote it, nil for nothing
 }
 
 func (p ModelGroupPreparation) Purpose() ModelPurpose               { return p.purpose }
@@ -83,7 +84,10 @@ func (c *Component) prepareModelGroupPatchLocked(ctx context.Context, id string,
 	if err != nil {
 		return out, err
 	}
-	providers := c.ModelProviders(ctx)
+	// The group edit validates named models against the same merged candidate universe the persona_settings get
+	// exposes (checked selection plus the ready synced gateway catalog), except passthrough gateways with an empty
+	// durable selection keep an empty list so the catalog stays a recommendation rather than a hard allow-list.
+	providers := c.modelGroupEditProviders(ctx)
 	p = c.describeModelPurpose(ctx, p, providers, stored, result)
 	providerID := p.Override.Provider
 	if in.Provider != nil && string(in.Provider) != "null" {
@@ -121,6 +125,9 @@ func (c *Component) prepareModelGroupPatchLocked(ctx context.Context, id string,
 	}
 	out.patch, out.providerRequired, out.strictList = in, providerRequired, strictList
 	out.purpose, out.before, out.inheritedBefore = p, p.Effective, !BindingOverridden(p.Override)
+	if p.ID == "assistant" {
+		out.saved = func(ctx context.Context) { c.choiceChanged(ctx, "") }
+	}
 	b, err := PatchModel(p.Override, in)
 	if err != nil {
 		return out, err

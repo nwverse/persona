@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -74,51 +75,17 @@ func (h *Hub) memberRefuses(w http.ResponseWriter) bool {
 	return h.adminCore().MemberRefuses(w)
 }
 
-type adminManagerView struct {
-	ID       string     `json:"id"`
-	Name     string     `json:"name"`
-	Online   bool       `json:"online"`
-	Default  bool       `json:"default,omitempty"`
-	Builtin  bool       `json:"builtin,omitempty"`
-	Host     string     `json:"host,omitempty"`
-	Version  string     `json:"version,omitempty"`
-	LastSeen *time.Time `json:"last_seen,omitempty"`
-}
+// The GET /api/v1/admin/managers response record and handler live in hub/httpauth/admin_hub_routes.go; the roster
+// core below is what the hub still owns.
 
-type adminManagersView struct {
-	Managers []adminManagerView `json:"managers"`
-	Default  string             `json:"default"`
-}
-
-func (h *Hub) getAdminManagers(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	def := h.defaultOwner(ctx)
-	list, err := h.adminManagerList(ctx, def)
-	if writeClientClosedRequest(w, r) {
-		return
-	}
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, err)
-		return
-	}
-	managers := make([]adminManagerView, len(list))
-	for i, m := range list {
-		managers[i] = adminManagerView{
-			ID: m.ID, Name: m.Name, Online: m.Online, Default: m.ID == def, Builtin: m.Builtin,
-			Host: m.Host, Version: m.Version, LastSeen: m.LastSeen,
-		}
-	}
-	writeJSON(w, adminManagersView{Managers: managers, Default: def})
-}
-
-func (h *Hub) adminManagerList(ctx context.Context, def string) ([]managerInfo, error) {
+func (h *Hub) adminManagerList(ctx context.Context, def string) ([]federation.ManagerInfo, error) {
 	if h.managerStore() != nil {
 		return h.managerList(ctx)
 	}
 	// Without a manager store, the hub knows the connected managers and the assistant it starts itself.
 	const builtinID = assistantwire.AssistantID
 	lang := h.contextLang(ctx)
-	var list []managerInfo
+	var list []federation.ManagerInfo
 	hasBuiltin := false
 	for _, p := range h.busRoster() {
 		if p.Role != bus.RoleManager {
@@ -126,13 +93,13 @@ func (h *Hub) adminManagerList(ctx context.Context, def string) ([]managerInfo, 
 		}
 		builtin := h.builtinManager(p.ID)
 		hasBuiltin = hasBuiltin || builtin
-		list = append(list, managerInfo{
+		list = append(list, federation.ManagerInfo{
 			ID: p.ID, Name: managerDisplayName(lang, builtin, p.Name, false), Online: true,
 			Default: p.ID == def, Builtin: builtin, Host: p.Host, Version: p.Version,
 		})
 	}
 	if !hasBuiltin && h.builtinManager(builtinID) {
-		list = append(list, managerInfo{
+		list = append(list, federation.ManagerInfo{
 			ID: builtinID, Name: managerDisplayName(lang, true, defaultBuiltinMgrName, false), Default: builtinID == def, Builtin: true,
 		})
 	}
@@ -163,7 +130,7 @@ func (h *Hub) restartManager(w http.ResponseWriter, r *http.Request) {
 	}
 	receipt := assistantwire.ManagerRestartResponse{OK: true, Manager: id, Mode: presence.Deploy}
 	if id == assistantwire.AssistantID && h.cfg.Assistant.StartsBuiltin() && presence.Deploy == AssistantModeChild {
-		stop, paused := h.assistantProc.restartTarget()
+		stop, paused := h.assistantProc.RestartTarget()
 		switch {
 		case paused:
 			writeManagerRestartPaused(w)

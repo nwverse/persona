@@ -132,7 +132,7 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 				t.Fatalf("scope=%q", scope)
 			}
 			env := AssistantMCPEnv("thread", "home")
-			servers := append(CodexAssistantServers(false), "other")
+			servers := []string{"persona", "other"}
 			config := CodexAssistantConfig(CodexThreadConfig(0, ""), servers, "/example/personad", env, 86400, scope)
 			for _, server := range servers {
 				e := config["mcp_servers."+server+".env"].(map[string]string)
@@ -145,10 +145,8 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 			}
 			want, got := map[string]any{}, map[string]any{}
 			if tc.want {
-				for _, server := range CodexAssistantServers(false) {
-					for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
-						want["mcp_servers."+server+".tools."+name+".approval_mode"] = "approve"
-					}
+				for _, name := range []string{"persona_tools_search", "kb_get", "kb_list", "kb_search", "kb_update", "inbox_post", "notify_user", "schedule_run_quiet", "schedule_state_set"} {
+					want["mcp_servers.persona.tools."+name+".approval_mode"] = "approve"
 				}
 			}
 			for key, value := range config {
@@ -160,5 +158,19 @@ func TestCodexRoutineScopeAndToolPolicy(t *testing.T) {
 				t.Fatalf("tool approvals = %v, want %v", got, want)
 			}
 		})
+	}
+}
+
+func TestSessionProfileAttestationKeepsUnknownProfile(t *testing.T) {
+	att := NewSessionProfileAttestation("future-restricted", false, "op-1", "pre-1")
+	q := assistantwire.MCPToolsQuery{}
+	att.ApplyQuery(&q)
+	if q.SessionProfile != assistantwire.SessionProfile("future-restricted") || q.RouterStartOpID != "op-1" || q.RouterPreassignedSession != "pre-1" {
+		t.Fatalf("ApplyQuery dropped unknown stored profile: %+v", q)
+	}
+	params := map[string]any{}
+	att.ApplyCallParams(params, true)
+	if params[assistantwire.SessionProfileParam] != "future-restricted" {
+		t.Fatalf("ApplyCallParams dropped unknown stored profile: %v", params)
 	}
 }

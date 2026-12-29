@@ -1,3 +1,4 @@
+import { isAbsolute } from 'node:path'
 import { appToolName, clipInput, snippet } from '../../runtime-sdk/index.js'
 import { stripAssistantContext } from './assistant.js'
 
@@ -59,8 +60,15 @@ export function addItem(state, item) {
 
 export function flush(state) {
   if (!state.segment) return
-  const { role, kind, text, ts } = state.segment
+  const { role, kind, text: rawText, ts } = state.segment
   state.segment = null
+  let text = rawText
+  if (state.stripContext && role === 'user' && kind === 'text') {
+    // Kiro replays the whole assistant prompt across one or more user_message_chunk
+    // updates, so strip private context blocks only after the full message is reassembled.
+    text = stripAssistantContext(rawText)
+    if (typeof text !== 'string' || !text.trim()) return
+  }
   addItem(state, { role, kind, text, ...(ts ? { ts } : {}) })
 }
 
@@ -209,6 +217,30 @@ function hasRawInput(update) {
     Object.keys(update.rawInput).length)
 }
 
+// Keys that can name a file other than `path`; a write carrying any of them is not scoped to one file.
+const OTHER_PATH_KEYS = ['file_path', 'notebook_path', 'files', 'paths', 'patch', 'patchText', 'patch_text', 'diff',
+  'locations', 'edits', 'operations', 'target_file', 'filePath', 'new_path', 'destination', 'source']
+
+// Kiro's file write names its file `path`; the node scopes an "Always allow" for a file tool by
+// `file_path` (docs/integrations/runtimes.md, keep_always). A card for a write to exactly one absolute
+// file also carries that path as `file_path`; anything else is left without one, so no file rule can
+// be remembered for it. A request that names its own `file_path` (or `notebook_path`) next to another path
+// or a patch loses it for the same reason.
+export function withFilePath(input, kind) {
+  if (!['edit', 'write', 'patch'].includes(kind)) return input
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return input
+  const path = input.path
+  const named = OTHER_PATH_KEYS.filter((key) => input[key] !== undefined)
+  if (input.file_path !== undefined || input.notebook_path !== undefined) {
+    if (named.length < 2 && (path === undefined || path === (input.file_path ?? input.notebook_path))) return input
+    const { file_path: _file, notebook_path: _notebook, ...rest } = input
+    return rest
+  }
+  if (typeof path !== 'string' || !path.trim() || path !== path.trim() || !isAbsolute(path) || /[*?\0\n]/.test(path)) return input
+  if (named.length) return input
+  return { ...input, file_path: path }
+}
+
 export function toolInput(update) {
   if (hasRawInput(update)) {
     return clipInput(update.rawInput)
@@ -230,16 +262,7 @@ export function applyUpdate(state, update, replay, envelope) {
             image: { mime: update.content.mimeType || 'image/png', data: update.content.data || '' },
             ...(ts ? { ts } : {}) })
         } else {
-          // Kiro replays the whole assistant prompt, so the node's private context block
-          // arrives as part of the user message. It stays out of the chat; a user turn that
-          // held nothing else is dropped entirely. Ordinary Agent sessions keep their text.
-          if (state.stripContext) {
-            const text = stripAssistantContext(update.content?.text)
-            if (typeof text !== 'string' || !text.trim()) break
-            chunk(state, { ...update, content: { ...update.content, text } }, 'user', 'text', envelope)
-          } else {
-            chunk(state, update, 'user', 'text', envelope)
-          }
+          chunk(state, update, 'user', 'text', envelope)
         }
       }
       break

@@ -3,6 +3,7 @@ package curate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -122,8 +123,11 @@ func TestFastPathRefusalCallsOnceAndUnreadableStillSplits(t *testing.T) {
 		}
 		okParts = append(okParts, part)
 		return nil
-	}); err != nil {
+	}); !errors.Is(err, model.ErrUnreadableOutput) {
 		t.Fatalf("fast unreadable batch: %v", err)
+	}
+	if runUnr.Counts["daily_unreadable_pending"] != 1 {
+		t.Fatalf("fast unreadable counts = %v, want one pending leaf", runUnr.Counts)
 	}
 	if unrCalls != 5 {
 		t.Fatalf("fast unreadable calls = %d, want 5 (1-16, 1-8, 9-16, 9-12, 13-16)", unrCalls)
@@ -183,7 +187,7 @@ func TestConsolidateRefusalNoSplitAndUnreadableStillSplits(t *testing.T) {
 			run := &store.Run{ID: "cons-ref-" + mode, Counts: map[string]int{}}
 			j := &consJudge{c: c, m: m, day: "2026-12-10", run: run, lockStore: true}
 			if streaming {
-				err = j.judgeIDsStreaming(context.Background(), entry.Workflow, ids, nil, nil, false)
+				err = j.judgeIDsStreaming(context.Background(), entry.Workflow, ids, nil, nil, nil, false)
 			} else {
 				err = j.judgeIDs(context.Background(), entry.Workflow, ids, false)
 			}
@@ -225,7 +229,7 @@ func TestConsolidateRefusalNoSplitAndUnreadableStillSplits(t *testing.T) {
 			run := &store.Run{ID: "cons-unr-" + mode, Counts: map[string]int{}}
 			j := &consJudge{c: c, m: m, day: "2026-12-10", run: run, lockStore: true}
 			if streaming {
-				err = j.judgeIDsStreaming(context.Background(), entry.Workflow, ids, nil, nil, false)
+				err = j.judgeIDsStreaming(context.Background(), entry.Workflow, ids, nil, nil, nil, false)
 			} else {
 				err = j.judgeIDs(context.Background(), entry.Workflow, ids, false)
 			}

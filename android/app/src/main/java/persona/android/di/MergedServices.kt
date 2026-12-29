@@ -35,22 +35,38 @@ private fun <T> GroupStack.mapped(flow: Flow<T>, transform: GroupNames.(T) -> T)
 internal suspend fun refreshOwnedSessions(machineId: String, call: suspend (namespace: String?, rawMachineId: String) -> Unit) =
     call(GroupKeys.namespaceOf(machineId), GroupKeys.raw(machineId))
 
-internal fun mergeSessionListStatuses(statuses: List<SessionListStatus>): SessionListStatus {
-    fun totals(map: (SessionListCounts) -> Map<String, Int>, machines: Boolean = false) = statuses.flatMap { map(if (machines) it.machineCounts else it.counts).entries }
+private fun SessionListCounts.mapMachines(transform: (String) -> String): SessionListCounts = copy(
+    machine = machine.mapKeys { (id, _) -> transform(id) },
+    botHomes = botHomes?.mapMachines(transform),
+)
+
+private fun mergeSessionListCounts(list: List<SessionListCounts>, joinRevisions: Boolean): SessionListCounts {
+    fun totals(map: (SessionListCounts) -> Map<String, Int>) = list.flatMap { map(it).entries }
         .groupBy({ it.key }, { it.value }).mapValues { (_, values) -> values.sum() }
+    val botHomes = list.mapNotNull { it.botHomes }.takeIf { it.isNotEmpty() }?.let { mergeSessionListCounts(it, joinRevisions = false) }
+    return SessionListCounts(
+        total = list.sumOf { it.total },
+        machine = totals { it.machine },
+        project = totals { it.project },
+        group = totals { it.group },
+        state = totals { it.state },
+        revision = if (joinRevisions) list.joinToString("|") { it.revision } else "",
+        backgroundWaiting = list.sumOf { it.backgroundWaiting },
+        paneSource = totals { it.paneSource },
+        agentIntroducedUnread = list.sumOf { it.agentIntroducedUnread },
+        botHomes = botHomes,
+    )
+}
+
+internal fun mergeSessionListStatuses(statuses: List<SessionListStatus>): SessionListStatus {
     val mergedSpaceOrder = statuses.mapNotNull { it.spaceOrder }.takeIf { it.isNotEmpty() }?.flatten()
     return SessionListStatus(
         paged = statuses.any { it.paged }, loaded = statuses.isNotEmpty() && statuses.all { it.loaded },
         loading = statuses.any { it.loading }, failed = statuses.any { it.failed },
         hasMore = statuses.any { it.hasMore }, hasPrevious = statuses.any { it.hasPrevious },
         total = statuses.sumOf { it.total },
-        counts = SessionListCounts(total = statuses.sumOf { it.counts.total }, machine = totals({ it.machine }),
-            project = totals({ it.project }), group = totals({ it.group }), state = totals({ it.state }),
-            revision = statuses.joinToString("|") { it.counts.revision }, backgroundWaiting = statuses.sumOf { it.counts.backgroundWaiting },
-            paneSource = totals({ it.paneSource }), agentIntroducedUnread = statuses.sumOf { it.counts.agentIntroducedUnread }),
-        machineCounts = SessionListCounts(total = statuses.sumOf { it.machineCounts.total }, machine = totals({ it.machine }, true),
-            project = totals({ it.project }, true), group = totals({ it.group }, true), state = totals({ it.state }, true),
-            agentIntroducedUnread = statuses.sumOf { it.machineCounts.agentIntroducedUnread }),
+        counts = mergeSessionListCounts(statuses.map { it.counts }, joinRevisions = true),
+        machineCounts = mergeSessionListCounts(statuses.map { it.machineCounts }, joinRevisions = false),
         filter = SessionListFilter(hiddenBotmuxHubs = statuses.flatMapTo(mutableSetOf()) { it.filter.hiddenBotmuxHubs }),
         spaceOrder = mergedSpaceOrder,
     )
@@ -96,8 +112,8 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
             if (namespaces?.contains(stack.names.namespace) == false) SessionListStatus(loaded = true)
             else status.copy(
                 filter = status.filter.copy(hiddenBotmuxHubs = if (null in status.filter.hiddenBotmuxHubs) setOf(stack.namespace) else emptySet()),
-                counts = status.counts.copy(machine = status.counts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
-                machineCounts = status.machineCounts.copy(machine = status.machineCounts.machine.mapKeys { (id, _) -> stack.names.machineId(id) }),
+                counts = status.counts.mapMachines(stack.names::machineId),
+                machineCounts = status.machineCounts.mapMachines(stack.names::machineId),
                 spaceOrder = status.spaceOrder?.takeIf { SESSIONS_SPACE_ORDER in features }
                     ?.map { it.copy(machineId = stack.names.machineId(it.machineId)) },
             )
@@ -115,7 +131,7 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
         val machine = requireNotNull(filter.machineId)
         return stacks.use(GroupKeys.namespaceOf(machine)) { stack ->
             val counts = stack.repositories.sessions.listCounts(filter.forHub(stack.namespace).copy(machineId = GroupKeys.raw(machine)))
-            counts.copy(machine = counts.machine.mapKeys { (id, _) -> stack.names.machineId(id) })
+            counts.mapMachines(stack.names::machineId)
         }
     }
     override suspend fun searchAgentSessions(
@@ -145,6 +161,9 @@ internal fun mergedSessions(stacks: GroupStacks): SessionsRepository = object : 
         )
     }
     override suspend fun refresh() = stacks.forEach { it.repositories.sessions.refresh() }
+    override fun requestSessionChanges() {
+        stacks.stacks.value.forEach { it.repositories.sessions.requestSessionChanges() }
+    }
     override suspend fun refreshMachine(machineId: String) = refreshOwnedSessions(machineId) { namespace, raw ->
         // Unlike the all-hubs refresh, this read proves this machine's own hub answered (#10671).
         stacks.use(namespace) { it.repositories.sessions.refreshMachine(raw) }
@@ -247,6 +266,10 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
         // never sent and expanding a server fold threw UnsupportedOperationException (#35946 follow-up).
         override suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) =
             stacks.use(session) { it.repositories.chats.setBackgroundFoldRequest(it.names.raw(session), enabled) }
+        override suspend fun setBackgroundFoldPolicy(
+            session: SessionKey,
+            policy: persona.core.contracts.api.BackgroundFoldRequest,
+        ) = stacks.use(session) { it.repositories.chats.setBackgroundFoldPolicy(it.names.raw(session), policy) }
         override suspend fun loadBackgroundFoldPage(session: SessionKey, fromSeq: Int, throughSeq: Int) =
             stacks.use(session) {
                 it.repositories.chats.loadBackgroundFoldPage(it.names.raw(session), fromSeq, throughSeq)
@@ -255,6 +278,8 @@ internal fun mergedChats(stacks: GroupStacks, storage: ChatLocalStorage): ChatRe
             stacks.use(session) { it.repositories.chats.handoffRangePage(it.names.raw(session), fromSeq, throughSeq, history) }
         override suspend fun loadImage(session: SessionKey, itemId: String) =
             stacks.use(session) { it.repositories.chats.loadImage(it.names.raw(session), itemId) }
+        override suspend fun loadVisualization(session: SessionKey, itemId: String) =
+            stacks.use(session) { it.repositories.chats.loadVisualization(it.names.raw(session), itemId) }
         override suspend fun fullText(session: SessionKey, itemId: String) =
             stacks.use(session) { it.repositories.chats.fullText(it.names.raw(session), itemId) }
         override suspend fun branch(session: SessionKey, branchId: String) =
@@ -571,6 +596,7 @@ internal fun routedChatActions(
     override suspend fun stopBackgroundAndSendUndelivered(session: Session, messageId: String) =
         of(session.machineId).stopBackgroundAndSendUndelivered(session, messageId)
     override suspend fun info(session: Session) = of(session.machineId).info(session)
+    override suspend fun lookupLink(session: Session) = of(session.machineId).lookupLink(session)
     override suspend fun completeRow(session: Session) = of(session.machineId).completeRow(session)
     override suspend fun completeRow(session: Session, includeArchived: Boolean) =
         of(session.machineId).completeRow(session, includeArchived)
@@ -876,6 +902,7 @@ internal fun mergedAgentsState(list: List<GroupNames>, states: List<AgentsWiring
         mainSender = states[chosen].mainSender,
         creationPreferences = states.firstNotNullOfOrNull { it.creationPreferences },
         archives = mergedAgentArchives(list, states.map { it.archives }),
+        bots = mergedAgentBots(states.mapNotNull { it.bots }),
         agentShares = agentShares,
     )
 }

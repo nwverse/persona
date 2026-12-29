@@ -8,10 +8,12 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func Capabilities(req *http.Request, conditional bool) assistantwire.ConversationPinCapabilities {
@@ -19,10 +21,7 @@ func Capabilities(req *http.Request, conditional bool) assistantwire.Conversatio
 	return assistantwire.ConversationPinCapabilities{ConversationPinsSupported: supported, ConversationPinsOrthogonal: supported}
 }
 
-var ErrArchiveMain = i18n.Err("assistant-conversations.archive_main")
-var ErrArchiveBackground = i18n.Err("assistant-conversations.archive_background_supervisor")
-
-func ArchiveRoutes(handle func(string, http.HandlerFunc), valid func(string) bool, archive func(context.Context, string, bool) error) {
+func ArchiveRoutes(handle func(string, http.HandlerFunc), valid func(string) bool, set func(context.Context, string, bool) error) {
 	for path, on := range map[string]bool{"archive": true, "unarchive": false} {
 		handle("POST /api/v1/assistant/conversations/{id}/"+path, func(writer http.ResponseWriter, req *http.Request) {
 			id := req.PathValue("id")
@@ -30,13 +29,13 @@ func ArchiveRoutes(handle func(string, http.HandlerFunc), valid func(string) boo
 				apierr.Write(writer, http.StatusBadRequest, i18n.Err("assistant-conversation_delete.invalid"))
 				return
 			}
-			err := archive(req.Context(), id, on)
+			err := set(req.Context(), id, on)
 			switch {
 			case err == nil:
 				apierr.WriteJSON(writer, map[string]any{"ok": true, "archived": on})
 			case errors.Is(err, settings.ErrProfileConflict), errors.Is(err, ErrDeleted):
 				writeError(writer, err)
-			case errors.Is(err, ErrArchiveMain), errors.Is(err, ErrArchiveBackground):
+			case errors.Is(err, archive.ErrMain), errors.Is(err, archive.ErrBackground):
 				apierr.Write(writer, http.StatusBadRequest, err)
 			default:
 				apierr.Write(writer, http.StatusInternalServerError, err)
@@ -48,6 +47,7 @@ func ArchiveRoutes(handle func(string, http.HandlerFunc), valid func(string) boo
 func Register(handle func(string, http.HandlerFunc), manager string, valid func(string) bool, edit func(context.Context, Command) (assistantwire.ConversationPinReceipt, error)) {
 	for pattern, command := range map[string]Command{
 		assistantwire.RoutePinConversation:    {pin: true},
+		assistantwire.RoutePinConversationPut: {pin: true},
 		assistantwire.RouteUnpinConversation:  {},
 		assistantwire.RouteEndAndPinDirection: {pin: true, convert: true},
 	} {
@@ -159,4 +159,63 @@ func Directions[Leader any](handle func(string, http.HandlerFunc), makeDirection
 			}
 		})
 	}
+}
+
+// ConversationDeleteRoutes registers the conversation deletion preview and delete HTTP routes.
+func ConversationDeleteRoutes(
+	handle func(string, http.HandlerFunc),
+	valid func(string) bool,
+	previewCount func(context.Context, string, string) (int, error),
+	deleteFn func(context.Context, string, string, bool) (bool, error),
+) {
+	handle(assistantwire.ConversationDeletePreviewRoute, func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("http-status.forbidden"))
+			return
+		}
+		id, machine := r.PathValue("id"), r.URL.Query().Get("machine_id")
+		if !valid(id) || machine == "" {
+			apierr.Write(w, http.StatusBadRequest, i18n.Err("assistant-conversation_delete.invalid"))
+			return
+		}
+		count, err := previewCount(r.Context(), machine, id)
+		if errors.Is(err, ErrUnavailable) {
+			apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("http-status.unavailable"))
+			return
+		}
+		if err != nil {
+			apierr.Call(w, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]int{"dashboard_count": count})
+	})
+	handle("DELETE /api/v1/assistant/conversations/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !requestrole.Full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-model_pick.err_role"))
+			return
+		}
+		var in struct {
+			Machine      string `json:"machine_id"`
+			EndDirection bool   `json:"end_direction,omitempty"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&in); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		directionEnded, err := deleteFn(r.Context(), in.Machine, r.PathValue("id"), in.EndDirection)
+		if err != nil {
+			var re *rpc.Error
+			if errors.As(err, &re) && (re.Code == "bad_request" || re.Code == "not_found") {
+				status := http.StatusBadRequest
+				if re.Code == "not_found" {
+					status = http.StatusNotFound
+				}
+				apierr.WriteCode(w, status, re.Code, err)
+			} else {
+				apierr.Call(w, err)
+			}
+			return
+		}
+		apierr.WriteJSON(w, DeleteReply(directionEnded))
+	})
 }

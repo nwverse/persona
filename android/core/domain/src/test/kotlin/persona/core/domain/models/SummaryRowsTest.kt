@@ -15,6 +15,7 @@ import persona.core.contracts.ModelPick
 import persona.core.contracts.ModelRefusal
 import persona.core.contracts.ModelRestore
 import persona.core.contracts.PendingSwitch
+import persona.core.contracts.QueuedModel
 import persona.core.contracts.ServiceTier
 import persona.core.contracts.Session
 import persona.core.contracts.SessionCompaction
@@ -29,9 +30,19 @@ import persona.core.domain.sort.ownQueued
  */
 class SummaryRowsTest {
     private val full = Session(machineId = "mac", sessionId = "c1", assistant = true, launcher = "team", permissionMode = "plan",
-        bypassAvailable = true, bypassPending = true,
+        pendingPermissionMode = "default", bypassAvailable = true, bypassPending = true,
         effort = "high", model = "sonnet", compaction = SessionCompaction("done"), modelPick = ModelPick("team", "sonnet"),
         pendingSwitch = PendingSwitch("work"), runtime = "agentsdk")
+
+    @Test fun listedSummaryReplacesHistoryOrigin() {
+        val summary = Session("mac", "c1", waiting = false)
+        val history = full.copy(unlisted = true)
+        assertSame(summary, summary.keepingDetails(history))
+        val hidden = summary.copy(hiddenInAgents = true).keepingDetails(history)
+        assertFalse(hidden.unlisted)
+        assertTrue(hidden.hiddenInAgents)
+        assertFalse(summary.keepingDetails(hidden).hiddenInAgents)
+    }
 
     @Test fun aSummaryKeepsTheChatsDetailsAndBringsItsOwnPick() {
         val summary = Session(machineId = "mac", sessionId = "c1", assistant = true, waiting = false, model = "opus", effort = "low",
@@ -39,8 +50,11 @@ class SummaryRowsTest {
         val merged = summary.keepingDetails(full)
         assertEquals("team", merged.launcher)
         assertEquals("plan", merged.permissionMode)
+        assertNull(merged.pendingPermissionMode)
         assertEquals(true, merged.bypassAvailable)
         assertEquals(false, merged.bypassPending)
+        val queuedSummary = summary.copy(pendingPermissionMode = "acceptEdits").keepingDetails(full)
+        assertEquals("acceptEdits", queuedSummary.pendingPermissionMode)
         assertEquals(SessionCompaction("done"), merged.compaction)
         assertEquals("agentsdk", merged.runtime)
         assertEquals(PendingSwitch("work"), merged.pendingSwitch)
@@ -79,6 +93,19 @@ class SummaryRowsTest {
         val summary = complete.copy(waiting = true)
         assertSame(summary, summary.keepingDetails(null))
         assertSame(summary, summary.keepingDetails(full.copy(sessionId = "other")))
+    }
+
+    @Test fun aSummaryKeepsTheQueuedModelAndItsErrorButANewPickOverridesIt() {
+        val old = full.copy(pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"))
+        val summary = Session(machineId = "mac", sessionId = "c1", assistant = true, waiting = false)
+        assertEquals(old.pendingModel, summary.keepingDetails(old).pendingModel)
+
+        val replacement = QueuedModel("haiku", "high", "2026-12-29T10:01:00Z")
+        val updated = summary.copy(pendingModel = replacement).keepingDetails(old)
+        assertEquals(replacement, updated.pendingModel)
+
+        val complete = Session(machineId = "mac", sessionId = "c1", assistant = true)
+        assertNull(complete.keepingDetails(old).pendingModel)
     }
 
     @Test fun aSummaryKeepsUndeliveredButACompleteEmptyListClearsIt() {
@@ -256,6 +283,21 @@ class SummaryRowsTest {
         assertFalse(completeCleared.guest)
     }
 
+    @Test fun theCurrentSummaryCanSetAndClearAnExplicitRuntimeReminder() {
+        val summary = Session("mac", "c1", waiting = false)
+        assertTrue(summary.copy(runtimeMarkedUnread = true).keepingDetails(full).runtimeMarkedUnread)
+        assertFalse(summary.keepingDetails(full.copy(runtimeMarkedUnread = true)).runtimeMarkedUnread)
+    }
+
+    @Test fun aSummaryUpdatesAndClearsTheReportedModelMapping() {
+        val old = full.copy(reportedModels = mapOf("gateway/alias" to "model-a"))
+        val summary = Session("mac", "c1", waiting = false)
+
+        val updated = mapOf("gateway/alias" to "model-b")
+        assertEquals(updated, summary.copy(reportedModels = updated).keepingDetails(old).reportedModels)
+        assertNull(summary.keepingDetails(old).reportedModels)
+    }
+
     @Test fun everySessionFieldIsExplicitlyClassifiedForKeepingDetails() {
         // Every instance field on Session must be explicitly classified as either preserved from the held row when
         // omitted on a summary row, or taken directly from the summary row (preventing silent field drops, #38511).
@@ -287,6 +329,7 @@ class SummaryRowsTest {
             "compaction",
             "asks",
             "pendingSwitch",
+            "pendingModel",
             "startErrorCode",
             "startErrorArgs",
             "undelivered",
@@ -296,9 +339,9 @@ class SummaryRowsTest {
         )
         val takenFromSummary = setOf(
             // Identity, ownership, host, and capabilities
-            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver",
+            "machineId", "sessionId", "manager", "executionMachineId", "host", "driver", "bot",
             "capabilities", "attached", "canFork", "startedByPersona", "assistant",
-            "hiddenByDirectory", "archived", "archiveChangedAt", "archiveSource", "deleted",
+            "hiddenByDirectory", "hiddenInAgents", "unlisted", "archived", "archiveChangedAt", "archiveSource", "deleted",
             "space", "origin", "originRef", "openedBy", "readOnlyReason",
             // Display, workspace, and grouping
             "title", "cwd", "workspaceCwd", "repoRoot", "worktree", "branch",
@@ -312,15 +355,17 @@ class SummaryRowsTest {
             "foldedUnder", "foldedUnderMachineId", "a2aTaskId", "subagentOrigin",
             "foldedAs", "foldedSide", "children", "parentAgentId", "startedAt", "engineHistory",
             // State, freshness, errors, and progress
-            "status", "state", "view", "updatedAt", "stateSince", "seenAt",
+            "status", "state", "view", "updatedAt", "stateSince", "seenAt", "runtimeMarkedUnread",
             "lastText", "activity", "activityAt", "rev", "pendingInteractions",
             "awaitsReply", "backgroundWorking", "backgroundWaiting",
-            "starting", "awaitingFirstMessage", "quiet", "bypassPending", "autoDegraded",
+            "starting", "awaitingFirstMessage", "quiet", "pendingPermissionMode", "bypassPending", "autoDegraded",
             "startError",
             "turnError", "turnErrorKind", "turnErrorCode", "turnErrorResetsAt", "turnErrorResumes",
             // Model, context, and bounded task summaries
             "model", "modelPick", "contextTokens", "contextWindow",
             "work", "todo", "plan", "goal", "loop",
+            // The launcher's configured model aliases: summary rows carry the current map, absent once it is cleared
+            "reportedModels",
             // Summary-only scalar fields
             "waiting", "backgroundCountHint", "runningSubagents", "runningWorkflowsCount",
             "backgroundTasksCount", "workflowProgress",
@@ -377,6 +422,7 @@ class SummaryRowsTest {
             compaction = SessionCompaction(state = "done"),
             asks = "Proceed?",
             pendingSwitch = PendingSwitch(launcher = "work"),
+            pendingModel = QueuedModel("sonnet", "low", "2026-12-29T10:00:00Z", error = "model unavailable"),
             startError = "Launcher missing",
             startErrorCode = "launcher_missing",
             startErrorArgs = mapOf("launcher" to "team"),

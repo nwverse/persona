@@ -26,6 +26,7 @@ export struct ShellNavigationHost {
   @Param waitingPersonaCardsCount: number = 0;
   @Param waitingAgentCount: number = 0;
   @Param mainSelected: boolean = false;
+  @Param sidebarBottomVp: number = Tokens.listTail;
   @BuilderParam personaButton: () => void;
   @BuilderParam agentsButton: () => void;
   @BuilderParam expandButton: () => void;
@@ -54,7 +55,7 @@ export struct ShellNavigationHost {
       ListItemGroup() {
         this.widePlaces()
       }.backgroundColor(Color.Transparent)
-    }.width('100%').height('100%').backgroundColor(Colors.phoneDrawerSurface).padding({ left: 8, right: 8, bottom: Tokens.listTail })
+    }.width('100%').height('100%').backgroundColor(Colors.phoneDrawerSurface).padding({ left: 8, right: 8, bottom: this.sidebarBottomVp })
   }
 
   @Builder personaRail() {
@@ -305,10 +306,10 @@ export struct ShellAssistantLabel {
   build() {
     Row({ space: 8 }) {
       Stack({ alignContent: Alignment.BottomEnd }) {
-        Image(this.look.avatarUri || $r('app.media.phone_persona_face')).width(38).height(38).objectFit(ImageFit.Cover).borderRadius(19)
+        Image(this.look.avatarUri || $r('app.media.phone_persona_face')).width(34).height(34).objectFit(ImageFit.Cover).borderRadius(17)
         if (Wire.has(this.row.data(), 'online')) Circle().width(10).height(10)
           .fill(Wire.bool(this.row.data(), 'online') ? Colors.positive : Colors.secondary)
-          .stroke(Colors.surface).strokeWidth(2)
+          .stroke(Colors.phoneDrawerSurface).strokeWidth(2)
       }
       Column({ space: 1 }) {
         Row({ space: 4 }) {
@@ -328,14 +329,11 @@ export struct ShellDrawerBackdrop {
   @Require @Param phone: ShellPhoneNavigation;
 
   build() {
-    Row() {
-      Row().width(this.phone.drawerFraction * this.phone.drawerWidth()).height('100%')
-        .background(Colors.phoneDrawerSurface, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-      Stack() {
-        Row().width('100%').height('100%').background(Colors.canvas, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-        Row().width('100%').height('100%').opacity(this.phone.drawerFraction)
-          .background(Colors.subtleScrim, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
-      }.layoutWeight(1).height('100%')
-    }.width('100%').height('100%').hitTestBehavior(HitTestMode.None).accessibilityLevel('no-hide-descendants')
+    Row()
+      .width('100%')
+      .height('100%')
+      .background(Colors.phoneDrawerSurface, { ignoresLayoutSafeAreaEdges: [LayoutSafeAreaEdge.BOTTOM] })
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no-hide-descendants')
   }
 }

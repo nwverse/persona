@@ -37,15 +37,16 @@ type journal struct {
 	StorageRemovals      []repository.StorageRemoval `json:"last_storage_removals,omitempty"`
 }
 type Executor struct {
-	n                    *Service
-	journal              journal
-	path                 string
-	locks                []*os.File
-	mirrorRepos          []string
-	mirrorTTLSeconds     int
-	mirrorCacheOnlyRepos []string
-	mirrorSyncResults    []repository.MirrorInfo
-	coldFetchTimeout     time.Duration
+	n                      *Service
+	journal                journal
+	path                   string
+	locks                  []*os.File
+	mirrorRepos            []string
+	mirrorTTLSeconds       int
+	mirrorCacheOnlyRepos   []string
+	mirrorSyncResults      []repository.MirrorInfo
+	coldFetchTimeout       time.Duration
+	lastPreflightCoalesced bool
 }
 
 func WriteReceipt(path string, v any) error {
@@ -603,7 +604,7 @@ func (n *Service) Execute(ctx context.Context, method string, raw, start json.Ra
 		}
 	case "release":
 		if j.Launch != nil && j.Launch.UseID == req.UseID {
-			if !e.launchStopped(ctx) {
+			if !e.launchStopped(ctx, true) {
 				rec := e.conflict(req, "worktree_in_use", "release")
 				owner := j.Launch.SessionID
 				if owner == "" {
@@ -663,16 +664,15 @@ func (e *Executor) inspectOccupancy(ctx context.Context, reconcile bool) *taskwo
 		return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,
 			fmt.Errorf("agent %s is still running in %s", id, cwd))
 	}
-	physicalRoot := realPath(root)
 	for _, row := range e.n.host.RuntimeSessions() {
-		if row.Cwd != "" && Within(realPath(filepath.Clean(row.Cwd)), physicalRoot) &&
+		if row.Cwd != "" && MatchesWorkspace(row.Cwd, root) &&
 			(row.Starting || row.Status != proto.StatusOffline || !row.Archived && row.StartError == "") {
 			// A stopped runtime row can outlive its lease. A stale snapshot
 			// alone cannot override a live or starting session.
 			if reconcile && !row.Starting && row.SessionID != "" &&
 				(row.Status == proto.StatusInterrupted || row.Status == proto.StatusOffline ||
 					row.Status == proto.StatusIdle || row.Status == proto.StatusDone) &&
-				e.n.host.LaunchStopped(ctx, root, row.SessionID, false) {
+				e.n.host.LaunchStopped(ctx, root, row.SessionID, false, false) {
 				continue
 			}
 			return taskworkspace.FailureReason("worktree_in_use", "inspect", j.OperationID, "", root,
@@ -830,6 +830,7 @@ func (e *Executor) prepare(ctx context.Context) taskworkspace.Record {
 	j := &e.journal
 	j.State = "preparing"
 	j.LastGitStderrSummary = ""
+	e.lastPreflightCoalesced = false
 	for i := range j.Repositories {
 		e.reapPrivateGitTemps(&j.Repositories[i])
 	}
@@ -876,6 +877,10 @@ func (e *Executor) prepare(ctx context.Context) taskworkspace.Record {
 			rec := e.fail(code, stage, r.RepoID, r.Path)
 			if code == "local_objects_missing" {
 				rec.Error.Reason = e.localObjectsMissingReason(ctx, r)
+			}
+			if e.n != nil {
+				e.n.logf("task workspace prepare failed: outcome_code=task_workspace_%s stage=%s repo=%s todo=%s workspace=%s op=%s coalesced=%t",
+					code, stage, r.RepoID, j.Plan.Source.TodoID, j.WorkspaceID, j.OperationID, e.lastPreflightCoalesced)
 			}
 			return rec
 		}

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -40,23 +41,8 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 	if !s.CanFork || s.Assistant || s.Agent != "claude" || n.freshFork(s.SessionID) {
 		return
 	}
-	state := proto.ClaudeTakeover{CanResume: true}
-	switch s.SourceKind {
-	case proto.SourceClaudeTerminal:
-		state.Running = true
-		if !canStopClaudeWriter {
-			state.CanResume, state.Reason = false, proto.ClaudeTakeoverUnavailable
-		}
-	case proto.SourceClaudeDesktop:
-		state.Running = s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted
-		state.CanResume, state.Reason = false, proto.ClaudeTakeoverDesktop
-	case proto.SourceClaudeBg:
-		state.Running, state.CanResume, state.Reason = true, false, proto.ClaudeTakeoverUnavailable
-	case "":
-		if s.Status != proto.StatusOffline && s.Status != proto.StatusInterrupted {
-			return
-		}
-	default:
+	state, ok := claude.TakeoverRowState(s.SourceKind, s.Status, canStopClaudeWriter)
+	if !ok {
 		return
 	}
 	if _, err := n.takeoverHost(context.Background()); err != nil {
@@ -244,6 +230,7 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 	if _, codex := n.codexLauncher(ctx, r.launcher); codex || !n.canLoadClaudeTakeoverHooks(ctx) {
 		return ctx, claudeTakeoverRefusal("fork_only")
 	}
+	ctx = context.WithValue(ctx, claudePluginsChecked{}, true)
 	if r.execution.Model != "" {
 		if agent, err := n.launcherModelCheck(ctx, r.launcher, r.execution.Model); err != nil || agent != "claude" {
 			return ctx, claudeTakeoverRefusal("fork_only")
@@ -255,9 +242,10 @@ func (n *Node) checkClaudeTakeoverStart(ctx context.Context, id string, r resume
 	return ctx, nil
 }
 
+// canLoadClaudeTakeoverHooks waits for a current version: the original Claude is stopped on its answer.
 func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) bool {
 	_, err := os.Stat(filepath.Join(n.hooksPlugin("claude"), "hooks", "hooks.json"))
-	return err == nil && n.claudeLoadsPlugins(ctx)
+	return err == nil && n.claudePluginsBy(ctx, (*claude.VersionCache).Fresh)
 }
 
 // A wrapper that pins another profile would otherwise override the launch's environment assignment.
@@ -268,7 +256,7 @@ func (n *Node) checkPinnedClaudeProfile(ctx context.Context, launcher, profile s
 		}
 	} else if launcher != "claude" {
 		p, err := n.launcherProbe(ctx, launcher)
-		if err != nil && !errors.Is(err, errProbeUnseen) {
+		if err != nil && !errors.Is(err, usagequota.ErrProbeUnseen) {
 			return err
 		}
 		if d, set := p.Env["CLAUDE_CONFIG_DIR"]; set && !sameScopePath(proto.ExpandHome(d, n.home), profile) {

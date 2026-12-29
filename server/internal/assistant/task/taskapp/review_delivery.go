@@ -42,6 +42,38 @@ func PrepareReviewChecks(raw []assistantwire.ReviewCheck, returnedCriteria []db.
 	return checks, nil
 }
 
+// CleanCheckArtifacts replaces each check's artifacts with what clean makes of them, and names the check it refuses.
+func CleanCheckArtifacts(checks []assistantwire.ReviewCheck, clean func([]assistantwire.CriterionArtifact) ([]assistantwire.CriterionArtifact, error)) error {
+	for i := range checks {
+		artifacts, err := clean(checks[i].Artifacts)
+		if err != nil {
+			return fmt.Errorf("checks[%d].%w", i+1, err)
+		}
+		checks[i].Artifacts = artifacts
+	}
+	return nil
+}
+
+// ClipReviewChecks trims and bounds criterion/evidence fields and drops empty criteria.
+func ClipReviewChecks(raw []assistantwire.ReviewCheck) []assistantwire.ReviewCheck {
+	checks := make([]assistantwire.ReviewCheck, 0, len(raw))
+	for _, c := range raw {
+		c.Criterion, c.Evidence = textfmt.Clip(textfmt.OneLine(c.Criterion), 200), textfmt.Clip(strings.TrimSpace(c.Evidence), 600)
+		if c.Criterion != "" {
+			checks = append(checks, c)
+		}
+	}
+	return checks
+}
+
+// ReviewCloseReason formats the persisted done_reason for an accepted or cancelled review.
+func ReviewCloseReason(verdict, note string) string {
+	if verdict == "cancelled" {
+		return "取消：" + cmp.Or(textfmt.Clip(textfmt.OneLine(note), 80), "不做了") // i18n-ignore: done_reason, as a conversation's review writes it
+	}
+	return cmp.Or(textfmt.Clip(textfmt.OneLine(note), 80), "验收通过") // i18n-ignore: done_reason, as a conversation's review writes it
+}
+
 func DeliveryPRs(links []repository.TaskLink, stage []string, excluded map[string]bool, key func(string) string, isReview func(string) bool) []string {
 	candidates := make([]string, 0, len(links)+len(stage))
 	for _, raw := range stage {
@@ -74,7 +106,7 @@ func RequiresDeliveryPR(mode assistantwire.CompletionMode) bool {
 
 // codeDeliveryWords match a code delivery asked for in a task's title, goal or done_when: a pull or merge request, a
 // merge into a main line, a commit, a branch, Git, a repository or source code, in the owner's or the planner's words.
-var codeDeliveryWords = lazyre.New(`(?i)(?:(?-i:\bPRs?\b|\bMRs?\b)|pull[ -]?requests?|merge[ -]?requests?|\bmerged?[ \t]+(?:in)?to[ \t]+(?:the[ \t]+)?(?:main|master|upstream|trunk)\b|\bcommit(?:s|ted)?\b|\bbranch(?:es)?\b|\bgit\b|\brepo(?:s|sitory|sitories)?\b|source[ \t]+code|code[ \t]+change|codebase|合入|合并(?:到|至|进|入)|代码|仓库|分支|コード|リポジトリ|ブランチ|コミット|マージ|プルリク)`) // i18n-ignore: task text supplied by the owner
+var codeDeliveryWords = lazyre.New(`(?i)(?:(?-i:\bPRs?\b|\bMRs?\b)|pull[ -]?requests?|merge[ -]?requests?|\bmerged?[ \t]+(?:in)?to[ \t]+(?:the[ \t]+)?(?:main|master|upstream|trunk)\b|\bcommit(?:s|ted)?\b|\bbranch(?:es)?\b|\bgit\b|\brepo(?:s|sitory|sitories)?\b|\bsource[ \t]+code|\bcode[ \t]+change|codebase|合入|合并(?:到|至|进|入)|代码|仓库|分支|コード|リポジトリ|ブランチ|コミット|マージ|プルリク)`) // i18n-ignore: task text supplied by the owner
 
 // CodeDeliveryAsked reports whether any of texts (a task's title, goal and done_when) asks for a code delivery. It is
 // one of the facts that keep an explicit completion contract's PR requirement (#36757): it can only add that

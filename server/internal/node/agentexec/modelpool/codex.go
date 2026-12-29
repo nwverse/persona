@@ -7,18 +7,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/modelhttp"
-	"github.com/nwverse/persona/server/internal/node/agentexec"
-	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/shellcmd"
-	"github.com/pelletier/go-toml/v2"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+
+	"github.com/pelletier/go-toml/v2"
+
+	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // ToolFreeCatalog rewrites a Codex bundled model catalog so its models keep
@@ -159,53 +162,15 @@ func ResolveCodexCommand(ctx context.Context, bin string, argv, env []string, di
 		return nil, err
 	}
 	argv, env = ports.applyModelSource(argv, env, dir, home)
+	if len(argv) == 0 {
+		return nil, errors.New("model.run: empty Codex argv")
+	}
 	cmd := exec.CommandContext(ctx, bin, argv[1:]...)
 	cmd.Dir, cmd.Stdin, cmd.Env = dir, input, env
 	return cmd, nil
 }
 
-// codexValueFlags are Codex's options that take the next argument as their
-// value, so that value is no option itself. This mirrors the node's flag table
-// for the provider-selection decision; the node keeps its own table for its
-// other launcher scans.
-var codexValueFlags = map[string]bool{"-m": true, "--model": true, "-c": true, "--config": true, "-p": true, "--profile": true,
-	"-s": true, "--sandbox": true, "-a": true, "--ask-for-approval": true, "-C": true, "--cd": true, "-i": true, "--image": true,
-	"--enable": true, "--disable": true, "--add-dir": true, "--local-provider": true, "--output-schema": true, "--color": true,
-	"-o": true, "--output-last-message": true}
-
-// ChoosesProvider reports whether Codex's options in args pick a model provider
-// or profile themselves (-c model_provider=…, in any spelling, -p / --profile,
-// --oss). Options end at "--": what follows is the prompt, whatever it says.
-func ChoosesProvider(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			return false
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			continue
-		}
-		flag, val, attached := a, "", false
-		if strings.HasPrefix(a, "--") {
-			flag, val, attached = strings.Cut(a, "=")
-		} else if len(a) > 2 { // -cKEY=V, -pNAME: a short option with its value attached
-			flag, val, attached = a[:2], strings.TrimPrefix(a[2:], "="), true
-		}
-		if !attached && codexValueFlags[flag] && i+1 < len(args) {
-			i++
-			val = args[i]
-		}
-		key, _, _ := strings.Cut(val, "=")
-		trimmedKey := strings.TrimSpace(key)
-		switch {
-		case flag == "--oss", flag == "-p", flag == "--profile":
-			return true
-		case (flag == "-c" || flag == "--config") && (trimmedKey == "model_provider" || trimmedKey == "profile"):
-			return true
-		}
-	}
-	return false
-}
+const codexSystemConfig = "/etc/codex/config.toml"
 
 // CodexRunProvider reads the launcher's provider configuration and rewrites
 // run.Args so -c/--config overrides and -p/--profile selections are merged into
@@ -214,12 +179,30 @@ func ChoosesProvider(args []string) bool {
 // TOML tree uses modelhttp's named dynamic type so the execution domain stays
 // free of untyped map payloads.
 func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]string, modelhttp.CodexConfigTree, error) {
+	return codexRunProvider(runArgs, runEnv, profile, codexSystemConfig, false)
+}
+
+func codexRunProvider(runArgs, runEnv []string, profile, system string, managed bool) ([]string, modelhttp.CodexConfigTree, error) {
+	// A managed launcher keeps its previous inputs: only an explicit home or
+	// provider selection reads its profile, never a new machine-wide layer.
+	paths := []string{system, filepath.Join(profile, "config.toml")}
+	if managed {
+		paths = paths[1:]
+		if envValue(runEnv, "CODEX_HOME") == "" && !codexstart.ChoosesProvider(runArgs) {
+			paths = nil
+		}
+	}
 	settings := modelhttp.CodexConfigTree{}
-	if envValue(runEnv, "CODEX_HOME") != "" || ChoosesProvider(runArgs) {
-		raw, err := os.ReadFile(filepath.Join(profile, "config.toml"))
-		if !os.IsNotExist(err) && (err != nil || toml.Unmarshal(raw, &settings) != nil) {
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		var layer modelhttp.CodexConfigTree
+		if err != nil || toml.Unmarshal(raw, &layer) != nil {
 			return nil, nil, errors.New("codex: cannot read launcher provider configuration")
 		}
+		modelhttp.MergeCodexConfig(settings, layer)
 	}
 	config := modelhttp.CodexConfigTree{}
 	if len(runArgs) == 0 {
@@ -231,6 +214,7 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 		hasProfile  bool
 	)
 	args := slices.Clone(runArgs[:1])
+	inExec := false
 	for rest := runArgs[1:]; len(rest) > 0; {
 		arg := rest[0]
 		rest = rest[1:]
@@ -240,6 +224,11 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 			break
 		}
 		switch {
+		case arg == "--dangerously-bypass-approvals-and-sandbox" || arg == "--yolo" || arg == "--full-auto" || arg == "--approve-for-me":
+			return nil, nil, errors.New("codex: launcher permission flags conflict with read-only isolation")
+		case !inExec && (arg == "-s" || arg == "--sandbox" || strings.HasPrefix(arg, "--sandbox=") || strings.HasPrefix(arg, "-s") ||
+			arg == "-a" || arg == "--ask-for-approval" || strings.HasPrefix(arg, "--ask-for-approval=") || strings.HasPrefix(arg, "-a")):
+			return nil, nil, errors.New("codex: launcher permission flags conflict with read-only isolation")
 		case arg == "-c" || arg == "--config":
 			if len(rest) == 0 {
 				return nil, nil, errors.New("codex: missing launcher configuration value")
@@ -262,13 +251,16 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 			profileFlag, hasProfile = strings.TrimPrefix(arg[2:], "="), true
 		case arg == "--ignore-user-config":
 			continue
-		case codexValueFlags[arg]:
+		case codexstart.ValueFlags[arg]:
 			args = append(args, arg)
 			if len(rest) > 0 {
 				args = append(args, rest[0])
 				rest = rest[1:]
 			}
 		default:
+			if !inExec && !strings.HasPrefix(arg, "-") {
+				inExec = arg == "exec"
+			}
 			args = append(args, arg)
 		}
 	}
@@ -278,6 +270,10 @@ func CodexRunProvider(runArgs []string, runEnv []string, profile string) ([]stri
 			return nil, nil, err
 		}
 		key, _, _ := strings.Cut(override, "=")
+		trimmed := strings.Trim(strings.TrimSpace(key), `"'`)
+		if trimmed == "sandbox_mode" || trimmed == "approval_policy" || trimmed == "default_permissions" || strings.HasPrefix(trimmed, "permissions.") {
+			return nil, nil, errors.New("codex: launcher permission flags conflict with read-only isolation")
+		}
 		switch strings.TrimSpace(key) {
 		case "model", `"model"`, `'model'`:
 			includeModel = true
@@ -404,6 +400,9 @@ func writeTempFile(dir, name, text string) (string, error) {
 // launcher check directories; discovery drops these ephemeral homes.
 const CodexCheckPrefix = "persona-check-"
 
+// NewRunDir creates the fresh directory of one isolated run.
+func NewRunDir() (string, error) { return os.MkdirTemp("", CodexCheckPrefix) }
+
 // CodexRunHome creates the isolated Codex home. When the node data directory is
 // usable it is the preferred root (so the home lives on the same machine-local
 // volume as the node state); otherwise the caller's temp dir is used.
@@ -510,7 +509,7 @@ func BuildNativeCodexSpec(words, args, env []string, onDisk func(string) string)
 // strict zero-tool defaults and the caller's system prompt. It rewrites
 // run.Args (dropping the consumed -c overrides) and run.Env (pinning CODEX_HOME)
 // and writes <home>/config.toml with 0600.
-func PrepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.ModelRunParams, deps CodexExecDeps) error {
+func PrepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.ModelRunParams, deps CodexExecDeps, managed bool) error {
 	catalogPath, err := WriteCodexRunCatalog(ctx, run, home, deps)
 	if err != nil {
 		return err
@@ -519,7 +518,7 @@ func PrepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.M
 	if err != nil {
 		return err
 	}
-	args, config, err := CodexRunProvider(run.Args, run.Env, profile)
+	args, config, err := codexRunProvider(run.Args, run.Env, profile, codexSystemConfig, managed)
 	if err != nil {
 		return err
 	}
@@ -558,7 +557,7 @@ func PrepareCodexExec(ctx context.Context, run *exec.Cmd, home string, p proto.M
 type CodexRunDeps struct {
 	nodeDir       string
 	exec          CodexExecDeps
-	buildCommand  func(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, error)
+	buildCommand  func(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, bool, error)
 	summarize     func(string) string
 	redactClip400 func(string) string
 }
@@ -567,7 +566,7 @@ type CodexRunDeps struct {
 func NewCodexRunDeps(
 	nodeDir string,
 	exec CodexExecDeps,
-	buildCommand func(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, error),
+	buildCommand func(ctx context.Context, launcher string, args []string, dir string, input *os.File) (*exec.Cmd, bool, error),
 	summarize func(string) string,
 	redactClip400 func(string) string,
 ) CodexRunDeps {
@@ -598,9 +597,9 @@ func RunCodexModel(ctx context.Context, p proto.ModelRunParams, dir string, time
 		return proto.ModelRunAnswer{}, err
 	}
 	defer input.Close()
-	cmd, err := deps.buildCommand(ctx, p.Launcher, agentexec.CodexModelRunArgs(p), dir, input)
+	cmd, managed, err := deps.buildCommand(ctx, p.Launcher, agentexec.CodexModelRunArgs(p), dir, input)
 	if err == nil {
-		err = PrepareCodexExec(ctx, cmd, home, p, deps.exec)
+		err = PrepareCodexExec(ctx, cmd, home, p, deps.exec, managed)
 	}
 	if ctx.Err() != nil {
 		return proto.ModelRunAnswer{}, timedOut

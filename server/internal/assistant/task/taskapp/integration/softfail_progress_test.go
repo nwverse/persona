@@ -34,7 +34,7 @@ func setupSoftFailService(t *testing.T, mode string) (*assistant.Service, *rrHub
 		Title: "SoftFail Worker", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 		Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 	})
-	s := assistant.New(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
+	s := newService(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
 	t.Cleanup(s.Close)
 	requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]any{
 		"machine_id": "server", "main": "main0001", "done_delay_ms": 1,
@@ -159,6 +159,10 @@ func TestSoftFailObserveVsEnforceNoticeDedupAndOwnerDecidesIntact(t *testing.T) 
 		waitSettleUntil(t, "enforce single feedNotice", 3*time.Second, func() bool {
 			return len(softFailFeedNotices(t, s, "main0001")) == 1
 		})
+		// The chat the task came from has no row of the worker's turn: the notice names neither (#42620).
+		if n := softFailFeedNotices(t, s, "main0001")[0]; n.TurnID != "" || n.AfterItemID != "" {
+			t.Fatalf("the notice names turn %q and row %q of the worker's transcript", n.TurnID, n.AfterItemID)
+		}
 
 		// Turn 2 in same stall episode: must remain deduplicated (still 1 notice, never 2).
 		t2 := t1.Add(2 * time.Second)
@@ -280,7 +284,7 @@ func TestSoftFailObserveVsEnforceNoticeDedupAndOwnerDecidesIntact(t *testing.T) 
 			Title: "Leader Session", Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/code/app",
 			Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: now, Rev: 10,
 		})
-		s := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
+		s := newService(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 		t.Cleanup(s.Close)
 		if _, err := runToolOn(t, s, "server", "main0001", "agent_send", map[string]any{
 			"machine": "box", "session_id": workerID, "text": "Coordinate milestone",
@@ -356,7 +360,7 @@ func TestSoftFailObserveVsEnforceNoticeDedupAndOwnerDecidesIntact(t *testing.T) 
 				}
 			})
 		}}
-		s := assistant.New(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
+		s := newService(assistant.Options{Hub: hub, Logf: safeTestLogf(t)})
 		t.Cleanup(s.Close)
 		requireCleanupHTTP(t, s, http.MethodPut, "/api/v1/assistant", map[string]any{
 			"machine_id": "server", "main": "main0001", "done_delay_ms": 1,

@@ -59,7 +59,7 @@ func TestAgentAllowsTheGrantedOfficeProgram(t *testing.T) {
 	if !filepath.IsAbs(program) {
 		t.Fatalf("the program's path %s is not absolute", program)
 	}
-	want := append(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), "Bash("+program+" *)")
+	want := append(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools), "Bash("+program+" *)")
 	for _, got := range []string{n.agentAllowedTools(true), n.agentAllowedToolsWith(plugin)} {
 		if tools := strings.Split(got, ","); !slices.Equal(tools, want) {
 			t.Fatalf("allowed %q\nwant %q", tools, want)
@@ -96,7 +96,7 @@ func TestAgentKeepsTheOfficeScriptWithoutTheGrant(t *testing.T) {
 				t.Fatalf("an ungranted persona-office moved the plugin to %s", got)
 			}
 			script := filepath.Join(before, "skills", "persona-office", "scripts", "office.sh")
-			want := append(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), noAskRule(script))
+			want := append(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools), noAskRule(script))
 			if got := strings.Split(n.agentAllowedTools(true), ","); !slices.Equal(got, want) {
 				t.Fatalf("allowed %q\nwant %q", got, want)
 			}
@@ -134,13 +134,13 @@ func TestAssistantAllowsTheGrantedOfficeProgram(t *testing.T) {
 		t.Fatalf("the assistant's persona-office is not the granted one: %q", got)
 	}
 	want := assistantAllowedTools + ",Bash(" + program + " *)"
-	if got := n.assistantTools(false); got != want {
+	if got := n.assistantTools(); got != want {
 		t.Fatalf("%s\nwant %s", got, want)
 	}
 
 	// The copy changed on disk is no longer the one granted.
 	writeFile(t, program, "not the program granted")
-	if got := n.assistantTools(false); got != assistantAllowedTools {
+	if got := n.assistantTools(); got != assistantAllowedTools {
 		t.Fatalf("a changed copy keeps the rule: %s", got)
 	}
 
@@ -152,7 +152,7 @@ func TestAssistantAllowsTheGrantedOfficeProgram(t *testing.T) {
 	if err := assistantskills.Sync(skills, user, assistantskills.Selection{}, t.Logf); err != nil {
 		t.Fatal(err)
 	}
-	if got, want := n.assistantTools(false), assistantAllowedTools+",Bash(sh "+script+" *)"; got != want {
+	if got, want := n.assistantTools(), assistantAllowedTools+",Bash(sh "+script+" *)"; got != want {
 		t.Fatalf("after the revoke: %s\nwant %s", got, want)
 	}
 	if _, err := os.Lstat(program); !os.IsNotExist(err) {
@@ -171,28 +171,27 @@ func readFileString(t *testing.T, p string) string {
 }
 
 // A running Claude assistant reads its no-ask rules only at start: once they change under it (the built-in's script
-// written, a granted skill come or gone), the next idle message resumes it in a fresh process (instructionsStale); while
+// written, a granted skill come or gone), the next idle message resumes it in a fresh process (noAskStale); while
 // they stay, it is left running.
 func TestAssistantRestartsWhenItsNoAskRulesChange(t *testing.T) {
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	cwd, skills := t.TempDir(), filepath.Join(t.TempDir(), ".claude", "skills")
-	p := &assistantProc{agent: "claude", cwd: cwd, instructions: instructionsDigest(cwd), noAskSkills: skills,
-		noAsk: assistantskills.NoAskKey(skills)}
-	if p.instructionsStale() {
+	p := &assistantProc{agent: "claude", cwd: cwd, noAskSkills: skills, noAsk: assistantskills.NoAskKey(skills)}
+	if p.noAskStale() {
 		t.Fatal("nothing changed, yet stale")
 	}
 	if err := assistantskills.Sync(skills, t.TempDir(), assistantskills.Selection{}, func(string, ...any) {}); err != nil {
 		t.Fatal(err)
 	}
-	if !p.instructionsStale() {
+	if !p.noAskStale() {
 		t.Fatal("its no-ask rules changed under it, yet not stale")
 	}
 	p.noAsk = assistantskills.NoAskKey(skills)
-	if p.instructionsStale() {
+	if p.noAskStale() {
 		t.Fatal("started with the rules of now, yet stale")
 	}
-	codex := &assistantProc{agent: "codex", cwd: cwd, instructions: instructionsDigest(cwd), noAskSkills: skills}
-	if codex.instructionsStale() {
+	codex := &assistantProc{agent: "codex", cwd: cwd, noAskSkills: skills}
+	if codex.noAskStale() {
 		t.Fatal("Codex's app-server is left as it is")
 	}
 }

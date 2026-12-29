@@ -49,7 +49,7 @@ func cloneBase(b *kernel.Base) (*kernel.Base, error) {
 	return &cp, nil
 }
 
-// describeTool validates arguments and current state without mutating storage, returning a plain Chinese summary for
+// describeTool validates arguments and current state without mutating storage, returning a plain summary for
 // the owner's approval card. Invalid parameters or missing targets return a coded error before any card is shown.
 func (h *ExtHandler) describeTool(tool Tool, raw json.RawMessage) (string, error) {
 	var summary string
@@ -58,14 +58,28 @@ func (h *ExtHandler) describeTool(tool Tool, raw json.RawMessage) (string, error
 		today := model.DayOf(now, h.loc)
 		var derr error
 		switch tool.Name {
+		case mealUpdate:
+			summary, derr = h.describeMealWrite(b, tool, raw, now)
 		case "household_save":
-			summary, derr = describeSave(b, raw, now, h.loc)
+			if hasRoster(raw) || hasStocktake(raw) {
+				summary, derr = h.describeMealWrite(b, tool, raw, now)
+			} else {
+				summary, derr = describeSave(b, raw, now, h.loc)
+			}
 		case "household_use":
 			summary, derr = describeUse(b, raw, today, h.loc)
 		case "household_restock":
-			summary, derr = describeRestock(b, raw, today, h.loc)
+			if hasSupply(raw) {
+				summary, derr = h.describeMealWrite(b, tool, raw, now)
+			} else {
+				summary, derr = describeRestock(b, raw, today, h.loc)
+			}
 		case "household_purchase":
-			summary, derr = describePurchase(b, raw, today, h.loc)
+			if hasCheckout(raw) {
+				summary, derr = h.describeMealWrite(b, tool, raw, now)
+			} else {
+				summary, derr = describePurchase(b, raw, today, h.loc)
+			}
 		case "household_chore_done":
 			summary, derr = describeChoreDone(b, raw, today, h.loc)
 		case "household_remove":

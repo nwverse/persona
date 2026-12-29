@@ -255,6 +255,13 @@ type (
 	exitTraceBuildSF = sfGroup[exitTraceCacheKey, exitTraceResult]
 )
 
+const defaultInvalidationLogWindow = 30 * time.Second
+
+type invLogState struct {
+	lastLogged time.Time
+	suppressed int
+}
+
 type memorySourceCache struct {
 	gen              uint64
 	ppKey            personPortraitsCacheKey
@@ -280,6 +287,91 @@ type memorySourceCache struct {
 	aliasBuilds      uint64
 	aliasSF          sfGroup[carrierAliasCacheKey, carrierAliasResult]
 	exitTraceSF      exitTraceBuildSF
+	invLog           map[string]invLogState
+	invLogWindow     time.Duration
+	invLogf          func(string, ...any)
+	invLogNow        func() time.Time
+	lastReason       string
+}
+
+func normalizeInvalidationReason(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "unspecified"
+	}
+	if len(s) > 32 {
+		return "other"
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == ':') {
+			return "other"
+		}
+	}
+	return strings.ToLower(s)
+}
+
+func ledgerStatusClass(raw string) string {
+	switch s := strings.ToLower(strings.TrimSpace(raw)); s {
+	case "":
+		return "empty"
+	case "wrong", "active", "retired", "superseded":
+		return s
+	default:
+		return "other"
+	}
+}
+
+func (a *app) logInvalidationCoalesced(key, format string, args ...any) {
+	if a == nil {
+		return
+	}
+	a.memCacheMu.Lock()
+	win := a.memCache.invLogWindow
+	if win <= 0 {
+		win = defaultInvalidationLogWindow
+	}
+	nowFn := a.memCache.invLogNow
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	now := nowFn()
+	if a.memCache.invLog == nil {
+		a.memCache.invLog = make(map[string]invLogState, 16)
+	}
+	cur, ok := a.memCache.invLog[key]
+	if ok && now.Sub(cur.lastLogged) < win {
+		cur.suppressed++
+		a.memCache.invLog[key] = cur
+		a.memCacheMu.Unlock()
+		return
+	}
+	suppressed := cur.suppressed
+	logf := a.memCache.invLogf
+	a.memCache.invLog[key] = invLogState{lastLogged: now}
+	a.memCacheMu.Unlock()
+
+	if logf == nil {
+		logf = log.Printf
+	}
+	logArgs := append(append([]any(nil), args...), suppressed)
+	logf(format, logArgs...)
+}
+
+func (a *app) logMemoryInvalidation(scope, rawReason string) {
+	reason := normalizeInvalidationReason(rawReason)
+	a.logInvalidationCoalesced(
+		"inv:"+scope+":"+reason,
+		"enkeep-memory: cache invalidation: scope=%s reason=%s suppressed=%d",
+		scope, reason,
+	)
+}
+
+func (a *app) logLedgerChangedEvent(statusClass string, rulebookEmpty bool) {
+	a.logInvalidationCoalesced(
+		fmt.Sprintf("ledger:%s:%t", statusClass, rulebookEmpty),
+		"enkeep-memory: ledger.changed: status_class=%s rulebook_empty=%t suppressed=%d",
+		statusClass, rulebookEmpty,
+	)
 }
 
 // invalidateLocalMemoryCaches drops every process-local projection of memory.entries without sending a hub
@@ -289,8 +381,14 @@ func (a *app) invalidateLocalMemoryCaches() {
 	if a == nil {
 		return
 	}
+	a.invalidateLocalMemoryCachesCore("local")
+	a.logMemoryInvalidation("local", "local")
+}
+
+func (a *app) invalidateLocalMemoryCachesCore(reason string) {
 	a.memCacheMu.Lock()
 	a.memCache.gen++
+	a.memCache.lastReason = normalizeInvalidationReason(reason)
 	a.memCache.ppKey = personPortraitsCacheKey{}
 	a.memCache.ppValid = false
 	a.memCache.ppItems = nil
@@ -308,6 +406,7 @@ func (a *app) invalidateLocalMemoryCaches() {
 	a.memCache.aliasValid = false
 	a.memCache.aliases = nil
 	a.memCache.aliasFP = ""
+	a.recallDerived.Store(nil)
 	a.memCacheMu.Unlock()
 	if a.c != nil && a.c.St != nil {
 		a.c.St.LiveDelta().ClearOverlayCache()
@@ -330,14 +429,25 @@ func (a *app) invalidateMemoryCaches(reason ...string) {
 	if a == nil {
 		return
 	}
-	a.invalidateLocalMemoryCaches()
 	why := ""
 	if len(reason) > 0 {
 		why = reason[0]
 	}
+	a.invalidateLocalMemoryCachesCore(why)
+	a.logMemoryInvalidation("memory", why)
 	// All local caches are invalidated before the hub event is queued. The notifier never calls
 	// Hub.Notify synchronously and never propagates a delivery failure.
 	a.notifyMemoryChanged(why)
+}
+
+func (a *app) setPrePoolDiag(p *memsrc.Params, eff *store.State, start time.Time, ev0, ms0 int64) {
+	a.memCacheMu.RLock()
+	p.InvalidationReason = a.memCache.lastReason
+	a.memCacheMu.RUnlock()
+	if p.InvalidationReason == "" {
+		p.InvalidationReason = "cold"
+	}
+	p.PrePoolDiag = [3]int64{time.Since(start).Milliseconds(), eff.EvidenceDiskReads() - ev0, eff.MemberSummaryDiskReads() - ms0}
 }
 
 func (a *app) liveDeltaGen() uint64 {
@@ -421,6 +531,43 @@ func decodeMemoryParams(raw json.RawMessage, out *memsrc.Params) error {
 			out.Layers = cleaned
 		}
 	}
+	// Unified recall scene fields, all optional and hash-participating.
+	out.TaskType = strings.ToLower(strings.TrimSpace(out.TaskType))
+	if len(out.TaskType) > 40 || (out.TaskType != "" && !memsrc.ValidWireEnumToken(out.TaskType)) {
+		return fmt.Errorf("invalid task_type %q", out.TaskType)
+	}
+	out.ErrorSig = strings.TrimSpace(out.ErrorSig)
+	if len(out.ErrorSig) > 256 {
+		return fmt.Errorf("error_sig at most 256 bytes")
+	}
+	if len(out.ToolScopes) > 8 {
+		return fmt.Errorf("tool_scopes at most 8 items")
+	}
+	if len(out.ToolScopes) > 0 {
+		cleaned := make([]string, 0, len(out.ToolScopes))
+		for _, ts := range out.ToolScopes {
+			ts = strings.ToLower(strings.TrimSpace(ts))
+			if ts == "" || len(ts) > 64 {
+				continue
+			}
+			cleaned = append(cleaned, ts)
+		}
+		out.ToolScopes = cleaned
+	}
+	if len(out.Kinds) > 8 {
+		return fmt.Errorf("kinds at most 8 items")
+	}
+	if len(out.Kinds) > 0 {
+		cleaned := make([]string, 0, len(out.Kinds))
+		for _, k := range out.Kinds {
+			k = strings.ToLower(strings.TrimSpace(k))
+			if k == "" {
+				continue
+			}
+			cleaned = append(cleaned, k)
+		}
+		out.Kinds = cleaned
+	}
 	return nil
 }
 
@@ -433,6 +580,8 @@ func (a *app) memory(ctx context.Context, method string, raw json.RawMessage) (a
 		return a.memoryTensionBrief(ctx, raw)
 	case "ledger_feedback":
 		return a.memoryLedgerFeedback(ctx, raw)
+	case "recall":
+		return a.memoryRecall(ctx, raw)
 	case "entries":
 	default:
 		return nil, ext.UnknownMethod("memory." + method)
@@ -488,6 +637,7 @@ func exportPersonPortraitsFromStateWithClaims(st *store.State, today string, foc
 		ClaimsSource:    claimsIn.Source,
 		ClaimsBase:      claimsIn.Base,
 		ClaimsAudit:     audit,
+		PrivacyLookup:   st.PrivacyLookup(),
 	}
 	items := exportPersonPortraitsWithIndex(people.NewCardIndex(in), focusLimit, lang, dualChannel)
 	return memsrc.AttachDerivedAliases(st, items)
@@ -826,6 +976,24 @@ func (a *app) buildExtrasKeyWithSnapshots(st *store.State, includeAllLedger bool
 	return key, ov, ovSt, led, pt
 }
 
+func (a *app) exitQuarantineLoader() *entry.ExitQuarantineLoader {
+	dir := strings.TrimSpace(a.stateDir())
+	if dir == "" {
+		return nil
+	}
+	a.exitQuarantineMu.Lock()
+	defer a.exitQuarantineMu.Unlock()
+	if a.exitQuarantine == nil || a.exitQuarantineDir != dir {
+		a.exitQuarantine = entry.NewExitQuarantineLoader(dir)
+		a.exitQuarantineDir = dir
+	}
+	return a.exitQuarantine
+}
+
+func (a *app) currentExitQuarantine() *entry.ExitQuarantine {
+	return a.exitQuarantineLoader().Current()
+}
+
 func (a *app) stateDir() string {
 	if a == nil {
 		return ""
@@ -1027,22 +1195,17 @@ func (a *app) buildExtrasWithSnapshots(st *store.State, includeAllLedger bool, a
 		var carrier memsrc.Extra
 		if led != nil {
 			pol := a.ledgerPolicy()
-			if unifiedLine {
-				lOpts := ledger.ExportOptions{
-					UnifiedLine:              true,
-					PreserveCoreProfileClass: preserveCoreProfile,
-					ClaimsCtx:                claimsIn.Base,
-					ClaimsSource:             claimsIn.Source,
-				}
-				if includeAllLedger {
-					carrier.LedgerItems = led.ExportAllWithOptions(st, asOfDay, pol, lOpts)
-				} else {
-					carrier.LedgerItems = led.ExportResidentWithOptions(st, asOfDay, pol, lOpts)
-				}
-			} else if includeAllLedger {
-				carrier.LedgerItems = led.ExportAllWithPolicy(st, asOfDay, pol)
+			lOpts := ledger.ExportOptions{
+				UnifiedLine:              unifiedLine,
+				PreserveCoreProfileClass: preserveCoreProfile,
+				ClaimsCtx:                claimsIn.Base,
+				ClaimsSource:             claimsIn.Source,
+				ExtraTombstones:          tombstones,
+			}
+			if includeAllLedger {
+				carrier.LedgerItems = led.ExportAllWithOptions(st, asOfDay, pol, lOpts)
 			} else {
-				carrier.LedgerItems = led.ExportResidentWithPolicy(st, asOfDay, pol)
+				carrier.LedgerItems = led.ExportResidentWithOptions(st, asOfDay, pol, lOpts)
 			}
 			if len(tombstones) > 0 && len(carrier.LedgerItems) > 0 {
 				carrier.LedgerItems = filterLedgerItemsByTombstones(carrier.LedgerItems, tombstones)
@@ -1163,12 +1326,39 @@ func filterLedgerItemsByTombstones(items []entry.ResidentLedgerItem, tombstones 
 func filterLedgerItemsByTombstonesWithTraces(items []entry.ResidentLedgerItem, tombstones []entry.LineageTombstone) ([]entry.ResidentLedgerItem, []entry.ExitTraceItem) {
 	out := make([]entry.ResidentLedgerItem, 0, len(items))
 	var removed []entry.ExitTraceItem
+	removedWinner := false
 	for _, it := range items {
 		if ledgerItemTombstoned(it, tombstones) {
+			if len(it.AllSupersededRuleIDs()) > 0 {
+				removedWinner = true
+			}
 			removed = append(removed, ledger.TombstonedItemExitTrace(it))
 			continue
 		}
 		out = append(out, it)
+	}
+	if removedWinner && len(out) > 0 {
+		sup := entry.BuildSupersededRuleSet(out)
+		for i := range out {
+			stillSup := sup[strings.TrimSpace(out[i].ID)]
+			wasDemoted := out[i].DemotedByConflict
+			out[i].DemotedByConflict = stillSup
+			if wasDemoted && !stillSup && out[i].RankScore > 0 {
+				out[i].RankScore = min(1.0, out[i].RankScore*2)
+			}
+			if !stillSup && out[i].StandingDisqualifiedReason == entry.ExitReasonSupersededByAuthority {
+				if reopenOK, reopenReason := entry.CanReopenSupersededStanding(out[i]); reopenOK {
+					out[i].StandingDisqualified = false
+					out[i].StandingDisqualifiedReason = ""
+				} else {
+					out[i].StandingDisqualified = true
+					out[i].StandingDisqualifiedReason = reopenReason
+				}
+			}
+			if !stillSup {
+				out[i].ReopenStandingQualified = false
+			}
+		}
 	}
 	return out, removed
 }
@@ -1429,7 +1619,34 @@ func (a *app) exitTraces(st *store.State) ([]memsrc.Candidate, []entry.ExitTrace
 		a.memCacheMu.Unlock()
 		return exitTraceResult{cands: cands, traces: traces}
 	})
-	return res.cands, res.traces
+	outCands := res.cands
+	// Keep the offline exit-trace standing ID set at parity with the served
+	// memory.entries page: both carry the value-free Seg 4 catalog when it fits.
+	// Only use an index already built by Publish / a preceding serve read so
+	// pure offline audit compilations without a hot projection stay unchanged.
+	if profile == memsrc.StandingProfileNucleus4K {
+		if idx := a.recallIndex.Load(); idx != nil {
+			cat := idx.Catalog()
+			outCands = memsrc.AppendRecallCatalogCandidate(res.cands, &cat)
+		}
+	}
+	return outCands, res.traces
+}
+
+// recallCatalogDataForState returns the bounded hot-index catalog summary if
+// the background index build has published one. It never builds the index
+// synchronously or triggers a build on read paths; startup and publish drive
+// index construction.
+func (a *app) recallCatalogDataForState(_ *store.State) *memsrc.RecallCatalogData {
+	if a == nil {
+		return nil
+	}
+	idx := a.recallIndex.Load()
+	if idx == nil || idx.hot == nil {
+		return nil
+	}
+	cat := idx.Catalog()
+	return &cat
 }
 
 // memoryPage is one page from the snapshot, with the pool's counts; not_ready before the first snapshot. It is the hub's
@@ -1455,6 +1672,7 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 		return memsrc.Result{}, memsrc.Counts{}, &ext.Error{Code: "not_ready", Message: "enkeep memory has not loaded its entries yet"}
 	}
 	eff := a.effectiveState(snap.State)
+	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
 	asOfDay := p.AsOfDay
 	if asOfDay == "" {
 		asOfDay = a.serviceAsOfDay()
@@ -1472,6 +1690,14 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 	isUnified := isUnifiedStandingProfile(profile)
 	if isUnified {
 		p.UnifiedLine = true
+	}
+	// Seg 4 RecallCatalog: attach the value-free catalog summary for the
+	// nucleus4k standing prefix. The hot index is rebuilt after Publish; build
+	// it once lazily if the first read races startup.
+	if profile == memsrc.StandingProfileNucleus4K {
+		if cat := a.recallCatalogDataForState(eff); cat != nil {
+			p.RecallCatalog = cat
+		}
 	}
 	// Capture carrier snapshots (overview + ledger) and claims_read input ONCE
 	// at request entry so aliases, extras, and self-card/atlas read one consistent pair.
@@ -1533,7 +1759,11 @@ func (a *app) memoryPageCtx(ctx context.Context, p memsrc.Params) (memsrc.Result
 			p.SelfCardSurface = surface
 		}
 	}
-	res, counts, err := memsrc.HubPageWithContext(ctx, eff, snap.Profile, extras, p)
+	if p.ExitQuarantine == nil {
+		p.ExitQuarantine = a.currentExitQuarantine()
+	}
+	a.setPrePoolDiag(&p, eff, preStart, preEv0, preMS0)
+	res, counts, err := memsrc.HubPageWithContext(ctx, eff, a.c.ProfileForSnapshot(snap), extras, p)
 	if err == nil && active && counts.WireAudit != nil {
 		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(p), counts.WireAudit)
 	}
@@ -1546,6 +1776,9 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if a == nil || st == nil || a.c == nil || a.c.Live == nil || a.isClosed() {
 		return
 	}
+	if hook := a.onWarmMemoryPoolDone; hook != nil {
+		defer hook()
+	}
 	// Order matters: load auditEpoch and memGen before Snapshot() and claims/wire flags.
 	auditEpoch := a.wireAuditEpoch.Load()
 	memGen := a.memCacheGeneration()
@@ -1555,6 +1788,7 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	}
 	residentBytes := a.cfg().ResidentBytes
 	eff := a.effectiveState(snap.State)
+	preStart, preEv0, preMS0 := time.Now(), eff.EvidenceDiskReads(), eff.MemberSummaryDiskReads()
 	asOfDay := a.serviceAsOfDay()
 	profile := a.standingProfile()
 	isUnified := isUnifiedStandingProfile(profile)
@@ -1572,7 +1806,8 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		hook()
 	}
 	active, reincluded := a.wireApplicabilityFlags()
-	defer eff.AcquireServeTransient()()
+	// Sidecar reads are served on demand by the shared byte-bounded read cache;
+	// no whole-file stream lease is taken during pool warm-up.
 	defer attachScopedClaimsCachesForMode(eff, &claimsIn, isUnified || active)()
 	extras, extrasGen := a.memoryExtrasWithGenAndSnapshots(eff, asOfDay, profile, memGen, claimsIn, snaps)
 	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {
@@ -1594,6 +1829,15 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 		ActiveSources:     snap.RetiredSources,
 		WireApplicability: active,
 		WireHubReincluded: reincluded,
+		ExitQuarantine:    a.currentExitQuarantine(),
+	}
+	// Inject the Seg 4 value-free catalog for the nucleus4k warm build so the
+	// cached room view carries it and the catalog cache fingerprint varies
+	// with the projection version.
+	if profile == memsrc.StandingProfileNucleus4K {
+		if cat := a.recallCatalogDataForState(eff); cat != nil {
+			wp.RecallCatalog = cat
+		}
 	}
 	if active {
 		wp.WirePlaceIndex = a.wirePlaceIndexSnapshot()
@@ -1615,7 +1859,8 @@ func (a *app) warmMemoryPoolForSnapshot(st *store.State) {
 	if a.isClosed() || a.c.Live.Snapshot() != snap || a.memCacheGeneration() != memGen {
 		return
 	}
-	_, counts, err := memsrc.HubPageWith(eff, snap.Profile, extras, wp)
+	a.setPrePoolDiag(&wp, eff, preStart, preEv0, preMS0)
+	_, counts, err := memsrc.HubPageWith(eff, a.c.ProfileForSnapshot(snap), extras, wp)
 	if err == nil && active && !selfCardServing && counts.WireAudit != nil {
 		a.recordWireApplicabilityAudit(auditEpoch, snap.Seq, wireApplicabilityPoolKey(wp), counts.WireAudit)
 	}

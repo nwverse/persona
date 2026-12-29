@@ -59,12 +59,15 @@ func EvaluateTodoManage(caller TrustDecision, ix proto.Interaction, todoID strin
 	if !IsTodoManageTool(tool) {
 		return denyGate("not_todo_manage_tool")
 	}
-	taintedReversibleTodo := caller.AllowedForInternalLowRisk() && !caller.Allowed() && (tool == "todo_complete" || tool == "todo_reopen") && !ix.OutwardWrite
+	taintedReversibleTodo := caller.AllowedForInternalLowRisk() && !caller.Allowed() && !ix.OutwardWrite && (tool == "todo_complete" || plainReopen(ix))
 	if !caller.Allowed() && !(caller.CanAudit() && plainReopen(ix)) && !taintedReversibleTodo {
 		return denyGate(caller.Reason())
 	}
 	if ix.Kind != proto.IxPermission {
 		return denyGate("not_permission_card")
+	}
+	if tool == "todo_complete" && (ix.DecisionClass == proto.DecisionIrreversible || ix.DecisionClass == proto.DecisionMoney || ix.DecisionClass == proto.DecisionInPerson) {
+		return denyGate("hard_protected_question")
 	}
 	if isPhysicalSecretOrForm(ix) {
 		return denyGate("physical_secret_or_form")

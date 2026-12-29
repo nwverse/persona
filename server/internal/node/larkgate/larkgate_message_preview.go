@@ -17,6 +17,8 @@ const (
 	LarkPreviewMaxMentions = 20
 	// LarkPreviewMaxMentionRunes bounds one mention label.
 	LarkPreviewMaxMentionRunes = 80
+	// larkAllMentionMark follows the name in a mention of everyone that goes by another name (ParseCleanMentions).
+	larkAllMentionMark = " (all)"
 )
 
 var (
@@ -28,7 +30,8 @@ var (
 )
 
 // LarkPreviewVerdictEligible reports whether v is exactly one gated call and nothing else, so the whole command is
-// that one message and no other command can ride along unseen. It only gates a display; it decides nothing.
+// that one message and no other command can ride along unseen. The gate decides nothing by it, but the manager may let a
+// previewed send go with no card (setting assistant.outbound_user_confirm off), so whatever this lets in can go out unseen.
 func LarkPreviewVerdictEligible(v LarkVerdict) bool {
 	return len(v.Calls) == 1 && v.Deny == "" && !v.Other && !v.Unsure && !v.Unparsed && !v.Unknown && !v.Dynamic &&
 		len(v.Unread) == 0 && !v.NonCallMentionsGateOrCLI && !v.ExecutableEnv
@@ -118,27 +121,42 @@ func LarkMessagePreviewWithLimit(c LarkCall, meta LarkCardContext, maxBodyRunes 
 		kind = proto.ApprovalMessageTargetDM
 	}
 	p := &proto.ApprovalMessagePreview{
+		Channel:    "larkcli",
+		Operation:  "send",
 		TargetName: LarkExcerpt(meta.Chat, 120),
 		TargetID:   proto.ApprovalMessageTargetID(LarkExcerpt(id, 128)),
 		TargetKind: kind,
 		Mentions:   LarkPreviewMentions(mentions, body),
+		BodyFormat: "plain",
+		BodySHA256: proto.DraftSHA256(body),
 	}
-	p.Body, p.Truncated = LarkPreviewBody(body, maxBodyRunes)
+	var original int
+	p.Body, p.Truncated, original = larkPreviewBodyWithRunes(body, maxBodyRunes)
+	if p.Truncated {
+		p.TruncationReason = proto.MessagePreviewTruncationPreview
+		p.OriginalRunes = original
+	}
 	return p
 }
 
 // LarkPreviewBody keeps the body's newlines and cuts only past maxRunes, reporting the cut.
 func LarkPreviewBody(body string, maxRunes int) (string, bool) {
+	cut, truncated, _ := larkPreviewBodyWithRunes(body, maxRunes)
+	return cut, truncated
+}
+
+func larkPreviewBodyWithRunes(body string, maxRunes int) (string, bool, int) {
 	if maxRunes <= 0 {
 		maxRunes = LarkPreviewMaxBodyRunes
 	}
 	body = strings.ReplaceAll(body, "\r\n", "\n")
 	body = strings.ReplaceAll(body, "\r", "\n")
 	body = strings.TrimSpace(body)
+	original := len([]rune(body))
 	if r := []rune(body); len(r) > maxRunes {
-		return string(r[:maxRunes]), true
+		return string(r[:maxRunes]), true, original
 	}
-	return body, false
+	return body, false, original
 }
 
 // LarkPreviewMentions merges the explicit mention list with `<at>` tags and plain `@name` words in the text,
@@ -151,7 +169,11 @@ func LarkPreviewMentions(explicit []string, body string) []string {
 		if label == "" || len(out) >= LarkPreviewMaxMentions {
 			return
 		}
-		label = LarkExcerpt(label, LarkPreviewMaxMentionRunes)
+		if name, all := strings.CutSuffix(label, larkAllMentionMark); all { // cut the name, never the mark
+			label = LarkExcerpt(name, LarkPreviewMaxMentionRunes-len(larkAllMentionMark)) + larkAllMentionMark
+		} else {
+			label = LarkExcerpt(label, LarkPreviewMaxMentionRunes)
+		}
 		if !seen[label] {
 			seen[label] = true
 			out = append(out, label)
@@ -199,14 +221,14 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		}
 	}
 	for _, name := range []string{"--text", "--markdown"} {
-		if v := FlagValue(c.Args, name); v != "" {
+		if v := flagValue(c.Args, name); v != "" {
 			if body != "" {
 				return "", "", false // two bodies: ambiguous
 			}
 			body = v
 		}
 	}
-	if content := FlagValue(c.Args, "--content"); content != "" {
+	if content := flagValue(c.Args, "--content"); content != "" {
 		if body != "" {
 			return "", "", false
 		}
@@ -219,8 +241,8 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		return "", "", false
 	}
 	if send {
-		target = FlagValue(c.Args, "--chat-id")
-		if user := FlagValue(c.Args, "--user-id"); user != "" {
+		target = flagValue(c.Args, "--chat-id")
+		if user := flagValue(c.Args, "--user-id"); user != "" {
 			if target != "" {
 				return "", "", false
 			}
@@ -229,7 +251,7 @@ func LarkCLIMessageParts(c LarkCall) (body, target string, ok bool) {
 		if target == "" {
 			return "", "", false
 		}
-	} else if FlagValue(c.Args, "--message-id") == "" {
+	} else if flagValue(c.Args, "--message-id") == "" {
 		return "", "", false
 	}
 	return body, target, body != ""

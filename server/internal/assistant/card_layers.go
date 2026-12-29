@@ -32,12 +32,13 @@ const (
 const (
 	cardSecretForm         = "secret_form"        // the manager's own secret or form card (secret_run, secret_store, secret_handoff)
 	cardAgentSecretForm    = "agent_secret_form"  // an Agent's card asking for a password, fields or an MCP form (elicitation)
-	cardConfirmOutbound    = "confirm_outbound"   // health.go confirmOutbound: a conversation hands sensitive words to another Agent
+	cardConfirmOutbound    = "confirm_outbound"   // outboundonce.Gate: a conversation hands sensitive words to another Agent
 	cardOutboundWrite      = "outbound_write"     // a connector's write the gate left to the owner (mail_send, a chat message, a comment)
 	cardLeaderNeedsUser    = "leader_needs_user"  // a task waited on the owner (needs_user); before decision rights it was pushed straight to them, kept for the history it counts
 	cardDecision           = "decision"           // todo_ask.go pushDecision: legacy/fallback decision source kept for historical rows
 	cardTodoRemind         = "todo_remind"        // todo_plan.go: a reminder the owner set
 	cardHealthWater        = "health_water"       // health_water.go: the water reminders the owner switched on
+	cardHealthClaim        = "health_claim"       // service_run.go, healthtell.TellToClaim: Health needs its extension after an upgrade
 	cardPageAlert          = "page_alert"         // views/pages_alert.go: a watch page's alert rule newly tripped
 	cardExternalWatch      = "external_watch"     // inbox_external_watch.go: a deterministic external watch rule matched
 	cardMinutesReady       = "minutes_ready"      // kb_minutes.go: a recording's minutes
@@ -86,7 +87,7 @@ const (
 	cardKBOutage           = "kb_outage"                         // knowledge_wire.go: a prolonged knowledge base outage
 	cardSpendingCap        = platform.CardSourceSpendingCap      // models/spending_cap.go: global spending-cap threshold crossed (#32095)
 	cardTerminalCooldown   = platform.CardSourceTerminalCooldown // models/terminal_cooldown_notify.go: opt-in terminal model cooldown alert (#32524)
-	cardExternalReceipt    = "external_receipt"                  // notifylog_wire.go: deterministic receipt for an owner-resolved outward-write approval
+	cardExternalReceipt    = "external_receipt"                  // push_delivery_followup.go: deterministic receipt for an owner-resolved outward-write approval
 	cardLarkUndelivered    = "lark_undelivered"                  // lark_chat.go: an inbound Lark message could not be delivered
 	cardUntagged           = "untagged"                          // a push no source was named for
 	// Per-why_owner decision and ask_escalate sources.
@@ -169,7 +170,7 @@ func (s *Service) inputCardSource(ix proto.Interaction, escalated bool) string {
 
 // inputCardSourceWithWhy is inputCardSource with an escalation's why_owner when known. It first checks the ask cache
 func (s *Service) inputCardSourceWithWhy(ix proto.Interaction, escalated bool, whyOwner string) string {
-	if v, ok := s.cardAsks.Load(ix.ID); ok {
+	if v, ok := s.cardAsks.Load(ix.ID); ok && v != cardAskUser { // the fallback, which an escalation overrides
 		return v.(string)
 	}
 	return inputCardSourceWithWhy(ix, escalated, whyOwner)

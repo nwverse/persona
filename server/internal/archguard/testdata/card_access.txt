@@ -1,0 +1,4 @@
+# Every function of the assistant root package that reaches the active cards themselves (TestCardAccessOnlyShrinks, rule
+# card-access; #42495). There is none: assistant/conversation/cardbook owns the table and its lock with unexported
+# fields, and the root calls its operations. Never add a line.
+# Key: package|declaration|occurrence, then the reason.

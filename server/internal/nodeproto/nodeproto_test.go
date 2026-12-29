@@ -110,6 +110,15 @@ func TestSpaceWorkspaceCapabilityAnnounced(t *testing.T) {
 	}
 }
 
+func TestBoundaryConstraintsCapabilityAnnounced(t *testing.T) {
+	if !slices.Contains(Announced, BoundaryConstraints) {
+		t.Fatalf("Announced lacks %q", BoundaryConstraints)
+	}
+	if slices.Contains(Required, BoundaryConstraints) {
+		t.Fatalf("%q must be optional, not in Required", BoundaryConstraints)
+	}
+}
+
 func TestRepoAdaptersCapabilityRequiresLocalRegistration(t *testing.T) {
 	if slices.Contains(Announced, RepoAdapters) || slices.Contains(Required, RepoAdapters) {
 		t.Fatalf("%q must depend on a node's local adapter registration", RepoAdapters)
@@ -232,6 +241,15 @@ func TestStopLossSyncOptionalAndControlLane(t *testing.T) {
 		if !slices.Contains(ControlLane, name) {
 			t.Fatalf("ControlLane lacks %q", name)
 		}
+	}
+	if StopLossFallbackSeq != "stoploss_fallback_seq_v1" {
+		t.Fatalf("StopLossFallbackSeq = %q, want stoploss_fallback_seq_v1", StopLossFallbackSeq)
+	}
+	if !slices.Contains(Announced, StopLossFallbackSeq) {
+		t.Fatalf("Announced lacks %q", StopLossFallbackSeq)
+	}
+	if slices.Contains(Required, StopLossFallbackSeq) {
+		t.Fatalf("%q must be optional, never in Required", StopLossFallbackSeq)
 	}
 }
 

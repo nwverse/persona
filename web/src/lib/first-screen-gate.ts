@@ -15,6 +15,7 @@ let mainScreen = false;
 // strings arrive, while bounding the wait for background lazy code if the hub never answers.
 const REST_CATALOG_MAX_WAIT_MS = 10_000;
 let releaseRest: (() => void) | undefined;
+let askedByInput = false;
 
 export function isMainConversationAddress(): boolean {
   const { pathname, hash } = window.location;
@@ -35,9 +36,18 @@ export function deferMainRestCatalog(): Promise<void> | undefined {
       resolve();
     };
     // Capture intent even if an overlay stops the event from bubbling.
-    window.addEventListener("pointerdown", openRestCatalogGate, options);
-    window.addEventListener("keydown", openRestCatalogGate, options);
+    const byInput = () => {
+      askedByInput = true;
+      openRestCatalogGate();
+    };
+    window.addEventListener("pointerdown", byInput, options);
+    window.addEventListener("keydown", byInput, options);
   });
+}
+
+/** Whether a press or a key opened the gate, so somebody may be waiting for what comes through it. */
+export function restCatalogAskedByInput(): boolean {
+  return askedByInput;
 }
 
 export function openRestCatalogGate(): void {
@@ -60,12 +70,16 @@ export function afterFirstMessages(): Promise<void> {
 
 /** Run now unless the main conversation's first messages are pending. */
 export function whenFirstMessages(run: () => void): () => void {
-  if (!isMainFirstScreenPending()) {
+  return schedule(run, isMainFirstScreenPending() ? afterFirstMessages() : undefined);
+}
+
+function schedule(run: () => void, ready?: Promise<void>): () => void {
+  if (!ready) {
     run();
     return () => {};
   }
   let cancelled = false;
-  void afterFirstMessages().then(() => {
+  void ready.then(() => {
     if (!cancelled) run();
   });
   return () => { cancelled = true; };
@@ -91,4 +105,48 @@ function releaseSidebar(): void {
 export function openFirstScreenGateForRoute(route: Route): void {
   if (route.name !== "persona" || route.sid) openFirstScreenGate();
   else mainScreen = true;
+}
+
+// Automatic reads and the device timezone write can each build an expensive
+// profile or inbox. Give the first sidebar request up to a second alone.
+// Direct navigation and explicit usage reads do not depend on this promise.
+let sidebar: Promise<void> | undefined;
+export function afterStartupSidebar(): Promise<void> {
+  return afterFirstMessages().then(() => sidebar);
+}
+
+export function whenStartupSidebar(run: () => void): () => void {
+  return schedule(run, isMainFirstScreenPending() ? afterStartupSidebar() : sidebar);
+}
+
+/** On the main screen, let the socket advertise the task contract before
+ * choosing a transport. A late hello must still reconcile a speculative read. */
+export function startupSidebarRead(current: () => boolean, read: () => Promise<void>) {
+  let greeted = false;
+  let started: Promise<void> | undefined;
+  const ready = afterFirstMessages();
+  let releaseSidebarWork!: () => void;
+  const waiting = new Promise<void>(resolve => { releaseSidebarWork = resolve; });
+  sidebar = waiting;
+  let cap: ReturnType<typeof setTimeout>;
+  const finish = () => {
+    clearTimeout(cap);
+    if (sidebar === waiting) sidebar = undefined;
+    releaseSidebarWork();
+  };
+  void ready.then(() => {
+    if (!current()) return finish();
+    cap = setTimeout(finish, 1000);
+    if (!greeted) started = read().catch(() => {}).finally(finish);
+  });
+  return async () => {
+    greeted = true;
+    await ready;
+    if (started) await started;
+    try {
+      if (current()) await read();
+    } finally {
+      finish();
+    }
+  };
 }

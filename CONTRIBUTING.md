@@ -21,7 +21,9 @@ Before any design decision, ask who it serves. See [the architecture](docs/serve
   you work on:
   - the hub and nodes: [`docs/server/server.md`](docs/server/server.md)
   - the web app: [`docs/web/web.md`](docs/web/web.md) (needs Node.js and Go)
-  - iPhone, Watch and Vision Pro: [`docs/apple/ios.md`](docs/apple/ios.md) (Xcode 26.0 or later)
+  - iPhone, Watch and Vision Pro: [`docs/apple/ios.md`](docs/apple/ios.md) (Xcode 26.0 or later).
+    The default [Apple checks](scripts/ci/apple.sh) require macOS 26 or later and Xcode 26.0.x.
+    Set `DEVELOPER_DIR` if Xcode 26.0.x is installed outside the default path.
   - Android: [`docs/android/android.md`](docs/android/android.md)
   - HarmonyOS: [`harmony/README.md`](harmony/README.md)
   - desktop: [`docs/desktop/desktop.md`](docs/desktop/desktop.md)
@@ -33,7 +35,7 @@ Before any design decision, ask who it serves. See [the architecture](docs/serve
 
 Every change, code, docs or config, goes **issue → claim → branch → PR → verification → `ma-merge`**. Details
 and copyable `gh` commands: [`docs/operations/collaboration.md`](docs/operations/collaboration.md).
-New vertical features belong in external extensions (`nwverse/persona-extensions` via the extension SDK) by default rather than Persona Core.
+New vertical features belong in standalone extensions under top-level `extensions/<id>/` (via the extension SDK) by default rather than Persona Core.
 
 1. **Look for duplicates**: open and closed issues and PRs, so nobody redoes finished work.
 2. **Find or open an issue** that says what and why (`bug` or `enhancement`).
@@ -67,12 +69,15 @@ care; the panel and modules do not.
   `android/feature/*`, `apple/Persona`). Rule: no module references. No label, no generated owner.
 - **Modules** (their own directories): free.
 
-A change that touches only tests inside a core path (`*_test.go`, `*.test.ts(x)`, test source sets, `testdata`) is not a core
-change: add tests freely. `python3 scripts/test/core_paths.py --tiers` counts the files.
+A change that touches only tests inside a core path (`*_test.go`, `*.test.ts(x)`, test source sets, `testdata`, and under
+`native/app-core` only: Cargo integration-test directories `tests/**/*.rs` and `crates/<crate>/tests/**/*.rs`, or
+`src/**/tests.rs` declared `#[cfg(test)] mod tests;`) is not a core change: add tests freely. `Cargo.toml`, `Cargo.lock`,
+`build.rs`, production `.rs` files, `tests/` directories under `src/`, `scripts/`, `examples/` or `benches/`, the C ABI
+smoke test and the packaging test scripts stay core. `python3 scripts/test/core_paths.py --tiers` counts the files.
 
 **What to do when your PR touches it:**
 
-1. Triage extension-first ([Extension admission](docs/extensions/extensions.md#extension-admission)): a new vertical feature defaults to a standalone extension under top-level `extensions/<id>/` (published to the official marketplace `github:nwverse/persona-extensions`); if a seam is missing, add only the thinnest generic or explicitly experimental Core seam and keep the business in the extension. Bundling `server/extensions/<id>` is an exception for a hard offline-first / startup-before-install / migration constraint with `builtin_standard` approval. State in the issue why none of those works.
+1. Triage extension-first ([Extension admission](docs/extensions/extensions.md#extension-admission)): a new vertical feature defaults to a standalone extension under top-level `extensions/<id>/`; if a seam is missing, add only the thinnest generic or explicitly experimental Core seam and keep the business in the extension. Bundling `server/extensions/<id>` is an exception for a hard offline-first / startup-before-install / migration constraint with `builtin_standard` approval. A built-in module must meet the three conditions in [How to add a module](docs/architecture/core-and-modules.md#how-to-add-a-module), and registering it is a Core change. State in the issue why none of those works.
 2. Add the label `core-change` to the PR.
 3. Fill in the section `## Why this must change the core` in the PR template with real answers (not "n/a") to the three falsifiable questions: why it cannot be an external extension; why it cannot be a thin Core seam plus extension business; and confirmation that no single channel, vendor or vertical workflow is hardcoded in Core.
 4. Expect the owners' review. `.github/CODEOWNERS` requests it for core paths; whether it is *required* before a merge is
@@ -89,23 +94,8 @@ Run any of them locally with `python3 scripts/test/<name>.py`.
 
 ## Verifying your change
 
-Run the checks for every area you touched ([build and verify](docs/operations/development-workflow.md#build-and-verify)). The portable
-CI scripts run the same locally and on hosted runners:
-
-```sh
-scripts/ci/server.sh    # Go hub and node
-scripts/ci/web.sh       # web app
-scripts/ci/apple.sh     # iPhone, Watch, Vision Pro
-scripts/ci/android.sh   # Android
-scripts/ci/scripts.sh   # Python scripts, docs and repository guards
-```
-
-Every change also runs the privacy scan and, for docs, the doc checks:
-
-```sh
-python3 scripts/privacy_check.py
-python3 scripts/test/test_doc_paths.py && python3 scripts/test/test_doc_sections.py
-```
+Run the privacy scan for every change and the checks for each area you touched.
+[Build and verify](docs/operations/development-workflow.md#build-and-verify) lists the portable CI scripts and the full set of local docs checks.
 
 `git config core.hooksPath scripts/hooks` runs the privacy scan on every commit and push. UI changes need screenshots in
 light and dark, which you actually looked at ([`docs/operations/testing.md`](docs/operations/testing.md)), shown in the PR and

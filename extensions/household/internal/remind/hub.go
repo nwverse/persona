@@ -56,7 +56,14 @@ func NewHub(base, token string, scopes []string) *Hub {
 		base:   base,
 		token:  token,
 		scopes: scopes,
-		http:   &http.Client{Timeout: 10 * time.Second, Transport: http.DefaultTransport},
+		http: &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: http.DefaultTransport,
+			// Never follow a redirect: the request carries the Hub bearer token, and Go keeps
+			// that header across a same-host port change. A 3xx is returned as the last response
+			// and reported as an error by call instead of replaying the credential elsewhere.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
 	}
 }
 
@@ -108,15 +115,25 @@ func (h *Hub) call(ctx context.Context, scope, method, path string, body, out an
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := h.http.Do(req)
 	if err != nil {
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		return fmt.Errorf("连不上 hub：%w", unwrapURL(err))
 	}
 	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	const maxBody = 1 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	if err != nil {
 		return fmt.Errorf("读 hub 的回复：%w", err)
 	}
 	if resp.StatusCode >= 300 {
+		if len(raw) > maxBody {
+			raw = raw[:maxBody]
+		}
 		return &httpError{status: resp.StatusCode, body: clipBytes(oneLine(string(raw)), 200), raw: raw}
+	}
+	if len(raw) > maxBody {
+		return fmt.Errorf("hub 的回复过大（超过 %d 字节）", maxBody)
 	}
 	if out != nil && len(raw) > 0 {
 		return json.Unmarshal(raw, out)

@@ -33,6 +33,7 @@ type OpenOptions struct {
 	// BuildGraphHotIndex optionally derives a lightweight immutable GraphHotIndex from
 	// State.Graph before releasing the raw graph in LazyLedgers mode.
 	BuildGraphHotIndex func(st *State) *GraphHotIndex
+	PrivacyExplicit    map[string]string
 }
 
 // LedgerDomain identifies an on-demand historical ledger sidecar group.
@@ -419,8 +420,11 @@ func (s *Store) initLedgerSlotsLocked(rt *splitRuntime, lazyLedgers bool) {
 }
 
 // LazyLedgersActive reports whether the store manages cold ledger domains on demand.
+// Read the atomic split flag (maintained together with s.split under the reload
+// lock) rather than the s.split pointer, which ReloadFromDiskLocked replaces
+// concurrently with UI reads under -race.
 func (s *Store) LazyLedgersActive() bool {
-	return s != nil && s.openOpts.LazyLedgers && s.split != nil
+	return s != nil && s.openOpts.LazyLedgers && s.splitOn.Load()
 }
 
 // LedgerLoaded reports whether dom is currently materialized in Store.S.
@@ -434,7 +438,7 @@ func (s *Store) LedgerLoaded(dom LedgerDomain) bool {
 	}
 	s.ledgerMu.Lock()
 	defer s.ledgerMu.Unlock()
-	if !s.openOpts.LazyLedgers || s.split == nil || s.ledgerSlots == nil {
+	if !s.openOpts.LazyLedgers || !s.splitOn.Load() || s.ledgerSlots == nil {
 		return true
 	}
 	slot := s.ledgerSlots[norm]
@@ -805,6 +809,7 @@ func (s *Store) FinishDetachedSaveLocked(p *SaveSnapshot) {
 		return
 	}
 	s.onLedgersSavedLocked(p)
+	_ = s.refreshPrivacyIndexLocked()
 }
 
 // bindSplitSidecarsLocked mirrors the live splitRuntime sidecar handles onto s.S under s.mu
@@ -838,6 +843,8 @@ func (s *Store) bindSplitSidecarsLocked() {
 	if (hot != nil || ms != nil) && s.S.transient == nil {
 		s.S.transient = &serveTransientCache{}
 	}
+	s.S.ensureReadCacheLocked()
+	s.S.wireReadCacheToSidecars()
 }
 
 // onLedgersSavedLocked clears dirty/inline flags for domains persisted in p (whose dirtySeq is
@@ -961,6 +968,12 @@ func (s *Store) totalLedgerRefs() int {
 		}
 	}
 	return total
+}
+
+// TotalLedgerRefs reports the sum of active lazy-ledger lease references.
+// It is intended for diagnostics and commit-order tests.
+func (s *Store) TotalLedgerRefs() int {
+	return s.totalLedgerRefs()
 }
 
 func (s *Store) refreshGraphHotIndexFromLoadedLocked() {
@@ -1249,7 +1262,7 @@ func (s *Store) dehydrateCommittedEntriesLocked(committed map[string]*entry.Entr
 			s.propagateEntryLazyPtrLocked(id, orig, cp)
 			e = cp
 		}
-		meta := makeLazyEvidenceMeta(e, e.Evidence)
+		meta := makeLazyEvidenceMeta(e, e.Evidence, s.S.QuoteHintLookup())
 		e.Evidence = []entry.Evidence{e.Evidence[len(e.Evidence)-1]}
 		lazyMap[id] = meta
 		changed = true
@@ -1294,7 +1307,7 @@ func (s *Store) DehydrateEvidenceLocked() {
 			s.propagateEntryLazyPtrLocked(id, orig, cp)
 			e = cp
 		}
-		meta := makeLazyEvidenceMeta(e, e.Evidence)
+		meta := makeLazyEvidenceMeta(e, e.Evidence, s.S.QuoteHintLookup())
 		e.Evidence = []entry.Evidence{e.Evidence[len(e.Evidence)-1]}
 		lazyMap[id] = meta
 	}
@@ -1369,6 +1382,9 @@ func LoadReadOnlyLedgers(dir string, base *State, domains ...LedgerDomain) (*Sta
 		}
 		if dom == LedgerDomainGraph && out.Graph != nil {
 			out.Graph.init()
+		}
+		if dom == LedgerDomainProposals {
+			out.proposalsSlimmed = false
 		}
 	}
 	return &out, nil

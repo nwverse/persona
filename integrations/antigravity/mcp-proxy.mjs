@@ -209,7 +209,7 @@ const AGY_LAZY_TOOLS = agyMajor * 1e6 + agyMinor * 1e3 + agyPatch >= 1005026;
 const receipt = process.argv[2] === "--receipt" ? process.argv[3] : undefined;
 // Pin this launch's inode before discovery. A later resume can unlink and reuse the
 // name without receiving this proxy's late list replies or exit notification.
-let receiptFd, receiptPoll;
+let receiptFd, receiptPoll, receiptWatch;
 if (receipt) {
   // A missing receipt means the companion already gave up on this load. Fail before starting the server so agy
   // cannot cache a proxy that will never confirm discovery (#34063).
@@ -221,7 +221,11 @@ if (receipt) {
     if (!fstatSync(receiptFd).nlink) shutdown();
   };
   try {
-    watch(path, retireIfUnlinked).on("error", () => shutdown());
+    receiptWatch = watch(path, retireIfUnlinked).on("error", () => shutdown());
+    if (!fstatSync(receiptFd).nlink) {
+      try { receiptWatch.close(); } catch {}
+      process.exit(1);
+    }
   } catch (err) {
     if (!["EMFILE", "ENFILE", "ENOSPC"].includes(err.code)) throw err;
     if (!fstatSync(receiptFd).nlink) throw err;
@@ -253,11 +257,12 @@ function shutdown(signal = "SIGTERM", code = 0) {
   if (closing) return;
   closing = true;
   clearInterval(receiptPoll);
+  try { receiptWatch?.close(); } catch {}
   exitCode = code;
   process.stdin.pause();
-  child.stdin.end();
-  child.kill(signal);
-  killTimer = setTimeout(() => child.kill("SIGKILL"), 3e3);
+  try { child.stdin.end(); } catch {}
+  try { child.kill(signal); } catch {}
+  killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 3e3);
   killTimer.unref();
 }
 child.on("error", (err) => {
@@ -442,8 +447,12 @@ function compactSchema(s) {
   return Buffer.byteLength(JSON.stringify(out)) < Buffer.byteLength(JSON.stringify(s)) ? out : s;
 }
 
-const searchEntry = (t) => ({ name: t.name, description: t.description || "", inputSchema: t.inputSchema ?? {} });
-const compactSearchEntry = (t) => ({ name: t.name, description: trimSummary(t.description, COMPACT_DESC_MAX), inputSchema: compactSchema(t.inputSchema) });
+const searchEntry = (t, compact) => ({
+  name: t.name,
+  description: compact ? trimSummary(t.description, COMPACT_DESC_MAX) : t.description || "",
+  inputSchema: compact ? compactSchema(t.inputSchema) : t.inputSchema ?? {},
+  direct: t.direct,
+});
 const unexpectedEnvelopeKeys = (raw, allowQuery) =>
   Object.keys(raw).filter((k) => k !== "name" && k !== "arguments" && !(allowQuery && k === "query")).sort();
 
@@ -455,7 +464,6 @@ function mergeFoldSearch(text, req) {
   const lim = Number.isInteger(req.limit) && req.limit > 0 ? Math.min(req.limit, 10) : 5;
   const compact = Boolean(req.compact);
   const maxBytes = compact ? COMPACT_SEARCH_MAX_BYTES : SEARCH_MAX_BYTES;
-  const toEntry = (t) => (compact ? compactSearchEntry(t) : searchEntry(t));
   const encodeReply = (tools, more) => JSON.stringify(compact ? { tools, more, compact: true } : { tools, more });
   if (!reqNames.length && !q) {
     if (!Object.values(parsed).every((v) => Array.isArray(v) && v.every((x) => typeof x === "string"))) return null;
@@ -481,13 +489,12 @@ function mergeFoldSearch(text, req) {
   if (!Array.isArray(parsed.tools)) return null;
   const upTools = parsed.tools.filter((t) => isObject(t) && typeof t.name === "string");
   if (reqNames.length) {
-    const upByName = new Map(upTools.map((t) => [t.name, compact ? compactSearchEntry(t) : t]));
+    const upByName = new Map(upTools.map((t) => [t.name, searchEntry(t, compact)]));
     const seen = new Set();
     const tools = [];
     for (const name of reqNames) {
       if (tools.length >= lim || seen.has(name)) continue;
-      const h = hidden.get(name);
-      const item = h ? toEntry(h) : upByName.get(name);
+      const item = hidden.has(name) ? searchEntry(hidden.get(name), compact) : upByName.get(name);
       if (item) {
         seen.add(name);
         tools.push(item);
@@ -509,13 +516,13 @@ function mergeFoldSearch(text, req) {
   for (const t of hidden.values()) {
     if (upNames.has(t.name)) continue;
     const r = rankQuery(t, q, words);
-    if (r >= 0) hits.push({ r, tool: toEntry(t) });
+    if (r >= 0) hits.push({ r, tool: searchEntry(t, compact) });
   }
-  if (!hits.length && (!compact || Buffer.byteLength(text) <= maxBytes)) return null;
+  if (!hits.length && !upTools.some((t) => t.direct && hidden.has(t.name)) && (!compact || Buffer.byteLength(text) <= maxBytes)) return null;
   const total = upTools.length + (Number.isInteger(parsed.more) && parsed.more > 0 ? parsed.more : 0) + hits.length;
   for (const t of upTools) {
     const r = rankQuery(t, q, words);
-    hits.push({ r: r >= 0 ? r : 4, tool: compact ? compactSearchEntry(t) : t });
+    hits.push({ r: r >= 0 ? r : 4, tool: searchEntry(hidden.get(t.name) || t, compact) });
   }
   hits.sort((a, b) => a.r - b.r || (a.tool.name < b.tool.name ? -1 : a.tool.name > b.tool.name ? 1 : 0));
   const tools = hits.slice(0, lim).map((x) => x.tool);
@@ -569,6 +576,10 @@ createInterface({ input: process.stdin, crlfDelay: 1 / 0 }).on("line", (line) =>
     if (!upstreamFolded && callName === DISPATCH) {
       const { name, arguments: input, query } = msg.params.arguments || {};
       if (!name) {
+        if (Object.hasOwn(msg, "id")) {
+          pendingCallNames.delete(msg.id);
+          pendingNotes.delete(msg.id);
+        }
         const text = dispatchCatalog(query);
         send({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text }] } });
         return;
@@ -587,6 +598,8 @@ createInterface({ input: process.stdin, crlfDelay: 1 / 0 }).on("line", (line) =>
             ![FOLD_CALL, FOLD_SEARCH, DISPATCH, WORK_SEARCH].includes(inner)) {
           if (extra.length) {
             if (Object.hasOwn(msg, "id")) {
+              pendingCallNames.delete(msg.id);
+              pendingNotes.delete(msg.id);
               const shown = extra.length > 8 ? JSON.stringify(extra.slice(0, 8)).slice(0, -1) + ", ...]" : JSON.stringify(extra);
               const hint = parameterHint(tool?.inputSchema);
               const message = `${callName}: unexpected top-level keys ${shown}; nest tool parameters inside "arguments", expected {"name": ${JSON.stringify(inner)}, "arguments": {...}}.` + (hint ? `\n${hint}` : "");

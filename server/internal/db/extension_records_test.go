@@ -107,6 +107,19 @@ func mustCommitRecords(t *testing.T, d *DB, fixture *recordFixtureSpace, guards 
 	return result
 }
 
+func TestExtensionStorageSpaceIDPinsInstallationGeneration(t *testing.T) {
+	d := open(t)
+	fixture := newRecordFixtureSpace(t, d, "fixture-records-space-id")
+	id, found, err := d.ExtensionStorageSpaceID(t.Context(), fixture.row.StorageKey(), fixture.row.InstalledAt)
+	if err != nil || !found || id != fixture.spaceID {
+		t.Fatalf("space id = %q, found=%v, err=%v; want %q", id, found, err, fixture.spaceID)
+	}
+	stale := fixture.row.InstalledAt.Add(time.Microsecond)
+	if id, found, err := d.ExtensionStorageSpaceID(t.Context(), fixture.row.StorageKey(), stale); err != nil || found || id != "" {
+		t.Fatalf("stale generation: id=%q found=%v err=%v", id, found, err)
+	}
+}
+
 func TestExtensionRecordsCommitGetAndScan(t *testing.T) {
 	d := open(t)
 	fixture := newRecordFixtureSpace(t, d, "fixture-records-basic")
@@ -847,6 +860,42 @@ func TestExtensionRecordsStagingGCAndBatchAdmission(t *testing.T) {
 	}
 }
 
+// A commit of thousands of records leaves the planner knowing them. Without that, reads of keys and pages go on as if the
+// table were as small as when it was last looked at, and a first copy takes minutes instead of seconds.
+func TestExtensionRecordsLargeCommitUpdatesStatistics(t *testing.T) {
+	d := open(t)
+	fixture := newRecordFixtureSpace(t, d, "fixture-records-statistics")
+	ctx := t.Context()
+	for _, sql := range []string{`ALTER TABLE extension_records SET (autovacuum_enabled=false)`, `ANALYZE extension_records`} {
+		if _, err := d.pool.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() {
+		_, _ = d.pool.Exec(context.Background(), `ALTER TABLE extension_records RESET (autovacuum_enabled)`)
+	})
+	known := func() (rows int) {
+		t.Helper()
+		if err := d.pool.QueryRow(ctx, `SELECT reltuples::int FROM pg_class WHERE oid='extension_records'::regclass`).Scan(&rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	before := known()
+	for _, c := range []struct {
+		collection string
+		count      int
+		want       int
+	}{{"few", 129, before}, {"many", recordStatisticsOperations, 129 + recordStatisticsOperations}} {
+		if _, err := sendRecordParts(ctx, d, fixture.scope, multiPartRecordPlan(t, c.collection, c.count)); err != nil {
+			t.Fatal(err)
+		}
+		if got := known(); got != c.want {
+			t.Fatalf("after %d operations the planner knows %d records, want %d", c.count, got, c.want)
+		}
+	}
+}
+
 func multiPartRecordPlan(t *testing.T, collection string, count int) *storage.PlannedRecordBatch {
 	t.Helper()
 	ops := make([]extension.RecordOperation, count)
@@ -941,7 +990,9 @@ func TestExtensionRecordsLifecycleRestrictionAndExplicitClear(t *testing.T) {
 
 	_, err := d.pool.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1`, fixture.spaceID)
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+	// PostgreSQL 18 changed the SQLSTATE for a RESTRICT delete from 23503 to 23001.
+	if !errors.As(err, &pgErr) || (pgErr.Code != "23001" && pgErr.Code != "23503") ||
+		pgErr.ConstraintName != "extension_record_heads_space_id_fkey" {
 		t.Fatalf("old delete path was not restricted: %v", err)
 	}
 	tx, err := d.beginStorage(ctx)

@@ -2,14 +2,17 @@ package summarywriter
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/kbdoc"
-	"github.com/nwverse/persona/server/extensions/recording/materialalgo/wire"
+	"github.com/nwverse/persona/server/extensions/recording/docwriter"
 	minutesalgo "github.com/nwverse/persona/server/extensions/recording/minutesalgo"
 	swprompt "github.com/nwverse/persona/server/extensions/recording/summarywriter/prompts"
 )
@@ -35,7 +38,8 @@ const (
 	minutesMergeTokens   = 8000
 	minutesMergeItems    = 100
 	minutesMergeDebate   = 24
-	minutesMaxSplitDepth = 3
+	minutesMaxSplitDepth = 3 // halvings of a part whose answer was too long
+	minutesJobLimit      = 45 * time.Minute
 )
 
 // WriteMinutes generates minutes for up to max due meetings, newest first.
@@ -51,16 +55,25 @@ func (s *Service) WriteMinutes(ctx context.Context, max int) (int, error) {
 		return 0, err
 	}
 	now := s.clock()
-	var todo []dueItem
+	var all, todo []dueItem
 	for _, id := range ids {
 		m, _, exists, err := s.loadMeta(ctx, id)
 		if err != nil {
 			return 0, err
 		}
-		if !exists || !minutesDue(m, now) {
+		if exists {
+			all = append(all, dueItem{id, m})
+		}
+	}
+	s.matchCalendar(ctx, all, now)
+	for _, d := range all {
+		if !minutesDue(d.m, now) || s.later.waiting(d.id, d.m, now) {
 			continue
 		}
-		todo = append(todo, dueItem{id, m})
+		if st, err := s.docs.ReadRecordingState(ctx, string(d.id)); err != nil || docwriter.MinutesHeld(st, now) {
+			continue // looked at again at the next round
+		}
+		todo = append(todo, d)
 	}
 	// Newest started first, mirroring the legacy selection.
 	sortDueNewest(todo)
@@ -69,11 +82,14 @@ func (s *Service) WriteMinutes(ctx context.Context, max int) (int, error) {
 		if n >= max || ctx.Err() != nil {
 			break
 		}
-		if _, err := s.runMinutes(ctx, d.id, false); err != nil {
+		if _, err := s.runMinutes(ctx, d.id, quietMinutes(d.m)); err != nil {
 			switch {
 			case isModelOutage(err):
 				// Paused/unreachable model: leave the queue and stop the round.
 				return n, nil
+			case errors.Is(err, ErrModelFailed):
+				// Not the recording's fault as far as anyone knows, and maybe not the others' either: they go on.
+				continue
 			case isClassifiedMinutesFailure(err):
 				// The failure counter/state was already persisted; continue with
 				// the other due recordings, as the legacy round does.
@@ -87,7 +103,9 @@ func (s *Service) WriteMinutes(ctx context.Context, max int) (int, error) {
 	return n, nil
 }
 
-// AskMinutes arms a manual minutes request and generates it immediately.
+// AskMinutes arms a manual minutes request and generates it immediately, or,
+// while the final transcript is awaited, leaves it to the round after that
+// (a result without minutes).
 func (s *Service) AskMinutes(ctx context.Context, id string) (*MinutesResult, error) {
 	did, err := domainID(id)
 	if err != nil {
@@ -112,7 +130,7 @@ func (s *Service) AskMinutes(ctx context.Context, id string) (*MinutesResult, er
 	if err := s.armMinutesAsk(ctx, did); err != nil {
 		return nil, err
 	}
-	return s.runMinutes(ctx, did, false)
+	return s.runUnlessHeld(ctx, did, false)
 }
 
 // AskMinutesSilent re-runs minutes without pushing a notification. It mirrors
@@ -145,19 +163,33 @@ func (s *Service) AskMinutesSilent(ctx context.Context, id string, silent bool) 
 	if err := s.armMinutesQuiet(ctx, did); err != nil {
 		return nil, err
 	}
-	return s.runMinutes(ctx, did, true)
+	return s.runUnlessHeld(ctx, did, true)
+}
+
+func (s *Service) runUnlessHeld(ctx context.Context, did kbdoc.DomainID, quiet bool) (*MinutesResult, error) {
+	st, err := s.docs.ReadRecordingState(ctx, string(did))
+	if err != nil {
+		return nil, err
+	}
+	if docwriter.MinutesHeld(st, s.clock()) {
+		return &minutesResult{ID: did, Quiet: quiet}, nil
+	}
+	return s.runMinutes(ctx, did, quiet)
 }
 
 // armMinutesAsk persists the manual-ask invalidation.
 func (s *Service) armMinutesAsk(ctx context.Context, did kbdoc.DomainID) error {
 	_, err := s.commitMeta(ctx, did, func(m *Meta) {
 		m.MinutesAsked = true
-		m.MatchedRev = 0
+		m.MatchedRev, m.MatchVersion = 0, docwriter.MatchVersion
 		m.MinutesRev = 0
 		clearMinutesFailures(m)
 		m.MinutesAsks++
 		planMinutes(m)
 	})
+	if err == nil {
+		s.parts.drop(did) // the owner wants another answer, not the one kept
+	}
 	return err
 }
 
@@ -165,21 +197,26 @@ func quietMinutes(m *Meta) bool {
 	return m.MinutesQuiet > 0 && m.MinutesQuiet == m.MinutesAsks
 }
 
-// armMinutesQuiet arms a photo/material-triggered quiet regeneration without
-// downgrading an already-pending non-silent request.
+// armMinutesQuiet arms a photo/material-triggered quiet regeneration.
 func (s *Service) armMinutesQuiet(ctx context.Context, did kbdoc.DomainID) error {
-	_, err := s.commitMeta(ctx, did, func(m *Meta) {
-		pendingFirst := m.MinutesState == "" && m.MinutesVersion == 0 && m.MinutesRev == 0
-		pendingNonSilent := (m.MinutesState == statePending || pendingFirst) && !quietMinutes(m)
-		m.MinutesRev = 0
-		clearMinutesFailures(m)
-		m.MinutesAsks++
-		if !pendingNonSilent {
-			m.MinutesQuiet = m.MinutesAsks
-		}
-		planMinutes(m)
-	})
+	_, err := s.commitMeta(ctx, did, remakeQuiet)
 	return err
+}
+
+// remakeQuiet has m's minutes made again without a notice, for a photo, a
+// document or the final transcript. Those still to be made for the first time
+// or on a request stay announced.
+func remakeQuiet(m *Meta) {
+	pendingFirst := m.MinutesState == "" && m.MinutesVersion == 0 && m.MinutesRev == 0
+	newText := m.MinutesState == stateReady && m.MinutesRev < m.Revision // an upload leaves the state as it is
+	pendingNonSilent := (m.MinutesState == statePending || pendingFirst || newText) && !quietMinutes(m)
+	m.MinutesRev = 0
+	clearMinutesFailures(m)
+	m.MinutesAsks++
+	if !pendingNonSilent {
+		m.MinutesQuiet = m.MinutesAsks
+	}
+	planMinutes(m)
 }
 
 func clearMinutesFailures(m *Meta) {
@@ -189,7 +226,7 @@ func clearMinutesFailures(m *Meta) {
 
 // minutesDue reports whether a meeting is waiting for minutes.
 func minutesDue(m *Meta, now time.Time) bool {
-	if m.Kind == KindDay || m.Trimmed() {
+	if m.Trimmed() || !docwriter.GetsMinutes(m) {
 		return false
 	}
 	if !m.Complete || m.Chars == 0 {
@@ -205,11 +242,6 @@ func minutesDue(m *Meta, now time.Time) bool {
 		return false
 	}
 	return true
-}
-
-type collectedPart struct {
-	lines  []minutesalgo.Line
-	answer minutesalgo.Answer
 }
 
 // runMinutes executes one generation and persists it.
@@ -228,118 +260,85 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 		return nil, ErrRecordingIncomplete
 	}
 
-	segRaw, err := s.loadPart(ctx, did, kbdoc.DocSegments)
+	segs, timing, err := s.docs.ReadRecord(ctx, string(did))
 	if err != nil {
 		return nil, err
 	}
-	var segs []wire.RecordingSegment
-	if len(segRaw) > 0 {
-		if err := json.Unmarshal(segRaw, &segs); err != nil {
-			return nil, err
-		}
+	segRaw, err := json.Marshal(segs)
+	if err != nil {
+		return nil, err
 	}
+	text := fmt.Sprintf("%x", sha256.Sum256(segRaw))
+	if made := s.later.made(did, m, text); made != nil {
+		return s.saveMinutes(ctx, did, made)
+	}
+	// After the checksum: a speaker named, merged or found since is no other text. Without them the minutes still come.
+	_ = s.docs.LabelSpeakers(ctx, string(did), segs, timing)
 	photos, arts, err := s.loadBooks(ctx, did)
 	if err != nil {
 		return nil, err
 	}
-	lines, materialsTruncated := buildMinutesLines(segs, photos, arts)
+	st, err := s.docs.ReadRecordingState(ctx, string(did))
+	if err != nil {
+		return nil, err
+	}
+	lines, materialsTruncated := buildMinutesLines(segs, timing, st.Spoken(), photos, arts)
 	if len(lines) == 0 {
 		return nil, ErrRecordingIncomplete
 	}
 
 	zone := s.zoneFor(m)
-	lang := langCode(m.Language)
+	lang := langCode(s.languageOf(m))
 	owner := s.promptOwner(m, lang, photos, arts)
+	owner.Speakers = slices.ContainsFunc(lines, func(l minutesalgo.Line) bool { return l.Speaker != "" })
+	owner.PersonaSpoke = slices.ContainsFunc(lines, func(l minutesalgo.Line) bool { return l.Persona })
 	chunks, partial := minutesalgo.ChunkLines(lines, minutesOneCall, minutesChunk, minutesMaxChunks)
 	if len(chunks) == 0 {
 		return nil, ErrRecordingIncomplete
 	}
 
 	start := m.StartedAt
-	end := recordingEndTime(m)
+	end := docwriter.RecordingEnd(m)
 	meetingInput := swprompt.MeetingInput{
 		Pinned: m.Tagging.Pinned, Title: s.recordingTitle(m), Meeting: meetingName(m),
 		Location: calendarLocation(m), Weekday: weekdayZH[start.In(zone).Weekday()],
 		Language: m.Language, Start: start.In(zone), End: end.In(zone),
 		Minutes: int(m.Duration / 60),
 	}
-	if m.Calendar != nil {
-		meetingInput.Attendees = m.Calendar.Attendees
-	}
-
-	var (
-		answer minutesalgo.Answer
-		read   []minutesalgo.Line
-	)
-	if len(chunks) == 1 {
-		chunk := chunks[0]
-		user := swprompt.MinutesInput{
-			MeetingInput: meetingInput, Part: 1, Parts: 1,
-			Transcript: minutesalgo.RenderMinutesLines(chunk, start, zone),
-		}
-		raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
-		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
-		}
-		ans, err := decodeMinutesAnswer(raw)
-		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
-		}
-		answer, read = ans, chunk
+	people, joined := minutesPeople(st)
+	if joined {
+		meetingInput.Participants = people
 	} else {
-		collected := make([]collectedPart, 0, len(chunks))
-		for i, chunk := range chunks {
-			user := swprompt.MinutesInput{
-				MeetingInput: meetingInput, Part: i + 1, Parts: len(chunks),
-				Transcript: minutesalgo.RenderMinutesLines(chunk, start, zone),
-			}
-			raw, err := s.completeMinutesJSON(ctx, owner, swprompt.MinutesUser(user), minutesTokens)
-			if err != nil {
-				return s.recordMinutesFailure(ctx, did, err)
-			}
-			ans, err := decodeMinutesAnswer(raw)
-			if err != nil {
-				return s.recordMinutesFailure(ctx, did, err)
-			}
-			collected = append(collected, collectedPart{lines: chunk, answer: ans})
-		}
-		merged, mergedRead, err := s.mergeMinutes(ctx, owner, meetingInput, collected, start, zone, m)
-		if err != nil {
-			return s.recordMinutesFailure(ctx, did, err)
-		}
-		answer, read = merged, mergedRead
+		meetingInput.Attendees = people
 	}
 
-	people, joined := minutesPeople(m)
+	calls := minutesCalls{s: s, did: did, m: m, owner: owner, meeting: meetingInput, start: start, zone: zone}
+	jobCtx, cancel := context.WithTimeout(ctx, s.minutesJob)
+	defer cancel()
+	answer, read, err := calls.write(jobCtx, chunks)
+	if err != nil {
+		if ctx.Err() == nil && jobCtx.Err() != nil {
+			err = fmt.Errorf("%w: the calls of one recording took %v: %v", ErrModelTimeout, s.minutesJob, err)
+		}
+		return s.recordMinutesFailure(ctx, did, m, err)
+	}
+
 	built, _, err := minutesalgo.BuildMinutes(minutesalgo.BuildInput{
 		Answer: answer, Read: read, Zone: zone, Language: lang,
 		RecordingTitle: m.Title, CalendarTitle: calendarTitle(m),
 		UntitledTitle: m.Name, ModelTitle: livealgoTitleLine(answer.Title),
 		When:  minutesalgo.MinutesWhen(start, end, zone),
-		Start: start, End: end, Day: start.In(zone).Format(time.DateOnly),
+		Start: start.In(zone), End: end.In(zone), Day: start.In(zone).Format(time.DateOnly),
 		CalendarLocation: calendarLocation(m), People: people, Joined: joined,
 		CalendarAttendees: calendarAttendees(m),
+		Numbered:          owner.Speakers, StoreSpan: true, // setSpeakers drops it where no timeline can come
 	})
 	if err != nil {
-		return s.recordMinutesFailure(ctx, did, err)
+		return s.recordMinutesFailure(ctx, did, m, err)
 	}
 	built.Partial = partial
 	built.MaterialsTruncated = materialsTruncated
 	built.References = minutesalgo.BuildReferences(referenceSources(arts), citedSet(built))
-	clock := func(sec float64) string {
-		return "[" + start.Add(time.Duration(sec*float64(time.Second))).In(zone).Format("15:04:05") + "] "
-	}
-	renderOpts := minutesRenderOptions(lang, clock, minutesalgo.EscapeStars, func(p minutesalgo.StoredPosition) string {
-		if p.Who != "" {
-			return "（" + p.Who + "）"
-		}
-		return ""
-	})
-	if built.Overview != nil {
-		built.Markdown = minutesalgo.RenderOverview(built, renderOpts)
-	} else {
-		built.Markdown = minutesalgo.RenderMinutes(built, renderOpts)
-	}
 
 	// Carry forward the previous version and confirmed todos.
 	var oldDoc *minutesDoc
@@ -366,13 +365,17 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 			doc.Actions[i].TodoID = tid
 		}
 	}
-	doc.Markdown = built.Markdown
 
-	modelTitle := built.ModelTitle
-	startAsks := m.MinutesAsks
-	startedQuiet := quiet && quietMinutes(m)
-	effectiveQuiet := startedQuiet
-	_, err = s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
+	return s.saveMinutes(ctx, did, &madeMinutes{doc: doc, from: m, text: text, title: built.ModelTitle, quiet: quiet && quietMinutes(m)})
+}
+
+// saveMinutes stores minutes the model wrote. Minutes the store does not take are kept (laterTries): the next rounds
+// save them again and ask no model.
+func (s *Service) saveMinutes(ctx context.Context, did kbdoc.DomainID, made *madeMinutes) (*minutesResult, error) {
+	m := made.from
+	effectiveQuiet, settled := made.quiet, false
+	var savedDoc *minutesDoc
+	_, err := s.commit(ctx, "", func(attempt int) (kbdoc.Commit, error) {
 		cur, curRev, exists, rerr := s.loadMeta(ctx, did)
 		if rerr != nil {
 			return kbdoc.Commit{}, rerr
@@ -384,28 +387,49 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 			return kbdoc.Commit{}, ErrTranscriptExpired
 		}
 		alreadySettled := cur.MinutesState == stateReady && cur.MinutesRev >= cur.Revision
-		effectiveQuiet = startedQuiet && cur.Revision == m.Revision && (quietMinutes(cur) || (cur.MinutesAsks > startAsks && alreadySettled))
+		effectiveQuiet = made.quiet && cur.Revision == m.Revision && (quietMinutes(cur) || (cur.MinutesAsks > m.MinutesAsks && alreadySettled))
+		// Clone made.doc on every attempt so failed CAS or laterTries retries
+		// never mutate cached debate spans/version in place and concurrent
+		// retries cannot race on shared document state.
+		doc := cloneMinutesDoc(made.doc)
+		doc.Revision = m.Revision
 		// A CAS retry may follow a concurrent minutes write: never reuse a
 		// version that already exists.
-		nextVersion := max(version, cur.MinutesVersion+1)
+		nextVersion := max(doc.Version, cur.MinutesVersion+1)
 		doc.Version = nextVersion
-		doc.Revision = cur.Revision
-		docRaw, err := encodeDoc(doc)
+		sp, unchanged, err := s.docs.SpeakersForMinutes(ctx, did)
 		if err != nil {
 			return kbdoc.Commit{}, err
 		}
+		setSpeakers(doc, sp)
+		// minutes_rev says what they were made from. The Android app reads the document's own number as 32 bits, and a
+		// phone's clock number would keep it from opening the recording.
+		stored := *doc
+		stored.Revision = 0
+		docRaw, err := encodeDoc(&stored)
+		if err != nil {
+			return kbdoc.Commit{}, err
+		}
+		savedDoc = doc
 		cur.MinutesVersion = nextVersion
-		cur.MinutesRev = cur.Revision
-		cur.MinutesState = stateReady
+		// Made from the text the model read: an upload that came meanwhile, or a request (the owner's, a photo's), has them
+		// made again.
+		if cur.MinutesAsks == m.MinutesAsks {
+			cur.MinutesRev = m.Revision
+		}
 		clearMinutesFailures(cur)
-		if cur.MinutesAsks == startAsks || !quietMinutes(cur) {
+		cur.MinutesState = statePending
+		if settled = cur.MinutesRev >= cur.Revision; settled {
+			cur.MinutesState = stateReady
+		}
+		if cur.MinutesAsks == m.MinutesAsks || !quietMinutes(cur) {
 			cur.MinutesQuiet = 0
 		}
-		if modelTitle != "" && cur.AITitleFrom != "summary" && cur.AITitleFrom != "minutes" {
-			cur.AITitle, cur.AITitleFrom = modelTitle, "minutes"
+		if made.title != "" { // the recording's from now on, unless someone named it (docwriter nameSource)
+			cur.AITitle, cur.AITitleFrom = made.title, "minutes"
 		}
-		cur.Updated = generatedAt
-		cur.Name = deriveName(cur, s.zoneFor(cur))
+		cur.Updated = doc.GeneratedAt
+		cur.Name = s.nameOf(cur)
 		rawMeta, err := encodeMeta(cur)
 		if err != nil {
 			return kbdoc.Commit{}, err
@@ -413,36 +437,123 @@ func (s *Service) runMinutes(ctx context.Context, did kbdoc.DomainID, quiet bool
 		return kbdoc.Commit{
 			DomainID:     did,
 			BaseRevision: curRev,
-			Docs: []kbdoc.DocPart{
-				{Kind: kbdoc.DocMinutes, Content: docRaw},
-				{Kind: kbdoc.DocMeta, Content: rawMeta},
-			},
+			Docs: append(unchanged,
+				kbdoc.DocPart{Kind: kbdoc.DocMinutes, Content: docRaw},
+				kbdoc.DocPart{Kind: kbdoc.DocMeta, Content: rawMeta}),
 		}, nil
 	})
 	if err != nil {
+		s.tryLater(did, m, made.text, made, err)
 		return nil, err
 	}
+	s.later.drop(did)
+	s.parts.drop(did)
 
-	result := &minutesResult{ID: did, Version: doc.Version, Revision: doc.Revision, Quiet: effectiveQuiet, Minutes: doc}
-	if !effectiveQuiet && s.notify.OnMinutesWritten != nil {
-		s.notify.OnMinutesWritten(ctx, MinutesWrittenEvent{ID: did, Revision: doc.Revision, Version: doc.Version})
+	result := &minutesResult{ID: did, Version: savedDoc.Version, Revision: savedDoc.Revision, Quiet: effectiveQuiet, Minutes: savedDoc}
+	if settled && !effectiveQuiet && s.notify.OnMinutesWritten != nil { // else the ones made again are told
+		s.notify.OnMinutesWritten(ctx, MinutesWrittenEvent{ID: did, Revision: savedDoc.Revision, Version: savedDoc.Version})
 	}
 	return result, nil
 }
 
-// completeMinutesJSON calls the model with the minutes system prompt.
-func (s *Service) completeMinutesJSON(ctx context.Context, owner swprompt.Owner, user string, maxTokens int) ([]byte, error) {
-	return s.completeJSON(ctx, PurposeMeetingMinutes, swprompt.MinutesSystem(owner), user, maxTokens)
+// cloneMinutesDoc returns a deep copy of src so saveMinutes can apply speaker
+// attribution, version, and revision updates without mutating cached made.doc.
+func cloneMinutesDoc(src *minutesDoc) *minutesDoc {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Attendees = slices.Clone(src.Attendees)
+	cp.Points = slices.Clone(src.Points)
+	cp.Decisions = slices.Clone(src.Decisions)
+	cp.Actions = slices.Clone(src.Actions)
+	cp.Open = slices.Clone(src.Open)
+	cp.References = slices.Clone(src.References)
+	if src.Overview != nil {
+		ov := *src.Overview
+		if src.Overview.Conclusions != nil {
+			ov.Conclusions = make([]minuteConclusion, len(src.Overview.Conclusions))
+			for i, c := range src.Overview.Conclusions {
+				c.Strong = slices.Clone(c.Strong)
+				ov.Conclusions[i] = c
+			}
+		}
+		if src.Overview.Groups != nil {
+			ov.Groups = make([]minuteGroup, len(src.Overview.Groups))
+			for gi, g := range src.Overview.Groups {
+				if g.Topics != nil {
+					topics := make([]minuteTopic, len(g.Topics))
+					for ti, tp := range g.Topics {
+						if tp.Bullets != nil {
+							bullets := make([]minuteBullet, len(tp.Bullets))
+							for bi, b := range tp.Bullets {
+								b.Strong = slices.Clone(b.Strong)
+								bullets[bi] = b
+							}
+							tp.Bullets = bullets
+						}
+						topics[ti] = tp
+					}
+					g.Topics = topics
+				}
+				ov.Groups[gi] = g
+			}
+		}
+		cp.Overview = &ov
+	}
+	if src.Debates != nil {
+		cp.Debates = make([]minuteDebate, len(src.Debates))
+		for di, d := range src.Debates {
+			if d.Positions != nil {
+				positions := make([]minuteDebatePosition, len(d.Positions))
+				for pi, p := range d.Positions {
+					if p.Span != nil {
+						sp := *p.Span
+						p.Span = &sp
+					}
+					p.Over = maps.Clone(p.Over)
+					if p.Also != nil {
+						also := make([]minuteDebateAlso, len(p.Also))
+						for ai, a := range p.Also {
+							if a.Span != nil {
+								sp := *a.Span
+								a.Span = &sp
+							}
+							a.Over = maps.Clone(a.Over)
+							also[ai] = a
+						}
+						p.Also = also
+					}
+					positions[pi] = p
+				}
+				d.Positions = positions
+			}
+			if d.Outcome != nil {
+				out := *d.Outcome
+				if out.Decision != nil {
+					dec := *out.Decision
+					out.Decision = &dec
+				}
+				d.Outcome = &out
+			}
+			cp.Debates[di] = d
+		}
+	}
+	return &cp
 }
 
 func (s *Service) completeJSON(ctx context.Context, purpose, system, user string, maxTokens int) ([]byte, error) {
 	if s.model == nil {
 		return nil, ErrModelUnavailable
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, wrapModelError(err) // out of time between two calls: the next one is not paid for
+	}
 	raw, err := s.model.CompleteJSON(ctx, purpose, system, user, maxTokens)
 	if err != nil {
 		return nil, wrapModelError(err)
 	}
+	s.later.answered()
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return nil, ErrModelNoObject
 	}
@@ -450,7 +561,14 @@ func (s *Service) completeJSON(ctx context.Context, purpose, system, user string
 }
 
 // recordMinutesFailure applies the legacy failure counters and state plan.
-func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, err error) (*minutesResult, error) {
+func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, m *Meta, err error) (*minutesResult, error) {
+	if errors.Is(err, minutesalgo.ErrMinutesUnusable) {
+		s.parts.drop(did) // the parts can be read, and still nothing comes of them: ask for others
+	}
+	if errors.Is(err, ErrModelFailed) {
+		s.tryLater(did, m, "", nil, err)
+		return nil, err
+	}
 	if isModelOutage(err) || errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return nil, err
 	}
@@ -458,6 +576,13 @@ func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, 
 	reason, timeout := classifyMinutesError(err)
 	becameFailed := false
 	_, commitErr := s.commitMeta(ctx, did, func(cur *Meta) {
+		becameFailed = false
+		if cur.Revision != m.Revision || cur.MinutesAsks != m.MinutesAsks {
+			return // the failure of an older text or request says nothing about the new one, which has all its tries
+		}
+		if cur.MinutesFailRev != cur.Revision { // each text has its own tries
+			cur.MinutesFails, cur.MinutesTimeouts = 0, 0
+		}
 		prevState := cur.MinutesState
 		cur.MinutesFailRev = cur.Revision
 		cur.MinutesFailReason = reason
@@ -471,11 +596,12 @@ func (s *Service) recordMinutesFailure(ctx context.Context, did kbdoc.DomainID, 
 		becameFailed = prevState != stateFailed && cur.MinutesState == stateFailed
 	})
 	if commitErr != nil {
+		s.tryLater(did, m, "", nil, commitErr) // it could not be counted, so it waits: the call was paid for
 		return nil, commitErr
 	}
 	if becameFailed && s.notify.OnMinutesFailed != nil {
 		if m, _, _, lerr := s.loadMeta(ctx, did); lerr == nil {
-			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Reason: reason})
+			s.notify.OnMinutesFailed(ctx, MinutesFailedEvent{ID: did, Revision: m.Revision, Asks: m.MinutesAsks, Reason: reason})
 		}
 	}
 	return nil, err
@@ -507,6 +633,8 @@ func (s *Service) commitMeta(ctx context.Context, did kbdoc.DomainID, mutate fun
 // planMinutes mirrors recordingwire.PlanMinutes.
 func planMinutes(m *Meta) {
 	switch {
+	case !docwriter.GetsMinutes(m):
+		m.MinutesState = ""
 	case m.Trimmed():
 		m.MinutesState = stateReady
 	case m.Complete && m.Chars == 0:
@@ -568,6 +696,9 @@ var (
 	ErrModelTruncated   = errors.New("model answer truncated")
 	ErrModelRefused     = errors.New("model refused")
 	ErrModelNoObject    = errors.New("model returned no object")
+	// ErrModelFailed: the call failed on the way (the provider's error, no connection, the host's settings or database
+	// out of reach). Nobody knows whether the recording has a part in it, so it never counts against the recording.
+	ErrModelFailed = errors.New("model call failed")
 )
 
 // wrapModelError maps a raw adapter error onto the classified sentinels when
@@ -576,19 +707,14 @@ func wrapModelError(err error) error {
 	if err == nil {
 		return nil
 	}
-	msg := strings.ToLower(err.Error())
-	switch {
-	case errors.Is(err, ErrModelTimeout), strings.Contains(msg, "deadline exceeded"), strings.Contains(msg, "timeout"):
-		return fmt.Errorf("%w: %v", ErrModelTimeout, err)
-	case errors.Is(err, ErrModelTruncated), strings.Contains(msg, "truncated"):
-		return fmt.Errorf("%w: %v", ErrModelTruncated, err)
-	case errors.Is(err, ErrModelRefused), strings.Contains(msg, "refused"):
-		return fmt.Errorf("%w: %v", ErrModelRefused, err)
-	case errors.Is(err, ErrModelPaused), strings.Contains(msg, "paused"):
-		return fmt.Errorf("%w: %v", ErrModelPaused, err)
-	case errors.Is(err, ErrModelUnavailable), strings.Contains(msg, "unavailable"), strings.Contains(msg, "503"):
-		return fmt.Errorf("%w: %v", ErrModelUnavailable, err)
-	default:
-		return err
+	for _, class := range []error{ErrModelTimeout, ErrModelTruncated, ErrModelRefused, ErrModelNoObject, ErrModelPaused,
+		ErrModelUnavailable, ErrModelFailed, context.Canceled} {
+		if errors.Is(err, class) {
+			return err
+		}
 	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%w: %w", ErrModelTimeout, err)
+	}
+	return fmt.Errorf("%w: %w", ErrModelFailed, err)
 }

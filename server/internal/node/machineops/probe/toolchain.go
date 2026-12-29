@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -23,6 +24,7 @@ const (
 	toolchainCacheTTL       = 60 * time.Second
 	toolchainOverallTimeout = 8 * time.Second
 	toolchainCmdTimeout     = 2 * time.Second
+	toolchainGHAuthTimeout  = 5 * time.Second
 	toolchainSocketTimeout  = 500 * time.Millisecond
 	toolchainMaxConcurrency = 6
 	toolchainMaxOutputBytes = 8 << 10
@@ -102,32 +104,47 @@ type toolchainDeps struct {
 	dialUnix       func(ctx context.Context, sock string) error
 }
 
+var toolchainCacheEpoch atomic.Uint64
+
+// InvalidateToolchainCaches drops every Local toolchain probe cache in this process
+// (for example, after an allowlisted agent CLI installation succeeds) so the next
+// machine.toolchain call re-probes immediately even without ?refresh=1.
+func InvalidateToolchainCaches() {
+	toolchainCacheEpoch.Add(1)
+}
+
 // toolchainState holds one provider's on-demand cache and in-flight probes.
 type toolchainState struct {
-	mu        sync.Mutex
-	cached    *proto.MachineToolchainReport
-	cachedAt  time.Time
-	cachedSeq uint64
-	probeSeq  uint64
-	inFlight  *toolchainFlight
-	deps      *toolchainDeps // test hook; nil uses real host dependencies
+	mu          sync.Mutex
+	cached      *proto.MachineToolchainReport
+	cachedAt    time.Time
+	cachedSeq   uint64
+	cachedEpoch uint64
+	probeSeq    uint64
+	inFlight    *toolchainFlight
+	deps        *toolchainDeps // test hook; nil uses real host dependencies
 }
 
 type toolchainFlight struct {
 	seq      uint64
+	epoch    uint64
 	done     chan struct{}
 	report   proto.MachineToolchainReport
 	complete bool
 }
 
-func (s *toolchainState) storeCachedLocked(seq uint64, cachedCopy proto.MachineToolchainReport, now time.Time) {
-	if seq <= s.cachedSeq {
+func (s *toolchainState) storeCachedLocked(seq, epoch uint64, cachedCopy proto.MachineToolchainReport, now time.Time) {
+	if epoch < toolchainCacheEpoch.Load() {
+		return
+	}
+	if epoch == s.cachedEpoch && seq <= s.cachedSeq {
 		return
 	}
 	s.cached = &cachedCopy
 	s.cachedAt = now
 	s.cachedSeq = seq
-	if s.inFlight != nil && s.inFlight.seq < seq {
+	s.cachedEpoch = epoch
+	if s.inFlight != nil && (s.inFlight.epoch < epoch || (s.inFlight.epoch == epoch && s.inFlight.seq < seq)) {
 		s.inFlight = nil
 	}
 }
@@ -196,16 +213,17 @@ func (n *Local) toolchainDeps() toolchainDeps {
 }
 
 func (s *toolchainState) get(ctx context.Context, deps toolchainDeps, refresh bool) (proto.MachineToolchainReport, error) {
+	curEpoch := toolchainCacheEpoch.Load()
 	if !refresh {
 		s.mu.Lock()
 		now := deps.now()
-		if s.cached != nil && now.Sub(s.cachedAt) < toolchainCacheTTL {
+		if s.cached != nil && s.cachedEpoch == curEpoch && now.Sub(s.cachedAt) < toolchainCacheTTL {
 			rep := cloneToolchainReport(*s.cached)
 			rep.Cached = true
 			s.mu.Unlock()
 			return rep, nil
 		}
-		if s.inFlight != nil {
+		if s.inFlight != nil && s.inFlight.epoch == curEpoch {
 			flight := s.inFlight
 			s.mu.Unlock()
 			select {
@@ -218,7 +236,7 @@ func (s *toolchainState) get(ctx context.Context, deps toolchainDeps, refresh bo
 			}
 		}
 		s.probeSeq++
-		flight := &toolchainFlight{seq: s.probeSeq, done: make(chan struct{})}
+		flight := &toolchainFlight{seq: s.probeSeq, epoch: curEpoch, done: make(chan struct{})}
 		s.inFlight = flight
 		s.mu.Unlock()
 
@@ -230,7 +248,7 @@ func (s *toolchainState) get(ctx context.Context, deps toolchainDeps, refresh bo
 			s.mu.Lock()
 			cachedCopy := cloneToolchainReport(rep)
 			if complete {
-				s.storeCachedLocked(flight.seq, cachedCopy, deps.now())
+				s.storeCachedLocked(flight.seq, flight.epoch, cachedCopy, deps.now())
 			}
 			flight.report = cachedCopy
 			flight.complete = complete
@@ -263,7 +281,7 @@ func (s *toolchainState) get(ctx context.Context, deps toolchainDeps, refresh bo
 	}
 	if complete {
 		s.mu.Lock()
-		s.storeCachedLocked(seq, cloneToolchainReport(rep), deps.now())
+		s.storeCachedLocked(seq, curEpoch, cloneToolchainReport(rep), deps.now())
 		s.mu.Unlock()
 	}
 	return rep, nil
@@ -446,6 +464,8 @@ func probeMachineToolchain(parent context.Context, deps toolchainDeps) (proto.Ma
 				if ghInfo.Authenticated {
 					coreEntries[i].Status = "ready"
 					coreEntries[i].Capabilities = appendUnique(coreEntries[i].Capabilities, "authenticated")
+				} else if ghInfo.Status != "" {
+					coreEntries[i].Status = ghInfo.Status
 				} else {
 					coreEntries[i].Status = "unauthenticated"
 				}
@@ -602,7 +622,7 @@ func probeGitHubCLI(
 		return info
 	}
 
-	cctx, cancel := context.WithTimeout(ctx, toolchainCmdTimeout)
+	cctx, cancel := context.WithTimeout(ctx, toolchainGHAuthTimeout)
 	defer cancel()
 	// Pass GitHub CLI auth environment variables only to the local `gh auth status`
 	// child process so headless/CI token-authenticated machines are detected accurately.

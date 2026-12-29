@@ -9,9 +9,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/pelletier/go-toml/v2"
 
 	"github.com/nwverse/persona/server/internal/aiwire"
 	"github.com/nwverse/persona/server/internal/modelhttp"
@@ -22,7 +26,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/runtimepkg"
-	"github.com/pelletier/go-toml/v2"
 )
 
 func checkCodexExecArgs(t *testing.T, args []string) {
@@ -40,6 +43,54 @@ func runModel(t *testing.T, p proto.ModelRunParams) (any, error) {
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), logger: log.New(io.Discard, "", 0)}
 	raw, _ := json.Marshal(p)
 	return n.modelRun(context.Background(), raw)
+}
+
+// A node runs one request only on the CLIs it has an isolated run for. TRAE, Cursor and omp list their models too, and
+// that list is no permission: the request is refused and nothing of the CLI starts.
+func TestModelRunIsNotGrantedByAModelList(t *testing.T) {
+	n, _ := testNode(t)
+	table := n.modelAdapterTable()
+	want := []agentexec.AdapterKey{agentexec.ModelRunKey(agentexec.FamilyAgy), agentexec.ModelRunKey(agentexec.FamilyClaude), agentexec.ModelRunKey(agentexec.FamilyCodex)}
+	if got := table.ModelInvokers.Keys(); !slices.Equal(got, want) {
+		t.Fatalf("isolated runs for %v, want %v", got, want)
+	}
+	for _, agent := range []string{traexAgent, cursorAgent} {
+		home := fakeModelRunCLIHome(t, agent, agent, "touch \"$HOME/ran\"\n")
+		if _, ok := n.modelCatalog(agent); !ok {
+			t.Fatalf("%s lists no models", agent)
+		}
+		_, err := runModel(t, proto.ModelRunParams{Launcher: agent, Prompt: "ping"})
+		if !errors.Is(err, agentexec.ErrModelInvokerNotFound) {
+			t.Errorf("%s: %v, want no invoker", agent, err)
+		}
+		if _, err := os.Stat(filepath.Join(home, "ran")); !os.IsNotExist(err) {
+			t.Errorf("%s ran", agent)
+		}
+	}
+}
+
+// Two nodes of one process answer from their own launchers, however their first requests meet.
+func TestModelAdaptersBelongToTheirNode(t *testing.T) {
+	first, second := &Node{home: t.TempDir()}, &Node{home: t.TempDir()}
+	first.setManaged([]proto.ManagedLauncher{{Name: "only-first"}})
+	var wg sync.WaitGroup
+	for range 8 {
+		for _, n := range []*Node{first, second} {
+			wg.Go(func() {
+				if n.agyRuns().n != n {
+					t.Error("a node runs another node's requests")
+				}
+			})
+		}
+	}
+	wg.Wait()
+	own := []proto.AgentModel{{ID: "default", Resolved: "m", Default: true}}
+	if got := localDefault(first, "claude", "only-first", own); got != nil {
+		t.Errorf("the first node's managed launcher has the user's default: %+v", got)
+	}
+	if got := localDefault(second, "claude", "only-first", own); got == nil {
+		t.Error("the second node took the first one's launcher for its own")
+	}
 }
 
 // model.run runs claude once, headless, with no tools, MCP servers, hooks or session, the system prompt from a file and
@@ -333,7 +384,7 @@ model_catalog_url = "https://gateway.example.com/models"
 					t.Fatal(err)
 				}
 			}
-			if _, err := node.RunCodexModel(t.Context(), proto.ModelRunParams{Launcher: launcher}, t.TempDir(), context.DeadlineExceeded); err != nil {
+			if _, err := invokeModel(t.Context(), node, "codex", proto.ModelRunParams{Launcher: launcher}); err != nil {
 				t.Fatal(err)
 			}
 			args, _ := os.ReadFile(filepath.Join(out, "args"))
@@ -370,7 +421,7 @@ if [ "$*" = "debug models --bundled" ]; then echo '{"models":[]}'; else touch `+
 		t.Fatal(err)
 	}
 	node := &Node{dir: t.TempDir(), home: home}
-	_, err := node.RunCodexModel(t.Context(), proto.ModelRunParams{Launcher: "codex"}, t.TempDir(), context.DeadlineExceeded)
+	_, err := invokeModel(t.Context(), node, "codex", proto.ModelRunParams{Launcher: "codex"})
 	if err == nil || !strings.Contains(err.Error(), "catalog") {
 		t.Fatalf("missing catalog: %v", err)
 	}
@@ -389,11 +440,8 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 		t.Skip("no bash")
 	}
 	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	exe := filepath.Join(binDir, "codex")
+	binDir := mkdir(t, filepath.Join(home, "node_modules", "@openai", "codex", "bin"))
+	exe := filepath.Join(binDir, "codex.js")
 	// Exercise the shell compatibility route even on Windows with a native Codex installed.
 	withCodexLaunchers(t, map[string][]string{"codex": {exe}})
 	t.Setenv("HOME", home)
@@ -405,14 +453,9 @@ func TestModelRunCodexQuotaAndRateLimitOnBash(t *testing.T) {
 	launcherCache.Unlock()
 	probeCache.Lock()
 	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{"codex": time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
+	probeCache.at, probeCache.got = map[string]time.Time{"codex": time.Now()}, map[string]proto.LauncherDetail{"codex": {Agent: "codex"}}
 	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
+	t.Cleanup(func() { probeCache.Lock(); probeCache.at, probeCache.got = oldAt, oldGot; probeCache.Unlock() })
 
 	for _, tc := range []struct {
 		name, script, wantCode, wantSubstr string
@@ -740,7 +783,7 @@ func TestModelRunAgyFirstCancellationDeterminesOutcome(t *testing.T) {
 				cancelParent(context.DeadlineExceeded)
 			}
 			timeout := &rpc.Error{Code: proto.CodeModelRunTimeout}
-			answer, err := runAgyModelCommandIn(ctx, onAuth, cmd, proto.ModelRunParams{Launcher: "agy"}, "", timeout)
+			answer, _, err := runAgyModelCommandInDetailed(ctx, onAuth, cmd, proto.ModelRunParams{Launcher: "agy"}, "", timeout)
 			if context.Cause(parent) != context.DeadlineExceeded || refusalCode(err) != tc.wantCode ||
 				(tc.wantCode == "" && (err != nil || answer.Text != "ok")) {
 				t.Fatalf("parent=%v answer=%q code=%q (want %q) err=%v", context.Cause(parent), answer.Text, refusalCode(err), tc.wantCode, err)
@@ -1135,7 +1178,7 @@ printf '\n'
 
 	t.Run("EffortOptional retries once without --effort and preserves all isolation flags", func(t *testing.T) {
 		reset("effort_unsupported")
-		ans, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+		ans, err := n.agyRuns().modelRunAgyCold(context.Background(), proto.ModelRunParams{
 			Launcher:       "agy",
 			Model:          "gemini-2.5-flash",
 			Effort:         "low",
@@ -1164,7 +1207,7 @@ printf '\n'
 
 	t.Run("explicit EffortOptional=false fails closed without retry", func(t *testing.T) {
 		reset("effort_unsupported")
-		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+		if _, err := n.agyRuns().modelRunAgyCold(context.Background(), proto.ModelRunParams{
 			Launcher:       "agy",
 			Model:          "gemini-2.5-flash",
 			Effort:         "low",
@@ -1180,7 +1223,7 @@ printf '\n'
 
 	t.Run("model/effort conflict fails closed even when EffortOptional=true", func(t *testing.T) {
 		reset("conflict")
-		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+		if _, err := n.agyRuns().modelRunAgyCold(context.Background(), proto.ModelRunParams{
 			Launcher:       "agy",
 			Model:          "gemini-4-hydrogen-high",
 			Effort:         "low",
@@ -1196,7 +1239,7 @@ printf '\n'
 
 	t.Run("isolation flag error fails closed even when EffortOptional=true", func(t *testing.T) {
 		reset("isolation_err")
-		if _, err := n.modelRunAgyCold(context.Background(), proto.ModelRunParams{
+		if _, err := n.agyRuns().modelRunAgyCold(context.Background(), proto.ModelRunParams{
 			Launcher:       "agy",
 			Model:          "gemini-2.5-flash",
 			Effort:         "low",
@@ -1239,21 +1282,19 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 		t.Skip("no zsh")
 	}
 	home := t.TempDir()
-	binDir := filepath.Join(home, "bin")
-	if err := os.MkdirAll(binDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
+	binDir := mkdir(t, filepath.Join(home, "bin"))
 	exe := filepath.Join(binDir, bin)
+	target := exe
 	if bin == "codex" {
 		isolateModelRunCodexEnv(t)
 		script = modelRunCodexCatalogFixture + script
+		target = filepath.Join(mkdir(t, filepath.Join(home, "node_modules", "@openai", "codex", "bin")), "codex.js")
 	}
-	if err := os.WriteFile(exe, []byte("#!/bin/sh\n"+script), 0o755); err != nil {
-		t.Fatal(err)
+	mustNoErr(t, os.WriteFile(target, []byte("#!/bin/sh\n"+script), 0o755))
+	if target != exe {
+		mustNoErr(t, os.Symlink(target, exe))
 	}
-	if err := os.WriteFile(filepath.Join(home, ".zshrc"), []byte("export PATH="+shellQuote(binDir)+":$PATH\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	writeFile(t, filepath.Join(home, ".zshrc"), "export PATH="+shellQuote(binDir)+":$PATH\n")
 	t.Setenv("HOME", home)
 	t.Setenv("SHELL", "/bin/zsh")
 	t.Setenv("PATH", binDir+":"+os.Getenv("PATH"))
@@ -1265,13 +1306,8 @@ func fakeModelRunCLIHome(t *testing.T, bin, agent, script string) string {
 	launcherCache.Unlock()
 	probeCache.Lock()
 	oldAt, oldGot := probeCache.at, probeCache.got
-	probeCache.at = map[string]time.Time{bin: time.Now()}
-	probeCache.got = map[string]proto.LauncherDetail{bin: {Agent: agent}}
+	probeCache.at, probeCache.got = map[string]time.Time{bin: time.Now()}, map[string]proto.LauncherDetail{bin: {Agent: agent}}
 	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		probeCache.at, probeCache.got = oldAt, oldGot
-		probeCache.Unlock()
-	})
+	t.Cleanup(func() { probeCache.Lock(); probeCache.at, probeCache.got = oldAt, oldGot; probeCache.Unlock() })
 	return home
 }

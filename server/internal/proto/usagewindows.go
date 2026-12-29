@@ -103,6 +103,9 @@ type UsageAccount struct {
 	// A client that keeps this answer while refreshes fail judges stale itself, Stale || now >= StaleAt, so old numbers
 	// fade however long ago it last heard from the hub, and no client hard-codes the thresholds.
 	StaleAt *time.Time `json:"stale_at,omitempty"`
+	// HideStaleWindows is the manager's display policy. Once stale, exclude these windows from
+	// meters, rankings and reset estimates. The raw readings are unchanged.
+	HideStaleWindows bool `json:"hide_stale_windows,omitempty"`
 
 	// Where the numbers came from (#2595), set by the hub. Local: read on one of the machines
 	// (docs/server/usage-windows.md); Sources: the names of the account-pool gateways that reported it
@@ -137,6 +140,9 @@ type UsageAccount struct {
 	// Ref is the account's identity at its gateway ("<source id>:<account id>"), when the source has one. Hub-internal:
 	// it is never sent out. Two samples with refs from one source but different accounts are never merged.
 	Ref string `json:"-"`
+	// Forwarded preserves the original public metadata of a generic usage feed for
+	// display only. It never identifies an account for scheduling.
+	Forwarded *ForwardedUsage `json:"-"`
 	// BalanceCredential is a non-secret digest of the resolved credential a prepaid balance was read with (#11825),
 	// empty when the key could not be opened or resolved. The usage manager keeps it to tell a replaced or rotated key
 	// from the one the last amount was read with, so another account's amount is never shown as this credential's last
@@ -162,6 +168,17 @@ type UsageAccount struct {
 	// Origin distinguishes unidentified sources. On a machine it uses the machine ID and source digest or legacy
 	// answer position. On a gateway it uses the reference or a gateway-scoped position. It stays in the usage manager.
 	Origin string `json:"-"`
+}
+
+// UsageRowID is an opaque display row identifier, distinct from an upstream account key.
+type UsageRowID string
+
+// ForwardedUsage holds a generic feed's public label and, for a forwarded
+// local snapshot, the original row ID and freshness deadline.
+type ForwardedUsage struct {
+	ID           UsageRowID
+	AccountLabel string
+	StaleAt      *time.Time
 }
 
 // UsageAccountUseState is how an account is used now: UsageAccountActive (an agent works on it), UsageAccountCooling

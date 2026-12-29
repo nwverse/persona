@@ -21,7 +21,10 @@ type Sweep struct {
 	scheduled  map[string]bool
 	satisfied  map[string]bool
 	roots      map[string]string
+	heldBack   map[string]bool
 	seen, live []string
+	busy       []string // live for another reason than a signal held back
+	complete   bool     // Apply had all it needs to find a task unattended
 }
 
 func NewSweep(waits Projection, now time.Time, satisfied ...map[string]bool) *Sweep {
@@ -37,6 +40,12 @@ func NewSweep(waits Projection, now time.Time, satisfied ...map[string]bool) *Sw
 // from a step in the same tree whose death must remain visible.
 func (s *Sweep) WithMatterRoots(roots map[string]string) *Sweep {
 	s.roots = roots
+	return s
+}
+
+// WithHeldBack supplies the to-dos whose signal the watch held back: they count as attended, as if the signal waited.
+func (s *Sweep) WithHeldBack(todos map[string]bool) *Sweep {
+	s.heldBack = todos
 	return s
 }
 
@@ -80,8 +89,10 @@ func (s *Sweep) Observe(id string, working bool, until time.Time, w *assistantwi
 	if len(after) > 0 {
 		dependencies = after[0]
 	}
-	if working || until.After(s.now) || bounded || s.scheduled[id] || s.waits.ids[id] ||
+	if working || until.After(s.now) || bounded || s.scheduled[id] || s.waits.ids[id] || s.waits.launching[id] ||
 		dependencyBlocked(id, dependencies, w, s.satisfied, s.roots) {
+		s.live, s.busy = append(s.live, id), append(s.busy, id)
+	} else if s.heldBack[id] {
 		s.live = append(s.live, id)
 	}
 }
@@ -155,10 +166,12 @@ func sameMatterTree(taskID, dependencyID string, roots map[string]string) bool {
 }
 func (s *Sweep) Apply(ctx context.Context, st MatterWriter, main string, emit func(id, kind, key, to string)) error {
 	// An unreachable worker only makes its own tree inconclusive. Other
-	// missing sources (including an unscoped node error) affect every tree.
-	complete := s.waits.Complete() || s.waits.scanned && len(s.waits.unreachable) > 0 && len(s.waits.missing) == 1 && s.waits.missing[0] == "agents"
-	changes, err := st.ReconcileMatters(ctx, s.seen, s.live, complete, s.now, main != "")
+	// missing sources (including an unscoped node error or unreadable queued
+	// launches) affect every tree.
+	s.complete = !s.waits.launchMissing && (s.waits.Complete() || s.waits.scanned && len(s.waits.unreachable) > 0 && len(s.waits.missing) == 1 && s.waits.missing[0] == "agents")
+	changes, err := st.ReconcileMatters(ctx, s.seen, s.live, s.complete, s.now, main != "")
 	if err != nil {
+		s.complete = false
 		return err
 	}
 	var escalation string

@@ -18,16 +18,15 @@
 // back a reset) and inList are in lib/sidebar-page-more.ts, which loads with them.
 import { useSyncExternalStore } from "react";
 import { feedCacheScope, scopedKey } from "./feed-cache";
-import { isExtensionPage, sidebarPageEnabled } from "./sidebar-eligibility";
-export { sidebarPageEnabled } from "./sidebar-eligibility";
+import { isBuiltInSidebarPage, isExtensionPage, sidebarPageEnabled } from "./sidebar-eligibility";
+export { isBuiltInSidebarPage, isExtensionPage, isSidebarPageVisible, sidebarPageEnabled } from "./sidebar-eligibility";
 import { isProtectedNavPage } from "./sidebar-display";
 
 const KEY = "sidebar.pages";
 
-/** Everyday built-in pages that stay in the sidebar list by default (unless moved to a group or put under More). A page
- *  can also be one by itself (`top`): Tasks and Personal To-dos while they stand in To-dos' place (lib/todos-split.ts,
- *  #24893). */
-export const TOP_PAGES: ReadonlySet<string> = new Set(["home", "inbox", "todos"]);
+/** Built-in pages that stay in the sidebar list by default once enabled. Empty since #44362: all built-in pages
+ *  default to hidden until explicitly enabled in Settings › Appearance › Show in sidebar & More (or Interface Layout). */
+export const TOP_PAGES: ReadonlySet<string> = new Set([]);
 
 /** How many extension pages the list takes before the next ones wait under More (the user's own choices aside). */
 export const EXTENSION_CAP = 3;
@@ -105,10 +104,48 @@ export function ordered(keys: readonly string[], order: readonly string[]): stri
   return out;
 }
 
+const LEGACY_HEALTH_PAGE_KEY = "health";
+const HEALTH_EXTENSION_PAGE_KEY = "p:health/home";
+
+/** Project legacy built-in "health" sidebar placement onto standalone "p:health/home" at read time without mutating
+ *  stored prefs (preserving N-1 compatibility with native clients that still read "health"). Explicit "p:health/home"
+ *  choices always take precedence over the legacy fallback. */
+export function projectLegacyHealthPrefs(keys: readonly string[], prefs: SidebarPrefs): SidebarPrefs {
+  if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return prefs;
+  const hasOrder = prefs.order.includes(LEGACY_HEALTH_PAGE_KEY) && !prefs.order.includes(HEALTH_EXTENSION_PAGE_KEY);
+  const hasExplicitVisibility = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  const inheritShown = !hasExplicitVisibility && prefs.shown.includes(LEGACY_HEALTH_PAGE_KEY);
+  const inheritHidden = !hasExplicitVisibility && !inheritShown && prefs.hidden.includes(LEGACY_HEALTH_PAGE_KEY);
+  const inheritAssign = prefs.assign?.[HEALTH_EXTENSION_PAGE_KEY] === undefined && prefs.assign?.[LEGACY_HEALTH_PAGE_KEY] !== undefined;
+  if (!hasOrder && !inheritShown && !inheritHidden && !inheritAssign) return prefs;
+  return {
+    ...prefs,
+    ...(hasOrder ? { order: prefs.order.map((k) => (k === LEGACY_HEALTH_PAGE_KEY ? HEALTH_EXTENSION_PAGE_KEY : k)) } : {}),
+    ...(inheritShown ? { shown: [...prefs.shown, HEALTH_EXTENSION_PAGE_KEY] } : {}),
+    ...(inheritHidden ? { hidden: [...prefs.hidden, HEALTH_EXTENSION_PAGE_KEY] } : {}),
+    ...(inheritAssign ? { assign: { ...prefs.assign, [HEALTH_EXTENSION_PAGE_KEY]: prefs.assign![LEGACY_HEALTH_PAGE_KEY]! } } : {}),
+  };
+}
+
+/** Project a legacy built-in "health" sidebar omission onto standalone "p:health/home" at read time so upgraded users
+ *  who previously hid Health do not see the replacement extension page reappear unexpectedly (nor see a duplicate
+ *  dormant "health" row once "p:health/home" is installed). If the user has an explicit "p:health/home" placement
+ *  (shown or hidden) or already omits "p:health/home", the explicit state wins. */
+export function projectLegacyHealthOmitted(keys: readonly string[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): ReadonlySet<string> | undefined {
+  if (!omitted?.size || !omitted.has(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  if (!keys.includes(HEALTH_EXTENSION_PAGE_KEY) || keys.includes(LEGACY_HEALTH_PAGE_KEY)) return omitted;
+  const next = new Set(omitted);
+  next.delete(LEGACY_HEALTH_PAGE_KEY);
+  const hasExplicit = prefs.shown.includes(HEALTH_EXTENSION_PAGE_KEY) || prefs.hidden.includes(HEALTH_EXTENSION_PAGE_KEY);
+  if (!hasExplicit) next.add(HEALTH_EXTENSION_PAGE_KEY);
+  return next;
+}
+
 /** A page entry (or bare key) accepted by `inList`. */
 export type SidebarPageLike = string | { k: string; modulePage?: boolean; group?: { id: string; title: string }; top?: boolean };
 
-function listedPages(items: readonly Exclude<SidebarPageLike, string>[], prefs: SidebarPrefs): Set<string> {
+function listedPages(items: readonly Exclude<SidebarPageLike, string>[], rawPrefs: SidebarPrefs): Set<string> {
+  const prefs = projectLegacyHealthPrefs(items.map((p) => p.k), rawPrefs);
   const ids = new Set(pageGroups(items, prefs).map((g) => g.id));
   const shown = new Set(prefs.shown);
   const hidden = new Set(prefs.hidden);
@@ -133,7 +170,8 @@ function listedPages(items: readonly Exclude<SidebarPageLike, string>[], prefs: 
 
 /** The pages split as the sidebar draws them: the list, then what waits under More, both in the user's order; `keys`:
  *  every page's key in that order (what a move hands to `placePage`). */
-export function arrangePages<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs): { shown: T[]; more: T[]; keys: string[] } {
+export function arrangePages<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], rawPrefs: SidebarPrefs): { shown: T[]; more: T[]; keys: string[] } {
+  const prefs = projectLegacyHealthPrefs(pages.map((p) => p.k), rawPrefs);
   const eligible = pages.filter((p) => sidebarPageEnabled(p, prefs));
   const byKey = new Map(eligible.map((p) => [p.k, p]));
   const keys = ordered(eligible.map((p) => p.k), prefs.order);
@@ -158,8 +196,18 @@ export function pageGroups(pages: readonly { group?: { id: string; title: string
   return out;
 }
 
-/** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages). */
-export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(pages: readonly T[], prefs: SidebarPrefs, omitted?: ReadonlySet<string>): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+/** The pages split into their groups, in order, and what waits under More (drawn at the end of Pages).
+ *  When `rawEnabled` is provided, built-in pages (non-extension keys) are visible only when present in `rawEnabled`
+ *  (and not in `rawOmitted`), implementing default-hidden built-in pages (#44362). */
+export function arrangeSections<T extends { k: string; group?: { id: string; title: string } }>(
+  pages: readonly T[],
+  rawPrefs: SidebarPrefs,
+  rawOmitted?: ReadonlySet<string>,
+  rawEnabled?: ReadonlySet<string>,
+): { sections: PageSection<T>[]; more: T[]; keys: string[] } {
+  const pageKeys = pages.map((p) => p.k);
+  const prefs = projectLegacyHealthPrefs(pageKeys, rawPrefs);
+  const omitted = projectLegacyHealthOmitted(pageKeys, rawPrefs, rawOmitted);
   const { shown, more, keys } = arrangePages(pages, prefs);
   const groups = pageGroups(pages, prefs);
   const ids = new Set(groups.map((g) => g.id));
@@ -167,12 +215,17 @@ export function arrangeSections<T extends { k: string; group?: { id: string; tit
     const moved = prefs.assign?.[p.k];
     return moved !== undefined && ids.has(moved) ? moved : p.group && ids.has(p.group.id) ? p.group.id : "";
   };
-  const visible = (key: string) => !omitted?.has(key) || isProtectedNavPage(key);
-  const listed = omitted?.size ? shown.filter((page) => visible(page.k)) : shown;
+  const filterVisibility = Boolean(omitted?.size) || rawEnabled !== undefined;
+  const visible = (key: string) => {
+    if (omitted?.has(key) && !isProtectedNavPage(key)) return false;
+    if (rawEnabled !== undefined && isBuiltInSidebarPage(key) && !rawEnabled.has(key)) return false;
+    return true;
+  };
+  const listed = filterVisibility ? shown.filter((page) => visible(page.k)) : shown;
   return {
     sections: groups.map((group) => ({ ...group, pages: listed.filter((page) => groupOf(page) === group.id) })),
-    more: omitted?.size ? more.filter((page) => visible(page.k)) : more,
-    keys: omitted?.size ? keys.filter(visible) : keys,
+    more: filterVisibility ? more.filter((page) => visible(page.k)) : more,
+    keys: filterVisibility ? keys.filter(visible) : keys,
   };
 }
 
@@ -181,9 +234,15 @@ export function arrangeSections<T extends { k: string; group?: { id: string; tit
 const listeners = new Set<() => void>();
 let omittedScope: string | null | undefined;
 let omitted: ReadonlySet<string> = new Set();
+let enabledScope: string | null | undefined;
+let enabled: ReadonlySet<string> = new Set();
 
 export function readSidebarOmitted(value: unknown): ReadonlySet<string> {
   return new Set(strings(value).map(pageKey).filter((key) => !isProtectedNavPage(key)));
+}
+
+export function readSidebarEnabled(value: unknown): ReadonlySet<string> {
+  return new Set(strings(value).map(pageKey));
 }
 
 export function getSidebarOmitted(): ReadonlySet<string> {
@@ -207,6 +266,33 @@ export function adoptSidebarOmitted(value: unknown) {
   if (key) {
     try {
       if (omitted.size) localStorage.setItem(key, JSON.stringify([...omitted]));
+      else localStorage.removeItem(key);
+    } catch {}
+  }
+  listeners.forEach((listener) => listener());
+}
+
+export function getSidebarEnabled(): ReadonlySet<string> {
+  const owner = feedCacheScope();
+  if (owner !== enabledScope) {
+    enabledScope = owner;
+    const key = scopedKey(owner, "sidebar-enabled");
+    try {
+      enabled = readSidebarEnabled(key && JSON.parse(localStorage.getItem(key) ?? "null"));
+    } catch {
+      enabled = new Set();
+    }
+  }
+  return enabled;
+}
+
+export function adoptSidebarEnabled(value: unknown) {
+  enabledScope = feedCacheScope();
+  enabled = readSidebarEnabled(value);
+  const key = scopedKey(enabledScope, "sidebar-enabled");
+  if (key) {
+    try {
+      if (enabled.size) localStorage.setItem(key, JSON.stringify([...enabled]));
       else localStorage.removeItem(key);
     } catch {}
   }
@@ -394,6 +480,7 @@ export function useSidebarPrefs(): SidebarPrefs {
 }
 
 export const useSidebarOmitted = () => useSyncExternalStore(subscribe, getSidebarOmitted, getSidebarOmitted);
+export const useSidebarEnabled = () => useSyncExternalStore(subscribe, getSidebarEnabled, getSidebarEnabled);
 
 // For lib/sidebar-page-more.ts only: the Settings half, which loads with Settings rather than with the first screen.
 export { listedPages, save, listed };

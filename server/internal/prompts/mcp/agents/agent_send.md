@@ -17,13 +17,13 @@
 }
 ```{{else}}Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.
 
-dialog_open: retry with dismiss_notice only if Enter alone closes it. For permissions/pickers notify user or use interaction_answer.
+dialog_open: retry with dismiss_notice only if Enter alone closes it. Permissions/pickers: notify user or use interaction_answer.
 
-For handoff, receiver confirms head or artifact_ref. Node ack starts result wait.
+Handoff: receiver confirms head or artifact_ref. Node ack starts result wait.
 
-`wait_seconds`: observe ≤50s inline after dispatch. Input/session IDs plus completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers, accepts tasks, resends or cancels. task_review still supervises. Older nodes time out safely.
+`wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.
 
-Ordinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, read via agent_read). Completion, review, failure, blocked, question and decision signals unchanged.{{template "shared/mcp_language" .}}
+Non-handoff `reply_wake`: immediate (default), deferred, none (agent_read only); omitted: owner default. Completion/review/failure/blocked/question/decision unchanged.{{template "shared/mcp_language" .}}
 
 ```json
 {
@@ -97,22 +97,28 @@ Ordinary non-handoff `reply_wake`: immediate (default), deferred or none (no rep
     },
     "task": {
       "type": ["object", "null"],
-      "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
+      "description": "Supervise new work (done_when, opt part_of, create_only: fail if busy/assigned). Repeat: update criteria. Failed send creates none. Replies: omit/null. after: task_plan",
       "additionalProperties": false,
       "properties": {
         "title": {
           "type": "string",
-          "description": "{{if eq .Lang "en"}}the task in a short line (English, under 20 characters){{else if eq .Lang "ja"}}短いタスク名（日本語、20文字未満）{{else}}the task in a short line (Chinese, under 20 characters){{end}}"
+          "description": "{{if eq .Lang "en"}}Short English title (<20 chars){{else if eq .Lang "ja"}}短いタスク名（日本語、20文字未満）{{else}}Short Chinese title (<20 chars){{end}}"
         },
         "done_when": {
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "Verifiable results"
+          "description": "Checks"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "Minutes without progress until considered stuck"
+          "description": "Stuck minutes"
+        },
+        "part_of": {
+          "type": "string"
+        },
+        "create_only": {
+          "type": "boolean"
         }
       }
     }

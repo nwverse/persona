@@ -7,6 +7,8 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func (n *Node) desktopSession(id string) bool {
 	if n.sessionScope != nil || !claudeDesktopOpens {
 		return false
 	}
-	x := readClaudeDesktopIndex(n.home)
+	x := desktop.ReadIndex(n.home)
 	_, named := x.Visible[id]
 	return named || len(x.Earlier[id]) > 0
 }
@@ -120,13 +122,14 @@ func (n *Node) keptPane(id string) (p host.Agent, ok bool) {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.agents {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
-	for _, l := range n.layouts {
-		for _, q := range l.panes {
-			if q.PaneID != "" && n.personaTabLocked(q) == id && q.Agent == "" && !inUse[q.PaneID] {
+	for _, l := range v.Layouts() {
+		for q := range l.Panes() {
+			if q.PaneID != "" && n.personaTabLocked(v, q) == id && q.Agent == "" && !inUse[q.PaneID] {
 				return q, true
 			}
 		}
@@ -223,13 +226,15 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 	}
 	var cands []cand
 	n.mu.Lock()
+	v := n.panes.View()
 	inUse := map[string]bool{}
-	for _, a := range n.agents {
+	for _, a := range v.Agents() {
 		inUse[a.PaneID] = true
 	}
 	for _, h := range n.hosts.All() {
-		for _, p := range n.layouts[h.Kind()].panes {
-			id := n.personaTabLocked(p)
+		l, _ := v.LayoutOf(h.Kind())
+		for p := range l.Panes() {
+			id := n.personaTabLocked(v, p)
 			if p.PaneID == "" || !validID(id) || p.Agent != "" || inUse[p.PaneID] || len(want) > 0 && !want[p.PaneID] {
 				continue
 			}
@@ -264,7 +269,7 @@ func (n *Node) closeFinished(ctx context.Context, only string, preview bool) (ma
 					return
 				}
 				if err == nil {
-					err = orcaTerminalRefusal()
+					err = orca.TerminalChangedRefusal()
 				}
 				t.Why = err.Error()
 				kept = append(kept, t)

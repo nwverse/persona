@@ -282,6 +282,24 @@ func TestStepPairingSnapshotsPlanInfoAndErrors(t *testing.T) {
 	if gotID, gotSnap := p.Resolve(12, idx(11), "orphan", "", "DONE", "OK", t4); gotID != "call_10_1" || gotSnap == nil || gotSnap.Current != "Real" {
 		t.Fatalf("sibling slot result = (%q, %+v), want call_10_1/Real", gotID, gotSnap)
 	}
+
+	// CORTEX_STEP_TYPE_* step types must reset/preserve slot tracking identically to short names.
+	p.Reset()
+	p.StartPlanner(20, idx(19), 2)
+	p.Record(1, "call_20_1", "update_steps", json.RawMessage(`{"steps":[{"title":"Prefixed","status":"in_progress"}]}`), t4)
+	p.ObserveType("CORTEX_STEP_TYPE_GENERIC")
+	if gotID, _ := p.Resolve(21, idx(20), "orphan", "", "CORTEX_STEP_STATUS_FINISHED", "OK", t4); gotID != "orphan" {
+		t.Fatalf("CORTEX_STEP_TYPE_GENERIC should preserve offset indexing without shifting slot 1 onto seq 21: got %q", gotID)
+	}
+	if gotID, gotSnap := p.Resolve(22, idx(21), "orphan", "", "CORTEX_STEP_STATUS_FINISHED", "OK", t4); gotID != "call_20_1" || gotSnap == nil || gotSnap.Current != "Prefixed" {
+		t.Fatalf("CORTEX_STEP_TYPE_GENERIC offset pairing = (%q, %+v), want call_20_1/Prefixed", gotID, gotSnap)
+	}
+	p.StartPlanner(30, idx(29), 1)
+	p.Record(0, "call_30_0", "update_steps", json.RawMessage(`{"steps":[{"title":"Reset","status":"pending"}]}`), t4)
+	p.ObserveType("CORTEX_STEP_TYPE_USER_INPUT")
+	if gotID, _ := p.Resolve(31, idx(30), "fallback", "", "DONE", "OK", t4); gotID != "fallback" {
+		t.Fatalf("CORTEX_STEP_TYPE_USER_INPUT should reset pending slots, got %q", gotID)
+	}
 }
 
 func TestSnapshotAndLineBounds(t *testing.T) {
@@ -297,7 +315,7 @@ func TestSnapshotAndLineBounds(t *testing.T) {
 		}
 		steps = append(steps, map[string]any{"title": title, "status": status})
 	}
-	parsed, ok := ParseRaw(mustJSON(t, map[string]any{"steps": steps}))
+	parsed, ok := parseRaw(mustJSON(t, map[string]any{"steps": steps}))
 	if !ok {
 		t.Fatal("ParseArgs failed")
 	}
@@ -366,8 +384,8 @@ func TestResultSucceededCortexStepStatus(t *testing.T) {
 		{"CORTEX_STEP_STATUS_RUNNING", false},
 		{"CORTEX_STEP_STATUS_CANCELED", false},
 	} {
-		if got := ResultSucceeded("", tc.status, "OK"); got != tc.want {
-			t.Fatalf("ResultSucceeded(%q) = %v, want %v", tc.status, got, tc.want)
+		if got := resultSucceeded("", tc.status, "OK"); got != tc.want {
+			t.Fatalf("resultSucceeded(%q) = %v, want %v", tc.status, got, tc.want)
 		}
 	}
 
@@ -383,5 +401,63 @@ func TestResultSucceededCortexStepStatus(t *testing.T) {
 	}
 	if info := p.Plan(); info == nil || info.Total != 1 || info.Current != "Verify" {
 		t.Fatalf("Plan() after CORTEX_STEP_STATUS_DONE = %+v", info)
+	}
+}
+
+func TestApplyPlanInfoSanitizationWindowingAndUTC(t *testing.T) {
+	loc := time.FixedZone("UTC+8", 8*3600)
+	at := time.Date(2026, 12, 1, 22, 30, 0, 0, loc)
+	longTitle := strings.Repeat("🚀", 125) + "\nsecond line"
+
+	parsed, ok := parseRaw(mustJSON(t, map[string]any{
+		"steps": []any{
+			map[string]any{"title": "  Build  \nignored", "status": "done"},
+			map[string]any{"title": longTitle, "status": "in_progress"},
+			map[string]any{"title": "Skipped item", "status": "skipped"},
+			map[string]any{"title": "Failed item", "status": "failed"},
+		},
+	}))
+	if !ok {
+		t.Fatal("parseRaw failed")
+	}
+	info := parsed.applyPlanInfo(nil, at, time.Time{})
+	if info == nil || info.Done != 1 || info.Total != 4 || !info.At.Equal(at.UTC()) || info.At.Location() != time.UTC {
+		t.Fatalf("applyPlanInfo = %+v", info)
+	}
+	if r := []rune(info.Current); len(r) != proto.PlanCurrentMaxRunes || r[len(r)-1] != '…' || strings.ContainsAny(info.Current, "\r\n") {
+		t.Fatalf("clipped current = %q (%d runes)", info.Current, len(r))
+	}
+	// Identical summary preserves previous pointer and At.
+	if same := parsed.applyPlanInfo(info, at.Add(time.Minute), time.Time{}); same != info {
+		t.Fatalf("identical plan replaced PlanInfo: got %+v, want %+v", same, info)
+	}
+
+	// > 12 steps are windowed to PlanItemsMax around the active step.
+	bigSteps := make([]any, 18)
+	for i := range bigSteps {
+		st := "pending"
+		if i < 6 {
+			st = "done"
+		} else if i == 6 {
+			st = "in_progress"
+		}
+		bigSteps[i] = map[string]any{"title": "Task " + itoa(i+1), "status": st}
+	}
+	bigParsed, ok := parseRaw(mustJSON(t, map[string]any{"steps": bigSteps}))
+	if !ok {
+		t.Fatal("parseRaw bigSteps failed")
+	}
+	bigOut := bigParsed.applyPlanInfo(nil, at, time.Time{})
+	if bigOut == nil || bigOut.Total != 18 || len(bigOut.Items) != proto.PlanItemsMax || bigOut.Items[0].Text != "Task 4" || bigOut.Items[3].Text != "Task 7" {
+		t.Fatalf("windowed PlanInfo = %+v", bigOut)
+	}
+
+	// Empty checklist clears prior PlanInfo to nil.
+	emptyParsed, ok := parseRaw(mustJSON(t, map[string]any{"steps": []any{}}))
+	if !ok {
+		t.Fatal("parseRaw empty failed")
+	}
+	if cleared := emptyParsed.applyPlanInfo(bigOut, at, time.Time{}); cleared != nil {
+		t.Fatalf("empty checklist did not clear PlanInfo: %+v", cleared)
 	}
 }

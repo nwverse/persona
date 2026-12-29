@@ -30,18 +30,54 @@ class ReleaseWorkerTest(unittest.TestCase):
             git("init", "-q")
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-qm", "first")
             first = git("rev-parse", "HEAD")
-            code = worker.version_code(root, first)
+            code = worker.version_code(root, first, channel=worker.CHANNEL_BETA)
             git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "--allow-empty", "-qm", "second")
             second = git("rev-parse", "HEAD")
-            self.assertEqual(code, worker.version_code(root, first))
-            self.assertEqual(code + 1, worker.version_code(root, second))
-            self.assertEqual(200002, worker.version_code(root, second, 200000))
+            self.assertEqual(code, worker.version_code(root, first, channel=worker.CHANNEL_BETA))
+            # Each first-parent commit advances the high-order count by one stride.
+            self.assertEqual(code + worker.VERSION_CHANNEL_STRIDE,
+                             worker.version_code(root, second, channel=worker.CHANNEL_BETA))
+            self.assertEqual(200020, worker.version_code(root, second, 200000, worker.CHANNEL_BETA))
             for invalid in (-1, True, "200000", 2100000000):
                 with self.assertRaises(ValueError):
                     worker.version_code(root, second, invalid)
             worker.check_history(root, first, second)
             with self.assertRaises(subprocess.CalledProcessError):
                 worker.check_history(root, second, first)
+
+    def test_same_source_beta_precedes_stable_and_next_commit_stays_ordered(self):
+        # The regression: beta and stable at one source shared versionCode, so a
+        # beta install never saw the same-source stable as an update.
+        for count in (1, 2, 12345):
+            beta = worker.encode_version_code(count, worker.CHANNEL_BETA)
+            stable = worker.encode_version_code(count, worker.CHANNEL_STABLE)
+            self.assertLess(beta, stable)
+            self.assertEqual(stable - beta, 1)
+            # The next commit's beta must still exceed this commit's stable.
+            next_beta = worker.encode_version_code(count + 1, worker.CHANNEL_BETA)
+            self.assertGreater(next_beta, stable)
+            # Codes stay inside Android's 32-bit versionCode ceiling.
+            self.assertLessEqual(stable, worker.VERSION_CODE_LIMIT)
+
+    def test_channel_for_version_classifies_beta_tags(self):
+        self.assertEqual(worker.CHANNEL_BETA, worker.channel_for_version("0.4.0-beta.1"))
+        self.assertEqual(worker.CHANNEL_BETA, worker.channel_for_version("1.2.3-beta.12"))
+        self.assertEqual(worker.CHANNEL_STABLE, worker.channel_for_version("0.3.0"))
+        self.assertEqual(worker.CHANNEL_STABLE, worker.channel_for_version("v0.3.0"))
+        self.assertEqual(worker.CHANNEL_STABLE, worker.channel_for_version(""))
+
+    def test_encode_version_code_rejects_bad_inputs(self):
+        # Empty channel defaults to stable; unknown non-empty channels fail closed.
+        self.assertEqual(worker.CHANNEL_RANK[worker.CHANNEL_STABLE], worker.channel_rank(""))
+        self.assertEqual(worker.CHANNEL_RANK[worker.CHANNEL_BETA], worker.channel_rank(" Beta "))
+        for channel in ("nightly", "gamma"):
+            with self.assertRaises(ValueError):
+                worker.encode_version_code(1, channel)
+        for count in (-1, 1.0, "2"):
+            with self.assertRaises(ValueError):
+                worker.encode_version_code(count)
+        with self.assertRaises(ValueError):
+            worker.encode_version_code(1_000_000_000, worker.CHANNEL_STABLE, base=2_000_000_000)
 
     def test_failure_retains_successful_state_and_reports_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -74,6 +110,54 @@ class ReleaseWorkerTest(unittest.TestCase):
                 worker.atomic_json(root / "receipt.json", receipt)
                 with self.assertRaises(ValueError):
                     worker.signing(config, request, root)
+
+    def test_signing_clears_stale_signed_apk_and_recovers_corrupt_or_incomplete_queue(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            queue = root / "queue"
+            run_dir = root / "run"
+            queue.mkdir()
+            run_dir.mkdir()
+            unsigned_bytes = b"fresh-unsigned-apk"
+            (run_dir / "unsigned.apk").write_bytes(unsigned_bytes)
+            request = dict(
+                source_sha="a" * 40,
+                unsigned_sha256=worker.digest(run_dir / "unsigned.apk"),
+                package="com.example.app",
+                version_code=3,
+            )
+            config = dict(signing_queue=str(queue), certificate_sha256="c" * 64, signing_timeout_seconds=1)
+
+            # 1) Corrupt request.json + stale signed.apk from an earlier release must be cleaned and re-staged.
+            (queue / "request.json").write_text("{truncated", encoding="utf-8")
+            (queue / "signed.apk").write_bytes(b"stale-signed-apk")
+            (queue / "receipt.json").write_text("{}", encoding="utf-8")
+            seen_before_signer = {}
+
+            def fake_sleep(_):
+                seen_before_signer["signed_exists"] = (queue / "signed.apk").exists()
+                seen_before_signer["unsigned_bytes"] = (queue / "unsigned.apk").read_bytes()
+                (queue / "signed.apk").write_bytes(b"new-signed-apk")
+                worker.atomic_json(queue / "receipt.json", dict(
+                    request,
+                    signed_sha256=worker.digest(queue / "signed.apk"),
+                    certificate_sha256="c" * 64,
+                ))
+
+            with patch.object(worker.time, "sleep", side_effect=fake_sleep):
+                worker.signing(config, request, run_dir)
+            self.assertFalse(seen_before_signer["signed_exists"])
+            self.assertEqual(seen_before_signer["unsigned_bytes"], unsigned_bytes)
+            self.assertEqual((run_dir / "signed.apk").read_bytes(), b"new-signed-apk")
+
+            # 2) Matching request.json with missing or corrupted queue/unsigned.apk must re-stage unsigned.apk.
+            (queue / "signed.apk").unlink()
+            (queue / "receipt.json").unlink()
+            (queue / "unsigned.apk").write_bytes(b"corrupted-partial-upload")
+            with patch.object(worker.time, "sleep", side_effect=fake_sleep):
+                worker.signing(config, request, run_dir)
+            self.assertEqual((queue / "unsigned.apk").read_bytes(), unsigned_bytes)
+            self.assertEqual((run_dir / "signed.apk").read_bytes(), b"new-signed-apk")
 
     def test_already_published_does_not_build_or_publish_again(self):
         with tempfile.TemporaryDirectory() as tmp:

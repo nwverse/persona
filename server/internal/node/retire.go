@@ -9,11 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/node/launchhook"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -272,18 +277,20 @@ func (n *Node) runtimeClose(ctx context.Context, h *runtimeConn, id string, extr
 }
 
 func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, extra ...map[string]any) (closed bool, token string, err error) {
+	before := proto.StopUnknown
 	if cause == proto.StopUser {
-		if err := n.runtimeStopCause(ctx, h, id, proto.StopUser, true); err != nil {
-			return false, "", err
-		}
-		defer func() { _ = n.runtimeStopCause(ctx, h, id, proto.StopUser, false) }()
-	} else {
-		_ = n.runtimeStopCause(ctx, h, id, proto.StopUnknown, false)
-		defer func() {
-			if closed {
-				_ = n.runtimeStopCause(ctx, h, id, cause, false)
-			}
-		}()
+		before = cause
+	}
+	undo, err := n.runtimeStopCause(ctx, h, id, before, cause == proto.StopUser)
+	defer func() {
+		if closed {
+			_, _ = n.runtimeStopCause(ctx, h, id, cause, false)
+		} else if cause == proto.StopUser {
+			undo() // it still runs
+		} // A failed automatic close leaves unknown, as it did before #45338 and as a terminal's does, not the old cause.
+	}()
+	if err != nil {
+		return false, "", err
 	}
 	return n.runtimeClose(ctx, h, id, extra...)
 }
@@ -291,23 +298,45 @@ func (n *Node) closeRuntimeWithCauseToken(ctx context.Context, h *runtimeConn, i
 // runtimeStopCause records runtime close provenance. A session Persona started keeps its session record and the
 // durable save/readback path; a runtime-owned session Persona only observes has no record by design, so its cause is
 // kept on the connection rather than creating ownership.
-func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, durable bool) error {
+//
+// undo takes back this one write: the connection and the record each get the cause they had, unless something newer (a
+// run, another stop, the runtime's own report) has replaced it there.
+func (n *Node) runtimeStopCause(ctx context.Context, h *runtimeConn, id string, cause proto.StopCause, durable bool) (undo func(), err error) {
 	dctx := runtimeDispatchFrom(ctx)
+	closeGen := h.closeGenOf(id)
+	connCause, onConn := h.stopCause(id)
 	if n.runtimes != nil {
 		if !n.runtimes.setStopCauseAtGen(h, id, dctx.Gen(), dctx.HasGen(), cause) {
-			return nil
+			return func() {}, nil
 		}
 	} else {
 		h.setStopCause(id, cause)
 	}
+	var at int64 // the record's version of this write; 0 without a record
+	var recordCause proto.StopCause
+	undo = func() {
+		h.mu.Lock()
+		if h.stopCauses[id] == cause && h.closeGen[id] == closeGen { // another close that went through keeps its cause
+			if onConn {
+				h.stopCauses[id] = connCause
+			} else {
+				delete(h.stopCauses, id)
+			}
+		}
+		h.mu.Unlock()
+		if at != 0 {
+			n.state.restoreStopCause(id, recordCause, cause, at)
+		}
+	}
 	if _, owned := n.state.get(id); !owned {
-		return nil
+		return undo, nil
 	}
+	wrote := func(v int64, was proto.StopCause) { at, recordCause = v, was }
 	if durable && cause == proto.StopUser {
-		return n.saveStopCause(ctx, id, cause)
+		return undo, n.saveStopCause(ctx, id, cause, wrote)
 	}
-	n.state.stopped(id, cause)
-	return nil
+	wrote(n.state.stopped(id, cause))
+	return undo, nil
 }
 
 // verifyRetireActivityGuardLocked checks live host state and current transcript activity under n.recovery and n.typing
@@ -626,7 +655,7 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		n.state.stopped(id, cause)
 	}
 	if exited {
-		n.readonlyRegistry().RevokeSession(id)
+		n.readonlyReports.Make().RevokeSession(id)
 	}
 	return stopped, nil
 }
@@ -641,14 +670,14 @@ func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error 
 	if err := n.refreshHostForPaneStrict(ctx, h, pane); err != nil {
 		return err
 	}
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if _, running := n.agents[id]; running {
-		return terminalChangedRefusal()
+	v := n.panes.View()
+	if _, running := v.AgentOK(id); running {
+		return orca.TerminalChangedRefusal()
 	}
-	for _, p := range n.layouts[h.Kind()].panes {
+	l, _ := v.LayoutOf(h.Kind())
+	for p := range l.Panes() {
 		if p.PaneID == pane {
-			return terminalChangedRefusal()
+			return orca.TerminalChangedRefusal()
 		}
 	}
 	return nil
@@ -1005,9 +1034,29 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 	}
 	var argv []string
 	var ok bool
-	argv, ok = n.codexLauncher(ctx, st.Launcher)
+	if st.Launcher == "" {
+		return refusal(codexResumeRefused, "Cannot resume Codex thread safely: no verified Codex launcher is available.", nil)
+	}
+	if filepath.IsAbs(st.Launcher) && codexCLIExecutable(st.Launcher) {
+		argv, ok = []string{st.Launcher}, true
+	} else {
+		argv, ok = n.codexLauncher(ctx, st.Launcher)
+	}
 	if !ok {
 		return fmt.Errorf("启动器「%s」不再运行 Codex，没法接着这个会话", st.Launcher)
+	}
+	// An ordinary session Persona started through a script it could not verify goes back through the same script, to the home it was made in.
+	doubt, _ := n.codexWrapperDoubt(st.Launcher, argv, false)
+	if doubt != nodekit.CodexWrapperUnverified || !n.state.ownsLaunch(id) || st.Visitor || st.DispatchReadonly || codexModeIsReadOnly(st.AppMode) || launchhook.Configured(os.Environ()) {
+		if argv, err = n.codexResumeSafeArgv(argv); err != nil {
+			return err
+		}
+		if doubt, script := n.codexWrapperDoubt(st.Launcher, argv, false); doubt != "" {
+			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, script, "")
+		}
+	}
+	if st.Visitor {
+		st.AppMode = proto.ModePlan
 	}
 	if st.AppMode == "" && stockOrcaCodexArgv(st.Launcher, argv) {
 		// Orca's own Codex launch profile, as a new start of the stock launcher there runs it: the resumed Codex
@@ -1031,7 +1080,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 		return err
 	}
 	if len(paths) > 0 {
-		text = strings.TrimSpace(text) + "\n\n<attached_images>\n" + strings.Join(paths, "\n") + "\n</attached_images>"
+		text = n.attachSavedImages(text, paths, images)
 	}
 	ws, err := n.tabSpace(ctx, launch, st.Cwd, "")
 	if err != nil {
@@ -1048,22 +1097,28 @@ var codexResumeWait = 60 * time.Second
 // directory) in a new tab and waits until the engine shows that Codex in it. In a pane it was given (adoptedPane: a
 // switch between engines, engine_switch.go) it runs there once its shell is at rest.
 func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string, st sessionState, argv []string, prompt, ws, tabName string) error {
+	if st.Visitor {
+		if codexOnRemote(argv) || n.codexScriptRemote(st.Launcher, argv) {
+			return errors.New("cannot resume a visitor on a remote Codex server")
+		}
+		argv = insertBeforeDashDash(argv, agentexec.VisitorCodexArgs(n.bin, n.dir, id, false))
+	}
 	var reportToken string
 	keepReports := false
-	if n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode) == "" {
+	if !st.Visitor && n.readonlyReportsReasonOn(runtime.GOOS, st.Launcher, argv, st.AppMode, st.DispatchReadonly) == "" {
 		var err error
 		reportToken, err = n.issueReadonlyReports()
 		if err != nil {
 			return err
 		}
-		argv = append(argv, readonlyReportArgs(n.bin)...)
+		argv = insertBeforeDashDash(argv, readonlyReportArgs(n.bin))
 		defer func() {
 			if !keepReports {
-				n.readonlyRegistry().Revoke(reportToken)
+				n.readonlyReports.Make().Revoke(reportToken)
 			}
 		}()
 	}
-	if codexOnRemote(argv) {
+	if codexOnRemote(argv) || n.codexScriptRemote(st.Launcher, argv) {
 		argv = append(argv, "-C", st.Cwd)
 	}
 	thread := id
@@ -1080,7 +1135,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	// In an Orca terminal the resumed Codex keeps that terminal's hooks, as a new start there does (codex_start.go).
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Source: sourceSession(st.ModelSource, id), SourceHosts: sourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: st.Visitor, Source: sourceSession(st.ModelSource, id), SourceHosts: modelswitch.SourceHostsFor(st.ModelSource), Argv: argv, Prompt: prompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: st.Cwd, ReadonlyReportToken: reportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return err
 	}
@@ -1094,13 +1149,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err
 	}
 	pane := created.Pane.String()
-	n.mu.Lock()
-	if n.codexStarting == nil {
-		n.codexStarting = map[string]bool{}
-	}
-	n.codexStarting[pane] = true // keep the resumed reporting grant live until Codex is observed
-	n.mu.Unlock()
-	defer func() { n.mu.Lock(); delete(n.codexStarting, pane); n.mu.Unlock() }()
+	opening := n.panes.MarkStarting(pane) // keep the resumed reporting grant live until Codex is observed
+	defer n.panes.EndStarting(opening)
 	if err := n.settleShell(ctx, pane); err != nil {
 		if adoptedPane(ctx) != nil {
 			return err
@@ -1116,8 +1166,8 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		return err // the tab is closed: no pane to bind
 	}
 	defer typed.done()
-	n.bindPane(pane, id) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.bindReadonlyReports(reportToken, pane, id)
+	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
+	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()
 		if n.codices.byPane == nil {
@@ -1134,13 +1184,13 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 				// Codex may come up behind its own update offer, whose default is Update now: the next Enter (a
 				// message, a /compact) would install it and quit Codex (#11316). Skipped as a new start skips it.
 				n.settleCodexStartup(wait, pane)
-				n.state.confirmPaneRun(id, pane, n.bootAt)
+				n.state.confirmPaneRun(id, pane, n.boot.node)
 				keepReports = true
 				return nil
 			}
 		}
 		if text, err := n.readPane(wait, pane, "visible", screen.DialogLines); err == nil {
-			if codexSignInScreen(text) {
+			if codexstart.SignInScreen(text) {
 				return codexNotLoggedIn()
 			}
 			if reason := startupErrorLine(text, "Error: Failed to resume session", "Failed to resume session"); reason != "" {

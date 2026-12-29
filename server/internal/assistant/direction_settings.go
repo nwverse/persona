@@ -22,10 +22,6 @@ func directionAutoReviewPolicySettingKey(id string) string {
 	return settings.DirectionAutoReviewPolicyKey(id)
 }
 
-func directionAutoReviewPolicySettingID(key string) (string, bool) {
-	return settings.DirectionAutoReviewPolicyID(key)
-}
-
 // directionOwnSettings adds the current directions to the ordinary settings catalog. Reads stay available to every
 // assistant conversation; toolPersonaSettings enforces the write boundary (main, or own active lead for prompt).
 func (s *Service) directionOwnSettings(ctx context.Context) []ownSetting {
@@ -237,7 +233,7 @@ func (s *Service) directionApprovalNames(ctx context.Context, cfg Settings, befo
 			continue
 		}
 		space := runSpace(session)
-		if s.justMeNow(machine, id) || session.HiddenByDirectory() || s.hiddenByDirectory(machine, session) ||
+		if s.meetingHooks().JustMeNow(machine, id) || session.HiddenByDirectory() || s.hiddenByDirectory(machine, session) ||
 			space != "" && interactionTrackPolicyBlocked(s.trackPolicy(ctx, space)) {
 			names[id] = id
 		} else if name == id && session.Title != id {

@@ -13,6 +13,10 @@ checks consistent with its normal sessions when the node's SSH login shell has d
 The node passes the existing check prompt and a temporary workspace, removes that workspace afterward, and preserves
 runtime errors. Shell launchers, managed launchers and older runtimes keep their existing shell-based checks.
 
+When the devices manager's check context ends, it sends `rpc.cancel` for that request to the node. The node
+forwards cancellation to the runtime so it can stop the probe and clean up without waiting for its own
+deadline. A check can make a model request, so it still uses the ordinary device call route (#48971).
+
 - It reuses "Test availability" (`docs/integrations/launchers.md`): the node's `launchers.check` runs `claude -p … --max-turns 1` / `codex exec` once in an empty directory, with a 90-second timeout, spending a few tokens.
 - **The check leaves nothing behind** (#2959): it runs with `--no-session-persistence` (Codex: `--ephemeral`), and removes the empty projects directory Claude Code keeps for its temp directory even so; a CLI without the flag is retried without it. A check a hundred times a day used to leave that many transcripts, filling the 80 newest offline sessions the session list keeps and pushing the user's Agents out of it. The list also skips the check's transcripts on its own — its temp directory is gone, which is what tells them from the user's own work in a directory with a similar name (an older node's name included) — and only sessions it lists count toward the 80: one in a blocked directory or a wordless probe no longer takes a slot.
 - **Interactive-readiness pre-check for Claude** (#2018): before spending that request, the node reads `hasCompletedOnboarding` from Claude Code's global config (`.claude.json`, located by Claude Code's own rule, including a `CLAUDE_CONFIG_DIR` the login shell exports).
@@ -176,7 +180,10 @@ local sign-in, nothing broken, so it is never `failing`, never repaired and neve
 an explicit sign-in check found it signed out within the last hour (`LauncherHealth.SignedOut`, `HealthSignedOutTrust`):
 the node's zero-model sign-in pre-check (`claude auth status --json`, Codex's login status, Antigravity's token file; a
 check's `not_logged_in` flag; Codex's login status only for an OpenAI model provider, since it knows nothing of a custom
-provider's `env_key` or `auth` command, #32720) or a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`). The
+provider's `env_key` or `auth` command, #32720), a start the node refused by code (`claude_not_logged_in`, `codex_not_logged_in`),
+or a native launcher's `model.run` RPC refused by the node with `model_run_logged_out` (#41475). Model configuration
+shows this confirmed state for API purposes on that computer and launcher. A successful later run clears the sign-in
+record. Neither result supersedes a newer check, and an error inferred from answer text never confirms sign-out. The
 check's time is kept with the records (`signed_out` in the stored book), never on the wire. A `not_logged_in` read off
 an error's words alone (a turn's or a start's "Not logged in · Please run /login", an older node's check) hides nothing
 and keeps no work off the channel until such a check confirms it, and a check that cannot tell (a timeout, a CLI too old
@@ -364,7 +371,7 @@ limit of 50.0 GiB"). If the line is enabled and the sample carries no valid writ
 pinned one waits in the queue and is retried. It is the measured free space, not a reservation, so starts in flight do
 not lower it. Without the line (or on a computer explicitly opted out with `0`), nothing changes, and read-only disks are never listed.
 
-Dedicated-machine capability isolation is also optional (`machines.<id>.dedicated_capabilities`, empty by default; up to 16 trimmed, lowercased, deduplicated tags of at most 64 characters each, rejecting blank entries). A computer with non-empty `dedicated_capabilities` is skipped by automatic placement (including hub fallback), external scheduler assignments (`force_machine` does not bypass this kernel hard constraint), admission reroutes and fixed-refusal recommendations, health detours (including `agent_start`), machine/dispatch recommendations, and channel auto-selection unless the task requests at least one matching capability (case-insensitive intersection unlock) or explicitly targets that computer (directly via `machine` or by listing it in `placement_constraints.candidate_machines`). When no eligible computer remains, tasks stay queued with localized per-computer reasons. Shared computers with empty `dedicated_capabilities` keep their existing behavior.
+Dedicated-machine capability isolation is also optional (`machines.<id>.dedicated_capabilities`, empty by default; up to 16 trimmed, lowercased, deduplicated tags of at most 64 characters each, rejecting blank entries). A computer with non-empty `dedicated_capabilities` is skipped by automatic placement, external scheduler assignments (`force_machine` does not bypass this kernel hard constraint), admission reroutes and fixed-refusal recommendations, health detours (including `agent_start`), machine/dispatch recommendations, and channel auto-selection unless the task requests at least one matching capability (case-insensitive intersection unlock) or explicitly targets that computer (directly via `machine` or by listing it in `placement_constraints.candidate_machines`). When no eligible computer remains, tasks stay queued with localized per-computer reasons. Shared computers with empty `dedicated_capabilities` keep their existing behavior.
 
 Automatic placement ranking also accounts for reported free disk headroom alongside available memory and active
 workload (deprioritizing computers with tight or low free disk space behind healthy-disk hosts and breaking memory ties
@@ -389,7 +396,7 @@ resolved estimate as `free_slots` in `headroom`; the legacy ratio used by other 
 otherwise allowed to move: explicit `flexible` tasks and non-local tasks whose stored `machine_policy` is omitted.
 Explicit `fixed`, local-bound, Space, prepared and other pinned work never spills. On the spill-only path, a task that
 named a dedicated source computer is not moved to an ordinary computer; ordinary explicit-flexible rerouting keeps its
-existing rules. Dedicated target isolation, Hub exclusion, OS/capability, launcher, runtime-pool and directory checks still run.
+existing rules. Dedicated target isolation, `require_hub`, OS/capability, launcher, runtime-pool and directory checks still run.
 
 The persistence detail matters for older plans: plans saved before the omitted-policy distinction was introduced have
 `machine_policy: "fixed"` and therefore stay on their named machine under `on_refusal`. New non-local plans may store
@@ -644,6 +651,29 @@ concurrency refusal can still queue it there. It retains the launch claim rules 
 When the manager releases a task, it checks the saved to-do while committing a launch claim and again just before sending the start to the computer. A completed,
 cancelled, or already linked task leaves the queue. If a restart or disconnect leaves the launch outcome unknown, the card asks the
 owner to check the computer and Persona does not replay the launch automatically.
+
+#### Bind an extension usage source
+
+`quota_pool.source` also takes a direct usage source that an installed extension contributes
+(`docs/extensions/extensions.md`, "Usage extensions"). Its ID is `extension:<extension>/<contribution>`: the
+extension's manifest `id` and the `id` of its `usage` item with `direct: true`. Each part has 1 to 32 characters from
+`a-z`, `0-9`, `_` and `-`, starting with a letter or digit.
+
+```json
+{"quota_pool": {"source": "extension:example-usage/team_pool", "provider": "claude"}}
+```
+
+`provider` is `claude`, `codex`, `antigravity` or `auto` (the launcher's own provider), and must match the provider the
+extension reports for the accounts. A channel's `quota` takes the same source and provider. Any other source with `:`, `/` or a
+space is refused.
+
+An extension source has no account list, so the 30-minute wait above does not apply to it: that wait
+supports `relay` sources only. Its accounts' windows feed the check before every plan task start instead
+(`docs/assistant/model-profiles.md`, "Plan task dispatch"). When every account of the provider has a fresh window at 100% use with
+a known reset, the task stays unstarted and reports the earliest recovery. It can start when any account has room, has no
+usable reading, or has an out-of-date one: more than 6 hours old, including one over 3 days old that the usage bars no
+longer list, or from a source whose last read failed. A launcher with no binding does not
+read the source, unless it uses the same gateway address as a bound one.
 
 ## Not done
 

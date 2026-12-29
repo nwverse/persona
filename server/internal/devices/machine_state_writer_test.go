@@ -128,6 +128,7 @@ func TestStateWriterCoalescesStickyState(t *testing.T) {
 		CreationID: "creation-1", Incarnation: "incarnation-1", LaunchTranscript: "transcript-1",
 		ParentSessionID: "parent-1", ParentMachineID: "machine-1", SubagentOrigin: "origin-1",
 		SegmentOperation: "segment-op-1", StartOpID: "start-op-1",
+		SessionProfile: "router", SystemPrompt: "Route only.", RouterPreassignedID: "pre-1",
 		RemoteAgent: true, RuntimeAssistant: true, IsSubagent: true, ExternalResume: true,
 		RanAt: 20, StopCause: proto.StopUser, StopCauseAt: 7,
 		AutomaticCompacts: json.RawMessage(`[]`), SegmentInputs: []string{"a", "b"},
@@ -140,7 +141,8 @@ func TestStateWriterCoalescesStickyState(t *testing.T) {
 	_, _, got := w.head()
 	if got.CreationID != "creation-1" || got.Incarnation != "incarnation-1" || got.LaunchTranscript != "transcript-1" ||
 		got.ParentSessionID != "parent-1" || got.ParentMachineID != "machine-1" || got.SubagentOrigin != "origin-1" ||
-		got.SegmentOperation != "segment-op-1" || got.StartOpID != "start-op-1" {
+		got.SegmentOperation != "segment-op-1" || got.StartOpID != "start-op-1" ||
+		got.SessionProfile != "router" || got.SystemPrompt != "Route only." || got.RouterPreassignedID != "pre-1" {
 		t.Fatalf("coalescing lost first-nonempty provenance: %+v", got)
 	}
 	if got.Launcher != "launcher-2" || got.Cwd != "/new" {
@@ -544,5 +546,79 @@ func TestStateWriterDrainIsBounded(t *testing.T) {
 	w.drain() // synchronous: every drain call ctx is capped by drainWait
 	if elapsed := time.Since(start); elapsed > time.Second {
 		t.Fatalf("drain took %s, want it bounded near 60ms", elapsed)
+	}
+}
+
+func TestOnStatePutPreservesRouterMetadata(t *testing.T) {
+	st := &syncNodeStateStore{memStore: newMemStore()}
+	d := New(Options{Hub: &fakeHost{}, Store: st, Logf: func(string, ...any) {}})
+	m := newMachine(d, MachineConfig{ID: "box-router", Name: "Router", Kind: "ssh"})
+	m.ctx, m.stop = context.WithCancel(context.Background())
+	defer func() {
+		m.stop()
+		d.workers.Wait()
+	}()
+
+	m.onStatePutForEpoch(1, json.RawMessage(`{"session_id":"rt-final","version":1,"conn_epoch":1,"state":{"launcher":"opencode","cwd":"/assistant","session_profile":"router","system_prompt":"Route safely.","router_preassigned_id":"pre-router","start_op_id":"op-router"}}`))
+	m.awaitQueuedStates(t.Context())
+
+	loaded, err := m.onRequest(t.Context(), "state.load", json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatalf("state.load failed: %v", err)
+	}
+	raw, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var env struct {
+		Sessions map[string]db.NodeSession `json:"sessions"`
+	}
+	if err := json.Unmarshal(raw, &env); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := env.Sessions["rt-final"]
+	if !ok || got.SessionProfile != "router" || got.SystemPrompt != "Route safely." ||
+		got.RouterPreassignedID != "pre-router" || got.StartOpID != "op-router" {
+		t.Fatalf("state.put -> state.load lost router metadata: ok=%v state=%+v", ok, got)
+	}
+}
+
+func TestStateWriterShutdownFallbackFencesStaleVersionedPuts(t *testing.T) {
+	st := &syncNodeStateStore{memStore: newMemStore()}
+	d := New(Options{Hub: &fakeHost{}, Store: st, Logf: func(string, ...any) {}})
+	m := newMachine(d, MachineConfig{ID: "box-shutdown-fence", Name: "Fence", Kind: "ssh"})
+	m.ctx, m.stop = context.WithCancel(context.Background())
+
+	// Persist newer versioned state while the writer is live.
+	m.onStatePutForEpoch(2, json.RawMessage(`{"session_id":"s1","version":5,"conn_epoch":1,"state":{"launcher":"claude","cwd":"/v5"}}`))
+	m.awaitQueuedStates(t.Context())
+
+	// Stop the machine so nodeStateWriter drains and seals (w.exited = true).
+	m.stop()
+	d.workers.Wait()
+
+	// Late stale puts arriving on the shutdown fallback path must be fenced instead of overwriting /v5.
+	m.onStatePutForEpoch(2, json.RawMessage(`{"session_id":"s1","version":4,"conn_epoch":1,"state":{"launcher":"claude","cwd":"/stale-v4"}}`))
+	m.onStatePutForEpoch(1, json.RawMessage(`{"session_id":"s1","version":99,"conn_epoch":1,"state":{"launcher":"claude","cwd":"/stale-epoch"}}`))
+
+	sessions, err := st.NodeSessions(t.Context(), "box-shutdown-fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sessions["s1"].Cwd; got != "/v5" {
+		t.Fatalf("stale shutdown fallback overwrote committed state: cwd=%q, want /v5", got)
+	}
+
+	// A genuinely newer put during the shutdown window must still persist via the inline fallback
+	// and advance the version fence so subsequent older puts are rejected too.
+	m.onStatePutForEpoch(2, json.RawMessage(`{"session_id":"s1","version":6,"conn_epoch":1,"state":{"launcher":"claude","cwd":"/fresh-v6"}}`))
+	m.onStatePutForEpoch(2, json.RawMessage(`{"session_id":"s1","version":5,"conn_epoch":1,"state":{"launcher":"claude","cwd":"/stale-v5-after-v6"}}`))
+
+	sessions, err = st.NodeSessions(t.Context(), "box-shutdown-fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sessions["s1"].Cwd; got != "/fresh-v6" {
+		t.Fatalf("post-seal newer/stale sequence produced cwd=%q, want /fresh-v6", got)
 	}
 }

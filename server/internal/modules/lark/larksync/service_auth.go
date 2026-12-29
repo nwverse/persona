@@ -14,14 +14,16 @@ import (
 
 	"rsc.io/qr"
 
+	"github.com/nwverse/persona/server/extensions/lark/syncrun"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larksyncwire"
 )
 
-// Authorizing a bot's app to read as the owner (OAuth with PKCE and offline_access, so the refresh token lasts a year),
-// on the same page right after the registration. The redirect URL (the web app's /lark-oauth) must be on the app:
+// Authorizing a bot's app to read as the owner (OAuth with offline_access, so the refresh token lasts a year; S256
+// PKCE when the hub holds the app secret, omitted when an extension supplies the app's tokens and exchanges at
+// Feishu's v3 token endpoint, which rejects PKCE with 20049), on the same page right after the registration. The redirect URL (the web app's /lark-oauth) must be on the app:
 // the module adds it with the application/v7 config patch. An app without the patch permission falls back to the
 // device flow (a QR code, no redirect needed), and when that is not offered either, to the owner pasting the redirect
 // URL into the app's security settings (the page links straight there) and then the browser. Whatever the mode, the
@@ -98,8 +100,12 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 	var missingScopes bool
 	if scopedGrant {
 		tier = ""
-		grant := s.planOwnerGrant(ctx, &st, app, owner, sets, st.binding(ownerAskKey), st.binding(pendingKey(botID)))
-		if !grant.replaceCoarse {
+		bp := st.binding(pendingKey(botID))
+		if !bp.browserReady(st.prefs.PrimaryRedirect) || (app.Tokens != nil && bp.AuthVerifierEnc != "") {
+			bp = nil
+		}
+		grant := s.planOwnerGrant(ctx, &st, app, owner, sets, st.binding(ownerAskKey), bp)
+		if !grant.replaceCoarse && (bp == nil || bp.AuthRedirect == redirect) {
 			if link, ok := s.OwnerAskLink(ctx, owner, sets); ok {
 				return authorizeAnswer{URL: link}, nil
 			}
@@ -130,7 +136,7 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 				missingScopes = true
 			}
 			for _, sc := range b.GrantedScopes {
-				if b.Health != larksyncwire.HealthScopeMissing || b.LastError == "" || !larksyncwire.ContainsScopeToken(b.LastError, sc) {
+				if b.Health != larksyncwire.HealthScopeMissing || !larksyncwire.ContainsScopeToken(b.LastError.Detail, sc) {
 					existingGranted = append(existingGranted, sc)
 				}
 			}
@@ -174,6 +180,8 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 			if err := setApproval(redirect, approval); err != nil {
 				return authorizeAnswer{}, err
 			}
+		case rep.Transient || rep.Detail == "unreachable":
+			return authorizeAnswer{}, &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "configure", Msg: rep.Detail}
 		case rep.MissingPatch:
 			mode, consoleURL = modeDevice, rep.ConsoleURL
 		default:
@@ -218,6 +226,11 @@ func (s *Service) authorizeWith(ctx context.Context, botID, redirect, tier, owne
 		}
 	}
 	verifier, state := newVerifier()
+	if app.Tokens != nil {
+		// Token-source extensions exchange authorization codes at Feishu's v3 token endpoint, which currently
+		// rejects valid S256 PKCE with 20049; omit PKCE on both ends while keeping single-use state and owner checks.
+		verifier = ""
+	}
 	sealed, err := s.seal(verifier)
 	if err != nil {
 		return authorizeAnswer{}, err
@@ -272,9 +285,25 @@ func (s *Service) putPending(ctx context.Context, p syncBinding) error {
 	return err
 }
 
-func (s *Service) dropBinding(ctx context.Context, key string) {
-	_, _ = s.change(ctx, func(st *syncState) error {
-		st.deleteBinding(key)
+func pendingMatch(b *syncBinding, want syncBinding) bool {
+	if b == nil || !b.pending() || b.Key != want.Key || !b.AuthStartedAt.Equal(want.AuthStartedAt) || b.AuthMode != want.AuthMode {
+		return false
+	}
+	if want.AuthState != "" && b.AuthState != want.AuthState {
+		return false
+	}
+	if want.AuthDeviceEnc != "" && b.AuthDeviceEnc != want.AuthDeviceEnc {
+		return false
+	}
+	return true
+}
+
+func (s *Service) dropPending(ctx context.Context, want syncBinding) {
+	// Only drop this exact authorization attempt, even when the request was cancelled: the owner may have started a newer one.
+	_, _ = s.change(context.WithoutCancel(ctx), func(st *syncState) error {
+		if b := st.binding(want.Key); pendingMatch(b, want) {
+			st.deleteBinding(want.Key)
+		}
 		return nil
 	})
 }
@@ -334,37 +363,44 @@ func (s *Service) callbackWithPurpose(ctx context.Context, state, code string) (
 	if ua == nil {
 		return "", errUnavailable
 	}
-	st, err := s.load(ctx)
-	if err != nil {
-		return "", err
-	}
-	p := findPtr(st.bindings, func(b *syncBinding) bool {
-		return b.pending() && b.AuthState != "" && subtle.ConstantTimeCompare([]byte(b.AuthState), []byte(state)) == 1
+	// Atomically claim and remove the single-use pending state before exchanging the code so concurrent callbacks
+	// cannot replay the same state, failed adoptions cannot reopen it, and a newer authorization started while
+	// Exchange is in flight is never deleted when this callback finishes.
+	var claimed syncBinding
+	st, err := s.change(ctx, func(st *syncState) error {
+		p := findPtr(st.bindings, func(b *syncBinding) bool {
+			return b.pending() && b.AuthState != "" && subtle.ConstantTimeCompare([]byte(b.AuthState), []byte(state)) == 1
+		})
+		if p == nil || !s.clock().Before(p.AuthExpiresAt) {
+			return errState
+		}
+		claimed = *p
+		st.deleteBinding(p.Key)
+		return nil
 	})
-	if p == nil || !s.clock().Before(p.AuthExpiresAt) {
-		return "", errState
-	}
-	verifier, err := s.open(p.AuthVerifierEnc)
-	if err != nil {
-		return "", errState
-	}
-	app, err := s.app(ctx, &st, p.BotID)
 	if err != nil {
 		return "", err
 	}
-	tok, err := ua.Exchange(ctx, app, code, p.AuthRedirect, verifier)
+	verifier, err := s.open(claimed.AuthVerifierEnc)
 	if err != nil {
-		s.host.Logf("lark sync: %s: exchange: %v", p.BotID, err)
+		return "", errState
+	}
+	app, err := s.app(ctx, &st, claimed.BotID)
+	if err != nil {
+		return "", err
+	}
+	tok, err := ua.Exchange(ctx, app, code, claimed.AuthRedirect, verifier)
+	if err != nil {
+		s.host.Logf("lark sync: %s: exchange: %v", claimed.BotID, err)
 		return "", errExchange
 	}
-	scopedGrant := len(p.AuthScopes) > 0
-	if scopedGrant && tok.OpenID != p.AuthOwner {
+	scopedGrant := len(claimed.AuthScopes) > 0
+	if scopedGrant && tok.OpenID != claimed.AuthOwner {
 		// Someone else opened the page (it was forwarded): their grant is not the owner's, and is not kept.
-		s.dropBinding(ctx, p.Key)
 		s.host.Logf("lark sync: the calendar authorization was given by someone other than the owner; not kept")
 		return "", errExchange
 	}
-	if _, err = s.adoptAs(ctx, p.BotID, p.Key, p.Tier, app, tok, !scopedGrant); err != nil {
+	if _, err = s.adoptPending(ctx, claimed.BotID, nil, claimed.Tier, app, tok, !scopedGrant); err != nil {
 		return "", err
 	}
 	if scopedGrant {
@@ -388,15 +424,16 @@ func (s *Service) pollDevice(ctx context.Context, botID string) (connectorwire.P
 	if p == nil || p.AuthMode != modeDevice {
 		return connectorwire.Prompt{}, errState
 	}
+	claimed := *p
 	l := s.host.BotLang(ctx)
 	drop := func(key string) (connectorwire.Prompt, error) {
-		s.dropBinding(ctx, p.Key)
+		s.dropPending(ctx, claimed)
 		return connectorwire.Prompt{Step: stepAuthorize, Error: i18n.T(l, key)}, nil
 	}
-	if !s.clock().Before(p.AuthExpiresAt) {
+	if !s.clock().Before(claimed.AuthExpiresAt) {
 		return drop("hub-larksync.auth_expired")
 	}
-	code, err := s.open(p.AuthDeviceEnc)
+	code, err := s.open(claimed.AuthDeviceEnc)
 	if err != nil || code == "" {
 		return drop("hub-larksync.auth_failed")
 	}
@@ -408,7 +445,7 @@ func (s *Service) pollDevice(ctx context.Context, botID string) (connectorwire.P
 	if ctx.Err() != nil {
 		return connectorwire.Prompt{}, ctx.Err()
 	}
-	again := connectorwire.Prompt{Step: stepAuthorize, Interval: p.AuthInterval}
+	again := connectorwire.Prompt{Step: stepAuthorize, Interval: claimed.AuthInterval}
 	if err != nil { // the network: asked again on the next poll
 		s.host.Logf("lark sync: %s: device poll: %v", botID, err)
 		return again, nil
@@ -417,16 +454,16 @@ func (s *Service) pollDevice(ctx context.Context, botID string) (connectorwire.P
 	case larksyncwire.DevicePending:
 		return again, nil
 	case larksyncwire.DeviceSlowDown:
-		again.Interval = p.AuthInterval + 5
+		again.Interval = claimed.AuthInterval + 5
 		_, _ = s.change(ctx, func(st *syncState) error {
-			if b := st.binding(p.Key); b != nil {
+			if b := st.binding(claimed.Key); pendingMatch(b, claimed) {
 				b.AuthInterval = again.Interval
 			}
 			return nil
 		})
 		return again, nil
 	case larksyncwire.DeviceDone:
-		name, err := s.adopt(ctx, botID, p.Key, p.Tier, app, res.Token)
+		name, err := s.adoptPending(ctx, botID, &claimed, claimed.Tier, app, res.Token, true)
 		if err != nil {
 			return connectorwire.Prompt{}, err
 		}
@@ -451,6 +488,14 @@ func (s *Service) adopt(ctx context.Context, botID, pending, tier string, app la
 // adoptAs is adopt; a binding it makes is enabled (synced daily) only when enable says so: an authorization given for
 // a meeting alone (meeting_grant.go) makes one that does not sync until the owner turns it on.
 func (s *Service) adoptAs(ctx context.Context, botID, pending, tier string, app larksyncwire.App, tok larksyncwire.Token, enable bool) (string, error) {
+	var ref *syncBinding
+	if pending != "" {
+		ref = &syncBinding{Key: pending}
+	}
+	return s.adoptPending(ctx, botID, ref, tier, app, tok, enable)
+}
+
+func (s *Service) adoptPending(ctx context.Context, botID string, pending *syncBinding, tier string, app larksyncwire.App, tok larksyncwire.Token, enable bool) (string, error) {
 	if tok.OpenID == "" || tok.AccessToken == "" || tok.RefreshToken == "" {
 		return "", errExchange
 	}
@@ -490,7 +535,13 @@ func (s *Service) adoptAs(ctx context.Context, botID, pending, tier string, app 
 		}
 		a.UnionID, a.Name = tok.UnionID, tok.Name
 		label = a.Label
-		st.deleteBinding(pending)
+		if pending != nil {
+			if pending.AuthStartedAt.IsZero() && pending.AuthMode == "" && pending.AuthState == "" && pending.AuthDeviceEnc == "" {
+				st.deleteBinding(pending.Key)
+			} else if b := st.binding(pending.Key); pendingMatch(b, *pending) {
+				st.deleteBinding(pending.Key)
+			}
+		}
 		b := st.binding(key)
 		if b == nil {
 			st.bindings = append(st.bindings, syncBinding{Key: key, BotID: botID, AccountID: accID, Enabled: enable})
@@ -505,7 +556,8 @@ func (s *Service) adoptAs(ctx context.Context, botID, pending, tier string, app 
 		b.AccessTokenEnc, b.RefreshTokenEnc = access, refresh
 		b.TokenExpiresAt, b.RefreshExpiresAt = tok.ExpiresAt, tok.RefreshExpiresAt
 		b.AuthorizedAt, b.GrantedScopes = now, slices.Clone(tok.Scopes)
-		b.Health, b.LastError, b.AuthFailedAt, b.Failures, b.RemindedDays, b.SkippedScopes = larksyncwire.HealthOK, "", time.Time{}, 0, nil, nil
+		b.AuthFailedAt, b.RemindedDays = time.Time{}, nil
+		syncrun.Reauthorized(&b.State, now)
 		// A new grant ends the prior authentication incident. Its first successful read is still due.
 		b.FullSync = b.FullSync.AfterReconnect()
 		b.IncrementalSync = b.IncrementalSync.AfterReconnect()
@@ -515,8 +567,6 @@ func (s *Service) adoptAs(ctx context.Context, botID, pending, tier string, app 
 		if !b.IncrementalSync.ActiveFailure() {
 			b.IncrementalFailed = nil
 		}
-		b.NextRunAt = now
-		b.NextIMRunAt = now
 		st.clearDegradedIfVerified(botID)
 		return nil
 	}, func() {

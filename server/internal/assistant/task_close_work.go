@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -50,7 +51,8 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		r.mu.RLock()
 		reported := r.work[[2]string{a.MachineID, a.SessionID}]
 		r.mu.RUnlock()
-		items, kinds, wakeAt := acceptlanding.SessionActiveWork(c, reported.WakeAt, sameTurn(c, reported.TurnAt), now)
+		entry, hasEntry := s.workEntry([2]string{a.MachineID, a.SessionID})
+		items, kinds, wakeAt := acceptlanding.SessionActiveWork(c, reported.WakeAt, sameTurn(c, reported.TurnAt), agentdelivery.IsSystemCIWatch(c, entry, hasEntry), now)
 		if len(items) != 0 {
 			b := &s.taskActivity
 			b.mu.Lock()
@@ -171,9 +173,9 @@ func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acc
 // verification round, matching acceptTryFromApp for Feishu cards, briefing buttons, and card text replies.
 func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string) context.Context {
 	t, ok := s.todoNow(id)
-	a, found := s.askCopy(id)
+	a, found := s.accept.Ask(id)
 	if !ok || !found || !acceptlanding.ShouldConfirmOwnerPass(
-		t.DoneAt != nil, userCheckAsked(t), a.AcceptedAt.IsZero(), acceptAskStale(&a, t),
+		t.DoneAt != nil, userCheckAsked(t), a.AcceptedAt.IsZero(), a.Stale(taskFacts(t)),
 		a.AskedAt, a.MessageID, a.Messages, card, askedAt, timeKeyLayout,
 	) {
 		return ctx
@@ -189,7 +191,7 @@ func ownerPressedClose(ctx context.Context, t Todo) context.Context {
 
 // Close declines live alongside the turn ledger so a restart cannot erase them
 // while the same Agent round still awaits review.
-func (s *Service) recordTodoCloseDecline(ctx context.Context, id string, at time.Time) error {
+func (s *Service) recordTodoCloseDecline(ctx context.Context, id string, at time.Time, clearBefore ...time.Time) error {
 	b := &s.tasks.turns
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -201,7 +203,7 @@ func (s *Service) recordTodoCloseDecline(ctx context.Context, id string, at time
 	}
 	prev := b.doc.CloseDeclines[id]
 	if at.IsZero() {
-		if prev.IsZero() {
+		if prev.IsZero() || len(clearBefore) > 0 && !clearBefore[0].IsZero() && !prev.Before(clearBefore[0]) {
 			return nil
 		}
 		delete(b.doc.CloseDeclines, id)

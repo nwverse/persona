@@ -119,6 +119,74 @@ func TestAutonomousMessageSendSenderGuardE2E(t *testing.T) {
 		}
 	})
 
+	t.Run("unresolved_target_with_two_family_bots_still_requires_choice", func(t *testing.T) {
+		svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+		if err := st.PutSetting(ctx, settings.OutboundUserConfirmKey, false); err != nil {
+			t.Fatal(err)
+		}
+		hub.mu.Lock()
+		hub.inboxPrepare = func(p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+			result := assistantwire.InboxOutboundPrepareResult{HasCapOutboundSend: true}
+			for _, key := range []string{"acct:1:bot", "acct:2:bot"} {
+				result.Options = append(result.Options, assistantwire.InboxOutboundOption{
+					Key: proto.SenderKey("lark:" + key), Connector: "lark", OptionKey: key,
+					Identity: connectorwire.OutboundIdentityBot, Label: key, DispatchTarget: p.Target,
+					ResolvedTarget: "oc_team", ResolvedName: "Team", ChatScope: connectorwire.OutboundChatScopeGroup,
+				})
+			}
+			return result, nil
+		}
+		hub.mu.Unlock()
+		card := toolWantsCard(t, svc, hub, assistant.ToolCall{
+			Name: "message_send", MachineID: "server", SessionID: "main-sess",
+			Arguments: json.RawMessage(`{"channel":"larkcli","target":"ou_alice","text":"Status update.","idempotency_key":"two-family-bots"}`),
+		})
+		if card.DefaultSender != "" || len(card.SenderOptions) != 2 || len(hub.sentOutboundList()) != 0 {
+			t.Fatalf("default %q, options %+v, sends %+v", card.DefaultSender, card.SenderOptions, hub.sentOutboundList())
+		}
+	})
+
+	for _, confirm := range []bool{true, false} {
+		name := "unresolved_target_requires_card_for_other_source_bot"
+		if !confirm {
+			name += "_with_user_fallback"
+		}
+		t.Run(name, func(t *testing.T) {
+			svc, hub, st := seedTrustedService(t, settings.OrchestrationAutonomous)
+			if err := st.PutSetting(ctx, settings.OutboundUserConfirmKey, confirm); err != nil {
+				t.Fatal(err)
+			}
+			hub.mu.Lock()
+			hub.inboxPrepare = func(p assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error) {
+				return assistantwire.InboxOutboundPrepareResult{
+					HasCapOutboundSend: true,
+					Options: []assistantwire.InboxOutboundOption{{
+						Key: "larkcli:bot", Connector: "larkcli", OptionKey: "bot", Label: "Bot",
+						Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup,
+						DispatchTarget: p.Target, ResolvedTarget: "oc_team", ResolvedName: "Team",
+					}},
+				}, nil
+			}
+			hub.mu.Unlock()
+
+			for _, args := range []string{
+				`{"channel":"slack","target":"someone@example.com","text":"Status update.","idempotency_key":"unresolved-source"}`,
+				`{"channel":"slack","target":"oc_team","text":"Status update.","idempotency_key":"other-source"}`,
+			} {
+				card := toolWantsCard(t, svc, hub, assistant.ToolCall{
+					Name: "message_send", MachineID: "server", SessionID: "main-sess",
+					Arguments: json.RawMessage(args),
+				})
+				if card.ToolName != "message_send" || card.DefaultSender != "" || len(card.SenderOptions) != 1 || card.SenderOptions[0].Disabled || card.SenderOptions[0].Key != "larkcli:bot" {
+					t.Fatalf("expected an explicit bot choice, got default %q and options %+v", card.DefaultSender, card.SenderOptions)
+				}
+				if sends := hub.sentOutboundList(); len(sends) != 0 {
+					t.Fatalf("sent before selection: %+v", sends)
+				}
+			}
+		})
+	}
+
 	t.Run("bot_identity_disabled_bot_in_group_falls_back_to_card_preserving_non_auto_promotion", func(t *testing.T) {
 		svc, hub, _ := seedTrustedService(t, settings.OrchestrationAutonomous)
 		hub.mu.Lock()
@@ -360,19 +428,23 @@ func TestAutonomousMessageSendSenderGuardE2E(t *testing.T) {
 		<-done
 	})
 
-	// Since the enforce main route moved onto outboundhook (#34823), the composed text comes from the message-surface
-	// provider (outbound-style in production) and Core re-screens it through the visiblewrite airlock; the legacy Core
-	// model is never consulted on that route.
+	// Core composes the enforced text itself, in one model call that it screens through the visiblewrite airlock (#39689);
+	// the message-surface provider (outbound-style in production) is never asked for it.
 	t.Run("autonomous_plus_airlock_enforce_runs_on_fallbacks_and_skips_active_bot", func(t *testing.T) {
 		var coreModelCalls atomic.Int32
 		const composedText = "SyncWorker retry boundary is fixed; please confirm merge."
 		modelSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" { // not a model call: a port scan on this machine
+				http.NotFound(w, r)
+				return
+			}
 			coreModelCalls.Add(1)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"content":[{"type":"text","text":"legacy core composer output"}],"stop_reason":"end_turn"}`))
+			answer, _ := json.Marshal(map[string]any{"text": composedText, "pre_send_warnings": []string{}})
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]string{{"type": "text", "text": string(answer)}}, "stop_reason": "end_turn"})
 		}))
 		defer modelSrv.Close()
-		style := &outboundStyleProvider{text: composedText}
+		style := &outboundStyleProvider{text: "text of the provider's own"}
 
 		newEnforceEnv := func(t *testing.T, outboundIdentity string, prepFn func(assistantwire.InboxOutboundPrepareParams) (assistantwire.InboxOutboundPrepareResult, error)) (*assistant.Service, *autonomyTestHub) {
 			t.Helper()
@@ -417,11 +489,11 @@ func TestAutonomousMessageSendSenderGuardE2E(t *testing.T) {
 					t.Fatalf("expected async Airlock enforce pending response, got %+v", res)
 				}
 				card := waitForCard(t, hub)
-				if got := style.enforced.Load() - before; got != 1 {
-					t.Fatalf("Airlock enforced compose calls = %d, want 1", got)
+				if got := coreModelCalls.Load() - coreBefore; got != 1 {
+					t.Fatalf("Core compose model calls = %d, want 1", got)
 				}
-				if got := coreModelCalls.Load() - coreBefore; got != 0 {
-					t.Fatalf("legacy Core compose model calls = %d, want 0 on the hook route", got)
+				if got := style.enforced.Load() - before; got != 0 {
+					t.Fatalf("enforced compose calls to the provider = %d, want 0: Core composes", got)
 				}
 				if card.EditableText != composedText {
 					t.Fatalf("card.EditableText = %q, want composed %q", card.EditableText, composedText)

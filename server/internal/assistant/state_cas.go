@@ -5,10 +5,14 @@ import (
 	"errors"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
+	"github.com/nwverse/persona/server/internal/assistant/deployverify/deploymentwake"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/writerlease"
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 const maxSettingCASAttempts = 16
@@ -17,35 +21,23 @@ func marshalCanonicalJSON(v any) []byte { return reconcile.MarshalCanonicalJSON(
 func settingJSONEqual(a, b any) bool    { return reconcile.SettingJSONEqual(a, b) }
 func cloneViaJSON[T any](v T) T         { return reconcile.CloneViaJSON(v) }
 func cloneRelayState(in relayState) relayState {
-	out := cloneViaJSON(in)
+	out := relayrows.CloneState(in)
 	normalizeRelayStateMaps(&out)
 	return out
 }
 
 func normalizeRelayStateMaps(rs *relayState) {
-	if rs.Queue == nil {
-		rs.Queue = map[string][]relayMsg{}
-	}
-	if rs.Hops == nil {
-		rs.Hops = map[string]relayHop{}
-	}
-	if rs.Spawned == nil {
-		rs.Spawned = map[string]spawnedConv{}
-	}
-	if rs.LegacyBackground == nil {
-		rs.LegacyBackground = map[string]bool{}
-	}
-	if rs.SupervisePending == nil {
-		rs.SupervisePending = map[string]superviseSignal{}
-	}
+	writerlease.EnsureMap(&rs.Queue)
+	writerlease.EnsureMap(&rs.Hops)
+	writerlease.EnsureMap(&rs.Spawned)
+	writerlease.EnsureMap(&rs.LegacyBackground)
+	writerlease.EnsureMap(&rs.SupervisePending)
 }
 
 func mergeMapDelta[V any](base, target, fresh map[string]V) map[string]V {
-	return reconcile.MergeMapDelta(base, target, fresh, cloneViaJSON[V], func(a, b V) bool { return settingJSONEqual(a, b) })
+	return reconcile.MergeMapDelta(base, target, fresh, relayrows.CloneState[V], func(a, b V) bool { return settingJSONEqual(a, b) })
 }
-
 func relayQueueTier(m relayMsg) int { return relaypriority.QueueTier(m.Tool, m.Priority) }
-
 func isRelayHeadPinned(m relayMsg) bool {
 	return !m.TriedAt.IsZero() || !m.DoubtedAt.IsZero() || m.Withdrawn
 }
@@ -61,15 +53,13 @@ func mergeRelayQueueSlice(conv string, base, target, fresh []relayMsg, targetHea
 	}
 	return supervisequeue.MergeQueueSlice(base, target, fresh, keyOf, sameRelayValue, sameRelayHeadContent, isRelayHeadPinned, targetHeadDraining, relayQueueTier, prioritized)
 }
-
 func mergeRelayQueueMapDelta(base, target, fresh map[string][]relayMsg, draining map[string]bool, prioritized bool) map[string][]relayMsg {
-	return supervisequeue.MergeQueueMapDelta(base, target, fresh, cloneViaJSON[[]relayMsg], func(a, b []relayMsg) bool { return settingJSONEqual(a, b) },
-		func(id string, a, b, c []relayMsg) []relayMsg {
-			return mergeRelayQueueSlice(id, a, b, c, draining[id], prioritized)
-		})
+	return supervisequeue.MergeQueueMapDelta(base, target, fresh, relayrows.CloneState[[]relayMsg], func(a, b []relayMsg) bool { return settingJSONEqual(a, b) }, func(id string, a, b, c []relayMsg) []relayMsg {
+		return mergeRelayQueueSlice(id, a, b, c, draining[id], prioritized)
+	})
 }
 func mergeFanoutDelta(base, target, fresh map[string]map[string]time.Time) map[string]map[string]time.Time {
-	return reconcile.MergeFanoutDelta(base, target, fresh, func(a, b time.Time) bool { return settingJSONEqual(a, b) })
+	return reconcile.MergeFanoutDelta(base, target, fresh, func(a, b time.Time) bool { return a.Equal(b) })
 }
 
 // mergeRelayStateDelta replays only the per-key mutations from (base -> target) onto fresh and preserves active drain heads.
@@ -88,6 +78,7 @@ func mergeRelayStateDelta(base, target, fresh relayState, draining map[string]bo
 		LaterSends:          mergeMapDelta(base.LaterSends, target.LaterSends, fresh.LaterSends),
 		Handed:              mergeMapDelta(base.Handed, target.Handed, fresh.Handed),
 		Fanout:              mergeFanoutDelta(base.Fanout, target.Fanout, fresh.Fanout),
+		KeptNotes:           relayrows.MergeSliceDelta(base.KeptNotes, target.KeptNotes, fresh.KeptNotes),
 		SetupNotified:       mergeMapDelta(base.SetupNotified, target.SetupNotified, fresh.SetupNotified),
 		ConsumedConclusions: mergeMapDelta(base.ConsumedConclusions, target.ConsumedConclusions, fresh.ConsumedConclusions),
 	}
@@ -103,26 +94,7 @@ func (s *Service) commitRelayLocked(ctx context.Context, candidate relayState) (
 		base.Later, base.LaterSends, target.Later, target.LaterSends = nil, nil, nil, nil
 	}
 	return s.commitRelayWithLocked(ctx, candidate.Later, candidate.LaterSends, target, func(fresh relayState) relayState {
-		return mergeRelayStateDelta(base, target, fresh, s.relays.draining)
-	})
-}
-
-// commitRelayUpdateLocked applies mutate directly to the latest relayState under row-revision CAS,
-// re-running mutate on each fresh snapshot after a revision conflict so coalescing never drops wakes,
-// clobbers TriedAt/DeliveryQueued, or reuses a sent once_id. Caller must hold s.relays.mu and b.loaded.
-func (s *Service) commitRelayUpdateLocked(ctx context.Context, mutate func(*relayState)) (relayState, error) {
-	b, ls := &s.relays, s.relayLaterStore()
-	base, preTarget := b.persisted, cloneRelayState(b.st)
-	if ls != nil {
-		base.Later, base.LaterSends, preTarget.Later, preTarget.LaterSends = nil, nil, nil, nil
-	}
-	hasLocalDelta := !settingJSONEqual(base, preTarget)
-	apply := func(src relayState) relayState { out := cloneRelayState(src); mutate(&out); return out }
-	return s.commitRelayWithLocked(ctx, b.st.Later, b.st.LaterSends, apply(preTarget), func(fresh relayState) relayState {
-		if hasLocalDelta {
-			fresh = mergeRelayStateDelta(base, preTarget, fresh, b.draining)
-		}
-		return apply(fresh)
+		return mergeRelayStateDelta(base, target, fresh, s.relays.sending.All())
 	})
 }
 
@@ -180,11 +152,15 @@ func (s *Service) commitRelayWithLocked(ctx context.Context, savedLater map[stri
 	return finish(saved), nil
 }
 
-// flushRelayLocked writes only the named conversations' rows, releasing relays.mu over the I/O.
-// ErrNotReady means the caller still owes a whole-state save.
+func (s *Service) relayWriteCtx() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
+}
+func (b *relayBook) mergeDelta(base, target, cur relayState) relayState {
+	return mergeRelayStateDelta(base, target, cur, b.sending.All())
+}
 func (s *Service) flushRelayLocked(ids ...string) error {
 	b := &s.relays
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
+	ctx, cancel := s.relayWriteCtx()
 	defer cancel()
 	err := b.rows.Unlocked(ctx, &b.mu, &b.st, &b.persisted, &b.loaded, ids...)
 	if err != nil && !errors.Is(err, relayrows.ErrNotReady) {
@@ -193,8 +169,6 @@ func (s *Service) flushRelayLocked(ids ...string) error {
 	}
 	return err
 }
-
-// saveRelayRowsLocked is saveRelayBestEffortLocked for a change confined to these conversations.
 func (s *Service) saveRelayRowsLocked(ids ...string) {
 	bound := s.boundWriterLease()
 	switch err := s.flushRelayLocked(ids...); {
@@ -205,38 +179,105 @@ func (s *Service) saveRelayRowsLocked(ids ...string) {
 	}
 }
 
-func (b *relayBook) mergeDelta(base, target, cur relayState) relayState {
-	return mergeRelayStateDelta(base, target, cur, b.draining)
+// relayStock stores the state for a message that tool of from puts into the queue (relay.Stock), with the wakes counted
+// in sendFanout. bound is the writer lease the write runs under, read under the lock: one bound while the caller waited
+// for the lock must not keep a failed write from being tried again.
+type relayStock struct {
+	relayReceiver
+	from, tool string
+	bound      *db.ManagerWriterLease
 }
 
-// admitRelayRowsLocked queues a conversation_send and persists it without holding up other conversations.
-func (s *Service) admitRelayRowsLocked(to, from string, durable bool, apply func(*relayState)) (int, error) {
-	b, bound := &s.relays, s.boundWriterLease()
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
+func (r *relayStock) QueueIn(st *relayState) []relayMsg           { return st.Queue[r.to] }
+func (r *relayStock) SetQueueIn(st *relayState, queue []relayMsg) { relay.Put(&st.Queue, r.to, queue) }
+
+func (r *relayStock) paced(change func(*relayState)) func(*relayState) {
+	return func(st *relayState) {
+		b := &r.s.relays
+		supervisequeue.Left(b.holdsLocked(st), r.to, st.Queue[r.to], b.sentByLocked(r.to), false) // however the earlier ones left
+		change(st)
+	}
+}
+func (r *relayStock) whole(change func(*relayState)) func(*relayState) {
+	return func(st *relayState) {
+		r.paced(change)(st)
+		st.Fanout = mergeFanoutDelta(r.s.relays.persisted.Fanout, r.s.sendFanout.Snapshot(r.now), st.Fanout)
+	}
+}
+func (r *relayStock) Keep(change func(*relayState), why error) {
+	r.whole(change)(&r.s.relays.st)
+	r.retry(why)
+}
+func (r *relayStock) retry(why error) {
+	r.s.observeStoreWriteErr(why)
+	r.s.scheduleRelayRetryLocked(r.bound, why)
+}
+func (r *relayStock) Admit(change func(*relayState), must bool) error {
+	s, b, applyWhole := r.s, &r.s.relays, r.whole(change)
+	r.bound = s.boundWriterLease()
+	ctx, cancel := s.relayWriteCtx()
 	defer cancel()
-	staged := 0
-	err := relayrows.AdmitUnlocked(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, to, durable,
-		cloneRelayState, func(rs *relayState) { apply(rs); staged = len(rs.Queue[to]) }, b.mergeDelta,
-		func(ctx context.Context) error {
-			_, err := s.commitRelayUpdateLocked(ctx, apply)
-			if err == nil {
+	committed, usedFallback, err := relayrows.RunAdmit(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, r.to, r.tool == superviseTool, must,
+		func(rs *relayState) bool {
+			r.paced(change)(rs)
+			if r.tool == "conversation_send" && r.from == r.to {
+				relayrows.SyncSenderFanout(&rs.Fanout, b.persisted.Fanout, r.to, s.sendFanout.SenderWindow(r.to, r.now))
+			}
+			return true
+		}, b.mergeDelta,
+		func(fctx context.Context) error {
+			ls, base, preTarget := s.relayLaterStore(), b.persisted, b.st
+			if ls != nil {
+				base.Later, base.LaterSends, preTarget.Later, preTarget.LaterSends = nil, nil, nil, nil
+			}
+			initial := cloneRelayState(preTarget)
+			applyWhole(&initial)
+			_, ferr := s.commitRelayWithLocked(fctx, b.st.Later, b.st.LaterSends, initial, func(fresh relayState) relayState {
+				if !relayrows.StatesEqual(&base, &preTarget) {
+					fresh = mergeRelayStateDelta(base, preTarget, fresh, b.sending.All())
+				}
+				applyWhole(&fresh)
+				return fresh
+			})
+			if ferr == nil {
 				b.retry.Clear()
 			}
-			return err
+			return ferr
 		},
-		func(ferr error) { s.observeStoreWriteErr(ferr); s.scheduleRelayRetryLocked(bound, ferr) })
-	if err == nil {
-		if from != "" && from != to {
-			s.saveRelayRowsLocked(from) // the message is stored: the sender's wake time can follow
-		}
-		return max(staged, len(b.st.Queue[to])), nil
+		func(fb bool, rerr error) {
+			if !fb {
+				s.observeStoreWriteErr(rerr)
+			}
+			s.logf("save conversation relay: %v", rerr)
+		}, r.retry)
+	if committed && !usedFallback && r.tool == "conversation_send" && r.from != "" && r.from != r.to {
+		relayrows.SyncSenderFanout(&b.st.Fanout, b.persisted.Fanout, r.from, s.sendFanout.SenderWindow(r.from, r.now))
+		s.saveRelayRowsLocked(r.from)
 	}
-	s.observeStoreWriteErr(err)
-	s.logf("save conversation relay rows: %v", err)
-	if !durable {
-		apply(&b.st)
-		s.scheduleRelayRetryLocked(bound, err)
-		return len(b.st.Queue[to]), nil
+	return err
+}
+func (r *relayStock) Retire(change func(*relayState) bool, whole func()) (bool, error) {
+	s, b := r.s, &r.s.relays
+	r.bound = s.boundWriterLease()
+	ctx, cancel := s.relayWriteCtx()
+	defer cancel()
+	return relayrows.RetireOrFallback(ctx, &b.rows, &b.mu, &b.st, &b.persisted, &b.loaded, r.to, r.tool == superviseTool, change,
+		func(base, target, cur relayState) relayState { return mergeRelayStateDelta(base, target, cur, nil) }, whole, s.saveRelayLocked,
+		func(err error) { s.observeStoreWriteErr(err); s.logf("save conversation relay rows: %v", err) }, r.retry)
+}
+
+// admitDeploymentWake queues msg for conversation to if deploymentwake.Admit lets failure key through. The failure table and
+// the queue are saved in one write; when it fails both are as before (the relay's other upkeep in that write is not undone).
+func (s *Service) admitDeploymentWake(ctx context.Context, cfg Settings, to, key string, msg relayMsg) (bool, error) {
+	failures := relayRecord[time.Time]{&s.relays.st, func(st *relayState) *map[string]time.Time { return &st.DeploymentFailures }}
+	admitted, err := relay.EnqueueNoted(ctx, relay.NewReceiver(&s.relays.mu, relayReceiver{s: s, to: to, now: msg.At}), failures,
+		func(seen map[string]time.Time, _ []relayMsg) (next map[string]time.Time, _ relayMsg, enqueue, ok bool) {
+			next, msg.OnceID, ok = deploymentwake.Admit(seen, key, msg.At)
+			return next, msg, true, ok
+		})
+	if admitted {
+		s.publish(ctx)
+		s.drainIfIdle(ctx, s.directionMachine(ctx, cfg, to), to)
 	}
-	return 0, err
+	return admitted, err
 }

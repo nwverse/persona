@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -37,15 +38,17 @@ func relayWindowLauncher(disableMarker bool) proto.ManagedLauncher {
 	}
 }
 
-// relayBareModelVars are the seven process model variables the relay catalog knows as bare IDs.
-var relayBareModelVars = map[string]string{
-	"ANTHROPIC_MODEL":                "vendor/glm-model",
-	"ANTHROPIC_DEFAULT_OPUS_MODEL":   "vendor/glm-model",
-	"ANTHROPIC_DEFAULT_SONNET_MODEL": "vendor/glm-model",
-	"ANTHROPIC_DEFAULT_FABLE_MODEL":  "vendor/glm-model",
-	"ANTHROPIC_DEFAULT_HAIKU_MODEL":  "vendor/flash-model",
-	"ANTHROPIC_SMALL_FAST_MODEL":     "vendor/flash-model",
-	"CLAUDE_CODE_SUBAGENT_MODEL":     "vendor/flash-model",
+// relayBareModelVars returns the seven process model variables the relay catalog knows as bare IDs.
+func relayBareModelVars() map[string]string {
+	return map[string]string{
+		"ANTHROPIC_MODEL":                "vendor/glm-model",
+		"ANTHROPIC_DEFAULT_OPUS_MODEL":   "vendor/glm-model",
+		"ANTHROPIC_DEFAULT_SONNET_MODEL": "vendor/glm-model",
+		"ANTHROPIC_DEFAULT_FABLE_MODEL":  "vendor/glm-model",
+		"ANTHROPIC_DEFAULT_HAIKU_MODEL":  "vendor/flash-model",
+		"ANTHROPIC_SMALL_FAST_MODEL":     "vendor/flash-model",
+		"CLAUDE_CODE_SUBAGENT_MODEL":     "vendor/flash-model",
+	}
 }
 
 // The inferred launcher projection used to attribute running sessions matches the bare model the process runs.
@@ -58,30 +61,12 @@ func TestBuildManagedInferLaunchersKeepsBareRelayModel(t *testing.T) {
 }
 
 // Session starts, health checks, resumes and per-start gateway alias settings (control.go -> claudeModelAliasSettings)
-// keep all seven model variables and --model bare when DisableOneMillionSuffix is true, while the default launcher
-// continues to emit "[1m]".
-func TestProviderModelArgAndGatewaySettingsHonorSuffixCapability(t *testing.T) {
+// keep all seven model variables bare when DisableOneMillionSuffix is true, while the default launcher continues to
+// emit "[1m]". The pure providerModelArg table moved to modelswitch as TestProviderModelArgHonorSuffixCapability.
+func TestGatewaySettingsHonorSuffixCapability(t *testing.T) {
 	bare := relayWindowLauncher(true)
 	marked := relayWindowLauncher(false)
 	marked.Name = "relay-marked"
-
-	for _, tc := range []struct {
-		alias, wantBare, wantMarked string
-	}{
-		{"opus[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
-		{"sonnet[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
-		{"fable[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
-		{"best[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
-		{"opusplan[1m]", "vendor/glm-model", "vendor/glm-model[1m]"},
-		{"haiku[1m]", "vendor/flash-model", "vendor/flash-model[1m]"},
-	} {
-		if got := providerModelArg(bare, tc.alias); got != tc.wantBare {
-			t.Errorf("bare providerModelArg(%q) = %q, want %q", tc.alias, got, tc.wantBare)
-		}
-		if got := providerModelArg(marked, tc.alias); got != tc.wantMarked {
-			t.Errorf("control providerModelArg(%q) = %q, want %q", tc.alias, got, tc.wantMarked)
-		}
-	}
 
 	home := t.TempDir()
 	n := &Node{home: home, dir: filepath.Join(home, ".persona")}
@@ -108,7 +93,7 @@ func TestProviderModelArgAndGatewaySettingsHonorSuffixCapability(t *testing.T) {
 			t.Errorf("bare requested=%q: settings model=%v, want vendor/glm-model", requested, settings["model"])
 		}
 		settingsEnv := settings["env"].(map[string]any)
-		for key, want := range relayBareModelVars {
+		for key, want := range relayBareModelVars() {
 			if got := settingsEnv[key]; got != want {
 				t.Errorf("bare requested=%q: settings env %s=%v, want %q", requested, key, got, want)
 			}
@@ -117,7 +102,7 @@ func TestProviderModelArgAndGatewaySettingsHonorSuffixCapability(t *testing.T) {
 			t.Errorf("bare requested=%q: CLAUDE_CODE_MAX_CONTEXT_TOKENS=%v, want 1000000", requested, got)
 		}
 		for key, value := range settingsEnv {
-			if s, ok := value.(string); ok && strings.Contains(s, oneMillionSuffix) {
+			if s, ok := value.(string); ok && strings.Contains(s, modelswitch.OneMillionSuffix) {
 				t.Errorf("bare requested=%q: settings env %s=%q still carries [1m]", requested, key, s)
 			}
 		}
@@ -177,13 +162,13 @@ func TestPersonadLaunchAndFingerprintHonorSuffixCapability(t *testing.T) {
 
 	for _, alias := range []string{"opus[1m]", "opusplan[1m]"} {
 		argv, bareEnv := runLaunchArgs(bare.Name, bareBase, alias)
-		if got := modelArg(argv); got != "vendor/glm-model" {
+		if got := modelswitch.ModelArg(argv); got != "vendor/glm-model" {
 			t.Errorf("bare launch %s: modelArg=%q, want vendor/glm-model", alias, got)
 		}
-		if slices.ContainsFunc(argv, func(a string) bool { return strings.Contains(a, oneMillionSuffix) }) {
+		if slices.ContainsFunc(argv, func(a string) bool { return strings.Contains(a, modelswitch.OneMillionSuffix) }) {
 			t.Errorf("bare launch %s: argv %q still carries [1m]", alias, argv)
 		}
-		for key, want := range relayBareModelVars {
+		for key, want := range relayBareModelVars() {
 			if got := bareEnv[key]; got != want {
 				t.Errorf("bare launch %s: settings env %s=%v, want %q", alias, key, got, want)
 			}
@@ -193,7 +178,7 @@ func TestPersonadLaunchAndFingerprintHonorSuffixCapability(t *testing.T) {
 		}
 
 		controlArgv, controlEnv := runLaunchArgs(marked.Name, markedBase, alias)
-		if got := modelArg(controlArgv); got != "vendor/glm-model[1m]" {
+		if got := modelswitch.ModelArg(controlArgv); got != "vendor/glm-model[1m]" {
 			t.Errorf("control launch %s: modelArg=%q, want vendor/glm-model[1m]", alias, got)
 		}
 		if got := controlEnv["ANTHROPIC_MODEL"]; got != "vendor/glm-model[1m]" {

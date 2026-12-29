@@ -43,7 +43,7 @@ func (p *pluginAsks) pane(pane string, now time.Time) *pluginAskPane {
 		p.panes = map[string]*pluginAskPane{}
 	}
 	for k, s := range p.panes {
-		if k != pane && !s.busy && !s.looking && now.Sub(s.touched) > claude.PluginAskForget {
+		if k != pane && claude.PluginAskPaneEvictable(s.busy, s.looking, s.touched, now) {
 			delete(p.panes, k)
 		}
 	}
@@ -61,7 +61,7 @@ func (p *pluginAsks) begin(pane, rev string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	if s.busy || s.rev == rev && now.Sub(s.at) < claude.PluginAskAgain {
+	if !claude.PluginAskBeginAllowed(s.busy, s.rev, rev, s.at, now) {
 		return false
 	}
 	s.busy = true
@@ -73,7 +73,7 @@ func (p *pluginAsks) end(pane, rev, why string, now time.Time) (changed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	changed = s.rev != rev || s.why != why
+	changed = claude.PluginAskEndChanged(s.rev, s.why, rev, why)
 	s.busy, s.rev, s.at, s.why = false, rev, now, why
 	return changed
 }
@@ -83,7 +83,7 @@ func (p *pluginAsks) due(pane string, now time.Time) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.pane(pane, now)
-	if s.looking || now.Sub(s.looked) < paneDialogEvery {
+	if !claude.PluginAskDueAllowed(s.looking, s.looked, now, paneDialogEvery) {
 		return false
 	}
 	s.looking, s.looked = true, now
@@ -130,10 +130,9 @@ func (n *Node) answerPluginAsk(id, pane, rev string, keys []string, k pluginAskK
 func (n *Node) pluginAskSession(id string) (pane string, pid int, dir, why string) {
 	return claude.PluginAskSessionFlow(id,
 		func() (string, string, bool, bool) {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			a, ok := n.agents[id]
-			return a.Agent, a.PaneID, ok, n.onAgentsList[id]
+			v := n.panes.View()
+			a, ok := v.AgentOK(id)
+			return a.Agent, a.PaneID, ok, v.OnAgentsList(id)
 		},
 		n.personaStartedSessionsOnly.Load,
 		func() bool { return n.startedByPersona(&proto.Session{SessionID: id}) },
@@ -173,14 +172,12 @@ func answersPluginAsk(pid int) bool {
 }
 
 func (n *Node) answersPluginAskFor(pid int) bool {
-	n.mu.Lock()
 	var ids []string
-	for id, a := range n.agents {
+	for id, a := range n.panes.View().Agents() {
 		if a.Agent == "claude" {
 			ids = append(ids, id)
 		}
 	}
-	n.mu.Unlock()
 	return claude.PluginAskAnswersFor(pid, ids, func(id string) (int, bool) {
 		run, ok := n.sessionRun(id)
 		return run.PID, ok

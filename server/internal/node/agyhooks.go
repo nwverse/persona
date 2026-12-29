@@ -3,19 +3,18 @@ package node
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"runtime"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 )
@@ -38,28 +37,38 @@ const agyHooksOffFile = "agy-hooks.off"
 // agyHooksFile is agy's global hooks file: <agy config>/hooks.json beside the data directory
 // (~/.gemini/antigravity-cli and ~/.gemini/config by default; the companion's plugins sit there too).
 func (n *Node) agyHooksFile() string {
-	return filepath.Join(filepath.Dir(n.agyDataRoot()), "config", "hooks.json")
+	return agy.HooksOrchFile(n.agyDataRoot())
 }
 
 // agyInstalled says agy is on this computer: its data directory or config directory is there, or the program is found.
 func (n *Node) agyInstalled() bool {
-	for _, d := range []string{n.agyDataRoot(), filepath.Dir(n.agyHooksFile())} {
-		if st, err := os.Stat(d); err == nil && st.IsDir() {
-			return true
-		}
-	}
-	_, err := exec.LookPath("agy")
-	return err == nil
+	return agy.HooksOrchInstalled(n.agyDataRoot(), filepath.Dir(n.agyHooksFile()))
 }
 
 // agyHookCommand is the command of one entry: this binary in report-only mode, with the node's directory named when
 // it is not the default (agy runs the hook with the terminal's environment, which has no PERSONA_HOME).
 func agyHookCommand(bin, dir, home, event string) string {
-	cmd := shellQuote(bin) + " hook "
-	if dir != "" && dir != identity.DataDir(home) {
-		cmd += nodeclient.HomeFlag + " " + shellQuote(dir) + " "
+	return agyHookCommandFor(runtime.GOOS, bin, dir, home, event)
+}
+
+// agyHookCommandFor builds agyHookCommand for goos. agy runs a hook command through the platform shell: POSIX sh
+// elsewhere and cmd.exe on Windows, where agy passes it as `cmd /s /c "<command>"`.
+func agyHookCommandFor(goos, bin, dir, home, event string) string {
+	quote := shellQuote
+	if goos == "windows" {
+		// cmd.exe has no single-quote syntax; double quotes keep a path with spaces in one word, and a Windows
+		// path cannot contain `"`, so nothing needs escaping. The command adds no outer quotes of its own: agy
+		// already wraps the whole command in the quotes of its `cmd /s /c "<command>"`, and cmd strips that outer
+		// pair. When --persona-home adds a second quoted path, an extra pair here would instead make cmd strip the
+		// first and last quote of the command itself and break it.
+		quote = func(s string) string { return `"` + s + `"` }
 	}
-	return cmd + nodeclient.AgyFlag + " " + event
+	return agy.HooksOrchCommand(bin, dir, home, event, agy.HooksOrchDeps{
+		ShellQuote: quote,
+		DataDir:    identity.DataDir,
+		HomeFlag:   nodeclient.HomeFlag,
+		AgyFlag:    nodeclient.AgyFlag,
+	})
 }
 
 func stableAgyHookBin(bin, home string) string {
@@ -88,94 +97,105 @@ func agyHooksState(path string, want json.RawMessage) (string, error) {
 }
 
 func (n *Node) agyHooksOptedOut() bool {
-	_, err := os.Stat(filepath.Join(n.dir, agyHooksOffFile))
-	return err == nil
+	return agy.HooksOrchOptedOut(n.dir, agyHooksOffFile)
 }
 
 // ensureAgyHooks puts Persona's entries into agy's hooks file when agy is here and the person has not removed them.
 func (n *Node) ensureAgyHooks() {
-	if !n.agyInstalled() {
-		return
-	}
-	n.ensureAgyHooksForLaunch()
-	runtimeextras.SweepStaleAgyMCPAliasDirsFor(n.sessionScope == nil && n.home != "", n.agyDataRoot(), n.logf)
+	agy.HooksOrchEnsure(n.hooksOrchDeps(), n.bin, n.dir, n.home)
 }
 
 func agyAgentMCPWanted(bin, dir, home string) (json.RawMessage, error) {
 	return runtimeextras.AgyAgentMCPWanted(stableAgyHookBinIn(bin, dir, home), dir, identity.DataDir(home))
 }
 
+// hooksOrchDeps binds Node state and root helpers the hook orchestration reads.
+// The marks of the tabs are read while n.mu is held, through Lock/Unlock.
+func (n *Node) hooksOrchDeps() agy.HooksOrchDeps {
+	d := agy.HooksOrchDeps{
+		AgyAgent:   agyAgent,
+		TabToken:   personaTabToken,
+		OffFile:    agyHooksOffFile,
+		ShellQuote: shellQuote,
+		DataDir:    identity.DataDir,
+		HomeFlag:   nodeclient.HomeFlag,
+		AgyFlag:    nodeclient.AgyFlag,
+
+		Wanted:         agyHooksWanted,
+		MCPWanted:      agyAgentMCPWanted,
+		PluginFile:     agyPluginFile,
+		Reconcile:      runtimeextras.ReconcileAgyPlugin,
+		PluginState:    runtimeextras.AgyPluginState,
+		UninstallHooks: uninstallAgyHooks,
+		Shorten:        shorten,
+
+		UserHome:      os.UserHomeDir,
+		SelfProgram:   selfProgram,
+		ProgramForDir: nodeProgramForDir,
+		SocketPath:    nodeclient.SocketPath,
+		HooksFileForHome: func(home string) string {
+			return agy.HooksOrchFile(agyDataRootIn(home))
+		},
+	}
+	if n == nil {
+		return d
+	}
+	d.SessionScope = n.sessionScope != nil
+	d.SweepEnabled = n.sessionScope == nil && n.home != ""
+	d.DataRoot = n.agyDataRoot
+	d.Starting = func(pane string) bool { return n.agyStarting.Has(pane) }
+	d.PaneCaller = n.paneCaller
+	d.StateOwnsLaunch = func(id string) bool { return n.state != nil && n.state.ownsLaunch(id) }
+	d.Agent = n.agent
+	d.Lock = n.mu.Lock
+	d.Unlock = n.mu.Unlock
+	d.AgentTerms = func(pane string) string { return n.agentTerms[pane] }
+	d.TabMarkID = func(pane string) string { return n.herdrTabMarks[pane].id }
+	d.Panes = n.panes.View
+	d.PersonaTabLocked = n.personaTabLocked
+	d.PaneLive = func(ctx context.Context, pane string) (*host.Agent, bool) {
+		if n.hosts == nil {
+			return nil, false
+		}
+		h, ref, err := n.paneHost(pane)
+		if err != nil || h == nil {
+			return nil, false
+		}
+		var a *host.Agent
+		if hh, ok := h.(*herdrHost); ok {
+			a, err = hh.Pane(ctx, ref)
+		} else {
+			a, err = h.Agent(ctx, ref)
+		}
+		if err != nil || a == nil {
+			return nil, false
+		}
+		return a, true
+	}
+	d.LiveProbe = func(ctx context.Context, liveCheck func(context.Context) bool) bool {
+		return runtimeextras.ProbeOwnedAgyPane(ctx, 0, liveCheck)
+	}
+
+	d.Cleared = func(pane string) map[string]bool { return n.panes.View().AgyClearedSet(pane) }
+	d.SubagentOfCleared = func(conversation string, unchecked map[string]bool) bool {
+		return n.agyBindEnv(n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
+	}
+	d.Sweep = func(enabled bool, agyDataRoot string) {
+		runtimeextras.SweepStaleAgyMCPAliasDirsFor(enabled, agyDataRoot, n.logf)
+	}
+	d.Logf = n.logf
+	return d
+}
+
 func (n *Node) isPersonaOwnedAgyPane(ctx context.Context, pane string) bool {
 	if n == nil || pane == "" {
 		return false
 	}
-	if n.agyStarting.Has(pane) {
-		return true
-	}
-	if sid := n.paneCaller(pane); sid != "" && n.state != nil && n.state.ownsLaunch(sid) {
-		if a, ok := n.agent(sid); !ok || a.Agent == agyAgent {
-			return true
-		}
-	}
-	n.mu.Lock()
-	if n.agentTerms[pane] != "" || n.herdrTabMarks[pane].id != "" {
-		n.mu.Unlock()
-		return true
-	}
-	for _, list := range n.hostAgents {
-		for _, p := range list {
-			if p.PaneID != pane {
-				continue
-			}
-			if p.Agent != "" && p.Agent != agyAgent {
-				n.mu.Unlock()
-				return false
-			}
-			if !p.RestoreFailed && n.personaTabLocked(p) != "" {
-				n.mu.Unlock()
-				return true
-			}
-		}
-	}
-	for _, l := range n.layouts {
-		for _, p := range l.panes {
-			if p.PaneID != pane {
-				continue
-			}
-			if p.Agent != "" && p.Agent != agyAgent {
-				n.mu.Unlock()
-				return false
-			}
-			if !p.RestoreFailed && n.personaTabLocked(p) != "" {
-				n.mu.Unlock()
-				return true
-			}
-		}
-	}
-	n.mu.Unlock()
-	return n.probePersonaOwnedAgyPane(ctx, pane)
+	return agy.HooksOrchOwnedPane(n.hooksOrchDeps(), ctx, pane)
 }
 
 func (n *Node) probePersonaOwnedAgyPane(ctx context.Context, pane string) bool {
-	if n.hosts == nil {
-		return false
-	}
-	h, ref, err := n.paneHost(pane)
-	if err != nil || h == nil {
-		return false
-	}
-	return runtimeextras.ProbeOwnedAgyPane(ctx, 0, func(pctx context.Context) bool {
-		var (
-			a   *host.Agent
-			err error
-		)
-		if hh, ok := h.(*herdrHost); ok {
-			a, err = hh.Pane(pctx, ref)
-		} else {
-			a, err = h.Agent(pctx, ref)
-		}
-		return err == nil && a != nil && !a.RestoreFailed && a.Tokens[personaTabToken] != "" && (a.Agent == "" || a.Agent == agyAgent)
-	})
+	return agy.HooksOrchProbePane(n.hooksOrchDeps(), ctx, pane)
 }
 
 func (n *Node) authorizeAgyAgentMCP(ctx context.Context, c net.Conn, peerLine []int, req sockRequest, isDesktop bool) bool {
@@ -193,146 +213,19 @@ func (n *Node) authorizeAgyAgentMCP(ctx context.Context, c net.Conn, peerLine []
 
 // ensureAgyHooksForLaunch ensures Persona's entries are in agy's plugin before Persona starts or resumes an agy Agent (#13950, #35774).
 func (n *Node) ensureAgyHooksForLaunch() {
-	if n.sessionScope != nil || n.dir == "" || n.bin == "" || n.agyHooksOptedOut() {
-		return
-	}
-	want, err := agyHooksWanted(n.bin, n.dir, n.home)
-	if err != nil {
-		return
-	}
-	wantMCP, _ := agyAgentMCPWanted(n.bin, n.dir, n.home)
-	path := n.agyHooksFile()
-	hc, mc, he, me := runtimeextras.ReconcileAgyPlugin(path, want, wantMCP)
-	if he != nil {
-		n.logf("agy hooks (%s): %v", path, he)
-	} else if hc {
-		n.logf("agy hooks installed in %s", path)
-	}
-	if me != nil {
-		n.logf("agy agent mcp (%s): %v", agyPluginFile(path, "mcp_config.json"), me)
-	} else if mc {
-		n.logf("agy agent mcp installed in %s", agyPluginFile(path, "mcp_config.json"))
-	}
+	agy.HooksOrchEnsureForLaunch(n.hooksOrchDeps(), n.bin, n.dir, n.home)
 }
 
 // AgyHooksCommand is `personad node agy-hooks [status|install|uninstall]`: the entries in agy's hooks file. uninstall
 // removes them and keeps the node from putting them back (agyHooksOffFile); install undoes that.
 func AgyHooksCommand(args []string, out interface{ Write([]byte) (int, error) }) error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	dir := identity.DataDir(home)
-	_, bin, err := selfProgram(home, dir)
-	if err != nil {
-		return err
-	}
-	bin = nodeProgramForDir(context.Background(), nodeclient.SocketPath(), home, dir, bin)
-	n := &Node{home: home, dir: dir, bin: bin}
-	path := n.agyHooksFile()
-	say := func(format string, a ...any) { fmt.Fprintf(out, format+"\n", a...) }
-	sub := "status"
-	if len(args) > 0 {
-		sub = args[0]
-	}
-	if len(args) > 1 {
-		return errors.New("usage: personad node agy-hooks [status|install|uninstall]")
-	}
-	switch sub {
-	case "status":
-		want, err := agyHooksWanted(bin, dir, home)
-		if err != nil {
-			return err
-		}
-		wantMCP, _ := agyAgentMCPWanted(bin, dir, home)
-		st, err := runtimeextras.AgyPluginState(path, want, wantMCP)
-		if err != nil {
-			return err
-		}
-		say("agy-hooks: %s (%s)", st, path)
-	case "install":
-		_ = os.Remove(filepath.Join(dir, agyHooksOffFile))
-		want, err := agyHooksWanted(bin, dir, home)
-		if err != nil {
-			return err
-		}
-		wantMCP, _ := agyAgentMCPWanted(bin, dir, home)
-		if _, _, he, me := runtimeextras.ReconcileAgyPlugin(path, want, wantMCP); he != nil {
-			return he
-		} else if me != nil {
-			return me
-		}
-		say("agy-hooks: installed in %s", path)
-	case "uninstall":
-		if err := os.WriteFile(filepath.Join(dir, agyHooksOffFile), nil, 0o600); err != nil {
-			return err
-		}
-		changed, err := uninstallAgyHooks(path)
-		if err != nil {
-			return err
-		}
-		say("agy-hooks: %s (%s)", map[bool]string{true: "removed", false: "not installed"}[changed], path)
-	default:
-		return errors.New("usage: personad node agy-hooks [status|install|uninstall]")
-	}
-	return nil
-}
-
-// agyHookReport is what a pane's last agy hook said.
-type agyHookReport struct {
-	conversation    string
-	path            string
-	event           string
-	at              time.Time
-	promptDigest    string
-	invocationSteps int
-	settled         bool
-	// toolReports counts this conversation's PostToolUse reports: each is a step that just landed, and the list is
-	// rebuilt so the row's activity follows it without any polling of the node's own (#26900).
-	toolReports  int
-	loopbackAddr string
-	pid          int
+	return agy.HooksOrchCommandCLI((*Node)(nil).hooksOrchDeps(), args, out)
 }
 
 // agyReportBytes bounds one report's input; the fields are a few hundred bytes.
 const agyReportBytes = 8 << 10
 
 func pathUnder(dir, path string) bool { return runtimeextras.PathUnder(dir, path) }
-
-// agyHookClearedLocked checks whether conversation (or extraParent) is excluded by session.clear on pane,
-// temporarily dropping n.mu only to probe unchecked cleared parents' subagent chains. Returns with n.mu held.
-func (n *Node) agyHookClearedLocked(pane, conversation, extraParent string, checked *map[string]bool) bool {
-	for {
-		if n.agyIsClearedLocked(pane, conversation) || (extraParent != "" && n.agyIsClearedLocked(pane, extraParent)) {
-			return true
-		}
-		var unchecked map[string]bool
-		for parent := range n.agyCleared[pane] {
-			if !(*checked)[parent] {
-				if unchecked == nil {
-					unchecked = map[string]bool{}
-				}
-				unchecked[parent] = true
-			}
-		}
-		if len(unchecked) == 0 {
-			return false
-		}
-		n.mu.Unlock()
-		sub := n.agyBindEnv(n.agyRootKnownFor).IsSubagentOfCleared(conversation, unchecked)
-		if sub {
-			n.mu.Lock()
-			return true
-		}
-		if *checked == nil {
-			*checked = map[string]bool{}
-		}
-		for parent := range unchecked {
-			(*checked)[parent] = true
-		}
-		n.mu.Lock()
-	}
-}
 
 // agyHookKind handles an agy.hook request: it records which conversation the pane is in. A report without a pane or a
 // conversation id, or whose transcript is outside agy's data directory, is dropped.
@@ -345,78 +238,35 @@ func (n *Node) agyHookKind(req sockRequest) map[string]any {
 	if !ok || !n.agyValidTranscriptPath(req.Pane, identity.TranscriptPath) {
 		return map[string]any{"ok": false}
 	}
-	var checked map[string]bool
-	n.mu.Lock()
-	if n.agyHookClearedLocked(req.Pane, identity.Conversation, "", &checked) {
-		n.mu.Unlock()
+	deps, checked := n.hooksOrchDeps(), map[string]bool{}
+	if agy.HooksOrchCleared(deps, req.Pane, identity.Conversation, "", checked) {
 		return map[string]any{"ok": true}
 	}
-	prevAtProbe := n.agyReports[req.Pane].conversation
-	boundAtProbe := n.agyBound[req.Pane].conversation
-	n.mu.Unlock()
-
+	v := n.panes.View()
+	prevAtProbe, boundAtProbe := v.AgyReport(req.Pane).Conversation(), v.AgyBound(req.Pane).Conversation()
 	probe := n.agyBindEnv(n.agyRootKnownFor).InspectHookSubagent(identity.Conversation, boundAtProbe, prevAtProbe)
-
-	n.mu.Lock()
-	if n.agyHookClearedLocked(req.Pane, identity.Conversation, probe.Parent(), &checked) {
-		n.mu.Unlock()
-		return map[string]any{"ok": true}
-	}
-	if n.agyReports == nil {
-		n.agyReports = map[string]agyHookReport{}
-	}
-	prev := n.agyReports[req.Pane]
-	switch act, parent := panebind.DecideSubagentHook(probe, identity.Conversation, prev.conversation, prevAtProbe); act {
-	case panebind.HookDrop:
-		n.mu.Unlock()
-		return map[string]any{"ok": true}
-	case panebind.HookSeedParent:
-		next := agyHookReport{
-			conversation: parent, event: "PostToolUse", at: time.Now(),
-			loopbackAddr: prev.loopbackAddr, pid: prev.pid,
+	report := panes.NewAgyReport(identity.Conversation, identity.TranscriptPath, identity.Event, time.Now()).
+		WithTurn(rep.PromptDigest, rep.InvocationSteps, rep.Settled).
+		WithProcess(nodeclient.AgyLoopbackAddr(rep.LoopbackAddr), rep.PID)
+	for poke, done := false, false; !done; {
+		if agy.HooksOrchCleared(deps, req.Pane, identity.Conversation, probe.Parent(), checked) {
+			break
 		}
-		if addr := nodeclient.AgyLoopbackAddr(rep.LoopbackAddr); addr != "" {
-			next.loopbackAddr = addr
+		seen := n.panes.View().AgyReport(req.Pane).Conversation()
+		judged := panes.NewAgyJudged(seen, checked)
+		switch act, parent := panebind.DecideSubagentHook(probe, identity.Conversation, seen, prevAtProbe); act {
+		case panebind.HookDrop:
+			done = true
+		case panebind.HookSeedParent:
+			done = n.panes.SeedAgyParent(req.Pane, judged, parent, report)
+			poke = done
+		default:
+			poke, done = n.panes.NoteAgyReport(req.Pane, judged, report)
 		}
-		if rep.PID > 0 {
-			next.pid = rep.PID
-		}
-		n.agyReports[req.Pane] = next
-		n.mu.Unlock()
-		if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
-			sig.Poke(false)
-		}
-		return map[string]any{"ok": true}
-	}
-	next := agyHookReport{conversation: identity.Conversation, path: identity.TranscriptPath, event: identity.Event, at: time.Now(),
-		promptDigest: rep.PromptDigest}
-	if next.conversation == prev.conversation {
-		next.loopbackAddr, next.pid = prev.loopbackAddr, prev.pid
-	}
-	if addr := nodeclient.AgyLoopbackAddr(rep.LoopbackAddr); addr != "" {
-		next.loopbackAddr = addr
-	}
-	if rep.PID > 0 {
-		next.pid = rep.PID
-	}
-	if next.event == "PostToolUse" && next.conversation == prev.conversation {
-		next.path, next.event, next.promptDigest = prev.path, prev.event, prev.promptDigest
-		next.invocationSteps, next.settled = prev.invocationSteps, prev.settled
-		next.toolReports = prev.toolReports + 1
-	} else if next.event == "PreInvocation" {
-		next.invocationSteps = rep.InvocationSteps
-	} else if next.conversation == prev.conversation && next.promptDigest != "" && next.promptDigest == prev.promptDigest {
-		// Stop carries no step count. Keep the current invocation's position so a later repetition of the same
-		// prompt cannot inherit this completion.
-		next.invocationSteps, next.settled = prev.invocationSteps, rep.Settled
-		next.toolReports = prev.toolReports
-	}
-	n.agyReports[req.Pane] = next
-	n.mu.Unlock()
-	if prev.conversation != next.conversation || prev.event != next.event || prev.promptDigest != next.promptDigest ||
-		prev.invocationSteps != next.invocationSteps || prev.settled != next.settled || prev.toolReports != next.toolReports {
-		if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
-			sig.Poke(false)
+		if poke {
+			if sig, ok := n.watcherSignal(host.ParsePane(req.Pane).Kind); ok {
+				sig.Poke(false)
+			}
 		}
 	}
 	return map[string]any{"ok": true}
@@ -428,73 +278,30 @@ func agyReportInput(rep nodeclient.AgyReport) []byte {
 	return b
 }
 
-// agyReportGrace is how long a report may wait for its pane to show up in an engine's list (the hook can be quicker
-// than the next snapshot) before it is dropped as the report of a pane that is gone.
-const agyReportGrace = 15 * time.Second
-
-// agyRowOfPane is the row of pane in m, if there is one.
-func agyRowOfPane(m map[string]host.Agent, pane string) (host.Agent, bool) {
-	for _, a := range m {
-		if a.PaneID == pane {
-			return a, true
-		}
-	}
-	return host.Agent{}, false
-}
-
 const agyHooksCheck = "agy-hooks"
 
 // checkAgyHooks is the doctor's line for Persona's entries in agy's hooks file: installed, missing, or stale (they
 // run a program that is not this one). Missing is a warning, not a failure: agy panes then show chat history only
 // through herdr's own integration. A node that was told to leave them out (agyHooksOffFile) is fine.
 func checkAgyHooks(opts DoctorOptions) DoctorCheck {
-	c := DoctorCheck{Name: agyHooksCheck, Items: []string{}}
-	home, _ := os.UserHomeDir()
-	want, err := agyHooksWanted(opts.Bin, opts.Dir, home)
-	if err != nil {
-		c.Status, c.Detail = DoctorWarn, err.Error()
-		return c
-	}
-	wantMCP, _ := agyAgentMCPWanted(opts.Bin, opts.Dir, home)
-	st, err := runtimeextras.AgyPluginState(opts.AgyHooksFile, want, wantMCP)
-	if err != nil {
-		c.Status, c.Detail = DoctorWarn, i18n.T(opts.Lang, "node-doctor.agy_hooks_unreadable", i18n.Args{"error": shorten(err.Error(), 60)})
-		return c
-	}
-	switch st {
-	case "installed":
-		c.Status, c.Detail = DoctorOK, i18n.T(opts.Lang, "node-doctor.agy_hooks_installed")
-	case "stale":
-		c.Status = DoctorWarn
-		c.Detail = i18n.T(opts.Lang, "node-doctor.agy_hooks_stale")
-		c.Hint = i18n.T(opts.Lang, "node-doctor.agy_hooks_hint")
-	default:
-		if _, off := os.Stat(filepath.Join(opts.Dir, agyHooksOffFile)); off == nil {
-			c.Status, c.Detail = DoctorOK, i18n.T(opts.Lang, "node-doctor.agy_hooks_off")
-			return c
-		}
-		c.Status = DoctorWarn
-		c.Detail = i18n.T(opts.Lang, "node-doctor.agy_hooks_missing")
-		c.Hint = i18n.T(opts.Lang, "node-doctor.agy_hooks_hint")
-	}
-	return c
+	c := agy.HooksOrchCheck((*Node)(nil).hooksOrchDeps(), agy.HooksOrchDoctorOptions{
+		Lang:         opts.Lang,
+		Bin:          opts.Bin,
+		Dir:          opts.Dir,
+		AgyHooksFile: opts.AgyHooksFile,
+		InsideNode:   opts.InsideNode,
+	})
+	return DoctorCheck{Name: c.Name, Items: c.Items, Status: c.Status, Detail: c.Detail, Hint: c.Hint}
 }
 
 // fixAgyHooks is --fix for the check above: writes the entries again when they are missing or stale, unless the person
 // removed them or the check is running inside the node RPC (read-only). True when the file changed.
 func fixAgyHooks(opts DoctorOptions) bool {
-	if opts.AgyHooksFile == "" || opts.InsideNode {
-		return false
-	}
-	if _, off := os.Stat(filepath.Join(opts.Dir, agyHooksOffFile)); off == nil {
-		return false
-	}
-	home, _ := os.UserHomeDir()
-	want, err := agyHooksWanted(opts.Bin, opts.Dir, home)
-	if err != nil {
-		return false
-	}
-	wantMCP, _ := agyAgentMCPWanted(opts.Bin, opts.Dir, home)
-	hc, mc, _, _ := runtimeextras.ReconcileAgyPlugin(opts.AgyHooksFile, want, wantMCP)
-	return hc || mc
+	return agy.HooksOrchFix((*Node)(nil).hooksOrchDeps(), agy.HooksOrchDoctorOptions{
+		Lang:         opts.Lang,
+		Bin:          opts.Bin,
+		Dir:          opts.Dir,
+		AgyHooksFile: opts.AgyHooksFile,
+		InsideNode:   opts.InsideNode,
+	})
 }

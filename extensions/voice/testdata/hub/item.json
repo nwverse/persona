@@ -117,6 +117,7 @@
     "detail": "item.Injected.Detail"
   },
   "source": {
+    "turn_model": "item.Source.TurnModel",
     "kind": "item.Source.Kind",
     "conversation_id": "item.Source.ConversationID",
     "title": "item.Source.Title",
@@ -325,6 +326,7 @@
         "detail": "item.Fold.LatestThinking.Injected.Detail"
       },
       "source": {
+        "turn_model": "item.Fold.LatestThinking.Source.TurnModel",
         "kind": "item.Fold.LatestThinking.Source.Kind",
         "conversation_id": "item.Fold.LatestThinking.Source.ConversationID",
         "title": "item.Fold.LatestThinking.Source.Title",
@@ -512,6 +514,8 @@
           },
           "codex_heartbeat_quiet": true,
           "model": "item.Fold.LatestThinking.Fold.LatestThinking.Model",
+          "runtime_placeholder": true,
+          "turn_model": "item.Fold.LatestThinking.Fold.LatestThinking.TurnModel",
           "model_switch": "item.Fold.LatestThinking.Fold.LatestThinking.ModelSwitch",
           "text_lang": "item.Fold.LatestThinking.Fold.LatestThinking.TextLang",
           "usage": [
@@ -637,6 +641,8 @@
       },
       "codex_heartbeat_quiet": true,
       "model": "item.Fold.LatestThinking.Model",
+      "runtime_placeholder": true,
+      "turn_model": "item.Fold.LatestThinking.TurnModel",
       "model_switch": "item.Fold.LatestThinking.ModelSwitch",
       "text_lang": "item.Fold.LatestThinking.TextLang",
       "usage": [
@@ -1137,6 +1143,8 @@
   },
   "codex_heartbeat_quiet": true,
   "model": "item.Model",
+  "runtime_placeholder": true,
+  "turn_model": "item.TurnModel",
   "model_switch": "item.ModelSwitch",
   "text_lang": "item.TextLang",
   "usage": [

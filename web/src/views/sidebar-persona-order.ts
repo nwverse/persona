@@ -8,7 +8,7 @@ import { conversationPinsOrthogonal, matchesDisplayedPinnedConversation, resolve
 import { isBackgroundSupervisor } from "../lib/background-supervisor";
 import { conversationGroups, groupConversations, withPendingTags, type ConversationTagGroup, type GroupPreview } from "../lib/conversation-groups";
 import { autoOrigin, recentConversations, type TaskChatFallback } from "../lib/conversation-origin-reads";
-import { isContinuation } from "../lib/conversation-origins";
+import { isContinuation } from "../lib/conversation-origin-reads";
 import { firstAndCurrent } from "../lib/persona-nav";
 import { directionExternal } from "../lib/direction-names";
 import type { DirectionFiledSession, DirectionTree } from "../lib/direction-tree";
@@ -101,7 +101,7 @@ export interface PersonaChatOrder {
   own: Session[];
   /** `own` with the tags just written drawn in. */
   chats: readonly Session[];
-  /** All ordinary conversations (`displayedPins` + `own`) with pending tags, for group menus and editors. */
+  /** Conversations that can join sidebar tag groups (excludes displayed Pinned chats, #39427). */
   groupableChats: readonly Session[];
   groupList: ConversationGroup[];
   /** The pinned tag groups, each with its chats. */
@@ -158,7 +158,9 @@ export function personaChatOrder(o: {
     externalOf: directionExternal,
   });
   // Resolve pinned conversations before Recent's automatic-task filter, manual order window, and Recent cap.
-  const pinned = resolveSidebarPinnedConversations({
+  // Exclude chats optimistically moving out of Pinned into a sidebar tag group so they never render in both sections.
+  const unpinnedPreview = o.preview.unpinnedIds;
+  const resolvedPinned = resolveSidebarPinnedConversations({
     pins: a?.pinned_conversations,
     main: a?.main,
     backgroundSupervisor: a?.background_supervisor,
@@ -166,6 +168,9 @@ export function personaChatOrder(o: {
     conversations: o.conversations,
     orthogonal,
   });
+  const pinned = unpinnedPreview && unpinnedPreview.size > 0
+    ? resolvedPinned.filter((c) => !unpinnedPreview.has(c.session_id))
+    : resolvedPinned;
   // Only pins actually presented in the combined section this turn deduplicate downstream navigation sections.
   // If the user hid `core/navigation.conversation-pinned-section`, pinned chats fall back cleanly to their normal groups/Recent.
   const displayedPins = showPinnedSection ? pinned : NO_SESSIONS;
@@ -184,7 +189,7 @@ export function personaChatOrder(o: {
     o.taskChats,
   );
   const chats = withPendingTags(own, o.preview.tags);
-  const groupableChats = displayedPins.length > 0 ? withPendingTags([...displayedPins, ...own], o.preview.tags) : chats;
+  const groupableChats = chats;
   const groupList = o.preview.groups ?? conversationGroups(a);
   const { groups: tagGroups, ungrouped } = showTagGroups ? groupConversations(chats, groupList) : { groups: [], ungrouped: [...chats] };
   const kindOf = o.kindOf ?? ((c: Session) => alwaysKind(c, o.mutes, o.treeRunningIds?.has(c.session_id), o.treeNeedsYouIds?.has(c.session_id)));

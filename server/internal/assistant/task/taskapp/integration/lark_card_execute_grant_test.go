@@ -158,6 +158,12 @@ func (s *larkGrantStore) EditTodo(_ context.Context, id string, e db.TodoEdit, u
 		due := *e.DueAt
 		row.DueAt = &due
 	}
+	if e.Done != nil {
+		row.DoneAt = nil
+		if *e.Done {
+			row.DoneAt = &updatedAt
+		}
+	}
 	row.UpdatedAt = updatedAt
 	s.todos[id] = row
 	cp := row
@@ -443,6 +449,8 @@ type larkGrantHub struct {
 	starts   []larkGrantStart
 	nextCard int
 	nextSess int
+	posting  func() // runs while a card is being sent
+	pushes   int
 }
 
 func newLarkGrantHub() *larkGrantHub {
@@ -584,6 +592,9 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 			mid := fmt.Sprintf("om_card_%d", h.nextCard)
 			h.posts = append(h.posts, mid)
 			h.mu.Unlock()
+			if h.posting != nil {
+				h.posting()
+			}
 			return json.Marshal(map[string]any{"message_id": mid})
 		case w.FeishuUpdateCard, w.FeishuText:
 			return json.RawMessage(`{"ok":true}`), nil
@@ -593,7 +604,10 @@ func (h *larkGrantHub) AppCall(_ context.Context, call w.AppCall) (json.RawMessa
 }
 
 func (*larkGrantHub) CredentialRevoked(context.Context, string) (bool, error) { return false, nil }
-func (*larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+func (h *larkGrantHub) NotifyRequest(context.Context, assistant.NotifyRequest) (assistant.NotifyResult, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.pushes++
 	return assistant.NotifyResult{}, nil
 }
 func (*larkGrantHub) Broadcast(context.Context, assistant.Broadcast) {}
@@ -632,6 +646,8 @@ type decisionSeed struct {
 	reversible bool
 	deadline   string
 	options    []map[string]any
+	reviews    string                                // the to-do's reviews before the decision, for one that already waits for the owner
+	posting    func(svc http.Handler, todoID string) // runs while the decision's card is being sent
 }
 
 func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, string) {
@@ -665,21 +681,22 @@ func newLarkGrantEnv(t *testing.T, seed decisionSeed) (*larkGrantEnv, string, st
 	if _, err := store.LinkTodoAgentWithSource(ctx, todoID, "box", "agent01", "Investigate and fix refresh race", "/code/app", "codex", "", "", "", linkedAt); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID:     todoID,
-		Supervisor: "m1",
-		State:      "pending_review",
-		Reviews:    json.RawMessage(`[]`),
-		UpdatedAt:  linkedAt,
-	}); err != nil {
+	supervision := db.TodoSupervisionRow{TodoID: todoID, Supervisor: "m1", State: "pending_review", Reviews: json.RawMessage(`[]`), UpdatedAt: linkedAt}
+	if seed.reviews != "" {
+		supervision.State, supervision.Reviews = "needs_user", json.RawMessage(seed.reviews)
+	}
+	if err := store.PutTodoSupervision(ctx, supervision); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{
+	svc := newService(assistant.Options{
 		Hub:   hub,
 		Store: func() assistant.Store { return store },
 		Logf:  safeTestLogf(t),
 	})
 	t.Cleanup(svc.Close)
+	if seed.posting != nil {
+		hub.posting = func() { seed.posting(svc, todoID) }
+	}
 	env := &larkGrantEnv{t: t, svc: svc, store: store, hub: hub, todoID: todoID}
 	cardID, askedAt := env.raiseDecision(seed)
 	return env, cardID, askedAt
@@ -745,26 +762,25 @@ func (e *larkGrantEnv) raiseDecision(seed decisionSeed) (cardID, askedAt string)
 
 func (e *larkGrantEnv) addReminderCardID(reminderID string) {
 	e.t.Helper()
+	e.editStoredAsk(func(ask map[string]any) {
+		msgs, _ := ask["messages"].([]any)
+		ask["messages"] = append(msgs, reminderID)
+	})
+}
+
+// editStoredAsk changes the to-do's decision as it is stored, and reads it again through a fresh service.
+func (e *larkGrantEnv) editStoredAsk(edit func(ask map[string]any)) {
+	e.t.Helper()
 	var asks map[string]map[string]any
 	ok, err := e.store.Setting(e.t.Context(), "assistant.acceptance", &asks)
 	if err != nil || !ok || asks[e.todoID] == nil {
 		e.t.Fatalf("missing acceptance setting: ok=%v err=%v", ok, err)
 	}
-	var msgs []string
-	if raw, ok := asks[e.todoID]["messages"].([]any); ok {
-		for _, item := range raw {
-			if s, ok := item.(string); ok {
-				msgs = append(msgs, s)
-			}
-		}
-	}
-	msgs = append(msgs, reminderID)
-	asks[e.todoID]["messages"] = msgs
+	edit(asks[e.todoID])
 	if err := e.store.PutSetting(e.t.Context(), "assistant.acceptance", asks); err != nil {
 		e.t.Fatal(err)
 	}
-	// Reload through a fresh service backed by the same store so the reminder card ID is active in memory.
-	e.svc = assistant.New(assistant.Options{
+	e.svc = newService(assistant.Options{
 		Hub:   e.hub,
 		Store: func() assistant.Store { return e.store },
 		Logf:  safeTestLogf(e.t),
@@ -1231,32 +1247,58 @@ func TestFeishuIndividualCardOwnerDecisionProvenanceFailClosedMatrix(t *testing.
 		e.assertExecuteBlocked(rows[0].ID)
 	})
 
+	// A batch confirm takes only a recommendation that has a default, and a recommendation that grants execution has none
+	// any more: such a card is refused. One kept from before that is still confirmed, without the grant.
 	t.Run("Feishu batch card action never grants execute", func(t *testing.T) {
-		e, _, askedAt := newLarkGrantEnv(t, decisionSeed{
-			recommend:  grantWritableChoice,
-			whyOwner:   "priority",
-			reversible: true,
-			deadline:   "2h",
-		})
-		items, _ := json.Marshal([]map[string]string{{
-			"todo_id":           e.todoID,
-			"option":            grantWritableChoice,
-			"expected_ask_id":   "todo:decision@" + askedAt,
-			"expected_asked_at": askedAt,
-		}})
-		resp, err := e.pressFeishuCard(map[string]any{
-			"a":     "batch_decide",
-			"label": "Batch confirm",
-			"items": string(items),
-		}, "", "om_batch_card", true)
-		if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != "success" {
-			t.Fatalf("batch_decide response = (%+v, %v), want success", resp, err)
+		withDefault := decisionSeed{recommend: grantResearchChoice, reversible: true, deadline: "2h"}
+		for _, tc := range []struct {
+			name     string
+			seed     decisionSeed
+			earlier  bool // kept from a version that gave a recommended grant a default
+			option   string
+			toast    string
+			recorded bool
+		}{
+			{"recommends the grant, kept with a default", decisionSeed{recommend: grantWritableChoice}, true, grantWritableChoice, "success", true},
+			{"recommends the grant", decisionSeed{recommend: grantWritableChoice}, false, grantWritableChoice, "warning", false},
+			{"names a grant that is not recommended", withDefault, false, grantWritableChoice, "warning", false},
+			{"recommends no grant", withDefault, false, grantResearchChoice, "success", true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				e, _, askedAt := newLarkGrantEnv(t, tc.seed)
+				if tc.earlier {
+					e.editStoredAsk(func(ask map[string]any) {
+						ask["reversible"], ask["deadline"] = true, time.Now().UTC().Add(2*time.Hour)
+					})
+				}
+				items, _ := json.Marshal([]map[string]string{{
+					"todo_id":           e.todoID,
+					"option":            tc.option,
+					"expected_ask_id":   "todo:decision@" + askedAt,
+					"expected_asked_at": askedAt,
+				}})
+				resp, err := e.pressFeishuCard(map[string]any{
+					"a":     "batch_decide",
+					"label": "Batch confirm",
+					"items": string(items),
+				}, "", "om_batch_card", true)
+				if err != nil || resp == nil || resp.Toast == nil || resp.Toast.Type != tc.toast {
+					t.Fatalf("batch_decide response = (%+v, %v), want %s", resp, err, tc.toast)
+				}
+				rows := e.decisions()
+				if !tc.recorded {
+					if len(rows) != 0 {
+						t.Fatalf("a refused batch confirm recorded decisions: %+v", rows)
+					}
+					e.assertExecuteBlocked("")
+					return
+				}
+				if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
+					t.Fatalf("Feishu batch card gained card provenance: %+v", rows)
+				}
+				e.assertExecuteBlocked(rows[0].ID)
+			})
 		}
-		rows := e.decisions()
-		if len(rows) != 1 || rows[0].Source != db.DecisionManual || rows[0].GrantsExecute {
-			t.Fatalf("Feishu batch card gained card provenance: %+v", rows)
-		}
-		e.assertExecuteBlocked(rows[0].ID)
 	})
 
 	t.Run("stale or wrong Context.MessageID is rejected without recording", func(t *testing.T) {

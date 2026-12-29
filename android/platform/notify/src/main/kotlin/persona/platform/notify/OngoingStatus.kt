@@ -76,9 +76,10 @@ internal data class OngoingStatus(
             val actionable = FleetSummary.firstActionable(fleet)
             val action = actionable?.let { item ->
                 val card = pending.firstOrNull { it.id == item.interaction }
-                if (card?.isSupervisorHeld == true) null else OngoingAction.of(item.kind, item.interaction.orEmpty(), FleetSummary.key(item),
+                if (card?.isSupervisorHeld == true || card?.isTerminalOnly == true) null else OngoingAction.of(item.kind, item.interaction.orEmpty(), FleetSummary.key(item),
                     // A fleet row can arrive before its card. Until the card is known, open the app rather than guessing
-                    // that this is an ordinary permission; a secret hand-off or sender-choice card must never gain a quick Allow.
+                    // that this is an ordinary permission; an outward card, secret hand-off or sender-choice card must
+                    // never gain a quick Allow (blocksQuickAllow covers outward previews and editable text, U1-V2).
                     needsFieldValues = card?.blocksQuickAllow ?: true,
                     secretHandoff = card?.isSecretHandoff ?: (item.kind == "permission"), createdAt = card?.createdAt)
             }

@@ -64,8 +64,6 @@ func PlacementHitText(lang i18n.Lang, h PlacementHitView) string {
 		return i18n.T(lang, "assistant-tasks.placement_hit_pending")
 	case "machine_blocked_by_scheduler":
 		return i18n.T(lang, "assistant-tasks.placement_hit_blocked")
-	case "hub_excluded":
-		return i18n.T(lang, "assistant-tasks.placement_hit_hub_excluded")
 	case "hub_required":
 		return i18n.T(lang, "assistant-tasks.placement_hit_hub_required")
 	case "not_candidate":
@@ -100,6 +98,12 @@ func PlacementHitText(lang i18n.Lang, h PlacementHitView) string {
 			"launcher": PlacementArg(h.args, "launcher", "unknown"),
 			"kind":     PlacementArg(h.args, "kind", "unhealthy"),
 		})
+	case "pipeline_stage_incompatible":
+		return i18n.T(lang, "assistant-tasks.placement_hit_pipeline_stage_incompatible", i18n.Args{
+			"stage":  PlacementArg(h.args, "stage", "?"),
+			"role":   PlacementArg(h.args, "role", "unknown"),
+			"reason": PlacementArg(h.args, "reason", "unavailable"),
+		})
 	case "no_resources":
 		return i18n.T(lang, "assistant-tasks.placement_hit_no_resources")
 	case "manifest_unavailable":
@@ -127,6 +131,10 @@ func PlacementHitText(lang i18n.Lang, h PlacementHitView) string {
 			"required": PlacementArg(h.args, "required", "unknown"),
 			"actual":   PlacementArg(h.args, "actual", "none"),
 		})
+	case "candidate_cooldown":
+		return i18n.T(lang, "assistant-tasks.placement_hit_candidate_cooldown")
+	case "workspace_prepared":
+		return i18n.T(lang, "assistant-tasks.placement_hit_workspace_prepared")
 	default:
 		return h.key
 	}

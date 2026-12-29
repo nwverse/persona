@@ -18,7 +18,7 @@ import (
 
 // Ordered backup model chains for kind=launcher purposes.
 //
-// Each editable launcher purpose (assistant, agent.new, inbox.agent, lark.agent, larkx.guest,
+// Each editable launcher purpose (assistant, agent.new, inbox.agent, lark.agent, larkx.guest, larkx.guest.agent,
 // meeting.room, review.code, assistant.main, assistant.supervise, owner_words.progress, task.*)
 // may optionally store an ordered list of backup (provider, model, effort) bindings on its
 // ModelRecord.Fallbacks. When unset (the default), runtime resolution is unchanged.
@@ -394,7 +394,7 @@ func (c *Component) LauncherCandidates(ctx context.Context, id string) ([]assist
 	if len(backups) == 0 {
 		return []assistantwire.ModelBinding{primary}, nil
 	}
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	candidates := c.buildLauncherCandidateBindings(ctx, p, primary, backups, providers)
 	if len(candidates) <= 1 {
 		return candidates, nil
@@ -567,6 +567,9 @@ func (c *Component) launcherCandidateEligible(
 			break
 		}
 	}
+	if managedEntry != nil && !c.RegisteredOn(*managedEntry, machine) {
+		managedEntry = nil // a local launcher not registered there: the computer's own by that name, if any
+	}
 	if managedEntry != nil {
 		if managedEntry.Kind == proto.KindFallback || (managedEntry.Kind == "api" && !MessagesAPI(managedEntry.API)) {
 			return "", false
@@ -637,7 +640,7 @@ func (c *Component) selectLauncherBackupCandidate(ctx context.Context, p ModelPu
 	if len(backups) == 0 || primary.Provider == "" {
 		return primary, launcherBackupSelection{}
 	}
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	candidates := c.buildLauncherCandidateBindings(ctx, p, primary, backups, providers)
 	if len(candidates) <= 1 {
 		return primary, launcherBackupSelection{}
@@ -663,7 +666,7 @@ func (c *Component) selectLauncherBackupCandidate(ctx context.Context, p ModelPu
 	primaryHere, primaryHereKnown := here, hereKnown
 	if primaryName, ok := strings.CutPrefix(strings.TrimSpace(primary.Provider), "launcher."); ok && primaryName != "" && slices.Contains(hidden, primaryName) {
 		primaryCtx = withAddedUnhidden(ctx, primaryName)
-		primaryProviders = c.ModelProviders(primaryCtx)
+		primaryProviders = c.launcherProviders(primaryCtx)
 		if machine != "" {
 			primaryHere, primaryHereKnown = c.LaunchersHere(primaryCtx, machine)
 		}
@@ -749,11 +752,25 @@ func (c *Component) selectLauncherBackupCandidate(ctx context.Context, p ModelPu
 				}
 			}
 		}
-		if !localBlocked && !isProbe && machine != "" && cand.Model != "" {
-			if capUntil, cooling := c.ModelCapacityCooldown(ctx, machine, ln, "", cand.Model, now); cooling {
-				localBlocked = true
-				if capUntil.After(localUntil) {
-					localUntil = capUntil
+		if !localBlocked && !isProbe && machine != "" {
+			candScope, candHereModel := "", ""
+			if candHereKnown {
+				if hIdx := slices.IndexFunc(candHere, func(l proto.Launcher) bool { return l.Name == ln }); hIdx >= 0 {
+					candScope = candHere[hIdx].QuotaScope
+					candHereModel = strings.TrimSpace(candHere[hIdx].Model)
+				}
+			}
+			candScope = cmp.Or(candScope, c.LauncherQuotaScope(ctx, machine, ln))
+			capModel := cand.Model
+			if capModel == "" {
+				capModel = cmp.Or(c.cachedLauncherDefaultModel(ctx, machine, ln), candHereModel)
+			}
+			if capModel != "" {
+				if capUntil, cooling := c.ModelCapacityCooldown(ctx, machine, ln, candScope, capModel, now); cooling {
+					localBlocked = true
+					if capUntil.After(localUntil) {
+						localUntil = capUntil
+					}
 				}
 			}
 		}

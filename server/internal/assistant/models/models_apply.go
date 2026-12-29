@@ -214,7 +214,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 			b.Model = "" // the parent explicitly ran without a model override
 		}
 	}
-	if id != "agent.new" {
+	if id != "agent.new" && id != PurposeLarkxGuestAgent {
 		if rt, _ := params["runtime"].(string); rt == "agentsdk" || rt == "cli" {
 			delete(params, "runtime")
 		}
@@ -232,7 +232,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 	}
 	if effort, _ := params["effort"].(string); strings.TrimSpace(effort) != "" {
 		b.Effort = strings.TrimSpace(effort)
-	} else if native, _ := params["launcher_default_effort"].(bool); id == "agent.new" && native && launcher != "" {
+	} else if native, _ := params["launcher_default_effort"].(bool); (id == "agent.new" || id == PurposeLarkxGuestAgent) && native && launcher != "" {
 		b.Effort = ""
 	} else if modelOverridden {
 		// An explicit model override different from the purpose's configured model must not inherit that
@@ -252,6 +252,7 @@ func (c *Component) applyBinding(ctx context.Context, id string, p ModelPurpose,
 // fallbacks (the background supervisor's) choose instead, with the speed of a role's pick and backup selection state.
 // When pinProvider is non-empty, launcher backup failover only considers candidates sharing pinProvider.
 func (c *Component) purposeBinding(ctx context.Context, id string, p ModelPurpose, unpicked, claimProbe bool, pinProvider string) (b assistantwire.ModelBinding, speed string, sel launcherBackupSelection, err error) {
+	ctx = c.withVisitorsHidden(ctx, id)
 	var record *ModelRecord
 	if id == PurposeSupervise || id == kb.PurposeMeetingRoom {
 		read, err := c.ModelRecord(ctx, id)
@@ -431,7 +432,19 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	for _, provider := range c.StoredLaunchers(ctx) {
 		if provider.Name == name && b.Model == "" {
 			if model, unlisted := UnlistedGatewayModel(provider, ""); unlisted {
-				return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				if refreshed := c.refreshExpiredGatewayCatalog(ctx, provider); refreshed.GatewayCatalog != provider.GatewayCatalog {
+					model, unlisted = UnlistedGatewayModel(refreshed, "")
+				}
+				if unlisted {
+					return i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": provider.Name, "model": model})
+				}
+			}
+			if params["session_id"] == nil && paramString(params, "resume_session_id") == "" {
+				if picked, err := c.resolveManagedCodexDefaultModel(ctx, provider); err != nil {
+					return err
+				} else if picked != "" {
+					b.Model = picked
+				}
 			}
 		}
 		// A direct API provider speaking Messages starts Claude on its gateway (node, contract #2455 §2);
@@ -443,6 +456,13 @@ func (c *Component) FinishModel(ctx context.Context, id string, params map[strin
 	params["launcher"] = name
 	if b.Model != "" {
 		params["model"] = b.Model
+		if turn, hasTurn := params["exec"].(proto.ExecTurn); hasTurn && turn.WireModel == "" {
+			turn.WireModel = b.Model
+			if turn.Spec.Model == "" {
+				turn.Spec.Model = b.Model
+			}
+			params["exec"] = turn
+		}
 	}
 	if proto.IsOrchestratorModelID(b.Model) {
 		b.Effort = ""
@@ -530,7 +550,7 @@ func (c *Component) resolveFallbackLauncherBinding(ctx context.Context, purposeI
 		accounts = dev.UsageAccounts(ctx)
 	}
 	now := time.Now()
-	providers := c.ModelProviders(ctx)
+	providers := c.launcherProviders(ctx)
 	type evaluatedTarget struct {
 		target proto.FallbackTarget
 		reason string

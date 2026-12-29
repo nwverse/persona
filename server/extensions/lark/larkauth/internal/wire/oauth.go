@@ -41,6 +41,17 @@ type Credentials struct {
 	Scope            string `json:"scope"`
 }
 
+// Endpoint is the address of an app's event long connection and the client settings that came with it, in seconds.
+type Endpoint struct {
+	URL          string `json:"URL"`
+	ClientConfig struct {
+		ReconnectCount    int `json:"ReconnectCount"`
+		ReconnectInterval int `json:"ReconnectInterval"`
+		ReconnectNonce    int `json:"ReconnectNonce"`
+		PingInterval      int `json:"PingInterval"`
+	} `json:"ClientConfig"`
+}
+
 // Token is the issued pair and the identity read with its access token.
 type Token struct {
 	AccessToken, RefreshToken   string
@@ -107,11 +118,12 @@ func (i ConfigureIssue) Valid() bool {
 type Configuration struct {
 	Configured, Published, Skipped bool
 	Issue                          ConfigureIssue
+	Code                           int
 }
 
 type RedirectReport struct {
 	Configured, Published, Awaiting bool
-	MissingPatch                    bool
+	MissingPatch, Transient         bool
 	ConsoleURL, Detail              string
 }
 
@@ -144,4 +156,10 @@ type Error struct {
 
 func (e *Error) Error() string {
 	return "lark " + e.Op + ": " + string(e.Kind) + " " + e.Msg
+}
+
+// BotInfo is the app bot's identity on the platform.
+type BotInfo struct {
+	OpenID  string `json:"open_id"`
+	AppName string `json:"app_name"`
 }

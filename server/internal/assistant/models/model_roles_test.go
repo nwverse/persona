@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -36,7 +37,15 @@ func (s *profileRouteTestStore) PutSettings(ctx context.Context, values map[stri
 
 type profileRouteTestHost struct {
 	*reviewCodeHost
-	store *profileRouteTestStore
+	store     *profileRouteTestStore
+	onAppCall func(appID, method string)
+}
+
+func (h *profileRouteTestHost) AppCall(ctx context.Context, app, method string, params, out any) error {
+	if h.onAppCall != nil {
+		h.onAppCall(app, method)
+	}
+	return h.reviewCodeHost.AppCall(ctx, app, method, params, out)
 }
 
 func (h *profileRouteTestHost) Store() platform.Store                           { return h.store }
@@ -393,31 +402,36 @@ func TestModelRoleReadonlyAndDelegationRoundTrip(t *testing.T) {
 	}
 
 	catalog := read()
-	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","permission_mode":"plan","readonly":true,"delegation_mode":"always"}`, catalog.Revision), http.StatusOK)
+	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","permission_mode":"plan","readonly":true,"delegation_mode":"always","briefing_style":"outcome"}`, catalog.Revision), http.StatusOK)
 	role := read().Roles["guarded"]
-	if !role.Readonly || role.Delegation() != assistantwire.DelegationModeAlways || role.PermissionMode != "plan" {
+	if !role.Readonly || role.Delegation() != assistantwire.DelegationModeAlways || role.PermissionMode != "plan" || role.BriefingStyle != assistantwire.BriefingStyleOutcome {
 		t.Fatalf("saved role contract = %+v", role)
 	}
 
 	// An older client that does not know the fields keeps them.
 	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","model":"m2"}`, read().Revision), http.StatusOK)
 	role = read().Roles["guarded"]
-	if !role.Readonly || role.Delegation() != assistantwire.DelegationModeAlways || role.Model != "m2" {
+	if !role.Readonly || role.Delegation() != assistantwire.DelegationModeAlways || role.Model != "m2" || role.BriefingStyle != assistantwire.BriefingStyleOutcome {
 		t.Fatalf("omitted role contract fields were not preserved: %+v", role)
 	}
 
 	revision := read().Revision
 	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","delegation_mode":"sometimes"}`, revision), http.StatusBadRequest)
+	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","briefing_style":"verbose"}`, revision), http.StatusBadRequest)
 	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","readonly":true,"permission_mode":"bypassPermissions"}`, revision), http.StatusBadRequest)
 	if w := h.do(http.MethodPut, "/api/v1/model-roles/supervise",
 		fmt.Sprintf(`{"revision":%d,"launcher":"claude","readonly":true}`, revision)); w.Code != http.StatusBadRequest {
 		t.Fatalf("read-only supervisor: %d %s", w.Code, w.Body.String())
 	}
 
-	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","readonly":false,"delegation_mode":"prefer"}`, read().Revision), http.StatusOK)
+	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","readonly":false,"delegation_mode":"prefer","briefing_style":"guided"}`, read().Revision), http.StatusOK)
 	role = read().Roles["guarded"]
-	if role.Readonly || role.DelegationMode != "" {
-		t.Fatalf("role contract was not cleared: %+v", role)
+	if role.Readonly || role.DelegationMode != "" || role.BriefingStyle != assistantwire.BriefingStyleGuided {
+		t.Fatalf("role contract was not reset: %+v", role)
+	}
+	put(fmt.Sprintf(`{"revision":%d,"launcher":"claude","briefing_style":""}`, read().Revision), http.StatusOK)
+	if role = read().Roles["guarded"]; role.BriefingStyle != "" {
+		t.Fatalf("briefing style was not cleared: %+v", role)
 	}
 }
 
@@ -563,4 +577,32 @@ func TestModelProfilePutCrossVersionTolerantDecoding(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestModelRolesSkipsVoicePluginRPC(t *testing.T) {
+	c, h := newProfileRouteTestComponent(t)
+	var voiceCalls atomic.Int64
+	h.onAppCall = func(appID, method string) {
+		if appID == assistantwire.AppPlugins && method == assistantwire.PluginsVoice {
+			voiceCalls.Add(1)
+		}
+	}
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/model-roles", nil)
+	h.mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/model-roles = %d %s", rec.Code, rec.Body.String())
+	}
+	if got := voiceCalls.Load(); got != 0 {
+		t.Fatalf("GET /api/v1/model-roles called plugins.voice %d times, want 0", got)
+	}
+	// Sanity check: modelRolesView still populated default built-in supervise role.
+	var view modelRolesView
+	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("unmarshal view: %v", err)
+	}
+	if _, ok := view.Roles[SuperviseRole]; !ok {
+		t.Fatalf("missing %s role in view: %+v", SuperviseRole, view.Roles)
+	}
+	_ = c
 }

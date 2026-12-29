@@ -575,9 +575,36 @@ var agentRoutes = []string{
 	"GET /api/v1/sessions/{mid}/{sid}/review",
 	"POST /api/v1/sessions/{mid}/{sid}/unread-delivery",
 	"POST /api/v1/sessions/{mid}/{sid}/unread-promote",
+	"POST /api/v1/sessions/{mid}/{sid}/snooze",
+	"DELETE /api/v1/sessions/{mid}/{sid}/snooze",
 }
 
 func init() { Routes = append(Routes, agentRoutes...) }
+
+// CommunicationAuthorizationID identifies a standing grant for one agent.
+type CommunicationAuthorizationID string
+
+// AgentSendInput holds the agent_send arguments shared by admission, the approval card and delivery.
+type AgentSendInput struct {
+	CommunicationAuthorizationID CommunicationAuthorizationID `json:"communication_authorization_id"`
+	Machine                      string                       `json:"machine"`
+	SessionID                    wireids.SessionID            `json:"session_id"`
+	Text                         string                       `json:"text"`
+	Effort                       string                       `json:"effort"`
+	InboxItem                    string                       `json:"inbox_item"`
+	// DismissNotice: close a notice that Enter only closes (no options) before sending; any other dialog
+	// still refuses the send.
+	DismissNotice bool `json:"dismiss_notice"`
+	// Attachments: the user's pictures and files, by their paths on this conversation's computer (#2437).
+	Attachments []string `json:"attachments"`
+	// Resume: resume a stopped agent with its context, as the user's Resume does, with ResumeWhy said to the
+	// user (agent_resume.go, #8099). Ignored for an agent that runs.
+	Resume    bool   `json:"resume"`
+	ResumeWhy string `json:"resume_why"`
+	// ResumeTodoID: with resume, re-link this stopped agent onto the still-open to-do it last worked on,
+	// instead of adopting it as a new task (agent_resume.go, #13192).
+	ResumeTodoID wireids.TodoID `json:"todo_id"`
+}
 
 // AgentStartInput holds the launch arguments shared across runtime choices.
 type AgentStartInput struct {

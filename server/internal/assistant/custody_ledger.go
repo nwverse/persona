@@ -106,9 +106,7 @@ func (s *Service) custodyParentKind(ctx context.Context, machine, session string
 		return db.CustodyParentAgent
 	}
 	key := [2]string{machine, session}
-	s.fleet.subagentsMu.RLock()
-	_, launched := s.fleet.subagents[key]
-	s.fleet.subagentsMu.RUnlock()
+	launched := s.fleet.subagents.Has(key[0], key[1])
 	s.todos.mu.RLock()
 	_, working := s.todos.activeBySession[key]
 	s.todos.mu.RUnlock()
@@ -251,7 +249,7 @@ func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
 		_, _, external, err := s.externalAgentOriginOf(ctx, "", id)
 		source, _, _, _, _, sourceErr := s.conversationOriginOf(ctx, "", id)
 		return guest || origin == OriginInbox || external || err != nil || sourceErr != nil ||
-			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != ""
+			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
 	}).Shared(&s.directions.seats, cfg.Leaders, func(ctx context.Context, add func(string, string, string)) {
 		for _, e := range s.tracks(ctx) {
 			if !e.Archived {

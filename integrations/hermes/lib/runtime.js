@@ -5,7 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createRuntime, interactionId, light, page, RpcError } from '../../runtime-sdk/index.js'
 import { HermesAcp } from './acp.js'
 import { identities, nativeID, personaID, profileHome } from './identity.js'
-import { addItem, applyUpdate, flush, isUserText, reconcileReplay, restoreFailures, toolInput, toolName, transcript } from './items.js'
+import { addItem, applyUpdate, flush, isUserText, permissionTool, reconcileReplay, restoreFailures, transcript } from './items.js'
 
 const RUNTIME = 'hermes'
 const LABEL = 'Hermes Agent'
@@ -62,9 +62,9 @@ export function createHermesRuntime({
     socketPath, retryMs, log,
   })
 
-  function worker(cwd, s) {
+  function worker(cwd, s, before) {
     const acp = new HermesAcp({
-      bin: executable, cwd, env: s ? profileEnv : { ...profileEnv, HERMES_ACP_SKIP_CONFIGURED_MCP: '1' },
+      bin: executable, before, cwd, env: s ? profileEnv : { ...profileEnv, HERMES_ACP_SKIP_CONFIGURED_MCP: '1' },
       onUpdate: (params) => {
         if (s?.acp === acp && params?.sessionId === s.raw && params.update) onUpdate(s, params.update, params)
       },
@@ -73,8 +73,9 @@ export function createHermesRuntime({
         if (s?.acp === acp) {
           keepWorker(s)
           s.acp = undefined
+          tellWorker(s, 0)
           s.turn?.abort.abort()
-          if (!s.turn && !s.persisted && sessions.has(s.id)) {
+          if (!s.turn && !s.persisted && sessions.get(s.id) === s) {
             s.status = 'offline'
             rt.sessionsChanged()
           }
@@ -84,7 +85,13 @@ export function createHermesRuntime({
       },
     })
     workers.add(acp)
+    if (s && sessions.get(s.id) === s) tellWorker(s, acp.child?.pid)
     return acp
+  }
+
+  // Each session has a worker of its own, which the node tells its commands by (0: none any more).
+  function tellWorker(s, pid) {
+    if (s.id && Number.isSafeInteger(pid)) rt.sessionPid(s.id, pid)
   }
 
   function state(raw, cwd, info = {}) {
@@ -218,6 +225,7 @@ export function createHermesRuntime({
     if (s.acp === acp) {
       keepWorker(s)
       s.acp = undefined
+      tellWorker(s, 0)
     }
     void acp.stop().catch(() => log('Could not stop a retired Hermes worker'))
   }
@@ -228,12 +236,17 @@ export function createHermesRuntime({
     keepWorker(s)
     if (s.acp) discardWorker(s, s.acp)
     s.loading = (async () => {
-      if (stopped) throw new Error('Hermes runtime has stopped')
+      const ensureCurrent = () => {
+        if (stopped) throw new Error('Hermes runtime has stopped')
+        if (sessions.get(s.id) !== s) throw new RpcError('Hermes session not found', 'not_found')
+      }
+      ensureCurrent()
+      const before = await rt.visitorRun(s.id)
       if (!s.persisted) await scan()
-      if (stopped) throw new Error('Hermes runtime has stopped')
+      ensureCurrent()
       if (!s.persisted) throw new RpcError('Hermes has no saved transcript for this session', 'not_found')
       const loadedUpdated = s.updated
-      const acp = worker(s.cwd, s)
+      const acp = worker(s.cwd, s, before)
       s.acp = acp
       s.replay = transcript()
       // The catalog's persisted updatedAt is the stable fallback stamp for replayed items whose
@@ -242,7 +255,9 @@ export function createHermesRuntime({
       if (Number.isFinite(fallbackMs)) s.replay.fallbackTs = fallbackMs
       try {
         await acp.initialize()
+        ensureCurrent()
         const result = await acp.call('session/load', { sessionId: s.raw, cwd: s.cwd, mcpServers: [] })
+        ensureCurrent()
         if (!result) throw new RpcError('Hermes could not load this session', 'not_found')
         flush(s.replay)
         s.model = result.models?.currentModelId ?? s.model
@@ -263,7 +278,7 @@ export function createHermesRuntime({
       }
     })().finally(() => {
       s.loading = undefined
-      scheduleIdle(s)
+      if (sessions.get(s.id) === s) scheduleIdle(s)
     })
     return s.loading
   }
@@ -294,12 +309,18 @@ export function createHermesRuntime({
     return { to_seq: (await content(s)).length, history: s.history }
   }
 
-  function publish(s, fromSeq) {
+  function publish(s, fromSeq, updatedItem) {
     const toSeq = s.content.items.length
     s.rev++
-    rt.append(s.id, {
-      items: s.content.items.slice(fromSeq).map(light), fromSeq, toSeq, history: s.history,
-    })
+    if (updatedItem) {
+      // Keep the old cursor so the SDK can merge a terminal result into this batch.
+      rt.append(s.id, { items: [light(updatedItem)], toSeq: fromSeq, history: s.history, update: true })
+    }
+    if (!updatedItem || toSeq > fromSeq) {
+      rt.append(s.id, {
+        items: s.content.items.slice(fromSeq).map(light), fromSeq, toSeq, history: s.history,
+      })
+    }
     rt.sessionsChanged()
   }
 
@@ -318,7 +339,7 @@ export function createHermesRuntime({
     if (!turn?.dispatched || !s.content) return
     const before = s.content.items.length
     const previous = s.content.segment
-    applyUpdate(s.content, update, false, envelope)
+    const updatedItem = applyUpdate(s.content, update, false, envelope)
     const segment = s.content.segment
     if (previous?.kind === 'text' && segment?.kind !== 'text') {
       turn.livePrefix = ''
@@ -328,7 +349,7 @@ export function createHermesRuntime({
       if (previous?.kind === 'text' && previous !== segment) turn.livePrefix += previous.text
       rt.stream(s.id, turn.livePrefix + segment.text)
     }
-    if (s.content.items.length !== before) publish(s, before)
+    if (updatedItem || s.content.items.length !== before) publish(s, before, updatedItem)
   }
 
   async function permission(s, params) {
@@ -336,9 +357,10 @@ export function createHermesRuntime({
     const call = params?.toolCall
     const options = params?.options
     if (params?.sessionId !== s.raw || !turn || !call?.toolCallId || !Array.isArray(options)) return cancelled
+    const tracked = s.content?.activeTools.get(call.toolCallId)
     const response = await rt.ask({
       id: interactionId(RUNTIME, s.id, 'permission', `${turn.key}:${call.toolCallId}`), kind: 'permission', session_id: s.id,
-      tool_name: toolName(call), tool_input: toolInput(call), summary: call.title,
+      ...permissionTool(call, tracked),
     }, { signal: turn.abort.signal })
     if (turn.abort.signal.aborted || response?.dismiss) return cancelled
     const selected = options.find((option) => option.kind === (response?.allow ? 'allow_once' : 'reject_once'))
@@ -352,10 +374,11 @@ export function createHermesRuntime({
       throw new RpcError('An existing workspace directory is required', 'invalid_params')
     }
     const cwd = resolve(params.cwd)
+    const before = await rt.visitorRun(params.session_id)
     if (stopped) throw new Error('Hermes runtime has stopped')
     // Bind handlers when session/new gives us the worker's native session ID.
     const s = state('', cwd, { updatedAt: now() })
-    const acp = worker(cwd, s)
+    const acp = worker(cwd, s, before)
     s.acp = acp
     let identitySaved = false
     try {
@@ -382,6 +405,7 @@ export function createHermesRuntime({
       s.starting = true
       nativeSessions.set(s.raw, s)
       sessions.set(s.id, s)
+      tellWorker(s, acp.child?.pid)
       await saved.save(s.raw, s.id)
       identitySaved = true
       if (stopped || acp.closed) throw new Error('Hermes ACP disconnected during startup')
@@ -398,11 +422,21 @@ export function createHermesRuntime({
       rt.sessionsChanged()
       return { session: row(s) }
     } catch (error) {
+      const wasPublished = sessions.get(s.id) === s && !s.starting
       keepWorker(s)
-      if (sessions.get(s.id) === s) sessions.delete(s.id)
+      const currentAcp = s.acp
+      s.acp = undefined
+      if (sessions.get(s.id) === s) {
+        sessions.delete(s.id)
+        tellWorker(s, 0)
+      }
       if (nativeSessions.get(s.raw) === s) nativeSessions.delete(s.raw)
       if (identitySaved) await saved.remove(s.raw).catch(() => log('Could not remove a rolled-back Hermes session identity'))
-      await acp.stop()
+      if (wasPublished && !stopped) rt.sessionsChanged()
+      await Promise.all([
+        acp.stop(),
+        currentAcp && currentAcp !== acp ? currentAcp.stop() : undefined,
+      ])
       throw error
     }
   }

@@ -3,6 +3,7 @@ package maincompact
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,9 +34,10 @@ func (s StateSnapshot) LastTokens() int           { return s.lastTokens }
 func (s StateSnapshot) PeakTokens() int           { return s.peakTokens }
 func (s StateSnapshot) LastTokenChangeRev() int64 { return s.lastTokenChangeRev }
 
-// maxTrackedSessions bounds the per-session watermark map now that the book tracks the main
-// conversation and every current direction lead (not main alone). A switch of the main chat or
-// leaders over time must not grow the map without limit; in-flight sessions are never evicted.
+// maxTrackedSessions bounds the per-session watermark map. The book notes the input and turn ends of every
+// conversation (autocompact.NoteInput reads nothing to tell which ones automatic compaction tracks), and the tracked
+// ones change over time, so the map must not grow without limit; evictIdleLocked chooses what goes. The book lives in
+// memory only and starts empty after a restart.
 const maxTrackedSessions = 128
 
 // Book tracks per-session watermarks, in-flight compaction state, cooldowns, and timing guards
@@ -70,6 +72,8 @@ type timeOutput struct {
 }
 
 type state struct {
+	epoch int64
+
 	// Transcript Item.Seq watermarks (strictly from session.items probes; never mixed with Session.Rev).
 	baselineSeq        int64
 	baselineKnown      bool
@@ -106,6 +110,9 @@ type state struct {
 	lastInputAt          time.Time
 	inputPending         bool
 	sawWorkingSinceInput bool
+
+	// touched is when the entry was last used (stateLocked); eviction drops the least recently touched first.
+	touched time.Time
 
 	inFlight          bool
 	startedAt         time.Time
@@ -260,32 +267,55 @@ func (b *Book) stateLocked(ref Ref) *state {
 		b.bySession[ref] = st
 		b.evictIdleLocked(ref)
 	}
+	st.touched = b.clockLocked()
 	return st
 }
 
-// evictIdleLocked drops finished, never-in-flight entries to keep the map bounded as the set of
-// main and leader conversations changes. It never evicts the ref being created or a session whose
-// compaction is in flight, so a tracked completion can still clear the latch.
+// evictIdleLocked keeps the map at most maxTrackedSessions entries, never evicting keep (the entry being created). It
+// evicts first the entries no tracked-only path has observed (ObserveSessions and TryCompact run only for the
+// conversations automatic compaction tracks, and mark what they see observed), least recently touched first; then
+// observed entries, least recently touched first. An entry whose compaction is in flight goes only when every other
+// entry is in flight too, least recently touched first, so the map stays bounded.
 func (b *Book) evictIdleLocked(keep Ref) {
-	if len(b.bySession) <= maxTrackedSessions {
-		return
-	}
-	for k, st := range b.bySession {
-		if k == keep || st.inFlight {
-			continue
+	for len(b.bySession) > maxTrackedSessions {
+		// One pass keeps the least recently touched entry of each tier: 0 unobserved and not in flight, 1 observed and
+		// not in flight, 2 in flight.
+		var best [3]Ref
+		var at [3]time.Time
+		var found [3]bool
+		for ref, st := range b.bySession {
+			if ref == keep {
+				continue
+			}
+			tier := 2
+			if !st.inFlight {
+				tier = 1
+				if !st.observed {
+					tier = 0
+				}
+			}
+			if !found[tier] || touchedBefore(st.touched, ref, at[tier], best[tier]) {
+				best[tier], at[tier], found[tier] = ref, st.touched, true
+			}
 		}
-		delete(b.bySession, k)
-		if len(b.bySession) <= maxTrackedSessions {
+		tier := slices.Index(found[:], true)
+		if tier < 0 {
 			return
 		}
+		delete(b.bySession, best[tier])
 	}
-	// Every other entry is in flight: drop the oldest non-essential one anyway to stay bounded.
-	for k := range b.bySession {
-		if k != keep {
-			delete(b.bySession, k)
-			return
-		}
+}
+
+// touchedBefore reports whether an entry touched at a with ref goes before one touched at bt with bref: the earlier
+// touch first, then by machine and session.
+func touchedBefore(a time.Time, ref Ref, bt time.Time, bref Ref) bool {
+	if !a.Equal(bt) {
+		return a.Before(bt)
 	}
+	if ref.machine != bref.machine {
+		return ref.machine < bref.machine
+	}
+	return ref.session < bref.session
 }
 
 // NoteInput records that new input was accepted for ref so a settled idle check
@@ -303,8 +333,8 @@ func (b *Book) NoteInput(ref Ref) {
 	b.mu.Unlock()
 }
 
-// NoteTurnEnded records that a main-conversation turn finished so settled and delayed-export
-// idle checks know when the turn ended.
+// NoteTurnEnded records that a conversation's turn finished (any conversation: autocompact notes them all) so settled
+// and delayed-export idle checks know when the turn ended.
 func (b *Book) NoteTurnEnded(ref Ref) {
 	b.mu.Lock()
 	st := b.stateLocked(ref)
@@ -413,6 +443,19 @@ func (b *Book) ObserveSessions(ref Ref, list []proto.Session) (compactionFinishe
 	return compactionFinished, scheduleDelayed
 }
 
+type segmentEpochKey struct{}
+
+// WithSegmentEpoch pins an idle check and its dispatch to the same conversation epoch.
+func WithSegmentEpoch(ctx context.Context, epoch int64) context.Context {
+	return context.WithValue(ctx, segmentEpochKey{}, epoch)
+}
+
+// SegmentEpoch reports the epoch pinned by an automatic check, absent for manual compaction.
+func SegmentEpoch(ctx context.Context) (int64, bool) {
+	epoch, ok := ctx.Value(segmentEpochKey{}).(int64)
+	return epoch, ok
+}
+
 // TryCompact evaluates whether ref exceeds compaction thresholds and, if idle and eligible, silently triggers
 // assistant.compact through host. It returns whether callers should hold preemptible relays while compaction runs
 // and whether the manager tracks that compaction in-flight.
@@ -425,9 +468,23 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		return false, false
 	}
 
+	epoch, _ := SegmentEpoch(ctx)
 	b.mu.Lock()
 	now := b.clockLocked()
 	st := b.stateLocked(ref)
+	if epoch < st.epoch {
+		b.mu.Unlock()
+		return false, false
+	}
+	if epoch > 1 && epoch > st.epoch {
+		// The logical root keeps its activity guards, but transcript sequences,
+		// token samples and compaction attempts belong to the physical segment.
+		st = &state{lastInputAt: st.lastInputAt, lastTurnEndAt: st.lastTurnEndAt,
+			inputPending: st.inputPending, sawWorkingSinceInput: st.sawWorkingSinceInput,
+			pendingDelayedCheck: st.pendingDelayedCheck, delayedScheduled: st.delayedScheduled, touched: st.touched}
+		b.bySession[ref] = st
+	}
+	st.epoch = epoch
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -445,7 +502,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	now = b.clockLocked()
-	st = b.stateLocked(ref)
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -468,7 +524,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		pageItems, probeErr := host.ProbeItems(ctx, ref, ItemsLimit)
 		b.mu.Lock()
 		now = b.clockLocked()
-		st = b.stateLocked(ref)
 		window := effectiveContextWindow(st, sess)
 		plausible := int(sess.ContextTokens) > 0 && PlausibleContext(int(sess.ContextTokens), window)
 		effectiveFloor := st.baselineSeq
@@ -572,7 +627,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 		}
 		if sess.Compaction != nil && sess.Compaction.State == proto.CompactionRunning {
 			b.mu.Lock()
-			st = b.stateLocked(ref)
 			b.observeLocked(st, sess, b.clockLocked())
 			inFlight := st.inFlight
 			b.mu.Unlock()
@@ -585,7 +639,11 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	now = b.clockLocked()
-	st = b.stateLocked(ref)
+	// A concurrent check can replace the state while a probe is in progress.
+	if b.bySession[ref] != st {
+		b.mu.Unlock()
+		return false, false
+	}
 	b.observeLocked(st, sess, now)
 	if st.inFlight {
 		b.mu.Unlock()
@@ -619,7 +677,6 @@ func (b *Book) TryCompact(ctx context.Context, host Host, ref Ref, policy Policy
 
 	b.mu.Lock()
 	doneAt := b.clockLocked()
-	st = b.stateLocked(ref)
 	if err == nil {
 		// Stay inFlight until SessionsChanged reports CompactionDone/Failed (bounded by pendingTimeout),
 		// and enforce the minimum cooldown immediately so a fast completion cannot re-trigger at once.

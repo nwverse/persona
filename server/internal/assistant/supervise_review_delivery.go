@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/deployverify"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -32,6 +33,7 @@ func (s *Service) deliveryGateForMode(ctx context.Context, mode assistantwire.Co
 type reviewDelivery struct {
 	Gate             string                              `json:"gate,omitempty"`
 	ExternalDeploy   bool                                `json:"external_deploy,omitempty"`
+	DeliveryPRWaived bool                                `json:"delivery_pr_waived,omitempty"`
 	RepoRevision     *int64                              `json:"repo_revision,omitempty"`
 	Stage            *db.TodoReviewStage                 `json:"stage,omitempty"`
 	CompletionMode   assistantwire.CompletionMode        `json:"completion_mode,omitempty"`
@@ -55,20 +57,18 @@ func (p *reviewDelivery) checkCompletion(row db.TaskBriefRow, raw json.RawMessag
 	if err := json.Unmarshal(raw, &settings); err != nil {
 		return err
 	}
-	var brief taskBrief
-	if len(row.Brief) > 0 {
-		if err := json.Unmarshal(row.Brief, &brief.rec); err != nil {
-			return err
-		}
-		if err := json.Unmarshal(row.State, &brief.st); err != nil {
-			return err
-		}
+	brief, err := briefs.DecodeStored(row.Brief, row.State)
+	if err != nil {
+		return err
 	}
-	mode := brief.contract().CompletionMode
+	mode := brief.EffectiveContract().CompletionMode
 	if mode != p.CompletionMode || !taskapp.DeliveryGateCovers(p.Gate, taskapp.EffectiveDeliveryGate(deliveryGateOf(settings), mode)) {
 		return db.ErrTodoDeliveryChanged
 	}
 	if p.Gate == deliveryGateLive && p.ExternalDeploy != deployverify.Enabled(settings.ExternalDeployVerifiers) {
+		return db.ErrTodoDeliveryChanged
+	}
+	if p.DeliveryPRWaived && settings.PRValidation.RequireDeliveryPR() {
 		return db.ErrTodoDeliveryChanged
 	}
 	return nil
@@ -82,6 +82,7 @@ func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.
 	return &reviewDelivery{
 		Gate:             taskapp.EffectiveDeliveryGate(deliveryGateOf(profile.Value()), mode),
 		ExternalDeploy:   deployverify.Enabled(profile.Value().ExternalDeployVerifiers),
+		DeliveryPRWaived: !profile.Value().PRValidation.RequireDeliveryPR(),
 		CompletionMode:   mode,
 		RepoRevision:     revision,
 		Stage:            &db.TodoReviewStage{PR: t.PRURL, PRs: slices.Clone(t.PRs)},
@@ -93,13 +94,13 @@ func (s *Service) deliveryProof(ctx context.Context, t Todo, mode assistantwire.
 }
 
 func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery, error) {
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	mode := brief.CompletionModeNow
 	links, issues, excluded, revision, err := s.todoLinkedDeliveryRefs(ctx, t.ID, t.PRURL)
 	if err != nil {
 		return nil, err
 	}
-	prs := deliveryPRURLs(t, links, excluded)
+	prs := deliveryPRURLs(t, links, excluded, s.settings(ctx).PRValidation)
 	waiverID, waiver := taskapp.OwnerDeliveryWaiver(ctx, s.todoDB(), t.ID, t.CreatedAt, t.ReopenedAt)
 	proof, err := s.deliveryProof(ctx, t, mode, revision, prs, issues)
 	if err != nil {
@@ -107,7 +108,8 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 	}
 	proof.OwnerAttestation = taskapp.DecisionWaiverAttestation(waiverID)
 	gate := proof.Gate
-	if gate == deliveryGateOff && !taskapp.RequiresDeliveryPR(mode) {
+	requireDeliveryPR := taskapp.RequiresDeliveryPR(mode) && !proof.DeliveryPRWaived
+	if gate == deliveryGateOff && !requireDeliveryPR {
 		return proof, nil
 	}
 	readonly, err := s.readonlyStage(ctx, t.ID)
@@ -117,7 +119,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 	// Read-only tasks without declared work/completion modes keep legacy PR-reference cleanup:
 	// #33204 requires report_to_supervisor(kind=done, findings=[]) before acceptance, which stamps
 	// Phase and makes hasTaskRuntime() true even on legacy research tasks.
-	legacy := (!t.hasStructuredDelivery(brief) || (readonly && !brief.workModeDeclared() && !brief.CompletionModeNow.Valid() && t.WaitState == nil)) &&
+	legacy := (!t.hasStructuredDelivery(brief) || (readonly && !brief.WorkModeWasDeclared() && !brief.CompletionModeNow.Valid() && t.WaitState == nil)) &&
 		len(issues) == 0 && !slices.ContainsFunc(links, func(link repository.TaskLink) bool {
 		return !stageMirrorsLink(t.PRURL, t.PRs, link)
 	})
@@ -137,11 +139,14 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 			return s.qualifyDelivery(ctx, current)
 		}
 	}
-	if taskapp.RequiresDeliveryPR(mode) && len(prs) == 0 && !taskapp.DeliveryWaiverAllowsMissingPR(mode, waiver) {
-		if s.codeDelivery(ctx, t) {
+	if requireDeliveryPR && len(prs) == 0 {
+		if att, ok := taskapp.ResolveMissingPRAttestation(mode, s.liftingAttestation(t, proof), waiverID, waiver); ok {
+			proof.OwnerAttestation = att
+		} else if s.codeDelivery(ctx, t) {
 			return nil, fmt.Errorf("task %s requires a delivery PR for %s; bind the actual delivery and retry task_review", t.ID, mode)
+		} else {
+			s.logf("task %s: %s contract without a delivery PR: no sign of code delivery, so it needs none (#36757)", t.ID, mode)
 		}
-		s.logf("task %s: %s contract without a delivery PR: no sign of code delivery, so it needs none (#36757)", t.ID, mode)
 	}
 	for _, pr := range prs {
 		if err := s.verifyDeliveryPR(ctx, t.ID, pr, gate, mode, proof.ExternalDeploy); err != nil {
@@ -151,12 +156,8 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 				continue
 			}
 			if state := taskapp.NotLiveState(err); state == deployUnverified {
-				if att := s.liftingAttestation(t, proof); att != nil && taskapp.LiftableUnverified(mode, state, true, true) {
+				if att, ok := taskapp.ResolveUnverifiedAttestation(mode, state, true, s.liftingAttestation(t, proof), waiverID, waiver); ok {
 					proof.OwnerAttestation = att
-					continue
-				}
-				if taskapp.DeliveryWaiverLiftsUnverified(mode, state, true, waiver) {
-					proof.OwnerAttestation = taskapp.DecisionWaiverAttestation(waiverID)
 					continue
 				}
 			}
@@ -192,7 +193,7 @@ func (s *Service) qualifyDelivery(ctx context.Context, t Todo) (*reviewDelivery,
 // done_when asks for, a repository bound to it, or a change in a worker Agent's directory. Only observed facts count,
 // never a claim that the task has no code; a fact that cannot be read counts as code.
 func (s *Service) codeDelivery(ctx context.Context, t Todo) bool {
-	brief, _ := s.committedBriefOfTodo(t.ID)
+	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
 	asked := []string{t.Title, brief.Goal}
 	if t.Supervision != nil {
 		asked = append(asked, t.Supervision.DoneWhen...)

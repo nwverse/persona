@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -85,6 +86,18 @@ func probeInside(args []string) int {
 			resp.Body.Close()
 		}
 		say("get "+host, err)
+	}
+	// A host socket outside Run is allowed only when its exact file is mounted. Its containing directory stays hidden.
+	if len(args) > 3 {
+		for _, socketPath := range strings.Split(args[3], ",") {
+			c, err := net.DialTimeout("unix", socketPath, 2*time.Second)
+			say("connect host socket "+filepath.Base(socketPath), err)
+			if c != nil {
+				c.Close()
+			}
+		}
+		_, err := os.ReadFile(args[4])
+		say("read socket directory file", err)
 	}
 	// A service on the hub machine's loopback: Go's net/http never sends a loopback address through the proxy, so
 	// only LocalHost reaches it (#2942).
@@ -225,6 +238,55 @@ func TestDarwinProfile(t *testing.T) {
 	}
 }
 
+// TestDarwinHostSocketRules checks the profile text only; no macOS sandbox-exec run happens on Linux CI.
+func TestDarwinHostSocketRules(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	realState := filepath.Join(root, "state")
+	if err := os.MkdirAll(home, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(realState, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(home, ".persona")
+	if err := os.Symlink(realState, link); err != nil {
+		t.Fatal(err)
+	}
+	data, run := filepath.Join(realState, "data"), filepath.Join(realState, "run")
+	if err := os.MkdirAll(data, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(run, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(link, "session-bridge.sock")
+	if err := os.WriteFile(socket, []byte{}, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("HOME", home)
+	plan := Plan{Command: "/x/pkg/bin/notes", Pkg: "/x/pkg", Data: data, Run: run,
+		ProxyURL: "http://ext:c@127.0.0.1:40001", AllowedSockets: []string{socket}}
+	_, args, _ := Darwin(plan)
+	profile := args[1]
+	realSocket, err := filepath.EvalSymlinks(socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`(allow network-outbound (remote unix-socket (literal ` + strconv.Quote(realSocket) + `)))`,
+		`(allow file-read* (literal ` + strconv.Quote(realSocket) + `))`,
+		`(literal ` + strconv.Quote(link) + `)`,
+	} {
+		if !strings.Contains(profile, want) {
+			t.Errorf("missing %s in\n%s", want, profile)
+		}
+	}
+	if strings.Contains(profile, `(subpath `+strconv.Quote(realState)+`)`) {
+		t.Fatalf("the socket directory must not be allowed: %s", profile)
+	}
+}
+
 func TestProxyEnvSandboxMarker(t *testing.T) {
 	for _, proxy := range []string{"http://127.0.0.1:3128", ""} {
 		env := ProxyEnv(proxy)
@@ -296,6 +358,78 @@ func TestLinuxSandboxForReal(t *testing.T) {
 	}
 	if st := px.Stats("probe"); st.Allowed != 2 || st.Denied != 1 {
 		t.Errorf("proxy counts %+v", st)
+	}
+}
+
+// TestLinuxHostSocketForReal starts a socket in the manager data directory, outside the extension's Run directory.
+// The exact socket is reachable only when planned; another file in the same directory remains invisible, as do the
+// home directory and direct network.
+func TestLinuxHostSocketForReal(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux only")
+	}
+	sup := Probe()
+	if sup.Bwrap == "" {
+		t.Skip("no sandbox here: " + sup.Why)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { io.WriteString(w, "ok") }))
+	defer srv.Close()
+	target := strings.TrimPrefix(srv.URL, "http://")
+	px := testProxy(t, target)
+	port := localPort(t)
+	px.Register("probe", egress.Rule{Hosts: []string{"allowed.test", "127.0.0.1"}})
+	self, _ := os.Executable()
+	run, data, managerDir, home := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
+	proxySock := filepath.Join(run, "proxy.sock")
+	if err := px.ListenUnix("probe", proxySock); err != nil {
+		t.Fatal(err)
+	}
+	hostSocks := []string{
+		filepath.Join(managerDir, "session-bridge.sock"),
+		filepath.Join(managerDir, "audio-bridge.sock"),
+		filepath.Join(managerDir, "transcription-bridge.sock"),
+	}
+	for _, hostSock := range hostSocks {
+		ln, err := net.Listen("unix", hostSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+	}
+	peerFile := filepath.Join(managerDir, "bridge-token")
+	if err := os.WriteFile(peerFile, []byte("protected sibling"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fixture := filepath.Join(home, homeFixtureName)
+	if err := os.WriteFile(fixture, []byte("protected home"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	base := Plan{ID: "probe", Command: self, Args: []string{"probe", data, home, port, strings.Join(hostSocks, ","), peerFile},
+		Pkg: filepath.Dir(self), Data: data, Run: run, ProxySocket: proxySock, Self: self}
+	for _, allowed := range []bool{false, true} {
+		plan := base
+		if allowed {
+			plan.AllowedSockets = hostSocks
+		}
+		name, args, env := Linux(sup.Bwrap, plan)
+		cmd := exec.Command(name, args...)
+		cmd.Env = append(os.Environ(), env...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("allowed=%v: %v\n%s", allowed, err, out)
+		}
+		got := string(out)
+		for _, hostSock := range hostSocks {
+			want := "connect host socket " + filepath.Base(hostSock) + ": " + map[bool]string{false: "no", true: "yes"}[allowed]
+			if !strings.Contains(got, want) {
+				t.Errorf("allowed=%v: want %q in\n%s", allowed, want, got)
+			}
+		}
+		for _, want := range []string{"read socket directory file: no", "read home: no", "dial out: no"} {
+			if !strings.Contains(got, want) {
+				t.Errorf("allowed=%v: want %q in\n%s", allowed, want, got)
+			}
+		}
 	}
 }
 
@@ -413,21 +547,42 @@ func TestDarwinSandboxForReal(t *testing.T) {
 	}
 }
 
-// An extension's command-line programs (manifest.tools) are mounted read-only; without any nothing is added.
+// An extension's command-line programs (manifest.tools) and host-tool links (MachineTools) are mounted read-only;
+// without any nothing is added.
 func TestToolsMounted(t *testing.T) {
 	plan := Plan{ID: "notes", Command: "/x/pkg/bin/notes", Pkg: "/x/pkg", Data: "/x/data", Run: "/x/run", ProxySocket: "/x/run/p.sock",
-		Self: "/usr/local/bin/personad", Tools: "/x/tools/notes"}
+		Self: "/usr/local/bin/personad", Tools: "/x/tools/notes", MachineTools: "/x/machine-tools/notes"}
 	_, args, _ := Linux("/usr/bin/bwrap", plan)
-	if line := strings.Join(args, " "); !strings.Contains(line, "--ro-bind-try /x/tools/notes /x/tools/notes") {
-		t.Fatal(line)
+	line := strings.Join(args, " ")
+	for _, want := range []string{
+		"--ro-bind-try /x/tools/notes /x/tools/notes",
+		"--ro-bind-try /x/machine-tools/notes /x/machine-tools/notes",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("missing %q in %s", want, line)
+		}
 	}
-	plan.Tools = ""
-	if _, args, _ := Linux("/usr/bin/bwrap", plan); strings.Contains(strings.Join(args, " "), "/x/tools") {
+	if strings.Contains(line, "--bind /x/machine-tools/notes") {
+		t.Fatalf("machine-tools must be read-only: %s", line)
+	}
+	plan.Tools, plan.MachineTools = "", ""
+	if _, args, _ := Linux("/usr/bin/bwrap", plan); strings.Contains(strings.Join(args, " "), "/x/tools") || strings.Contains(strings.Join(args, " "), "/x/machine-tools") {
 		t.Fatal(args)
 	}
-	plan.Tools, plan.Data, plan.ProxyURL = "/x/tools/notes", t.TempDir(), "http://ext:c@127.0.0.1:40001"
-	if _, args, _ := Darwin(plan); !strings.Contains(args[1], `(allow file-read* (subpath "/x/tools/notes"))`) {
-		t.Fatal(args[1])
+	plan.Tools, plan.MachineTools, plan.Data, plan.ProxyURL = "/x/tools/notes", "/x/machine-tools/notes", t.TempDir(), "http://ext:c@127.0.0.1:40001"
+	_, args, _ = Darwin(plan)
+	for _, want := range []string{
+		`(allow file-read* (subpath "/x/tools/notes"))`,
+		`(allow file-read* (subpath "/x/machine-tools/notes"))`,
+	} {
+		if !strings.Contains(args[1], want) {
+			t.Fatalf("missing %q in\n%s", want, args[1])
+		}
+	}
+	for _, line := range strings.Split(args[1], "\n") {
+		if strings.Contains(line, "file-write*") && strings.Contains(line, "/x/machine-tools/notes") {
+			t.Fatalf("machine-tools must not be writable on Darwin:\n%s", args[1])
+		}
 	}
 }
 
