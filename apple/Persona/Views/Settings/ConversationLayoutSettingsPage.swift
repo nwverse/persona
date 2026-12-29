@@ -353,9 +353,6 @@ private struct PublicLayoutSettings: View {
     var body: some View {
         let reader = model.hub?.uiPlacementEditor
         let editor = reader?.editor(in: group.region)
-        let windowWide = ApplePlacementWindowGate.isWide(
-            localHorizontalSizeClassRegular: horizontalSizeClass == .regular,
-            duoRegularWindow: duoRegularWindow)
         let regularOnlyIDs = Set(ConversationHeaderPlacement.regularWidthOnlyIDs.map(\.rawValue))
         SettingsForm {
             LayoutPlacementStatus(editor: editor, id: "conversation-layout-status")

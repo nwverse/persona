@@ -807,15 +807,15 @@ struct CoreTaskDetailView: View {
         .padding(.top, Theme.Space.xs)
     }
 
-    /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
-    /// `Label`'s icon took the tint, invisible on the filled button.
-
     @ViewBuilder
     private func editQuickAction(_ detail: CoreTaskDetail) -> some View {
         if layout.isVisible(.edit) {
             editButton(detail)
         }
     }
+
+    /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
+    /// `Label`'s icon took the tint, invisible on the filled button.
 
     private func actionLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: Theme.Space.xs) {
