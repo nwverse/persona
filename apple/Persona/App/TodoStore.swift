@@ -1609,7 +1609,9 @@ final class TodoStore {
     func setSomeday(id: String, until: Date?, api injected: APIClient? = nil) async throws {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let domain = byID[id]?.domain ?? .personal
-        guard domain == .personal || api.taskRouteFeatures.personalTodosRoute == .legacy else {
+        guard domain == .personal
+                || api.taskRouteFeatures.personalTodosRoute == .legacy
+                || api.taskRouteFeatures.personalTodosRoute == .unknown else {
             throw TodoDomainUnsupportedError(operation: "someday")
         }
         try await confirmed(id, api: api) { try await $0.setSomeday(id: id, until: until, domain: domain) }
@@ -1618,7 +1620,8 @@ final class TodoStore {
     func clearSomeday(id: String, api injected: APIClient? = nil) async throws {
         guard let api = client(for: id, injected) else { throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]")) }
         let domain = byID[id]?.domain ?? .personal
-        if domain == .task, api.taskRouteFeatures.personalTodosRoute != .legacy,
+        if domain == .task,
+           api.taskRouteFeatures.personalTodosRoute == .module || api.taskRouteFeatures.personalTodosRoute == .disabled,
            byID[id]?.hasActiveSomeday() != true {
             throw TodoDomainUnsupportedError(operation: "someday")
         }
@@ -1685,6 +1688,7 @@ final class TodoStore {
             }
         case .someday(let on):
             let legacyRoutes = api.taskRouteFeatures.personalTodosRoute == .legacy
+            || api.taskRouteFeatures.personalTodosRoute == .unknown
             if on {
                 guard rowDomain == .personal || legacyRoutes else { throw TodoDomainUnsupportedError(operation: "someday") }
             } else {

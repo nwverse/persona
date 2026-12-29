@@ -734,7 +734,7 @@ extension APIClient {
     func linkTodoSpace(todoID: String, machineID: String, space: String) async throws {
         let legacy = TodosLogic.spacePath(todoID: todoID, machineID: machineID, space: space)
         let task = TodosLogic.spacePath(todoID: todoID, machineID: machineID, space: space, prefix: "/api/v1/tasks")
-        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
             try await request("PUT", task)
         } legacy: {
             try await request("PUT", legacy)
@@ -744,7 +744,7 @@ extension APIClient {
     func unlinkTodoSpace(todoID: String, machineID: String, space: String) async throws {
         let legacy = TodosLogic.spacePath(todoID: todoID, machineID: machineID, space: space)
         let task = TodosLogic.spacePath(todoID: todoID, machineID: machineID, space: space, prefix: "/api/v1/tasks")
-        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
             try await request("DELETE", task)
         } legacy: {
             try await request("DELETE", legacy)
@@ -775,7 +775,7 @@ extension APIClient {
         }
         switch domain {
         case .task:
-            if taskWriteRoutes {
+            if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("POST", "/api/v1/tasks", body: body)
                     return try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo()
@@ -826,7 +826,7 @@ extension APIClient {
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
-            if taskWriteRoutes {
+            if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(encId)", body: body, timeout: timeout, opID: opID)
                     let reply = try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data)
@@ -907,7 +907,7 @@ extension APIClient {
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
-            if taskWriteRoutes {
+            if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(encId)", body: change)
                     return try checkedTodoIdentity(try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo(), expected: id)
@@ -959,7 +959,7 @@ extension APIClient {
         let method = seen ? "PUT" : "DELETE"
         let legacy = "/api/v1/todos/\(encId)/seen"
         let task = "/api/v1/tasks/\(encId)/seen"
-        let data = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+        let data = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
             try await request(method, task)
         } legacy: {
             try await request(method, legacy)
@@ -990,7 +990,7 @@ extension APIClient {
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
-            _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+            _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
                 try await request("DELETE", "/api/v1/tasks/\(encId)")
             } legacy: {
                 try await request("DELETE", "/api/v1/todos/\(encId)")
@@ -1008,7 +1008,8 @@ extension APIClient {
         let encTodo = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
         let encMid = machineID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? machineID
         let encSid = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
-        _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                              allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await request("PUT", "/api/v1/tasks/\(encTodo)/agents/\(encMid)/\(encSid)")
         } legacy: {
             try await request("PUT", "/api/v1/todos/\(encTodo)/agents/\(encMid)/\(encSid)")
@@ -1019,7 +1020,8 @@ extension APIClient {
         let encTodo = todoID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? todoID
         let encMid = machineID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? machineID
         let encSid = sessionID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionID
-        _ = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        _ = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                              allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await request("DELETE", "/api/v1/tasks/\(encTodo)/agents/\(encMid)/\(encSid)")
         } legacy: {
             try await request("DELETE", "/api/v1/todos/\(encTodo)/agents/\(encMid)/\(encSid)")

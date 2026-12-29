@@ -114,13 +114,13 @@ nonisolated extension APIClient {
             }
         }
         let path = Self.todoPath(id)
-        let target = domain ?? (taskContractsReadable ? .task : .personal)
+        let target = domain ?? (taskReadCanonical ? .task : .personal)
         func viewed(_ todo: TodoItem, view: TodoSummary? = nil) -> ViewedTodo {
             var todo = todo
             todo.applyTaskRouteFeatures(taskRouteFeatures)
             return ViewedTodo(todo: todo, view: view)
         }
-        if target == .task, taskContractsReadable {
+        if target == .task, taskReadCanonical {
             do {
                 var answer = try await getDecodedOffMain("/api/v1/tasks/\(path)", as: CoreAnswer.self)
                 answer.task.itemType = .task
@@ -130,8 +130,9 @@ nonisolated extension APIClient {
                 let legacy = try await getDecodedOffMain("/api/v1/todos/\(path)", as: LegacyAnswer.self)
                 return viewed(try checkedTodoIdentity(legacy.todo, expected: id), view: legacy.view)
             } catch let error as APIError where domain == nil && error.status == 404 {
-                // A Personal To-do has no Core task row: try the Personal module when it is on.
-                if taskRouteFeatures.personalTodosRoute == .module {
+                // A Personal To-do has no Core task row: try the Personal module when it is on or its state is unknown.
+                if taskRouteFeatures.personalTodosRoute == .module
+                    || taskRouteFeatures.personalTodosRoute == .unknown {
                     let data = try await getDecodedOffMain("/api/v1/modules/personal-todos/items/\(path)", as: PersonalTodoReplyWire.self)
                     let item = try checkedTodoIdentity(data.item.todo(manager: managerID), expected: id)
                     return viewed(item)
@@ -141,7 +142,7 @@ nonisolated extension APIClient {
         }
         if target == .personal {
             switch taskRouteFeatures.personalTodosRoute {
-            case .module:
+            case .module, .unknown:
                 do {
                     let data = try await getDecodedOffMain("/api/v1/modules/personal-todos/items/\(path)",
                                                            as: PersonalTodoReplyWire.self)
@@ -167,7 +168,7 @@ nonisolated extension APIClient {
     /// hub's merged read that stamps each project place with its manager. A single-manager hub uses the module route,
     /// with the legacy route as its N-1 fallback; a multi-manager hub keeps the merged read.
     func todoPlaces(viaTaskWorkspaceModule: Bool = true) async throws -> TodoPlaces {
-        try await TaskRouteFallback.read(canonical: viaTaskWorkspaceModule && taskWorkspaceModule) {
+        try await TaskRouteFallback.read(canonical: viaTaskWorkspaceModule && taskWorkspaceCanonical) {
             try await getDecodedOffMain("/api/v1/modules/task-workspace/places", as: TodoPlaces.self)
         } legacy: {
             try await getDecodedOffMain("/api/v1/todos/places", as: TodoPlaces.self)
@@ -179,7 +180,9 @@ nonisolated extension APIClient {
     /// `opID`: the list's held write's (`TodoOutbox`), the same on every send of it.
     func setSomeday(id: String, until: Date?, opID: UUID? = nil, domain: TodoDomain = .personal) async throws -> TodoItem {
         struct Body: Encodable { var until: Date? }
-        guard domain == .personal || taskRouteFeatures.personalTodosRoute == .legacy else {
+        guard domain == .personal
+                || taskRouteFeatures.personalTodosRoute == .legacy
+                || taskRouteFeatures.personalTodosRoute == .unknown else {
             throw TodoDomainUnsupportedError(operation: "someday")
         }
         let path = Self.todoPath(id)
@@ -233,7 +236,7 @@ nonisolated extension APIClient {
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
-            if taskWriteRoutes {
+            if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("PATCH", "/api/v1/tasks/\(path)", body: body,
                                                  timeout: timeout, opID: opID)
@@ -274,7 +277,7 @@ nonisolated extension APIClient {
         let target = domain ?? defaultTodoWriteDomain
         switch target {
         case .task:
-            _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteRoutes) {
+            _ = try await TaskRouteFallback.twinWrite(canonical: taskWriteCanonical) {
                 try await request("DELETE", "/api/v1/tasks/\(path)", opID: opID)
             } legacy: {
                 try await request("DELETE", "/api/v1/todos/\(path)", opID: opID)
@@ -313,7 +316,7 @@ nonisolated extension APIClient {
         let target = domain ?? ((project?.isEmpty == false) ? .task : .personal)
         switch target {
         case .task:
-            if taskWriteRoutes {
+            if taskWriteCanonical {
                 return try await TaskRouteFallback.twinWrite(canonical: true) {
                     let data = try await request("POST", "/api/v1/tasks", body: body, opID: opID)
                     return try JSON.decoder.decode(CoreTaskWriteReplyWire.self, from: data).task.todo()
@@ -342,7 +345,8 @@ nonisolated extension APIClient {
     /// answer carries the row as it reads after it, which says whether the ask still waits.
     func answerAsk(todo id: String, ask: String, _ answer: TodoAskAnswer, opID: UUID) async throws -> TodoAskAnswered {
         let suffix = "\(Self.todoPath(id))/asks/\(Self.todoPath(ask))/answer"
-        let data = try await TaskRouteFallback.write(canonical: taskWriteRoutes) {
+        let data = try await TaskRouteFallback.write(canonical: taskWriteCanonical,
+                                                     allowPreHandlerReplay: taskRouteFeatures.targetUnknown) {
             try await request("POST", "/api/v1/tasks/\(suffix)", body: answer, timeout: Self.todoRelayWait, opID: opID)
         } legacy: {
             try await request("POST", "/api/v1/todos/\(suffix)", body: answer, timeout: Self.todoRelayWait, opID: opID)
