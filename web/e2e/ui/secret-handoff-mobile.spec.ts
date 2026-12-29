@@ -72,20 +72,15 @@ for (const theme of ["light", "dark"] as const) {
     });
     expect(outside).toEqual([]);
 
-    await page.screenshot({ path: `/tmp/persona-1p-card-${theme}.png` });
-
     await details.click();
     const dialog = page.getByRole("dialog");
     await expect(dialog).toBeVisible();
     await expect(dialog.locator("[data-handoff-variable]")).toHaveCount(12);
-    await page.screenshot({ path: `/tmp/persona-1p-details-${theme}.png` });
     await dialog.getByRole("button", { name: "Close" }).click();
 
     // A wide chat card keeps the familiar side-by-side row; the container, not the window, decides.
     await page.setViewportSize({ width: 1100, height: 900 });
-    await page.waitForTimeout(250);
-    expect(await first.evaluate((row) => getComputedStyle(row).flexDirection)).toBe("row");
-    await page.screenshot({ path: `/tmp/persona-1p-wide-${theme}.png` });
+    await expect.poll(() => first.evaluate((row) => getComputedStyle(row).flexDirection)).toBe("row");
     await page.setViewportSize({ width: 390, height: 844 });
 
     let approval: { url: string; headers: Record<string, string>; body: unknown } | undefined;
