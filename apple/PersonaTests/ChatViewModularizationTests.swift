@@ -19,6 +19,9 @@ struct ChatViewModularizationTests {
         "ChatLifecycleDriver.swift",
         "ChatChromeModifiers.swift",
         "ChatComposerHost.swift",
+        "ComposerMenusAndPrompts.swift",
+        "ComposerSupportingViews.swift",
+        "ComposerModifiersCoordinator.swift",
         "WorkStepViews.swift",
         "SlashMenuViews.swift",
         "ChatStatusNotes.swift",
@@ -124,5 +127,30 @@ struct ChatViewModularizationTests {
         #expect(navigation.contains("func jumpToInput("))
         #expect(navigation.contains("func jumpToCall("))
         #expect(navigation.contains("var agentMenuHandlers:"))
+    }
+
+    @Test func chatComposerHostDelegatesToExtractedModulesWithoutAnyView() throws {
+        let host = try Self.read("ChatComposerHost.swift")
+        let menus = try Self.read("ComposerMenusAndPrompts.swift")
+        let supporting = try Self.read("ComposerSupportingViews.swift")
+        let modifiers = try Self.read("ComposerModifiersCoordinator.swift")
+
+        #expect(!host.contains("AnyView(") && !host.contains("-> AnyView"),
+                "ChatComposerHost.swift must eliminate remaining AnyView wrappers")
+        #expect(!modifiers.contains("AnyView(") && !modifiers.contains("-> AnyView"),
+                "ComposerModifiersCoordinator.swift must use concrete ViewModifiers instead of AnyView")
+        #expect(host.contains("ComposerShellTasksModifier("))
+        #expect(host.contains("ComposerStateObserversModifier("))
+        #expect(host.contains("ComposerPickersModifier("))
+        #expect(host.contains("ComposerSheetsAndSyncModifier("))
+        #expect(menus.contains("var slashList: SlashList"))
+        #expect(menus.contains("func sendText("))
+        #expect(supporting.contains("struct ComposerShellHost"))
+        #expect(supporting.contains("struct ComposerScenePhaseDriver"))
+        #expect(supporting.contains("struct DraftReader"))
+        #expect(modifiers.contains("struct ComposerShellTasksModifier: ViewModifier"))
+        #expect(modifiers.contains("struct ComposerStateObserversModifier: ViewModifier"))
+        #expect(modifiers.contains("struct ComposerPickersModifier: ViewModifier"))
+        #expect(modifiers.contains("struct ComposerSheetsAndSyncModifier: ViewModifier"))
     }
 }
