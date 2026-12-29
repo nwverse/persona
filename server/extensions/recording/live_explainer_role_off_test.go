@@ -42,13 +42,7 @@ func (h *captureHost) explained(t *testing.T) (live docwriter.Live, asked string
 
 func waitExplained(t *testing.T, h *captureHost, what string, ok func(live docwriter.Live, asked string) bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if ok(h.explained(t)) {
-			return
-		}
-	}
-	live, asked := h.explained(t)
-	t.Fatalf("%s: explanations %v, the model was asked %q", what, live.Explanations, asked)
+	waitUntilCond(t, func() bool { return ok(h.explained(t)) }, 10*time.Second, what+": the explainer did not run as expected")
 }
 
 const (
