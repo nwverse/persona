@@ -95,3 +95,22 @@ func TestT3CodeQueueRecoveryError(t *testing.T) {
 		}
 	}
 }
+
+func TestQueueMarkerInLocalizedError(t *testing.T) {
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		var shown []string
+		for _, detail := range []string{`[?] "accepted\n\u005b-] second"`, "[?] \"accepted\"\n[-] \"second\""} {
+			data, _ := json.Marshal(map[string]string{"reason": "t3code_queue_recovery", "delivered": "unknown", "detail": detail})
+			rec := httptest.NewRecorder()
+			body := call(t, langWriter{rec, lang}, rec, &rpc.Error{Code: "send_now_in_doubt", Message: "queue state unknown", Data: data})
+			message, _ := body["error"].(string)
+			if rec.Code != 409 || !strings.HasSuffix(message, detail) || !strings.Contains(message, "JSON") {
+				t.Fatalf("%s: %q", lang, message)
+			}
+			shown = append(shown, strings.Join(strings.Fields(message), " "))
+		}
+		if shown[0] == shown[1] {
+			t.Fatalf("%s: one message looks like two", lang)
+		}
+	}
+}
