@@ -2,6 +2,7 @@ package larkgateport
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -57,7 +58,15 @@ func TestReadFormattingPipelineFilterArgumentBoundaries(t *testing.T) {
 		{"tr unknown flag", `example-api GET /accounts | tr --unknown a b`},
 		{"tr too many operands", `example-api GET /accounts | tr a b c`},
 		{"tr missing set1", `example-api GET /accounts | tr`},
+		{"tr translate missing set2", `example-api GET /accounts | tr a`},
 		{"tr delete with two sets", `example-api GET /accounts | tr -d a b`},
+		{"tr delete long with two sets", `example-api GET /accounts | tr --delete a b`},
+		{"tr squeeze delete missing set2", `example-api GET /accounts | tr -ds a`},
+		{"tr squeeze delete long missing set2", `example-api GET /accounts | tr --delete --squeeze-repeats a`},
+		{"tr squeeze delete too many operands", `example-api GET /accounts | tr -ds a b c`},
+		{"tr squeeze too many operands", `example-api GET /accounts | tr -s a b c`},
+		{"tr flag after operand", `example-api GET /accounts | tr a -d`},
+		{"tr long flag value syntax", `example-api GET /accounts | tr --delete=1 a`},
 	}
 
 	for _, tc := range unsafe {
@@ -81,7 +90,13 @@ func TestReadFormattingPipelineFilterArgumentBoundaries(t *testing.T) {
 		{"cut fields", `example-api GET /accounts | cut -d: -f 1,2`},
 		{"tr translate", `example-api GET /accounts | tr a b`},
 		{"tr delete", `example-api GET /accounts | tr -d '\r'`},
+		{"tr delete long", `example-api GET /accounts | tr --delete '\r'`},
+		{"tr squeeze single set", `example-api GET /accounts | tr -s ' '`},
+		{"tr squeeze two sets", `example-api GET /accounts | tr -s a b`},
 		{"tr squeeze delete", `example-api GET /accounts | tr -ds a b`},
+		{"tr squeeze delete long", `example-api GET /accounts | tr --delete --squeeze-repeats a b`},
+		{"tr end-of-options dash operands", `example-api GET /accounts | tr -- -a -b`},
+		{"tr delete end-of-options dash operand", `example-api GET /accounts | tr -d -- -a`},
 		{"wc lines", `example-api GET /accounts | wc -l`},
 		{"column table", `example-api GET /accounts | column -t -s ,`},
 		{"chained pipeline", `timeout 30 example-api GET /accounts 2>&1 | jq . 2>&1 | tail -30`},
@@ -146,6 +161,110 @@ func TestReadFormattingPipelineRejectsSampledFileOperands(t *testing.T) {
 		cmd := "example-api GET /accounts | " + stage
 		if ReadFormattingPipeline(cmd, gates, validTestTimeout) {
 			t.Fatalf("ReadFormattingPipeline(%q) = true, want false", cmd)
+		}
+	})
+}
+
+func TestIsSafeTrFilterArgsProperty(t *testing.T) {
+	gates := testReadPipelineGates()
+	validShortChars := []byte{'c', 'C', 't', 'd', 's'}
+	validLongFlags := []string{"--complement", "--truncate-set1", "--delete", "--squeeze-repeats"}
+	invalidFlags := []string{"-z", "-dz", "-sz", "--unknown", "--help", "--version", "--delete=1", "--squeeze-repeats=true"}
+	plainOperands := []string{"a", "b", "a-z", "A-Z", "0-9", "-", "_", ",", ":"}
+	dashOperands := []string{"-a", "-d", "-s", "--delete", "--"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		var args []string
+		hasDelete := false
+		hasSqueeze := false
+		hasInvalid := false
+
+		// Generate 0..4 flags before operands (short clusters and long flags).
+		nFlags := rapid.IntRange(0, 4).Draw(rt, "n_flags")
+		for i := 0; i < nFlags; i++ {
+			if rapid.Bool().Draw(rt, fmt.Sprintf("long_flag_%d", i)) {
+				fl := rapid.SampledFrom(validLongFlags).Draw(rt, fmt.Sprintf("long_%d", i))
+				args = append(args, fl)
+				if fl == "--delete" {
+					hasDelete = true
+				}
+				if fl == "--squeeze-repeats" {
+					hasSqueeze = true
+				}
+			} else {
+				clusterLen := rapid.IntRange(1, 3).Draw(rt, fmt.Sprintf("short_len_%d", i))
+				buf := make([]byte, 1+clusterLen)
+				buf[0] = '-'
+				for j := 0; j < clusterLen; j++ {
+					ch := rapid.SampledFrom(validShortChars).Draw(rt, fmt.Sprintf("short_ch_%d_%d", i, j))
+					buf[1+j] = ch
+					if ch == 'd' {
+						hasDelete = true
+					}
+					if ch == 's' {
+						hasSqueeze = true
+					}
+				}
+				args = append(args, string(buf))
+			}
+		}
+
+		// Optionally inject an unrecognized flag before `--`.
+		if rapid.Bool().Draw(rt, "inject_invalid_flag") {
+			bad := rapid.SampledFrom(invalidFlags).Draw(rt, "invalid_flag")
+			args = append(args, bad)
+			hasInvalid = true
+		}
+
+		useEndOfOpts := rapid.Bool().Draw(rt, "end_of_opts")
+		if useEndOfOpts {
+			args = append(args, "--")
+		}
+
+		// Generate 0..4 operands covering the 0-3+ boundary matrix.
+		nOperands := rapid.IntRange(0, 4).Draw(rt, "n_operands")
+		for i := 0; i < nOperands; i++ {
+			var op string
+			if useEndOfOpts && rapid.Bool().Draw(rt, fmt.Sprintf("dash_op_%d", i)) {
+				op = rapid.SampledFrom(dashOperands).Draw(rt, fmt.Sprintf("dash_operand_%d", i))
+			} else {
+				op = rapid.SampledFrom(plainOperands).Draw(rt, fmt.Sprintf("plain_operand_%d", i))
+			}
+			args = append(args, op)
+		}
+
+		// Optionally append a flag after at least one operand (without `--`): must always fail closed.
+		if !useEndOfOpts && nOperands > 0 && rapid.Bool().Draw(rt, "flag_after_operand") {
+			trailing := rapid.SampledFrom([]string{"-d", "-s", "-c", "--delete", "--squeeze-repeats"}).Draw(rt, "trailing_flag")
+			args = append(args, trailing)
+			hasInvalid = true
+		}
+
+		var want bool
+		if hasInvalid {
+			want = false
+		} else {
+			switch {
+			case hasDelete && !hasSqueeze:
+				want = nOperands == 1
+			case !hasDelete && hasSqueeze:
+				want = nOperands == 1 || nOperands == 2
+			default:
+				want = nOperands == 2
+			}
+		}
+
+		if got := isSafeTrFilterArgs(args); got != want {
+			rt.Fatalf("isSafeTrFilterArgs(%q) = %v, want %v (del=%v squeeze=%v operands=%d invalid=%v)",
+				args, got, want, hasDelete, hasSqueeze, nOperands, hasInvalid)
+		}
+
+		cmd := "example-api GET /accounts | tr"
+		if len(args) > 0 {
+			cmd += " " + strings.Join(args, " ")
+		}
+		if got := ReadFormattingPipeline(cmd, gates, validTestTimeout); got != want {
+			rt.Fatalf("ReadFormattingPipeline(%q) = %v, want %v", cmd, got, want)
 		}
 	})
 }
