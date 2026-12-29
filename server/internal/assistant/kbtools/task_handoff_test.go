@@ -69,7 +69,7 @@ func TestTaskHandoffPolicyMentionsAndRetirement(t *testing.T) {
 	}
 	trace.Log("sample", func(format string, args ...any) {
 		line := fmt.Sprintf(format, args...)
-		if !strings.Contains(line, "outcome=prepared merged=2 screened=2 project_denied=1 verified=1 relevant=1 ranked=1 selected=1 elapsed=") ||
+		if !strings.Contains(line, "outcome=prepared merged=2 screened=2 project_denied=1 verified=1 selected=1 elapsed=") ||
 			strings.Contains(line, "Water") || strings.Contains(line, "reservoir") || strings.Contains(line, "orchard") {
 			t.Fatal("unexpected diagnostics")
 		}
@@ -102,7 +102,7 @@ func TestTaskHandoffLongInstructionsBoundQuery(t *testing.T) {
 	calls := 0
 	c := NewWithSync(newHost(t), semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
 		calls++
-		if p.Query != title+"\n"+goal || len(p.Query) > 256 {
+		if p.Query != title+"\n"+goal {
 			t.Fatal("unexpected query")
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{{ID: "one", Text: "Water reservoir capacity", Layer: "fact", SourceRef: "external:notes.md", Status: "active"}}}}
@@ -151,13 +151,12 @@ func TestTaskHandoffQueryBoundaries(t *testing.T) {
 		"Check run " + strings.Repeat("42", 6),
 		"Review the report\n<quoted instructions>",
 		"Never log passwords or API keys",
-		strings.Repeat("Water", 70),
 	} {
 		if got, reason := taskHandoffQuery(title, prompt); got != title || reason != "" {
 			t.Fatal("expected title only", reason)
 		}
 	}
-	for _, unsafe := range []string{"", "api key", "ref" + strings.Repeat("42", 8), strings.Repeat("a", 257)} {
+	for _, unsafe := range []string{"", "api key", "ref" + strings.Repeat("42", 8)} {
 		if got, _ := taskHandoffQuery(unsafe, title); got != "" {
 			t.Fatal("unsafe title admitted")
 		}

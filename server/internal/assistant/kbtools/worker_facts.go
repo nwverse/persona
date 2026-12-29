@@ -42,7 +42,7 @@ func reserveWorkerSearch(ctx context.Context, store any, task string) bool {
 // session. Recheck after the provider call in case the task closed or moved.
 func (c *Component) WorkerSearch(store any, authorize func(context.Context) (string, string), logf func(string, ...any)) knowledge.MemorySearch {
 	return func(ctx context.Context, query string) ([]assistantwire.KBAgentMatch, string, bool) {
-		if len(query) > 256 || !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) {
+		if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) {
 			return nil, "", false
 		}
 		start := time.Now()
@@ -59,9 +59,9 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 		var ids []proto.AssistantEntryID
 		var counts workerRecallCounts
 		defer func() {
-			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d screened=%d project_denied=%d verified=%d relevant=%d ranked=%d",
+			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d screened=%d project_denied=%d verified=%d",
 				start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start),
-				counts.merged, counts.screened, counts.projectDenied, counts.verified, counts.relevant, counts.ranked)
+				counts.merged, counts.screened, counts.projectDenied, counts.verified)
 		}()
 		source, versioned := c.memorySource.(interface{ MemorySourcesGeneration() uint64 })
 		var generation uint64
@@ -161,7 +161,7 @@ func (checks projectChecks) worker(e *kb.Engine, entry memoryapp.Entry, project 
 
 // Only aggregate counts reach the journal. Never log queries or rejected text.
 type workerRecallCounts struct {
-	merged, screened, projectDenied, verified, relevant, ranked int
+	merged, screened, projectDenied, verified int
 }
 
 // Search and handoff use the same authenticated project and live source checks.
@@ -178,7 +178,7 @@ func (c *Component) readSharedFacts(ctx context.Context, e *kb.Engine, query, pr
 	if project != "" {
 		params.Projects = []string{project}
 	}
-	// The handoff opening read owns an 800 ms budget without a named scope:
+	// The handoff opening read owns a deadline without a named scope:
 	// its caller deadline is exempt from both shared and scope failure counts.
 	merged, ok := recallPrimaryFacts(ctx, reader, params, false, extwire.MemoryTimeoutScopeUnspecified)
 	if !ok {
@@ -201,43 +201,29 @@ func (c *Component) readSharedFacts(ctx context.Context, e *kb.Engine, query, pr
 		}
 	}
 	counts.verified = len(allowed)
-	allowed = memoryapp.ProjectWorkerCandidates(query, allowed)
-	counts.relevant = len(allowed)
-	ranked := memoryapp.RankedWorkerFacts(query, allowed)
-	counts.ranked = len(ranked)
-	return ranked, ctx.Err() == nil
+	return allowed, ctx.Err() == nil
 }
 
 func (c *Component) workerFacts(ctx context.Context, e *kb.Engine, entries []memoryapp.Entry, project string) ([]assistantwire.KBAgentMatch, string, bool) {
 	note := i18n.T(c.host.Lang(ctx), "assistant-settings_tool.agent_memory_notice")
 	var rows []assistantwire.KBAgentMatch
 	checks := projectChecks{}
-	seen := map[string]bool{}
-	limited := false
-	remaining := memoryapp.WorkerBytes - 1
 	for _, entry := range entries {
 		if ctx.Err() != nil {
 			return nil, "unavailable", false
 		}
 		text := memoryapp.FactLine(entry.Assistant("").Text)
-		key := normalizeSearchText(text)
-		if _, ok := checks.worker(e, entry, project, nil); seen[key] || !ok {
+
+		if _, ok := checks.worker(e, entry, project, nil); !ok {
 			continue
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
-		data, err := json.Marshal(row)
-		if err != nil || len(data)+1 > remaining || len(rows) >= memoryapp.WorkerCount {
-			limited = true
-			continue
-		}
-		remaining -= len(data) + 1
-		seen[key] = true
 		rows = append(rows, row)
 	}
 	if len(rows) == 0 {
-		return nil, "empty", limited
+		return nil, "empty", false
 	}
-	return rows, "ok", limited
+	return rows, "ok", false
 }
 
 // HandoffFacts runs before a worker session exists. The dispatch host owns

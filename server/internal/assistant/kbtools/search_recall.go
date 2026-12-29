@@ -3,7 +3,7 @@ package kbtools
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/json"
+
 	"fmt"
 	"strings"
 
@@ -18,7 +18,6 @@ import (
 )
 
 const semanticSearchTimeout = memoryapp.SearchTimeout
-const semanticSearchMaxBytes = memoryapp.SearchBytes
 
 type memoryPersonalKey struct{}
 
@@ -68,14 +67,14 @@ func guestPartition(ctx context.Context) string {
 	return id
 }
 
-func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
+func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool) []assistantwire.KBSemanticMatch {
 	caller := kbrel.CallerFromContext(ctx)
 	guest := guestPartition(ctx)
 	if guest == "" && (c.host.OutwardReader(ctx) || !memoryPersonal(ctx) || caller != nil && (!caller.Known || caller.Guest || strings.HasPrefix(caller.Space, "guest-"))) {
 		return nil
 	}
 	reader, ok := c.memorySource.(memorySearchReader)
-	if !ok || !reader.PrimaryMemoryConfigured() || limit <= 0 {
+	if !ok || !reader.PrimaryMemoryConfigured() {
 		return nil
 	}
 	query = memoryapp.TurnEntityQuery(query)
@@ -106,6 +105,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TimeoutScope = extwire.MemoryTimeoutScopeSearch
+	bounds.MaxPages = 0
 	reads := reader.PrimaryMemorySceneReads(readCtx, bounds, params, includeAssistantOnly)
 	merged, ok := mergePrimaryRecall(readCtx, reads, false)
 	if !ok {
@@ -114,13 +114,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	if space == "main" {
 		space = ""
 	}
-	remaining := semanticSearchMaxBytes - 1 // brackets, with one separator charged per match below
-	seen := make(map[string]bool)
-	perSource := make(map[string]int)
-	inferred := make(map[string]bool)
 	var chatSources map[kbwire.SourceID]string
 	var out []assistantwire.KBSemanticMatch
-	for _, entry := range merged.RankedRecall(query) {
+	for _, entry := range merged.Entries() {
 		picked := entry.Assistant("")
 		ref := entry.SourceRef()
 		if !entry.Searchable() || privateFactText(picked.Text) || picked.OriginSpace != space && !(space == "" && picked.OriginSpace == "main") || !searchSourceMatches(ref, kind, space, messages) {
@@ -140,55 +136,9 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.MemoryExtension, ID: picked.ID, Text: picked.Text}
-		key := normalizeSearchText(match.Text)
-		if seen[key] || entry.Inferred() && inferred[ref] || !entry.Inferred() && perSource[ref] >= 2 {
-			continue
-		}
-		size, clipped := fitSemanticMatch(&match, remaining-1)
-		if size == 0 {
-			break
-		}
-		remaining -= size + 1
-		if entry.Inferred() {
-			inferred[ref] = true
-		} else {
-			perSource[ref]++
-		}
-		seen[key] = true
 		out = append(out, match)
-		if clipped || len(out) >= limit {
-			break
-		}
 	}
 	return out
-}
-
-// Measure the wire representation, including JSON escapes. A partial
-// result closes the page so a shorter, lower-ranked fact cannot jump ahead.
-func fitSemanticMatch(match *assistantwire.KBSemanticMatch, budget int) (int, bool) {
-	encoded, err := json.Marshal(match)
-	if err != nil {
-		return 0, true
-	}
-	if len(encoded) <= budget {
-		return len(encoded), false
-	}
-	text := []rune(match.Text)
-	lo, hi := 0, len(text)
-	size := 0
-	for lo < hi {
-		mid := (lo + hi + 1) / 2
-		match.Text = string(text[:mid]) + "…"
-		b, err := json.Marshal(match)
-		if err != nil || len(b) > budget {
-			hi = mid - 1
-		} else {
-			lo = mid
-			size = len(b)
-		}
-	}
-	match.Text = string(text[:lo]) + "…"
-	return size, true
 }
 
 func searchSourceMatches(ref, kind, space string, messages bool) bool {
@@ -270,10 +220,6 @@ func isHexDigest(value string) bool {
 		}
 	}
 	return true
-}
-
-func normalizeSearchText(text string) string {
-	return strings.ToLower(strings.Join(strings.Fields(text), " "))
 }
 
 func searchSourceNotSensitive(e *kb.Engine, ref string) bool {

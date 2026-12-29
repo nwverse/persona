@@ -117,7 +117,7 @@ func TestKBSearchRequestsAssistantOnlyForKnownPersonalMain(t *testing.T) {
 	}
 }
 
-func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
+func TestKBSearchPreservesCompleteSemanticResults(t *testing.T) {
 	h := newHost(t)
 	for _, id := range []string{"decision", "big", "sign-off", "duplicate", "old-rules"} {
 		if err := h.e.Store.PutItem(&kb.Item{ID: id, Kind: kb.KindDoc, Source: "example"}); err != nil {
@@ -139,10 +139,10 @@ func TestKBSearchPreservesSemanticOrderWithinEncodedBudget(t *testing.T) {
 		t.Fatal(err)
 	}
 	matches := semanticResults(t, out)
-	if len(matches) != 4 || !strings.HasSuffix(string(matches[0].ID), "/decision") ||
+	if len(matches) != 5 || !strings.HasSuffix(string(matches[0].ID), "/decision") ||
 		!strings.HasSuffix(string(matches[1].ID), "/escaped") || !strings.HasSuffix(string(matches[2].ID), "/sign-off") ||
-		!strings.HasSuffix(string(matches[3].ID), "/old-rule") || !strings.HasSuffix(matches[3].Text, "…") {
-		t.Fatalf("semantic order or deduplication changed: %+v", matches)
+		!strings.HasSuffix(string(matches[3].ID), "/duplicate") || matches[4].Text != strings.TrimSpace(strings.Repeat("Release procedure. ", 145)) {
+		t.Fatalf("semantic results changed: %+v", matches)
 	}
 }
 
@@ -242,9 +242,6 @@ func semanticResults(t *testing.T, output string) []assistantwire.KBSemanticMatc
 	}
 	if len(parsed.Matches) == 0 {
 		return nil
-	}
-	if len(parsed.Matches) > semanticSearchMaxBytes {
-		t.Fatalf("semantic_results used %d encoded bytes", len(parsed.Matches))
 	}
 	var matches []assistantwire.KBSemanticMatch
 	if err := json.Unmarshal(parsed.Matches, &matches); err != nil {
@@ -519,7 +516,7 @@ func TestMainFactsPrivateQueryAndLiveSource(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: tagged, Entries: rows}}
 	})
 	c := NewWithSync(h, reader)
-	for _, q := range []string{"", "medical diagnosis", "<context>private", strings.Repeat("x", 2049)} {
+	for _, q := range []string{"", "medical diagnosis", "<context>private"} {
 		if len(c.MainFacts(t.Context(), q, nil)) != 0 || calls != 0 {
 			t.Fatal("private or empty query was shared")
 		}
@@ -782,20 +779,15 @@ func TestRecallExactIdentifiersAndDirectEvidence(t *testing.T) {
 			}
 			rows = append(rows, row)
 		}
-		want := 2
-		if strings.HasPrefix(tc.q, "warehouse") {
-			want = 3
-		}
-		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true, 10)
+		hits := c.searchRecall(t.Context(), h.e, tc.q, "", true)
 		facts := c.MainFacts(t.Context(), tc.q, nil)
-		// Explicit search narrows to the exact number. Automatic recall keeps the engine's answer.
-		if len(hits) != want || len(facts) != 3 || hits[0].Text != tc.right || facts[0].Assistant("").Text != rows[0].Text || strings.Contains(hits[want-1].Text, "Inference from") || strings.Contains(facts[0].Assistant("").Text, "Inference from") {
+		if len(hits) != 3 || len(facts) != 3 || hits[0].Text != rows[0].Text || hits[1].Text != tc.wrong || hits[2].Text != tc.right || facts[0].Assistant("").Text != rows[0].Text || strings.Contains(facts[0].Assistant("").Text, "Inference from") {
 			t.Fatalf("query %q: hits=%v facts=%v", tc.q, hits, facts)
 		}
 	}
 }
 
-func TestSemanticDiversityAndClippingKeepRank(t *testing.T) {
+func TestSemanticSearchKeepsSameSourceAndLongResults(t *testing.T) {
 	h := newHost(t)
 	for _, id := range []string{"one", "two", "three"} {
 		if err := h.e.Store.PutItem(&kb.Item{ID: id, Kind: kb.KindDoc, Source: "example"}); err != nil {
@@ -815,7 +807,7 @@ func TestSemanticDiversityAndClippingKeepRank(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := semanticResults(t, out)
-	if len(got) != 3 || got[0].Text != "first" || got[1].Text != "second" || !strings.HasSuffix(got[2].Text, "…") || !strings.HasPrefix(long, strings.TrimSuffix(got[2].Text, "…")) {
+	if len(got) != 5 || got[0].Text != "first" || got[1].Text != "second" || got[2].Text != "third" || got[3].Text != long || got[4].Text != "short" {
 		t.Fatalf("rank inversion or broken UTF-8: %+v", got)
 	}
 }
@@ -904,7 +896,7 @@ func TestMainFactsWeakRelevance(t *testing.T) {
 		rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(len(rows)), Text: text, Rank: 900 - len(rows), Layer: "fact", Status: "active", SourceRef: ref})
 	}
 	for _, q := range []string{"Which lens did we choose for the lunar telescope?", "之前给月球背面那台望远镜选了哪款镜头？"} { // i18n-ignore
-		if got := c.searchRecall(t.Context(), h.e, q, "", true, 10); len(got) == 0 {
+		if got := c.searchRecall(t.Context(), h.e, q, "", true); len(got) == 0 {
 			t.Error("explicit semantic search was gated")
 		}
 	}

@@ -34,7 +34,7 @@ func TestKBSearchPassesSearchTimeoutScope(t *testing.T) {
 	r := &scopeRecordingReader{}
 	c := NewWithSync(h, r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
-	c.searchRecall(ctx, h.e, "warehouse", "", true, 10)
+	c.searchRecall(ctx, h.e, "warehouse", "", true)
 	if len(r.scopes) == 0 || r.scopes[0] != extwire.MemoryTimeoutScopeSearch {
 		t.Fatalf("searchRecall scopes=%v, want %q", r.scopes, extwire.MemoryTimeoutScopeSearch)
 	}

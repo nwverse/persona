@@ -263,7 +263,7 @@ func TestWorkerPromotionRecallAndRetirement(t *testing.T) {
 	}
 	texts = []string{paraphrase, independent, independent + " " + r.Decision, independent + " " + paraphrase}
 	assertOnly(independent)
-	if !strings.Contains(journal, "merged=4 screened=4 project_denied=3 verified=1 relevant=1 ranked=1") || strings.Contains(strings.ToLower(journal), "water") {
+	if !strings.Contains(journal, "merged=4 screened=4 project_denied=3 verified=1") || strings.Contains(strings.ToLower(journal), "water") {
 		t.Fatal(journal)
 	}
 }

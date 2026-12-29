@@ -200,19 +200,12 @@ func MergeIDs(groups ...[]string) []string {
 
 func SharedOpening(entries []Entry, lang string) []proto.AssistantEntry {
 	var out []proto.AssistantEntry
-	seen := map[string]bool{}
+
 	for _, e := range entries {
 		row := e.Assistant(lang)
 		row.Text = FactLine(e.PromptText(lang))
-		key := strings.ToLower(strings.Join(strings.Fields(row.Text), " "))
-		if seen[key] || len(RenderEntries(append(out, row), lang)) > HandoffFactMax {
-			continue
-		}
-		seen[key] = true
 		out = append(out, row)
-		if len(out) == FactCount {
-			break
-		}
+
 	}
 	return out
 }

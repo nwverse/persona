@@ -31,8 +31,8 @@ func BeginWorkerHandoff() *handoffTrace {
 func (t *handoffTrace) Log(task string, logf func(string, ...any)) {
 	t.logged = true
 	c := t.counts
-	logf("worker handoff task=%q outcome=%s merged=%d screened=%d project_denied=%d verified=%d relevant=%d ranked=%d selected=%d elapsed=%s",
-		task, t.outcome, c.merged, c.screened, c.projectDenied, c.verified, c.relevant, c.ranked, t.selected, time.Since(t.started))
+	logf("worker handoff task=%q outcome=%s merged=%d screened=%d project_denied=%d verified=%d selected=%d elapsed=%s",
+		task, t.outcome, c.merged, c.screened, c.projectDenied, c.verified, t.selected, time.Since(t.started))
 }
 
 func (t *handoffTrace) emptyReason() string {
@@ -44,12 +44,8 @@ func (t *handoffTrace) emptyReason() string {
 		return "screened_out"
 	case c.verified == 0:
 		return "unverified"
-	case c.relevant == 0:
-		return "irrelevant"
-	case c.ranked == 0:
-		return "ranked_out"
 	default:
-		return "opening_budget"
+		return "empty_opening"
 	}
 }
 
@@ -67,9 +63,9 @@ var handoffPersonalNumber = lazyre.New(`(?i)(?:^|[^0-9])(?:1[3-9](?:[ .-]?[0-9])
 // Use complete fields only. Truncating before screening could turn a secret
 // into an apparently harmless prefix. The full task stays available locally.
 func taskHandoffQuery(title, prompt string) (string, string) {
-	const queryBytes = 256
+
 	title = strings.TrimSpace(title)
-	if len(title) > queryBytes || strings.ContainsAny(title, "\r\n") || !memoryQueryAllowed(title) {
+	if strings.ContainsAny(title, "\r\n") || !memoryQueryAllowed(title) {
 		return "", "title_denied"
 	}
 	if !utf8.ValidString(prompt) || strings.ContainsRune(prompt, 0) {
@@ -92,7 +88,7 @@ func taskHandoffQuery(title, prompt string) (string, string) {
 		return "", "title_denied"
 	}
 	goal, _, _ := strings.Cut(strings.TrimSpace(prompt), "\n")
-	if goal != "" && len(title)+1+len(goal) <= queryBytes && !strings.HasPrefix(goal, ">") &&
+	if goal != "" && !strings.HasPrefix(goal, ">") &&
 		!strings.Contains(full, "<") && !handoffNumber.MatchString(full) && !credentialText(full) && memoryQueryAllowed(title+"\n"+goal) {
 		return title + "\n" + goal, ""
 	}

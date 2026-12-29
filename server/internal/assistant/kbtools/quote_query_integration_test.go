@@ -52,7 +52,7 @@ func TestSearchRecallStripsQuotedReply(t *testing.T) {
 	c := NewWithSync(h, r)
 	ctx := WithMemoryPersonal(kbrel.WithCaller(t.Context(), kbrel.Caller{Known: true}), true)
 	q := "> old alarm details\n\nwhere is the alarm configured?"
-	c.searchRecall(ctx, h.e, q, "", true, 10)
+	c.searchRecall(ctx, h.e, q, "", true)
 	if len(r.queries) != 1 || r.queries[0] != "where is the alarm configured?" {
 		t.Fatalf("queries=%v", r.queries)
 	}
@@ -69,8 +69,6 @@ func TestPrepareHandoffStripsQuotedReply(t *testing.T) {
 	}
 }
 
-// A pasted report must not stretch the provider query past the foreground
-// budget or dilute the question until no local fact qualifies.
 const pastedReport = `The harbour crane passed its annual certificate review on Tuesday.
 - Library catalogue migration moved twelve shelves of music scores.
 - Bakery ovens need calibration before the winter festival opens.
@@ -81,7 +79,7 @@ const pastedReport = `The harbour crane passed its annual certificate review on 
 Where is the orchard irrigation schedule?
 Everything else in this report is background from the weekly newsletter.`
 
-func TestMainFactsFocusesLongMessage(t *testing.T) {
+func TestMainFactsKeepsLongMessage(t *testing.T) {
 	h := newHost(t)
 	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
 		t.Fatal(err)
@@ -101,7 +99,7 @@ func TestMainFactsFocusesLongMessage(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
 		t.Errorf("local fact lost after a provider timeout: %v", got)
 	}
-	if sent := <-queries; len(sent) > recallQueryBytes || !strings.Contains(sent, "Where is the orchard irrigation schedule?") {
+	if sent := <-queries; sent != pastedReport {
 		t.Errorf("provider query (%d bytes) = %q", len(sent), sent)
 	}
 	if screened != pastedReport {

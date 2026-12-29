@@ -186,30 +186,25 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	// Credential/privacy screening and the internal-envelope rejection run
 	// on the ORIGINAL text before quote stripping: quoted replies can carry
 	// secrets or envelopes. Markup is escaped after stripping.
-	if len(query) > 2048 || !safeMemoryText(query) || strings.Contains(strings.ToLower(query), "<context>") || kb.AutomatedStatus(query) {
+	if !safeMemoryText(query) || strings.Contains(strings.ToLower(query), "<context>") || kb.AutomatedStatus(query) {
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
 	// Retrieval uses only the user's own words; quoted replies are context,
 	// not the question. An all-quote message falls back to the original.
 	query = stripQuotedReply(query)
-	if len(query) > 2048 || skipFactTurn(query) {
+	if skipFactTurn(query) {
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
-	// Screening and follow-up detection read the whole message. Only the
-	// retrieval text is focused.
-	asked := html.EscapeString(query)
-	if !strings.Contains(query, "<") {
-		asked = query
-	} else if len(asked) > 2048 {
-		noteInjectReason(ctx, injectQueryFiltered)
-		return nil
-	}
-	query = focusRecallQuery(query)
 	if strings.Contains(query, "<") {
 		query = html.EscapeString(query)
+		if len(query) > 2048 {
+			noteInjectReason(ctx, injectQueryFiltered)
+			return nil
+		}
 	}
+	asked := query
 	trace := injectTraceFrom(ctx)
 	trace.queries(len(asked), len(query))
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)

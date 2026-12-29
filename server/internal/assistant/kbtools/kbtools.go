@@ -78,7 +78,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			if reader, ok := c.memorySource.(memorySearchReader); ok && reader.PrimaryMemoryConfigured() {
 				var hits []assistantwire.KBSemanticMatch
 				if match == nil {
-					hits = c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+					hits = c.searchRecall(ctx, e, a.Query, a.Kind, messages)
 				}
 				return c.formatSearchToolOutput(ctx, evidence, a.Query, "", 0, 0, nil, false, false, false, false, kbwire.SearchStopComplete, kbwire.SearchCauseNone, hits...)
 			}
@@ -144,7 +144,7 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		var semantic []assistantwire.KBSemanticMatch
 		// Semantic results have no authoritative entry metadata to filter.
 		if match == nil && (skipPath == nil || scoped && guestPartition(ctx) != "" && !meetingtools.IsRoomScope(ctx)) {
-			semantic = c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+			semantic = c.searchRecall(ctx, e, a.Query, a.Kind, messages)
 		}
 		return c.formatSearchToolOutput(ctx, evidence, a.Query, out, total, hitCount, ids, truncated, aliasExpanded, partial,
 			kb.SearchIndexed && e.Store.SearchIndexReadyCached(), stopReason, stopCause, semantic...)

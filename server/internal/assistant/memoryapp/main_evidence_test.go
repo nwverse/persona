@@ -1,7 +1,6 @@
 package memoryapp
 
 import (
-	"strconv"
 	"strings"
 	"testing"
 
@@ -31,44 +30,6 @@ func TestDecisionListWordBoundaries(t *testing.T) {
 	if !DecisionRelevant("Atlas supports Export、Import、Validate", "Atlas Import") {
 		t.Fatal("joined separate command names")
 	} // i18n-ignore
-}
-
-func TestWorkerDenseScopeRanking(t *testing.T) {
-	for _, slug := range []string{"sample-orchard", "sample_orchard"} {
-		var rows []Entry
-		for i := 0; i < 15; i++ {
-			text := "Orchard furnace log " + strconv.Itoa(i)
-			if i == 0 {
-				text = "Orchard calendar"
-			}
-			if i == 14 {
-				text = "Orchard furnace pressure threshold"
-			}
-			row, ok, _ := FromWire(wire.MemoryEntry{ID: strconv.Itoa(i), Text: text, Subjects: []string{"orchard"}, Layer: "fact", Status: "active", SourceRef: "project:" + slug, Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: wire.MemoryPlaceID(slug)}}}})
-			if !ok {
-				t.Fatal("bad fixture")
-			}
-			rows = append(rows, row)
-		}
-		const q = "Orchard furnace pressure threshold"
-		got := RankedWorkerFacts(q, ProjectWorkerCandidates(q, rows))
-		if len(got) != 14 || !strings.Contains(got[0].Assistant("").Text, "threshold") {
-			t.Errorf("lost tail or included scope-only fact: %d", len(got))
-		}
-	}
-}
-
-func TestWorkerProjectNameIsNotTaskEvidence(t *testing.T) {
-	row, ok, _ := FromWire(wire.MemoryEntry{ID: "item", Text: "Orchard planting", Layer: "fact", Status: "active", SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
-	if !ok {
-		t.Fatal("bad fixture")
-	}
-	if len(ProjectWorkerCandidates("orchard", []Entry{row})) != 0 {
-		t.Fatal("scope alone selected unrelated facts")
-	}
-	if len(ProjectWorkerCandidates("", []Entry{row})) != 1 {
-		t.Fatal("empty handoff lost fallback")
-	}
 }
 
 func TestOrderMainFactsKeepsEngineOrder(t *testing.T) {

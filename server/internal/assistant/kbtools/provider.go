@@ -89,7 +89,7 @@ func recallPrimaryFacts(ctx context.Context, reader memorySearchReader, p wire.M
 		return memoryapp.Merged{}, false
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
-	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 2
+	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = timeoutScope
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
 	classifyPrimaryReads(ctx, reads)
