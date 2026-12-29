@@ -164,8 +164,15 @@ func TestPublishImmediateFlagCoalescesAndClearsOnTake(t *testing.T) {
 func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 	for seed := int64(1); seed <= 3; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
-			a, c, now := newServedPublishApp(t, 6)
+			a, c, _ := newServedPublishApp(t, 6)
 			a.pubDebounce = -1
+			var nowMu sync.Mutex
+			current := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
+			a.c.Now = func() time.Time {
+				nowMu.Lock()
+				defer nowMu.Unlock()
+				return current
+			}
 			var notifications atomic.Int32
 			a.memoryNotify.setSender(func(memoryChangedParams) error {
 				notifications.Add(1)
@@ -205,7 +212,9 @@ func TestServedPublishRandomizedRealOnPublish(t *testing.T) {
 						t.Fatalf("step %d returned withdrawn standing entry", step)
 					}
 				case 3:
-					*now = now.Add(24 * time.Hour)
+					nowMu.Lock()
+					current = current.Add(24 * time.Hour)
+					nowMu.Unlock()
 				case 4:
 					a.DrainPublish()
 				}
