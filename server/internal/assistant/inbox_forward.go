@@ -5,7 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
+
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -34,7 +35,7 @@ import (
 
 const (
 	inboxTodoForwardSettingKey = "inbox.todo_forward.enabled"
-	inboxTodoForwardLedgerKey  = "inbox.todo_forward.ledger"
+	inboxTodoForwardLedgerKey  = inboxlink.ForwardLedgerKey
 
 	// Delivery statuses persisted on InboxTodoForward and the idempotency ledger.
 	TodoForwardSent     = "forwarded"
@@ -52,33 +53,13 @@ const (
 	todoForwardMatchChat  = "chat"
 	todoForwardMatchJudge = "judge"
 	inboxForwardFailure   = "todo_forward_failed"
-
-	inboxTodoForwardLedgerCap = 2000
 )
 
 func isTerminalTodoForwardStatus(status string) bool {
-	switch status {
-	case TodoForwardSent, TodoForwardQueued, TodoForwardResumed, TodoForwardFallback:
-		return true
-	default:
-		return false
-	}
+	return inboxlink.Terminal(status)
 }
 
-// inboxTodoForwardRecord is one persisted idempotency entry keyed by (inbox_item_id, todo_id).
-type inboxTodoForwardRecord struct {
-	InboxItemID  string    `json:"inbox_item_id"`
-	TodoID       string    `json:"todo_id"`
-	Last         string    `json:"last,omitempty"`
-	CanonicalURL string    `json:"canonical_url,omitempty"`
-	Status       string    `json:"status"`
-	MachineID    string    `json:"machine_id,omitempty"`
-	SessionID    string    `json:"session_id,omitempty"`
-	ClientMsgID  string    `json:"client_msg_id,omitempty"`
-	WasResume    bool      `json:"was_resume,omitempty"`
-	Reason       string    `json:"reason,omitempty"`
-	ForwardedAt  time.Time `json:"forwarded_at"`
-}
+type inboxTodoForwardRecord = inboxlink.ForwardRecord
 
 type todoRepositoryBatchStore interface {
 	ListTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error)
@@ -475,199 +456,12 @@ func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(candidates []repoNumCan
 	return todoForwardMatch{}, false, false
 }
 
-func inboxTodoForwardKey(itemID, todoID string) string {
-	return itemID + "\n" + todoID
-}
-
-// loadTodoForwardLedger reads persisted (inbox_item_id, todo_id) forwarding records once per process.
-// Serialized by forwardStoreMu so overlapping passes cannot race initial load against writes or publish an empty map on failure.
-func (s *Service) loadTodoForwardLedger(ctx context.Context) error {
-	b := &s.inbox
-	b.forwardMu.Lock()
-	if b.forwardLoaded {
-		b.forwardMu.Unlock()
-		return nil
-	}
-	b.forwardMu.Unlock()
-
-	b.forwardStoreMu.Lock()
-	defer b.forwardStoreMu.Unlock()
-
-	b.forwardMu.Lock()
-	if b.forwardLoaded {
-		b.forwardMu.Unlock()
-		return nil
-	}
-	b.forwardMu.Unlock()
-
-	loaded := map[string]inboxTodoForwardRecord{}
-	var intents map[string]inboxTodoForwardRecord
-	if st := s.store(); st != nil {
-		var stored map[string]inboxTodoForwardRecord
-		ok, err := st.Setting(ctx, inboxTodoForwardLedgerKey, &stored)
-		if err != nil {
-			return err
-		}
-		if ok && stored != nil {
-			loaded = stored
-		}
-
-		if _, err := st.Setting(ctx, forwardIntentKey, &intents); err != nil {
-			return err
-		}
-	}
-	b.forwardMu.Lock()
-	b.forwardPending = intents
-	b.forwardLedger = loaded
-	if b.forwardPending == nil {
-		b.forwardPending = map[string]inboxTodoForwardRecord{}
-	}
-	for k, rec := range loaded {
-		intent, pending := b.forwardPending[k]
-		if pending && isTerminalTodoForwardStatus(rec.Status) && intent.Last == rec.Last {
-			delete(b.forwardPending, k)
-		} else if !pending && rec.Status == todoForwardUncertain {
-			b.forwardPending[k] = rec
-		}
-	}
-	b.forwardLoaded = true
-	b.forwardMu.Unlock()
-	return nil
-}
-
-func (s *Service) claimTodoForward(ctx context.Context, itemID, todoID, last string) (claimed bool, pending *inboxTodoForwardRecord, err error) {
-	if err := s.loadTodoForwardLedger(ctx); err != nil {
-		return false, nil, err
-	}
-	key := inboxTodoForwardKey(itemID, todoID)
-	b := &s.inbox
-	b.forwardMu.Lock()
-	defer b.forwardMu.Unlock()
-	if b.forwardInFlight == nil {
-		b.forwardInFlight = map[string]bool{}
-	}
-	// Ownership can change between scans. Serialize the item even across tasks.
-	for k := range b.forwardInFlight {
-		if strings.HasPrefix(k, itemID+"\n") {
-			return false, nil, nil
-		}
-	}
-	same := func(r inboxTodoForwardRecord) bool {
-		return r.InboxItemID == itemID && (last == "" || r.Last == "" || r.Last == last)
-	}
-	for _, r := range b.forwardLedger {
-		if same(r) && isTerminalTodoForwardStatus(r.Status) {
-			return false, nil, nil
-		}
-	}
-	for k, r := range b.forwardPending {
-		if !same(r) {
-			continue
-		}
-		if k != key || r.SessionID == "" || r.MachineID == "" {
-			return false, nil, nil
-		}
-		pending = &r
-	}
-	b.forwardInFlight[key] = true
-	return true, pending, nil
-}
-
-// finishTodoForward releases the in-flight claim for (itemID, todoID). When persist is true, it durably persists
-// the record under forwardStoreMu BEFORE publishing it into the authoritative in-memory ledger; on persistence error,
-// the previous in-memory ledger state is preserved, the in-flight marker is cleared, and the error is returned so a later pass retries.
 func (s *Service) finishTodoForward(ctx context.Context, rec inboxTodoForwardRecord, persist bool) error {
-	key := inboxTodoForwardKey(rec.InboxItemID, rec.TodoID)
-	b := &s.inbox
-	if !persist {
-		b.forwardMu.Lock()
-		delete(b.forwardInFlight, key)
-		b.forwardMu.Unlock()
-		return nil
+	err := s.inbox.forwards.Finish(ctx, s.store(), rec, persist)
+	if err != nil {
+		s.logf("inbox: save todo forward ledger: %v", err)
 	}
-
-	b.forwardStoreMu.Lock()
-	defer b.forwardStoreMu.Unlock()
-
-	b.forwardMu.Lock()
-	if !b.forwardLoaded {
-		delete(b.forwardInFlight, key)
-		b.forwardMu.Unlock()
-		return fmt.Errorf("todo forward ledger not loaded")
-	}
-	baseGen := b.forwardGen
-	next := maps.Clone(b.forwardLedger)
-	if next == nil {
-		next = map[string]inboxTodoForwardRecord{}
-	}
-	next[key] = rec
-	if len(next) > inboxTodoForwardLedgerCap {
-		pruneTodoForwardLedgerLocked(next, inboxTodoForwardLedgerCap)
-	}
-	b.forwardMu.Unlock()
-
-	if st := s.store(); st != nil {
-		if err := st.PutSetting(ctx, inboxTodoForwardLedgerKey, next); err != nil {
-			b.forwardMu.Lock()
-			delete(b.forwardInFlight, key)
-			b.forwardMu.Unlock()
-			s.logf("inbox: save todo forward ledger: %v", err)
-			return err
-		}
-	}
-
-	b.forwardMu.Lock()
-	if b.forwardGen == baseGen {
-		b.forwardLedger = next
-	} else {
-		if b.forwardLedger == nil {
-			b.forwardLedger = map[string]inboxTodoForwardRecord{}
-		}
-		b.forwardLedger[key] = rec
-	}
-	b.forwardGen++
-	_, wasPending := b.forwardPending[key]
-	if isTerminalTodoForwardStatus(rec.Status) {
-		delete(b.forwardPending, key)
-	} else if rec.Status == todoForwardUncertain {
-		if b.forwardPending == nil {
-			b.forwardPending = map[string]inboxTodoForwardRecord{}
-		}
-		b.forwardPending[key] = rec
-	}
-	delete(b.forwardInFlight, key)
-	b.forwardMu.Unlock()
-	if wasPending && isTerminalTodoForwardStatus(rec.Status) {
-		// The terminal ledger wins even if cleanup is interrupted.
-		if st := s.store(); st != nil {
-			if err := st.PutSetting(ctx, forwardIntentKey, b.forwardPending); err != nil {
-				s.logf("inbox: clear forward intent: %v", err)
-			}
-		}
-	}
-	return nil
-}
-
-// recordTodoForwardUncertain saves a retryable uncertain-send marker so later passes retry only via the node's
-// idempotent send/resume path with the same client_msg_id instead of emitting a duplicate supervisor fallback.
-func (s *Service) recordTodoForwardUncertain(ctx context.Context, rec inboxTodoForwardRecord) {
-	rec.Status = todoForwardUncertain
-	_ = s.finishTodoForward(ctx, rec, true)
-}
-
-func pruneTodoForwardLedgerLocked(m map[string]inboxTodoForwardRecord, keep int) {
-	type entry struct {
-		key string
-		at  time.Time
-	}
-	list := make([]entry, 0, len(m))
-	for k, v := range m {
-		list = append(list, entry{key: k, at: v.ForwardedAt})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].at.After(list[j].at) })
-	for i := keep; i < len(list); i++ {
-		delete(m, list[i].key)
-	}
+	return err
 }
 
 func formatInboxTodoForwardEnvelope(it *record.InboxItem, todo Todo, canonicalURL, matchKind string) string {
@@ -694,18 +488,14 @@ func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key 
 }
 
 func (s *Service) forwardIndex(ctx context.Context) *inboxForwardTodoIndex {
-	var openTodos []Todo
-	var openIDs []string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if !taskOpen(*t) || isAskTodo(t.ID) {
-			continue
-		}
-		cp := copyTodoLocked(t)
-		openTodos = append(openTodos, cp)
-		openIDs = append(openIDs, cp.ID)
+	openTodos, err := s.todos.read(records.ForLiveWork(ctx), nil, func(t *Todo) bool { return taskOpen(*t) && !isAskTodo(t.ID) })
+	if err != nil {
+		return nil
 	}
-	s.todos.mu.RUnlock()
+	openIDs := make([]string, 0, len(openTodos))
+	for _, t := range openTodos {
+		openIDs = append(openIDs, t.ID)
+	}
 	if len(openTodos) == 0 {
 		return nil
 	}
@@ -836,7 +626,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	if visErr != nil || !allowed {
 		return
 	}
-	claimed, pending, err := s.claimTodoForward(ctx, snap.ID, m.todo.ID, snap.Last)
+	claimed, pending, err := s.inbox.forwards.Claim(ctx, s.store(), snap.ID, m.todo.ID, snap.Last)
 	if err != nil {
 		s.logf("inbox: todo forward ledger check for %s -> %s: %v", snap.ID, m.todo.ID, err)
 		return
@@ -906,7 +696,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	if res.uncertain {
 		// Ambiguous node send outcome: preserve retryable pending state with the same client_msg_id and do not fall back or mark delivered.
-		s.recordTodoForwardUncertain(ctx, rec)
+		_ = s.finishTodoForward(ctx, rec, true)
 		return
 	}
 
@@ -1161,7 +951,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 			}
 		}
 		// A definite refusal is the only worker result that permits a new destination.
-		if !s.saveForwardIntent(ctx, intent, false) {
+		if s.inbox.forwards.Intent(ctx, s.store(), intent, false) != nil {
 			return todoForwardDelivery{}
 		}
 		return s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, clip(oneLine(err.Error()), 240), check, nil)
@@ -1418,7 +1208,7 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 	accepted, failReason := s.deliverFallbackRelay(ctx, machineID, convID, msg, check)
 	if !accepted && failReason == "" {
 		if pending == nil {
-			s.saveForwardIntent(ctx, intent, false)
+			_ = s.inbox.forwards.Intent(ctx, s.store(), intent, false)
 		}
 		return todoForwardDelivery{}
 	}
@@ -1462,4 +1252,97 @@ func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxIt
 	if _, err := s.appendFeed(ctx, conv, feedRouted, t.ID, body); err != nil {
 		s.logf("task %s: todo forward audit feed: %v", t.ID, err)
 	}
+}
+
+func (s *Service) beginForward(ctx context.Context, t Todo, rec inboxTodoForwardRecord, check func() bool) bool {
+	conv := supervisorOf(t)
+	if conv == "" {
+		conv = t.Origin
+	}
+	if s.isLeaderRef(conv) {
+		_, conv = s.resolveFallbackSupervisorConversation(ctx, t)
+	}
+	// Leave evidence even if the process exits immediately after the RPC.
+	_, err := s.appendFeedOnce(ctx, namedClientID("inbox pending\n"+rec.ClientMsgID), conv, feedRouted, t.ID, map[string]string{
+		"text":                "Inbox delivery awaiting confirmation: " + rec.CanonicalURL + " (" + rec.InboxItemID + ")",
+		"from":                routedFromAssistant,
+		"inbox_item":          rec.InboxItemID,
+		"canonical_url":       rec.CanonicalURL,
+		"machine_id":          rec.MachineID,
+		"session_id":          rec.SessionID,
+		"todo_forward_status": todoForwardUncertain,
+	})
+	if err != nil {
+		s.logf("inbox: record pending delivery: %v", err)
+		if s.externalInboxDB() != nil {
+			return false
+		}
+	}
+	if err := s.inbox.forwards.Intent(ctx, s.store(), rec, true); err != nil {
+		s.logf("inbox: persist pending forward: %v", err)
+		return false
+	}
+	if !check() {
+		_ = s.inbox.forwards.Intent(ctx, s.store(), rec, false)
+		return false
+	}
+	return true
+}
+
+// Rebuild ownership after blocking operations. A new owner needs a new scan,
+// never the envelope that was prepared for the previous one.
+func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, m todoForwardMatch, t Todo) bool {
+	it := f.Item()
+	if !s.inboxTodoForwardOn(ctx) {
+		return false
+	}
+	if allowed, err := s.inboxItemModelAllowed(ctx, it.ID); err != nil || !allowed {
+		return false
+	}
+	if m.matchKind == todoForwardMatchJudge {
+		if !taskapp.InboxLinkAllowsAutomation(ctx, s.store(), t.ID, it.ID, "") {
+			return false
+		}
+	} else if taskapp.InboxLinkBlockedByTombstone(ctx, s.store(), t.ID, it.ID) {
+		return false
+	}
+	idx := s.forwardIndex(ctx)
+	if idx == nil {
+		return false
+	}
+	live, ok := s.inbox.ItemCopy(it.ID)
+	if !ok {
+		return false
+	}
+	current, ok := idx.forwardMatch(inboxlink.SubjectOf(&live))
+	if !ok || current.todo.ID != t.ID || current.canonicalURL != m.canonicalURL || current.wait != m.wait || current.matchKind != m.matchKind {
+		return false
+	}
+	now, ok := s.todoNow(t.ID)
+	if !ok || !taskOpen(now) || supervisorOf(now) != supervisorOf(t) || now.Origin != t.Origin ||
+		(todoParking(now) == nil) != (todoParking(t) == nil) {
+		return false
+	}
+	// A conflict describes a specific head. A newer observation of this PR
+	// cannot invalidate a review comment or a different PR's notification.
+	if live.Kind == "review_conflict" && live.Connector != nil && live.Connector.HeadOID != "" {
+		superseded := func(p TodoPRStatus) bool {
+			return normalizePRKey(p.URL) == normalizePRKey(live.Connector.URL) && p.CheckedAt.After(live.UpdatedAt) &&
+				p.HeadOID != "" && p.HeadOID != string(live.Connector.HeadOID)
+		}
+		if now.PRStatus != nil && superseded(*now.PRStatus) || slices.ContainsFunc(now.OtherPRs, superseded) {
+			return false
+		}
+	}
+	return slices.EqualFunc(now.Agents, t.Agents, func(a, b TodoAgent) bool {
+		return sameOwnerResultAgent(a, b) && a.StartError == b.StartError
+	}) && s.inboxLinks().Stands(f, m.wait)
+}
+
+// Budgeting and persistence can outlast a connection or a session.
+func (s *Service) forwardTargetCurrent(ctx context.Context, t Todo, want proto.Session) bool {
+	current := s.resolveLatestBoundAgent(ctx, t)
+	stopped := func(c proto.Session) bool { return c.Status == proto.StatusOffline || c.ReadOnlyReason == "stopped" }
+	return current.found && current.session.MachineID == want.MachineID && current.session.SessionID == want.SessionID &&
+		stopped(current.session) == stopped(want)
 }
