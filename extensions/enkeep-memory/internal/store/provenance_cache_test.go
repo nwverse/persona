@@ -20,7 +20,7 @@ func TestRecomputeProvenanceExpandsThreeLevelsOfAncestors(t *testing.T) {
 		"e-bottom": {
 			ID: "e-bottom", Facet: entry.Interaction, Grain: entry.Action, Status: entry.Stable,
 			ObservedUserWeeks: []string{"2026-W49"},
-			Evidence: []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-auto", Day: "2026-12-02", N: 1}},
+			Evidence:          []entry.Evidence{{Source: entry.SrcAgent, Ref: "agents/host-a/ses-auto", Day: "2026-12-02", N: 1}},
 		},
 		"e-middle": {
 			ID: "e-middle", Facet: entry.Interaction, Grain: entry.Class, Status: entry.Stable,

@@ -484,7 +484,7 @@ func copyDirectory(src, dst string) error {
 
 type evidenceBackfillColdManifest struct {
 	Generation uint64 `json:"generation"`
-	Segments []struct {
+	Segments   []struct {
 		Kind string `json:"kind"`
 		File string `json:"file"`
 	} `json:"segments"`
