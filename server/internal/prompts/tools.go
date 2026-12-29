@@ -111,3 +111,9 @@ type NextMessageTurn struct{ Role, Text string }
 func RenderNextMessageInput(turns []NextMessageTurn) string {
 	return render("tools/next_message_input", turns)
 }
+
+// RenderCodexThreadSamplePrompt returns the cache-friendly single-turn prompt sent to Codex app-server
+// `thread/sample` to predict the user's next composer message (tools/codex_thread_sample).
+func RenderCodexThreadSamplePrompt() string {
+	return render("tools/codex_thread_sample", struct{}{})
+}
