@@ -22,6 +22,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// busyStale reports metrics older than the freshness window: an unknown-state line that keeps the queue bound.
+func busyStale(d *resourceDevs) {
+	busyOverloaded(d)
+	d.samples["busy"].T = time.Now().Add(-admissionSampleFresh - time.Minute).Unix()
+}
+
 // An admission-gate refusal parks the task: it is not failed, gets no failure receipt, and the plan carries the queue.
 func TestAdmissionQueueParksInsteadOfFailing(t *testing.T) {
 	s, f, d := admissionHub(t)
@@ -155,32 +161,42 @@ func TestAdmissionQueueRetryStartsWhenGateOpens(t *testing.T) {
 	}
 }
 
-// A task still refused after the queue bounds fails for good, with the ordinary failure receipt.
-func TestAdmissionQueueTimeoutFailsWithReceipt(t *testing.T) {
-	s, _, d := admissionHub(t)
+func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
+	s, f, d := supervisedQueueHub(t)
+	stopSupervisionTimers(s)
 	busyOverloaded(d)
 	p, _ := queuedStart(t, s, "busy")
-
+	old := time.Now().Add(-admissionQueueMaxWait - time.Minute)
 	if err := s.patchPlanTask(context.Background(), p.ID, 0, func(pt *PlanTask) {
 		pt.Queue.Attempt = admissionQueueMaxAttempts
-		pt.Queue.QueuedAt = time.Now().Add(-admissionQueueMaxWait - time.Minute)
-		pt.Queue.NextAt = time.Now().Add(-time.Second)
+		pt.Queue.QueuedAt, pt.Queue.NextAt = old, time.Now().Add(-time.Second)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	s.sweepAdmissionQueue(context.Background())
-	waitFor(t, "the over-bounds queued task to fail", func() bool {
-		return todoNow(s, p.Tasks[0].TodoID).StartError != ""
-	})
-	loaded, err := s.loadPlan(context.Background(), p.ID)
-	if err != nil {
-		t.Fatal(err)
+	queueSettle(t, s)
+	if q := loadedQueue(t, s, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" {
+		t.Fatalf("the capacity wait must stay queued: %+v", q)
 	}
-	if loaded.Tasks[0].Queue != nil || loaded.Tasks[0].Error == "" {
-		t.Fatalf("after timeout the queue must clear and the error persist: %+v", loaded.Tasks[0])
+	s.sendDigest(context.Background())
+	notices := f.notices()
+	if len(notices) != 1 || !strings.Contains(notices[0], "signal="+sigAdmissionWait) {
+		t.Fatalf("one admission_wait notice expected, got %v", notices)
 	}
-	if !strings.Contains(feedKinds(s, "conv1"), "receipt") {
-		t.Fatalf("the timed-out task must get a failure receipt: %s", feedKinds(s, "conv1"))
+	s.sweepAdmissionQueue(context.Background())
+	s.sendDigest(context.Background())
+	if len(f.notices()) != 1 {
+		t.Fatalf("the same stretch notified again: %v", f.notices())
+	}
+	busyHealthy(d)
+	s.sweepAdmissionQueue(context.Background())
+	queueSettle(t, s)
+	waitFor(t, "the recovered task to start once", func() bool { return len(taskStartMachines(f)) == 1 })
+	if starts := taskStartMachines(f); len(starts) != 1 || starts[0] != "busy" {
+		t.Fatalf("exactly one start on busy expected, got %v", starts)
+	}
+	if loaded, _ := s.loadPlan(context.Background(), p.ID); loaded.Tasks[0].Queue != nil {
+		t.Fatalf("queue marker must clear: %+v", loaded.Tasks[0].Queue)
 	}
 }
 
@@ -188,7 +204,7 @@ func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 	ctx := t.Context()
 	database := todoTestDB(t)
 	s, _, devices := admissionHubOn(t, database)
-	busyOverloaded(devices)
+	busyStale(devices)
 	plan, todo := queuedStart(t, s, "busy")
 	if err := s.failTodo(ctx, todo.ID, "Launch failed", plan.Tasks[0].run); err != nil {
 		t.Fatal(err)
@@ -208,12 +224,9 @@ func TestAdmissionQueueTimeoutCannotFailNewRun(t *testing.T) {
 	}
 }
 
-// queuedRetryTimedOut runs a supervised task whose start the gate refuses until the queue times out, then a
-// task_retry that is queued and times out again for the same reason. It returns the plan and todo, and checks the
-// first timeout reached the supervisor before the retry.
 func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) (*TaskPlan, Todo) {
 	t.Helper()
-	busyOverloaded(d)
+	busyStale(d)
 	p, todo := queuedStart(t, s, "busy")
 	if p.Tasks[0].Queue == nil {
 		t.Fatal("precondition: the task is queued")
@@ -239,17 +252,12 @@ func queuedRetryTimedOut(t *testing.T, s *Service, f *fakeHub, d *resourceDevs) 
 	return p, todoNow(s, todo.ID)
 }
 
-// A task_retry whose start waits in the queue and times out again, for the same gate reason, is still news to the
-// supervisor: task_retry promised it how the retry ends (#6027).
 func TestAdmissionQueueRetryThatTimesOutTheSameWayIsTold(t *testing.T) {
 	s, f, d := supervisedQueueHub(t)
 	queuedRetryTimedOut(t, s, f, d)
 	waitFor(t, "the retry's timeout told", func() bool { return len(f.notices()) == 2 })
 }
 
-// A task_retry that timed out in the queue is given up as any failed retry is: its start reads failed with a gave_up
-// step, and the next task_retry reopens the failed task in a new tab rather than retrying a kept tab under a task
-// that already ended (#8092).
 func TestAdmissionQueueTimedOutRetryIsGivenUp(t *testing.T) {
 	s, f, d := supervisedQueueHub(t)
 	p, todo := queuedRetryTimedOut(t, s, f, d)
@@ -468,7 +476,6 @@ func TestAdmissionQueueRetryStartsWhenGateOpensOnOlderPlan(t *testing.T) {
 	}
 }
 
-// A durable queue record outlives the recent-update window, so a long outage must not abandon it (#7722).
 func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 	url := newMigratedDatabase(t, db.ManagerSet)
 	database, err := db.Open(context.Background(), url, db.ManagerSet)
@@ -477,7 +484,7 @@ func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 	}
 	t.Cleanup(database.Close)
 	s, f, d := admissionHubOn(t, database)
-	busyOverloaded(d)
+	busyStale(d)
 	p, _ := queuedStart(t, s, "busy")
 	if p.Tasks[0].Queue == nil {
 		t.Fatal("precondition: the task is queued")
@@ -498,7 +505,7 @@ func TestAdmissionQueueTimesOutAfterLookbackDowntime(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	busyHealthy(d)
+	// The metrics stay stale through the downtime, so the unknown-state wait reaches its bound.
 	s.sweepAdmissionQueue(context.Background())
 	waitFor(t, "the persisted queue to time out after downtime", func() bool {
 		return todoNow(s, p.Tasks[0].TodoID).StartError != ""

@@ -365,27 +365,20 @@ func TestPlacementFallbackZeroSecondFifteenSecondAndTimeout(t *testing.T) {
 		fallbackStartedOn(t, e, "", "mac-1")
 	})
 
-	t.Run("no-matching-machine-stays-queued-until-30m-timeout", func(t *testing.T) {
+	t.Run("hard-incompatible-stays-queued-until-30m-timeout", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
-		planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Windows only job","prompt":"Run Windows build","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build on Windows","user_requested":true,"why":"Needs Windows","placement_constraints":{"os":"windows"}}]}`)
+		planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Windows only","prompt":"Build Windows","cwd":"~/repo","role":"worker","readonly":true,"goal":"Build","user_requested":true,"why":"Windows","placement_constraints":{"os":"windows"}}]}`)
 		e.s.sweepPendingPlacement(ctx)
 		p, _ := e.s.loadPlan(ctx, planID)
-		if p.Tasks[0].Queue == nil || p.Tasks[0].Queue.Key != pendingPlacementQueueKey || p.Tasks[0].Queue.Attempt != 1 {
-			t.Fatalf("task with no matching machine must stay queued: %+v", p.Tasks[0].Queue)
+		if p.Tasks[0].Queue == nil || p.Tasks[0].Queue.Key != pendingPlacementQueueKey {
+			t.Fatalf("hard-incompatible task must stay queued: %+v", p.Tasks[0].Queue)
 		}
-		if todo := todoNow(e.s, todoID); todo.DoneAt != nil || todo.StartError != "" {
-			t.Fatalf("task should remain open before 30m timeout: %+v", todo)
-		}
-		// Advance to 30m (admissionQueueMaxWait) -> sweep fails the queued start.
 		e.advance(admissionQueueMaxWait)
 		e.s.sweepPendingPlacement(ctx)
 		p, _ = e.s.loadPlan(ctx, planID)
-		if p.Tasks[0].Queue != nil || p.Tasks[0].Error == "" {
-			t.Fatalf("task should fail at 30m timeout: queue=%+v err=%q", p.Tasks[0].Queue, p.Tasks[0].Error)
-		}
-		if todo := todoNow(e.s, todoID); todo.StartError == "" {
-			t.Fatalf("todo should record StartError at 30m timeout: %+v", todo)
+		if p.Tasks[0].Queue != nil || p.Tasks[0].Error == "" || todoNow(e.s, todoID).StartError == "" {
+			t.Fatalf("hard-incompatible task must fail at 30m: queue=%+v err=%q", p.Tasks[0].Queue, p.Tasks[0].Error)
 		}
 	})
 }
@@ -439,7 +432,7 @@ func TestPlacementFallbackUsesHubWhenNoEligibleNonHubOnline(t *testing.T) {
 	})
 }
 
-func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
+func TestPlacementDiagnosticReasonNamesGateAndNumbersAndWaitsForCapacity(t *testing.T) {
 	t.Run("all-overloaded-including-hub-reports-exact-numbers", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
@@ -448,10 +441,8 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		e.d.samples["linux-idle"] = admissionSample(99.0, 32<<30, 8<<30, 0)
 		e.d.samples["linux-heavy"] = admissionSample(0.5, 32<<30, 8<<30, 40)
 		e.d.samples["hub-1"] = admissionSample(0.2, 32<<30, 8<<30, admissionHubMaxClaudeProcs)
-
 		planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Busy linux fleet","prompt":"Wait for linux capacity","cwd":"~/repo","role":"worker","readonly":true,"goal":"Check capacity","user_requested":true,"why":"Capacity test","placement_constraints":{"os":"linux"}}]}`)
 		e.s.sweepPendingPlacement(ctx)
-
 		if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 0 {
 			t.Fatalf("all computers over admission lines must not start: %v", starts)
 		}
@@ -468,7 +459,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if strings.Contains(p.Tasks[0].Queue.Reason, "require_hub=false") {
 			t.Errorf("queue reason must not mention require_hub=false: %s", p.Tasks[0].Queue.Reason)
 		}
-
 		// Task card displays the concrete blocking gate and numbers while waiting.
 		cards, err := e.s.taskCards(ctx, []FeedItem{{Kind: feedPlan, Ref: planID, At: e.clockNow()}}, map[string]*TaskPlan{planID: p})
 		if err != nil {
@@ -483,7 +473,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if !strings.Contains(cardReason, "99.0") {
 			t.Fatalf("waiting task card reason missing concrete load reading: %q", cardReason)
 		}
-
 		// Unrelated wakes before pendingPlacementRetryInterval must not hammer retries.
 		e.advance(10 * time.Second)
 		e.s.sweepPendingPlacement(ctx)
@@ -491,23 +480,28 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		if p.Tasks[0].Queue.Attempt != 1 {
 			t.Fatalf("sweep before retry interval ran attempt %d, want 1", p.Tasks[0].Queue.Attempt)
 		}
-
-		// Timeout after 30m writes gate+numbers into StartError and the give-up log.
-		e.advance(admissionQueueMaxWait)
+		e.advance(admissionQueueMaxWait + time.Minute)
 		e.s.sweepPendingPlacement(ctx)
-		todo := todoNow(e.s, todoID)
-		if todo.DoneAt == nil || !strings.Contains(todo.StartError, "99.0") || !strings.Contains(todo.StartError, "40") {
-			t.Fatalf("timed-out StartError missing concrete readings: %+v", todo)
+		p, _ = e.s.loadPlan(ctx, planID)
+		if q := p.Tasks[0].Queue; q == nil || q.Placement == nil || !q.Placement.CapacityOnly || todoNow(e.s, todoID).StartError != "" {
+			t.Fatalf("capacity-blocked placement must stay queued past 30m: %+v", p.Tasks[0].Queue)
+		}
+		e.d.samples["linux-idle"] = admissionSample(0.5, 32<<30, 6<<30, 0)
+		e.d.samples["linux-heavy"] = admissionSample(0.5, 32<<30, 20<<30, 0)
+		e.d.samples["hub-1"] = admissionSample(0.2, 32<<30, 8<<30, 0)
+		e.advance(pendingPlacementRetryInterval)
+		e.s.sweepPendingPlacement(ctx)
+		fallbackStartedOn(t, e, planID, "linux-idle")
+		if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 1 {
+			t.Fatalf("the recovered task must start exactly once, got %v", starts)
 		}
 	})
-
 	t.Run("hub-only-hits-hub-procs-limit-and-reports-count-and-limit", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
 		e.f.Hub.(*fakeHub).hello.Locale = "en"
 		e.setDevicesOnline(map[string]bool{"hub-1": true})
 		e.d.samples["hub-1"] = admissionSample(0.2, 32<<30, 8<<30, admissionHubMaxClaudeProcs)
-
 		planID, _ := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Hub procs full","prompt":"Wait for hub slot","cwd":"~/repo","role":"worker","readonly":true,"goal":"Run when free","user_requested":true,"why":"Hub admission check"}]}`)
 		e.s.sweepPendingPlacement(ctx)
 		if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 0 {
@@ -525,7 +519,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 			t.Fatalf("queue reason missing hub procs reading %s: %s", wantProcs, p.Tasks[0].Queue.Reason)
 		}
 	})
-
 	t.Run("hub-only-hits-direction-cap-and-reports-running-and-limit", func(t *testing.T) {
 		e := newPlacementTestEnv(t)
 		ctx := context.Background()
@@ -535,7 +528,6 @@ func TestPlacementDiagnosticReasonAndGiveUpLogNameGateAndNumbers(t *testing.T) {
 		cap1 := 1
 		e.s.admission.cached = &AdmissionSettings{Enabled: &on, DirectionCap: &cap1}
 		e.s.admission.directionClaims["conv_pub"] = 1
-
 		planID, _ := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Direction cap blocked","prompt":"Wait for direction slot","cwd":"~/repo","role":"worker","readonly":true,"goal":"Run when slot opens","user_requested":true,"why":"Direction cap diagnostic check"}]}`)
 		e.s.sweepPendingPlacement(ctx)
 		if starts := taskStartMachines(e.f.Hub.(*fakeHub)); len(starts) != 0 {
@@ -553,9 +545,12 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 	ctx := context.Background()
 	e.f.Hub.(*fakeHub).hello.Locale = "en"
 	e.setDevicesOnline(map[string]bool{"hub-1": true})
-	e.d.samples["hub-1"] = admissionSample(0.2, 32<<30, 8<<30, admissionHubMaxClaudeProcs)
+	// The default launcher is unusable on the only online computer: a hard condition that keeps the 30-minute bound.
+	e.s.models().HealthState().Recs = map[string]*models.LauncherHealth{
+		"hub-1/claude": failingUsageLimit("hub-1", "claude"),
+	}
 
-	planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Retryable auto-placed task","prompt":"Retry after capacity frees","cwd":"~/repo","launcher":"claude","role":"worker","readonly":true,"goal":"Run after retry","user_requested":true,"why":"Retry test"}]}`)
+	planID, todoID := createPlanTodo(t, e, "conv_pub", `{"tasks":[{"title":"Retryable auto-placed task","prompt":"Retry after launcher switch","cwd":"~/repo","launcher":"claude","role":"worker","readonly":true,"goal":"Run after retry","user_requested":true,"why":"Retry test"}]}`)
 	e.s.sweepPendingPlacement(ctx)
 	e.advance(admissionQueueMaxWait)
 	e.s.sweepPendingPlacement(ctx)
@@ -564,7 +559,7 @@ func TestPlacementTaskRetryReenqueuesLogsAndGuardsDuplicateRemedy(t *testing.T) 
 		t.Fatalf("precondition failed: todo must be failedStart after timeout: %+v", todo)
 	}
 
-	retryArgs, _ := json.Marshal(map[string]string{"todo_id": todoID, "reason": "capacity recovered; switch launcher", "launcher": "codex"})
+	retryArgs, _ := json.Marshal(map[string]string{"todo_id": todoID, "reason": "switch to the available launcher", "launcher": "codex"})
 	out, err := e.s.toolTaskRetry(ctx, "conv_pub", retryArgs)
 	if err != nil {
 		t.Fatalf("toolTaskRetry on pending_placement failed: %v", err)

@@ -316,6 +316,54 @@ func ResourceRefusal(key string) bool {
 	return false
 }
 
+// CapacityRefusal reports whether key is a capacity line that is temporarily full and can free up while the task
+// waits: load, memory, swap, a known low-disk reading, slots, process counts, direction concurrency, the launcher
+// group pool or a held resource lock. Such waits are not bounded by the admission queue's attempt/time cap.
+// Unknown-state lines (stale or missing metrics, unreadable disk, missing cores or memory judgement) are deliberately
+// excluded: the hub cannot tell whether capacity will return, so those waits keep the ordinary bounds.
+func CapacityRefusal(key string) bool {
+	switch key {
+	case "assistant-tasks.admission_load",
+		"assistant-tasks.admission_memory", "assistant-tasks.admission_memory_total",
+		"assistant-tasks.admission_memory_reserve", "assistant-tasks.admission_host_memory",
+		"assistant-tasks.admission_swap", "assistant-tasks.admission_swap_memory",
+		FreeDiskKey, "assistant-tasks.admission_disk_full",
+		"assistant-tasks.admission_slots",
+		"assistant-tasks.admission_procs", "assistant-tasks.admission_out_of_processes",
+		"assistant-tasks.admission_direction_full",
+		"assistant-tasks.admission_launcher_group_full",
+		ResourceLockBusyKey:
+		return true
+	}
+	return false
+}
+
+// PlacementCapacityOnly classifies an automatic-placement selection from recorded reason keys only. It reports whether
+// some considered computer is blocked solely by capacity (hits are its per-machine keys; nil/empty means no block), or
+// the typed admission refusal of a chosen assignment was a capacity line.
+func PlacementCapacityOnly(considered []string, hits map[string][]string, assignKey string) bool {
+	if assignKey != "" {
+		return CapacityRefusal(assignKey)
+	}
+	for _, id := range considered {
+		keys := hits[id]
+		if len(keys) == 0 {
+			continue
+		}
+		onlyCapacity := true
+		for _, key := range keys {
+			if !CapacityRefusal(key) {
+				onlyCapacity = false
+				break
+			}
+		}
+		if onlyCapacity {
+			return true
+		}
+	}
+	return false
+}
+
 // NormalizePlatformConstraints validates and normalizes optional OS, workload, and capability tags.
 func NormalizePlatformConstraints(osName, workload string, capabilities []string, maxCapabilities, maxTagRunes int) (string, string, []string, error) {
 	outOS := strings.ToLower(strings.TrimSpace(osName))
