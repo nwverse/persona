@@ -2155,9 +2155,7 @@ type ciHandoffStore struct {
 func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
 	st.imu.Lock()
 	cut := st.cut && strings.HasPrefix(key, "inbox.ci_failed.") && len(st.rows) > 0
-	if cut {
-		st.cut = false
-	}
+	st.cut = st.cut && !cut
 	st.imu.Unlock()
 	if cut {
 		return nil, errors.New("interrupted after Inbox commit")
@@ -2166,7 +2164,7 @@ func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit fu
 }
 
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
-	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "greenOnVerify", "addedCheck"} {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
@@ -2184,6 +2182,11 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				turnInboxTodoForwardOn(t, s)
 			}
 			mustDo(t, s.inboxReady(ctx))
+			// Collection starts background passes that forward too. Hold them: a case runs every pass itself.
+			s.inbox.handing.Lock()
+			defer s.inbox.handing.Unlock()
+			s.inbox.forwarding.Lock()
+			defer s.inbox.forwarding.Unlock()
 			if mode == "parked" {
 				if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 					t.Fatal(err)
@@ -2198,9 +2201,8 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			case "addedCheck":
 				p.CheckedAt = p.CheckedAt.Add(-time.Minute)
 			case "mute":
-				if _, _, err := s.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: "repo", Value: "example/app", Name: "app"}); err != nil {
-					t.Fatal(err)
-				}
+				_, _, err := s.inbox.AddMute(ctx, InboxMute{Source: "github", Tag: "repo", Value: "example/app", Name: "app"})
+				mustDo(t, err)
 				want = 0
 			case "new-head":
 				forge.status.HeadOID = "next"
@@ -2212,22 +2214,16 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				want = 0
 			case "retry", "switch":
 				inboxWriteFails(st.inboxMemStore, mode == "retry")
-				if err := s.applyPRStatus(ctx, task, p); err == nil || len(sentToAgent(f)) != 0 {
+				if err := s.applyPRStatus(ctx, task, p); err == nil || st.cut || len(sentToAgent(f)) != 0 {
 					t.Fatal("failed write advanced delivery")
 				}
 				inboxWriteFails(st.inboxMemStore, false)
 				if mode == "switch" {
-					if st.cut {
-						t.Fatal("did not interrupt after filing")
-					}
 					setSettings(t, s, func(v *Settings) { v.InboxTodoForward = new(bool) })
 				}
 				mustDo(t, s.replayPRStatusClaims(ctx))
 			case "external":
 				mustDo(t, s.applyPRStatusClaim(ctx, prStatusClaim{TodoID: task.ID, Status: p, ExternalOnly: true}))
-				if len(sentToAgent(f)) != 0 {
-					t.Fatal("wait-only claim routed")
-				}
 			case "upgrade":
 				feedbackTestSendReceipt(f, agentSendReply{OK: true, Queued: true})
 				old := p
@@ -2235,21 +2231,27 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				mustDo(t, s.applyPRStatus(ctx, task, old))
 			case "wait":
 				mustDo(t, s.forwardInboxFailure(ctx, task, &TaskReview{AgentWait: &agentWaitState{}}, p, nil, true))
-				if len(sentToAgent(f)) != 0 {
-					t.Fatal("worker wait bypassed")
-				}
+			case "notifyOverlap":
+				f.answerNodeLoopback(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+					s.forwardInboxToTodos(ctx) // another pass while this send is still in progress
+					f.mu.Lock()
+					defer f.mu.Unlock()
+					f.agentSent = append(f.agentSent, map[string]any{})
+					return agentSendReply{OK: true}, nil
+				})
+			}
+			if (mode == "external" || mode == "wait") && len(sentToAgent(f)) != 0 {
+				t.Fatal("wait bypassed")
 			}
 			observe := func(task Todo) {
 				p.CheckedAt = p.CheckedAt.Add(time.Second)
 				mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), p))
 			}
 			notify := func() {
-				s.inbox.forwarding.Lock()
-				defer s.inbox.forwarding.Unlock()
 				mustDo(t, s.InboxCollected(ctx, platformtest.CINotification(p.URL, p.CheckedAt.Add(time.Second))))
 				s.forwardInboxToTodos(ctx)
 			}
-			if mode == "notifyFirst" {
+			if mode == "notifyFirst" || mode == "notifyOverlap" {
 				notify()
 				if len(sentToAgent(f)) != 1 {
 					t.Fatal("notification did not reach the worker")
