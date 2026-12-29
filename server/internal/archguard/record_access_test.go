@@ -23,7 +23,6 @@ const (
 )
 
 func TestSessionRecordAccess(t *testing.T) {
-	t.Parallel()
 	packages, err := sessionPackages()
 	if err != nil {
 		t.Fatal(err)
