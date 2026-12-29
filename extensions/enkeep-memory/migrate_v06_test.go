@@ -531,12 +531,16 @@ func TestWritePoliciesMatchInitializeManifest(t *testing.T) {
 	var actions []string
 	for _, p := range c.WritePolicies {
 		actions = append(actions, p.Action)
-		if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
+		if p.Action == "enkeep_correction_decide" {
+			if !p.Reversible || p.ResourceArg != "" || p.Ledger != "" {
+				t.Errorf("correction policy %+v must be reversible without a managed rulebook ledger", p)
+			}
+		} else if p != (policy{Action: p.Action, Reversible: true, ResourceArg: "rulebook", Ledger: "rulebook"}) {
 			t.Errorf("policy %+v is not {reversible, rulebook, rulebook}", p)
 		}
 	}
 	sort.Strings(actions)
-	if want := []string{"enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
+	if want := []string{"enkeep_correction_decide", "enkeep_rule_import", "enkeep_rule_retire", "enkeep_rule_upsert"}; !reflect.DeepEqual(actions, want) {
 		t.Fatalf("write_policies actions = %v, want %v", actions, want)
 	}
 
