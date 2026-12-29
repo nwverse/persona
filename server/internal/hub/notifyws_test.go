@@ -376,7 +376,7 @@ func (h *Hub) notifyInteractionAt(owner string, ix proto.Interaction, machine st
 }
 
 // A card reaches the worn headset first, over the Space Pro client's own frames, byte for byte as
-// SpatialResidentAssistantTest expects them. The phone and the Mac wait for its receipt; the timing is hub/headsetalert's.
+// SpatialResidentAssistantTest expects them. The phone and the Mac wait for its receipt; the timing is hub/push/headsetalert's.
 func TestXRHeadsetFirst(t *testing.T) {
 	const (
 		wearing = `{"type":"wearing_state","state":"on_head","can_present":true,"seq":1800000000000,"ttl_ms":45000,"source":"screen"}`
@@ -412,7 +412,7 @@ func TestXRHeadsetFirst(t *testing.T) {
 					return c
 				}
 				headset, phone, mac := connect("headset", "xr"), connect("phone", "phone"), connect("mac", "mac")
-				defer h.headsets.Gone(headset)
+				defer h.reported.headsets.Gone(headset)
 				h.onClientMessage(t.Context(), headset, []byte(wearing))
 				got := func(c *client) string {
 					var frames []string

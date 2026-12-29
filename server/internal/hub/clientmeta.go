@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/hub/headsetalert"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,7 +77,7 @@ func (c *client) has(feature string) bool {
 	return c.meta.features[feature]
 }
 
-// isHeadset: an XR headset that reports whether it is worn (hub/headsetalert).
+// isHeadset: an XR headset that reports whether it is worn (hub/push/headsetalert).
 func (c *client) isHeadset() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()

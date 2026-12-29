@@ -10,8 +10,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/hub/headsetalert"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -244,7 +244,7 @@ func (to alertScope) push(only func(Device) bool) func(Device) bool {
 	}
 }
 
-// headsetFirst offers a card to the headset the owner wears (hub/headsetalert). ring is the ordinary alert: now when no
+// headsetFirst offers a card to the headset the owner wears (hub/push/headsetalert). ring is the ordinary alert: now when no
 // headset takes the card, and to everything but the headset when it does not show the card in time or is taken off.
 func (h *Hub) headsetFirst(owner, kind, id string, createdAt, expiresAt time.Time, build localized, policy pushPolicy, fn func(NotifyPrefs) bool, quiet quietRule, features []string, ring func(alertScope) pushOutcome) pushOutcome {
 	var ws wsReach
@@ -252,7 +252,7 @@ func (h *Hub) headsetFirst(owner, kind, id string, createdAt, expiresAt time.Tim
 		ws = h.notifyWSLogged(owner, kind, build, fn, quiet, policy.cardLog, alertScope{only: worn}, features...)
 		return ws.selected > 0
 	}
-	if h.headsets.Offer(id, createdAt, expiresAt, show, h.tellAlertLease, func(worn *client) { ring(alertScope{without: worn}) }) {
+	if h.reported.headsets.Offer(id, createdAt, expiresAt, show, h.tellAlertLease, func(worn *client) { ring(alertScope{without: worn}) }) {
 		return pushOutcome{devices: ws.selected, reachable: ws.reachable}
 	}
 	return ring(alertScope{})
@@ -306,7 +306,7 @@ func (h *Hub) notifyWSLogged(manager, kind string, build localized, wants func(N
 	socket := log.Sockets()
 	defer socket.Save()
 	web := h.push.webPusher()
-	worn := h.headsets.Worn()
+	worn := h.reported.headsets.Worn()
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	capability := ""

@@ -2787,14 +2787,14 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		}
 	case "interaction_seen":
 		if c.isHeadset() {
-			h.headsets.Seen(c, c.device, data)
+			h.reported.headsets.Seen(c, c.device, data)
 		}
 		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
 			h.markInteractionSeen(msg.InteractionID)
 		}
 	case "wearing_state":
 		if c.isHeadset() && (c.role == roleFull || c.role == "") && !c.runtimeCLI {
-			h.headsets.Wearing(c, c.device, data)
+			h.reported.headsets.Wearing(c, c.device, data)
 		}
 	case "tool_result":
 		if c.role != roleFull {
