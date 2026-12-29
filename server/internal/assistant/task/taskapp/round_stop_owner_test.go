@@ -318,19 +318,23 @@ func TestResumedRoundStopOtherWorkSinceTheRelease(t *testing.T) {
 			t.Errorf("%s: an empty transcript: %q", agent, got.reason())
 		}
 		// Prompt fell off the page, stale late turn_duration d1(u1) arrived before release, and the current turn
-		// continued with a2 after release: must refuse (never cut at a2 and accept an unfinished or interrupted round).
+		// continued with a2 after release: must refuse (never cut at a2 and accept an unfinished or interrupted round),
+		// even when d1's ParentUUID matches an earlier on-page item superseded by newer work.
 		staleEnd := ownerEnd("d1", "u1", 2)
 		staleParentEnd := ownerEnd("d1", "u1", 2)
-		staleParentEnd.TurnDuration.ParentUUID = "a1" // off-page reply from previous turn
-		for endName, d1 := range map[string]proto.Item{"unanchored stale d1(u1)": staleEnd, "off-page parent stale d1(u1)": staleParentEnd} {
-			continued := []proto.Item{ownerCall("c2", 1), d1, ownerReply("a2", 4)}
+		staleParentEnd.TurnDuration.ParentUUID = "a1" // earlier reply from previous turn
+		for endName, continued := range map[string][]proto.Item{
+			"unanchored stale d1(u1)":             {ownerCall("c2", 1), staleEnd, ownerReply("a2", 4)},
+			"off-page parent stale d1(u1)":        {ownerCall("c2", 1), staleParentEnd, ownerReply("a2", 4)},
+			"earlier on-page parent stale d1(u1)": {ownerReply("a1", 1), ownerCall("c2", 1), staleParentEnd, ownerReply("a2", 4)},
+		} {
 			if got := roundStopOf(t, continued, &row, nil, ownerAt(3)); !got.Refuses() {
-				t.Errorf("%s, %s + continued a2 after release: accepted unfinished round", agent, endName)
+				t.Errorf("%s + continued a2 after release: accepted unfinished round", agent+" "+endName)
 			}
 			stopAfter := stopped
 			stopAfter.TS = ownerAt(5)
 			if got := roundStopOf(t, append(slices.Clone(continued), stopAfter), &row, nil, ownerAt(3)); !strings.Contains(got.reason(), "was interrupted") {
-				t.Errorf("%s, %s + continued a2 + stop after release: %q, want interrupted refusal", agent, endName, got.reason())
+				t.Errorf("%s + continued a2 + stop after release: %q, want interrupted refusal", agent+" "+endName, got.reason())
 			}
 		}
 	}

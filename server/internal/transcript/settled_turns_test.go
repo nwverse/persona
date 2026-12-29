@@ -316,14 +316,37 @@ func TestSettledTurnMaskAndActiveTurnStartSeq(t *testing.T) {
 			t.Fatalf("stale off-page parent end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleOffPageParent))
 		}
 
-		// Named end anchored by ParentUUID to an active item on the same page and segment proves closure and cuts later autonomous work.
-		provenParent := []proto.Item{
-			{ID: "2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "done"},
-			{ID: "2@abc#turn_duration", Seq: 2, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "1@abc#0"}},
-			{ID: "3@abc#0", Seq: 3, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "later autonomous turn"},
+		// Stale parent-anchored end pointing to an earlier on-page item superseded by newer work must not cut continued turn activity.
+		staleEarlierOnPageParent := []proto.Item{
+			{ID: "1@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "earlier reply"},
+			{ID: "2@abc#0", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2"},
+			{ID: "1@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "1@abc", UserItemID: "0@abc#0"}},
+			{ID: "2@abc#1", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
 		}
-		if begun, later := TurnsBegunBy(provenParent, release); !later || len(begun) != 2 {
-			t.Fatalf("proven parent end = (len=%d, later=%v), want (2, true)", len(begun), later)
+		if begun, later := TurnsBegunBy(staleEarlierOnPageParent, release); later || len(begun) != len(staleEarlierOnPageParent) {
+			t.Fatalf("stale earlier on-page parent end cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleEarlierOnPageParent))
+		}
+
+		// An active item without an ID advances the current turn boundary and invalidates an older parent anchor.
+		staleBeforeIDLessActive := []proto.Item{
+			{ID: "1@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "earlier reply"},
+			{ID: "", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "newer unindexed work"},
+			{ID: "1@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "1@abc", UserItemID: "0@abc#0"}},
+			{ID: "2@abc#1", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "still working"},
+		}
+		if begun, later := TurnsBegunBy(staleBeforeIDLessActive, release); later || len(begun) != len(staleBeforeIDLessActive) {
+			t.Fatalf("stale parent before ID-less active item cut continued turn: len=%d later=%v, want len=%d false", len(begun), later, len(staleBeforeIDLessActive))
+		}
+
+		// Named end anchored by ParentUUID to the immediately preceding active item (including multi-part line) proves closure and cuts later autonomous work.
+		provenParent := []proto.Item{
+			{ID: "2@abc#0", Seq: 1, TS: at(1), Role: "assistant", Kind: proto.KindThinking, Text: "thinking"},
+			{ID: "2@abc#1", Seq: 2, TS: at(1), Role: "assistant", Kind: proto.KindText, Text: "done"},
+			{ID: "2@abc#turn_duration", Seq: 3, TS: at(2), Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{Source: "agy_turn_end", ParentUUID: "2@abc", UserItemID: "1@abc#0"}},
+			{ID: "3@abc#0", Seq: 4, TS: at(4), Role: "assistant", Kind: proto.KindText, Text: "later autonomous turn"},
+		}
+		if begun, later := TurnsBegunBy(provenParent, release); !later || len(begun) != 3 {
+			t.Fatalf("proven parent end = (len=%d, later=%v), want (3, true)", len(begun), later)
 		}
 
 		// Cross-segment ParentUUID must not match across segment boundaries.
