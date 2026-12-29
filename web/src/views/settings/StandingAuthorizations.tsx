@@ -192,7 +192,7 @@ export function StandingAuthorizations({ manager, context, compact }: { manager:
   };
   const close = () => { if (!writing.current) setRevocation(null); };
 
-  const grants = activeList.kind === "ready" ? activeList.registry.authorizations.filter(grant => {
+  const grants = list.kind === "ready" ? list.registry.authorizations.filter(grant => {
     if (!context) return true;
     const scope = grant.messages?.delegation;
     if (compact && scope?.expires_at && Date.parse(scope.expires_at) <= Date.now()) return false;
