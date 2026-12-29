@@ -70,6 +70,12 @@ func WithClock(now func() time.Time) Option { return func(c *Coordinator) { c.no
 // WithInstance names the node instance that writes snapshots (their from_instance).
 func WithInstance(name string) Option { return func(c *Coordinator) { c.from = name } }
 
+// WithPending forwards a generation the resident has reserved but has not
+// started consuming. The serving goroutines must have joined before Run.
+func WithPending(s sessionhost.Snapshot) Option {
+	return func(c *Coordinator) { c.pending = s }
+}
+
 // WithLimit replaces one stage's time limit; a limit that is not positive is ignored.
 func WithLimit(stage sessionhost.Stage, d time.Duration) Option {
 	return func(c *Coordinator) {
@@ -91,6 +97,7 @@ func WithLimit(stage sessionhost.Stage, d time.Duration) Option {
 // second waits for the freeze limit and is then refused. The zero Coordinator is not ready; New makes one.
 type Coordinator struct {
 	store   Store
+	pending sessionhost.Snapshot
 	hosts   map[sessionhost.Kind]sessionhost.Host
 	order   []sessionhost.Kind
 	spawner Spawner
@@ -297,6 +304,9 @@ func (c *Coordinator) snapshot(ctx context.Context, update sessionhost.UpdateID)
 	if err != nil {
 		return sessionhost.Snapshot{}, nil, err
 	}
+	if c.pending.Generation != 0 && c.pending.Generation != committed+1 {
+		return sessionhost.Snapshot{}, nil, ErrGeneration
+	}
 	var entries, companions []sessionhost.Hosted
 	var detached []detachedEntry
 	for _, k := range c.order {
@@ -320,6 +330,29 @@ func (c *Coordinator) snapshot(ctx context.Context, update sessionhost.UpdateID)
 		}
 		if err := sctx.Err(); err != nil {
 			return sessionhost.Snapshot{}, detached, fmt.Errorf("snapshot: %w", err)
+		}
+	}
+	if c.pending.Generation != 0 {
+		// Without a first connection there are no local readers to detach.
+		// Leave both files untouched, even on a read-only filesystem.
+		if len(detached) == 0 {
+			return c.pending, nil, nil
+		}
+		// After a failed commit there may also be new readers. Their
+		// cursors supersede only the matching pending entries.
+		fresh := make(map[entryKey]bool, len(detached))
+		for _, d := range detached {
+			fresh[keyOf(d.entry)] = true
+		}
+		for _, e := range c.pending.Entries {
+			if !fresh[keyOf(e)] {
+				entries = append(entries, e)
+			}
+		}
+		for _, e := range c.pending.Companions {
+			if !fresh[keyOf(e)] {
+				companions = append(companions, e)
+			}
 		}
 	}
 	snap, err := c.store.Write(sessionhost.Snapshot{

@@ -638,7 +638,8 @@ func (claudeRunner) restore(ctx context.Context, n *Node, entry sessionhost.Host
 	}
 	p.partial.WriteString(rec.Partial)
 	p.started() // its CLI started long ago, in the earlier process
-	n.bindOwner(p)
+	// Prepare can stop an unregistered process as soon as it is visible.
+	n.publishSession(p)
 	liveAssistants.Store(p, struct{}{})
 	if cacheProxy != nil && !rec.Visitor {
 		n.cacheWarmPool().put(id, cacheProxy, rec.Launcher, rec.Model, n.executionFingerprint(rec.Launcher, modelExecution{}))
@@ -673,7 +674,6 @@ func (n *Node) restoreRunner(ctx context.Context, host sessionhost.Host, e sessi
 		}
 		return false
 	}
-	n.publishSession(p) // W6-3a F6: keyed view + Resident authority in one direct birth
 	n.logf("runner conv=%s: taken over at seq %d", short(p.id), e.OutSeq)
 	return true
 }

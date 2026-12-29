@@ -200,8 +200,9 @@ func stopRunnerExit() {
 // runnerPending is the generation a starting image found for the first Node: resume when this image is the target of
 // the update that wrote it (a failure then leaves it for the image the update watchdog restores), take back otherwise.
 type runnerPending struct {
-	snap   sessionhost.Snapshot
-	resume bool
+	snap        sessionhost.Snapshot
+	resume      bool
+	unpublished bool
 }
 
 // runnerHandoverStoreDir is the handover store (persona.handover/v2 generations) under dataDir.
@@ -289,7 +290,15 @@ func runnerExit(dataDir string) *sessionexec.ExitHost {
 func runRunnerExit(dataDir, updateID string, host *sessionexec.ExitHost, hosts []sessionhost.Host, outcomes map[string]string) {
 	hooks := &runnerHooks{spawned: make(chan struct{})}
 	version, _ := residentVersion.Load().(string)
+	runnerHandover.Lock()
+	pending := runnerHandover.pending
+	runnerHandover.Unlock()
+	var forward sessionhost.Snapshot
+	if pending != nil {
+		forward = pending.snap
+	}
 	c, err := handover.New(handover.NewStore(runnerHandoverStoreDir(dataDir)), hosts, hooks, hooks,
+		handover.WithPending(forward),
 		handover.WithInstance(version),
 		handover.WithLimit(sessionhost.StageSnapshot, runnerHandoverWithin+5*time.Second),
 		handover.WithLimit(sessionhost.StageSpawn, runnerExitWait))
@@ -298,10 +307,12 @@ func runRunnerExit(dataDir, updateID string, host *sessionexec.ExitHost, hosts [
 		return
 	}
 	runCtx, cancel := context.WithCancel(context.Background())
+	var sealedWithoutPointer bool
 	ended := make(chan struct{})
 	go func() {
 		defer close(ended)
 		report, attached, err := c.Run(runCtx, sessionhost.UpdateID(updateID))
+		sealedWithoutPointer = errors.Is(err, handover.ErrPublish)
 		for _, a := range attached {
 			_ = a.Stream.Close() // this process ends: the sessions it took back keep running for the next one
 		}
@@ -322,6 +333,7 @@ func runRunnerExit(dataDir, updateID string, host *sessionexec.ExitHost, hosts [
 	case <-hooks.spawned:
 		written = true
 	case <-ended:
+		written = sealedWithoutPointer // startup repairs current from the sealed generation
 	}
 	released := host.Result(written, outcomes)
 	for _, conv := range released {
@@ -640,12 +652,12 @@ func pendingRunnerHandover(ctx context.Context, store handover.Store, dataDir, v
 		logf("runner handover: %v (every runner reclaimed)", err)
 		return nil
 	}
-	if current, err := store.CurrentGeneration(); err == nil && current == committed+1 {
-		snap, err := store.Current()
-		if err == nil {
-			return &runnerPending{snap: snap, resume: tx != nil}
-		}
-		logf("runner handover: generation %d unreadable (%v); the handover records are used instead", current, err)
+	snap, err := store.RecoverPending(committed)
+	if err != nil && !errors.Is(err, handover.ErrNoSnapshot) {
+		logf("runner handover: recover generation %d: %v", committed+1, err)
+	}
+	if snap.Generation != 0 {
+		return &runnerPending{snap: snap, resume: tx != nil, unpublished: err != nil}
 	}
 	return importLegacyRunnerRecords(ctx, store, committed, dataDir, version, tx, records, companions, logf)
 }
@@ -754,12 +766,15 @@ func (n runnerAdoption) install() {
 	}
 	var attached []sessionhost.Attached
 	c, err := handover.New(store, n.hosts(host, snap), hooks, hooks, opts...)
+	if err == nil && pending.unpublished {
+		snap, err = store.RecoverPending(snap.Generation - 1)
+	}
 	if err == nil {
 		if pending.resume {
 			report, attached, err = c.Resume(ctx, snap.Generation)
 		} else {
 			report, attached, err = c.TakeBack(ctx, snap.Generation)
-			if err != nil {
+			if err != nil && !errors.Is(err, handover.ErrCommit) {
 				report, attached, snap, err = n.salvageRunnerHandover(ctx, c, store, host, snap, report, err)
 			}
 		}
@@ -823,6 +838,12 @@ func (n runnerAdoption) install() {
 		tx.done = true
 	}
 	runnerHandover.adopting = false
+	// No reader was installed on a failed publication or commit. A failed
+	// Resume also leaves its generation for the watchdog's rollback.
+	if (pending.resume && err != nil) || errors.Is(err, handover.ErrCommit) || errors.Is(err, handover.ErrPublish) {
+		runnerHandover.pending = &runnerPending{snap: snap, resume: pending.resume, unpublished: errors.Is(err, handover.ErrPublish)}
+		runnerHandover.adopting = true
+	}
 	runnerHandover.report = &report
 	runnerHandover.Unlock()
 }
@@ -878,11 +899,19 @@ func (n runnerAdoption) salvageRunnerHandover(ctx context.Context, c *handover.C
 		var written sessionhost.Snapshot
 		if err == nil {
 			written, err = store.Write(again)
+			if err != nil {
+				// Failed to publish the reduced set. The surviving readers
+				// still belong to the pending generation.
+				return report, nil, snap, fmt.Errorf("%w: %w", handover.ErrPublish, err)
+			}
 		}
 		if err == nil {
 			var retried sessionhost.Report
 			var attached []sessionhost.Attached
 			retried, attached, err = retry.TakeBack(ctx, written.Generation)
+			if errors.Is(err, handover.ErrCommit) {
+				return report, nil, written, err
+			}
 			if err == nil {
 				retried.Missing = append(retried.Missing, report.Missing...)
 				retried.Unexpected = append(retried.Unexpected, report.Unexpected...)

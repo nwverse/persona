@@ -176,7 +176,16 @@ func TestFakeCodexHandoverAppServer(t *testing.T) {
 // directory, attaches to the runner by its listed entry and restores the conversation. B asks the same approval again
 // under the same interaction id, its answer reaches the app-server exactly once, the turn the app-server completes then
 // ends on B, and B's own requests are numbered above every id A used.
+func TestCodexRunnerConsecutiveHandover(t *testing.T) {
+	resetRunnerHandover(t)
+	codexRunnerAcrossNodes(t, 2)
+}
+
 func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
+	codexRunnerAcrossNodes(t, 0)
+}
+
+func codexRunnerAcrossNodes(t *testing.T, extra int) {
 	fakeCodexHome(t, codexHandoverTestThread)
 	wire := t.TempDir()
 	t.Setenv("PERSONA_FAKE_CODEX_HANDOVER", wire)
@@ -300,6 +309,19 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		t.Fatalf("runner of %s not listed as a Codex one: %+v", key, listed)
 	}
 	entry.AdapterBlob, entry.OutSeq, entry.InSeq = blob, cursor, runnerInputs.Written(entry.Conv)
+	if extra > 0 {
+		store := handover.NewStore(runnerHandoverStoreDir(dir))
+		if _, err := store.Write(sessionhost.Snapshot{Generation: 1, Entries: []sessionhost.Hosted{entry}}); err != nil {
+			t.Fatal(err)
+		}
+		adoptOrReclaimRunnersIn(t.Context(), dir, "middle", t.Logf)
+		forwardUnconnected(t, dir, extra)
+		snap, err := store.Current()
+		if err != nil || len(snap.Entries) != 1 {
+			t.Fatalf("lost Codex entry: %v", err)
+		}
+		entry = snap.Entries[0]
+	}
 	if got := runnerEntrySession(entry); got != codexHandoverTestThread {
 		t.Fatalf("runnerEntrySession = %q, want the session %q", got, codexHandoverTestThread)
 	}
@@ -320,6 +342,9 @@ func TestCodexRunnerHandoverAcrossNodes(t *testing.T) {
 		case <-time.After(15 * time.Second):
 		}
 	})
+	if extra > 0 && !q.registered() {
+		t.Fatal("restored reader exposed before registration")
+	}
 	if got := q.snapshot(0, nil).ParentTextAt; got.IsZero() || !got.Equal(h.Proc.ParentTextAt) {
 		t.Fatalf("adopted parent text time %v, handed over %v", got, h.Proc.ParentTextAt)
 	}

@@ -326,7 +326,8 @@ func (o *socketOwner) quiesce() func() {
 	}
 }
 
-func (f *ResidentFiles) Exec(path string, args, env []string) error {
+// Exec also retains any descriptors a script interpreter must reopen.
+func (f *ResidentFiles) Exec(path string, args, env []string, scripts ...*os.File) error {
 	f.owner.mu.Lock()
 	defer f.owner.mu.Unlock()
 	attachBinding, err := f.owner.repairAttachLocked(f.attachPath, "at exec")
@@ -385,6 +386,13 @@ func (f *ResidentFiles) Exec(path string, args, env []string) error {
 				return err
 			}
 		}
+	}
+	for _, script := range scripts {
+		fd := script.Fd()
+		if _, err := unix.FcntlInt(fd, unix.F_SETFD, 0); err != nil {
+			return err
+		}
+		defer syscall.CloseOnExec(int(fd))
 	}
 	return syscall.Exec(path, args, clean)
 }

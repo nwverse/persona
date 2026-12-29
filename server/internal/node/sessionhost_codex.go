@@ -418,7 +418,8 @@ func (r codexRunner) restore(ctx context.Context, n *Node, entry sessionhost.Hos
 		n.pathsAt[id] = time.Now()
 		n.mu.Unlock()
 	}
-	n.bindOwner(p)
+	// Prepare can stop an unregistered process as soon as it is visible.
+	n.publishSession(p)
 	liveAssistants.Store(p, struct{}{})
 	go n.watchCodexStderr(p, r.agent, h.Key, runner.stderr)
 	go c.read(runner.stdout)
