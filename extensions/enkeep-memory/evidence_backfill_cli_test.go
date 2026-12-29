@@ -200,6 +200,154 @@ func TestEvidenceBackfillPreservationRejectsDigestOrEntryLoss(t *testing.T) {
 	}
 }
 
+func rewriteJSONLinesForPreservationTest(path string, mutate func(map[string]any) bool) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return false, err
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	changed := false
+	for i, line := range lines {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return false, err
+		}
+		if !mutate(rec) {
+			continue
+		}
+		encoded, err := json.Marshal(rec)
+		if err != nil {
+			return false, err
+		}
+		lines[i] = encoded
+		changed = true
+		break
+	}
+	if !changed {
+		return false, nil
+	}
+	return true, os.WriteFile(path, bytes.Join(lines, []byte("\n")), 0o600)
+}
+
+func removeOneEvidenceRowForPreservationTest(dir string) error {
+	cold, err := readEvidenceBackfillColdManifest(dir)
+	if err != nil {
+		return err
+	}
+	split, err := readEvidenceBackfillSplitManifest(dir)
+	if err != nil {
+		return err
+	}
+	paths := []string{
+		evidenceBackfillSegmentPath(dir, cold, "evidence"),
+		currentGenerationPath(dir, "evidence", "hot-evidence", split.Evidence.Gen),
+	}
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		for _, field := range []string{"evidence", "ev"} {
+			changed, err := rewriteJSONLinesForPreservationTest(path, func(rec map[string]any) bool {
+				rows, _ := rec[field].([]any)
+				if len(rows) == 0 {
+					return false
+				}
+				rec[field] = rows[:len(rows)-1]
+				return true
+			})
+			if err != nil {
+				return err
+			}
+			if changed {
+				return nil
+			}
+		}
+	}
+	return errors.New("no evidence row found for loss injection")
+}
+
+func removeOneQuoteForPreservationTest(dir string) error {
+	path := filepath.Join(dir, "quotes-v3.jsonl")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	for i, line := range lines {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		lines = append(lines[:i], lines[i+1:]...)
+		return os.WriteFile(path, bytes.Join(lines, []byte("\n")), 0o600)
+	}
+	return errors.New("no quote found for loss injection")
+}
+
+func hideEntryBehindStaleGenerationForPreservationTest(dir string) error {
+	const target = "e-cold-synthetic"
+	cold, err := readEvidenceBackfillColdManifest(dir)
+	if err != nil {
+		return err
+	}
+	path := evidenceBackfillSegmentPath(dir, cold, "entries")
+	if path == "" {
+		return errors.New("cold entries segment missing")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	lines := bytes.Split(raw, []byte("\n"))
+	var hidden []byte
+	out := make([][]byte, 0, len(lines))
+	for _, line := range lines {
+		if bytes.Contains(line, []byte(`"id":"`+target+`"`)) {
+			hidden = append([]byte(nil), line...)
+			continue
+		}
+		out = append(out, line)
+	}
+	if hidden == nil {
+		return errors.New("target entry not found in current cold generation")
+	}
+	if err := os.WriteFile(path, bytes.Join(out, []byte("\n")), 0o600); err != nil {
+		return err
+	}
+	stale := filepath.Join(dir, "entries", "hot-entries-gen-1.jsonl")
+	wrapped, err := json.Marshal(map[string]any{"id": target, "e": json.RawMessage(hidden)})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(stale, append(wrapped, '\n'), 0o600)
+}
+
+func TestEvidenceBackfillRejectsEvidenceQuoteAndCurrentGenerationLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		mutate func(string) error
+	}{
+		{name: "evidence row", mutate: removeOneEvidenceRowForPreservationTest},
+		{name: "quote", mutate: removeOneQuoteForPreservationTest},
+		{name: "entry only in stale generation", mutate: hideEntryBehindStaleGenerationForPreservationTest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStagedBackfillFixture(t)
+			oldHook := beforeEvidenceBackfillPreservationCheck
+			beforeEvidenceBackfillPreservationCheck = tc.mutate
+			t.Cleanup(func() { beforeEvidenceBackfillPreservationCheck = oldHook })
+			if _, err := RunEvidenceBackfillCLI(EvidenceBackfillCLIOptions{
+				StateDir: f.stateDir, InputPath: f.inputPath, BackupRoot: f.backupRoot,
+			}); err == nil {
+				t.Fatal("apply accepted injected preservation loss")
+			}
+			assertStateTreeUnchanged(t, f.stateDir, f.before)
+		})
+	}
+}
+
 type stagedBackfillFixture struct {
 	parent     string
 	stateDir   string
@@ -226,6 +374,7 @@ func newStagedBackfillFixture(t *testing.T) *stagedBackfillFixture {
 		Source: entry.SrcAgent, Ref: ref, Day: day, N: 1, QuoteRef: "qr-agent-synthetic",
 		Speaker: oldAttr.Speaker, Who: oldAttr.Who, Role: oldAttr.Role,
 		Authority: entry.SpeakerAuthority(oldAttr.Authority), SessionClass: entry.SessionClass(oldAttr.SessionClass),
+		Quote: "synthetic quote for preservation audit",
 	}
 	evChat := entry.Evidence{
 		Source: entry.SrcChat, Ref: "chats/synthetic", Day: day, N: 2, QuoteRef: "qr-chat-synthetic",

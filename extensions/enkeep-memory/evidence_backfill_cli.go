@@ -14,9 +14,11 @@ import (
 	"path/filepath"
 	"reflect"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
@@ -51,13 +53,14 @@ type EvidenceBackfillCLIReport struct {
 }
 
 type EvidenceBackfillTiming struct {
-	StageCopyMS    int64 `json:"stage_copy_ms,omitempty"`
-	PlanMS         int64 `json:"plan_ms,omitempty"`
-	ApplySaveMS    int64 `json:"apply_save_ms,omitempty"`
-	ReopenVerifyMS int64 `json:"reopen_verify_ms,omitempty"`
-	ManifestMS     int64 `json:"manifest_ms,omitempty"`
-	SwapMS         int64 `json:"swap_ms,omitempty"`
-	TotalMS        int64 `json:"total_ms,omitempty"`
+	StageCopyMS     int64 `json:"stage_copy_ms,omitempty"`
+	PlanMS          int64 `json:"plan_ms,omitempty"`
+	ApplySaveMS     int64 `json:"apply_save_ms,omitempty"`
+	ReopenVerifyMS  int64 `json:"reopen_verify_ms,omitempty"`
+	PreserveCheckMS int64 `json:"preserve_check_ms,omitempty"`
+	ManifestMS      int64 `json:"manifest_ms,omitempty"`
+	SwapMS          int64 `json:"swap_ms,omitempty"`
+	TotalMS         int64 `json:"total_ms,omitempty"`
 }
 
 func evidenceBackfillCmd(args []string) error {
@@ -308,9 +311,14 @@ func runEvidenceBackfillStaged(opts EvidenceBackfillCLIOptions, raw []byte, rows
 	}
 	timing.ReopenVerifyMS = time.Since(reopenStarted).Milliseconds()
 
+	preserveStarted := time.Now()
+	if err := beforeEvidenceBackfillPreservationCheck(staging); err != nil {
+		return rep, err
+	}
 	if err := validateEvidenceBackfillPreservation(opts.StateDir, staging); err != nil {
 		return rep, err
 	}
+	timing.PreserveCheckMS = time.Since(preserveStarted).Milliseconds()
 
 	manifestStarted := time.Now()
 	if err := os.WriteFile(filepath.Join(backupRoot, "input.jsonl"), raw, 0o600); err != nil {
@@ -481,19 +489,82 @@ type evidenceBackfillColdManifest struct {
 	} `json:"counts"`
 }
 
-func readEvidenceBackfillColdManifest(dir string) (*evidenceBackfillColdManifest, error) {
-	raw, err := os.ReadFile(filepath.Join(dir, "cold", "manifest.json"))
+type evidenceBackfillSplitManifest struct {
+	HotEntries struct {
+		Gen int `json:"gen"`
+	} `json:"hot_entries"`
+	Evidence struct {
+		Gen int `json:"gen"`
+	} `json:"evidence"`
+}
+
+type preservationRecord struct {
+	count     int
+	tokens    map[string]int
+	canonical any
+}
+
+type preservationSegment struct {
+	name             string
+	before           map[string]preservationRecord
+	after            map[string]preservationRecord
+	equalRowCount    bool
+	exactContent     bool
+	allowCountGrowth bool
+}
+
+func checkPreservationSegment(seg preservationSegment) error {
+	for key, want := range seg.before {
+		got, ok := seg.after[key]
+		if !ok {
+			return fmt.Errorf("%s key %q disappeared; refusing swap", seg.name, key)
+		}
+		if seg.equalRowCount && want.count != got.count {
+			return fmt.Errorf("%s row count for %q changed %d -> %d; refusing swap", seg.name, key, want.count, got.count)
+		}
+		if seg.allowCountGrowth && got.count < want.count {
+			return fmt.Errorf("%s count decreased %d -> %d; refusing swap", seg.name, want.count, got.count)
+		}
+		for token, n := range want.tokens {
+			if got.tokens[token] != n {
+				return fmt.Errorf("%s row identity %q for %q missing or duplicated; refusing swap", seg.name, token, key)
+			}
+		}
+		if seg.exactContent && !reflect.DeepEqual(want.canonical, got.canonical) {
+			return fmt.Errorf("%s content for %q changed outside evidence attribution; refusing swap", seg.name, key)
+		}
+	}
+	return nil
+}
+
+func readEvidenceBackfillJSON(path string, out any) error {
+	raw, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return &evidenceBackfillColdManifest{}, nil
+		return nil
 	}
 	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
+		return fmt.Errorf("parse %s: %w", filepath.Base(path), err)
+	}
+	return nil
+}
+
+func readEvidenceBackfillColdManifest(dir string) (*evidenceBackfillColdManifest, error) {
+	man := &evidenceBackfillColdManifest{}
+	if err := readEvidenceBackfillJSON(filepath.Join(dir, "cold", "manifest.json"), man); err != nil {
 		return nil, err
 	}
-	var man evidenceBackfillColdManifest
-	if err := json.Unmarshal(raw, &man); err != nil {
-		return nil, fmt.Errorf("parse cold manifest: %w", err)
+	return man, nil
+}
+
+func readEvidenceBackfillSplitManifest(dir string) (*evidenceBackfillSplitManifest, error) {
+	man := &evidenceBackfillSplitManifest{}
+	if err := readEvidenceBackfillJSON(filepath.Join(dir, "split-manifest.json"), man); err != nil {
+		return nil, err
 	}
-	return &man, nil
+	return man, nil
 }
 
 func evidenceBackfillSegmentPath(dir string, man *evidenceBackfillColdManifest, kind string) string {
@@ -505,68 +576,171 @@ func evidenceBackfillSegmentPath(dir string, man *evidenceBackfillColdManifest, 
 	return ""
 }
 
+func currentGenerationPath(dir, group, prefix string, gen int) string {
+	if gen <= 0 {
+		return ""
+	}
+	return filepath.Join(dir, group, fmt.Sprintf("%s-gen-%d.jsonl", prefix, gen))
+}
+
 func validateEvidenceBackfillPreservation(beforeDir, afterDir string) error {
-	before, err := readEvidenceBackfillColdManifest(beforeDir)
+	beforeCold, err := readEvidenceBackfillColdManifest(beforeDir)
 	if err != nil {
 		return err
 	}
-	after, err := readEvidenceBackfillColdManifest(afterDir)
+	afterCold, err := readEvidenceBackfillColdManifest(afterDir)
 	if err != nil {
 		return err
 	}
-	if after.Counts.DigestBodies < before.Counts.DigestBodies {
-		return fmt.Errorf("cold digest-body count decreased %d -> %d; refusing swap", before.Counts.DigestBodies, after.Counts.DigestBodies)
+	beforeSplit, err := readEvidenceBackfillSplitManifest(beforeDir)
+	if err != nil {
+		return err
 	}
-	if after.Counts.PersonKeys < before.Counts.PersonKeys {
-		return fmt.Errorf("cold person-index count decreased %d -> %d; refusing swap", before.Counts.PersonKeys, after.Counts.PersonKeys)
+	afterSplit, err := readEvidenceBackfillSplitManifest(afterDir)
+	if err != nil {
+		return err
 	}
-	if before.Counts.DigestBodies > 0 {
-		beforePath := evidenceBackfillSegmentPath(beforeDir, before, "digest_bodies")
-		afterPath := evidenceBackfillSegmentPath(afterDir, after, "digest_bodies")
-		if beforePath == "" || afterPath == "" {
-			return errors.New("cold digest-body segment missing from manifest; refusing swap")
-		}
-		bodiesBefore, err := readColdDigestBodies(beforePath)
-		if err != nil {
-			return err
-		}
-		bodiesAfter, err := readColdDigestBodies(afterPath)
-		if err != nil {
-			return err
-		}
-		for key, want := range bodiesBefore {
-			got, ok := bodiesAfter[key]
-			if !ok {
-				return fmt.Errorf("cold digest body %q disappeared; refusing swap", key)
-			}
-			if !reflect.DeepEqual(want, got) {
-				return fmt.Errorf("cold digest body %q changed outside evidence recomputation; refusing swap", key)
-			}
-		}
-	}
-	beforeIDs, err := allStateEntryIDs(beforeDir, before)
+
+	beforeIDs, beforeEvidence, err := readStateEntriesForPreservation(beforeDir, beforeCold, beforeSplit)
 	if err != nil {
 		return fmt.Errorf("index original entries: %w", err)
 	}
-	afterIDs, err := allStateEntryIDs(afterDir, after)
+	afterIDs, afterEvidence, err := readStateEntriesForPreservation(afterDir, afterCold, afterSplit)
 	if err != nil {
 		return fmt.Errorf("index staged entries: %w", err)
 	}
-	for id := range beforeIDs {
-		if !afterIDs[id] {
-			return fmt.Errorf("entry %q disappeared from hot and cold tiers; refusing swap", id)
+
+	// template_refs is the sole allowed-decrease segment: its keys are derived
+	// from self-line evidence and change when agent attribution is corrected.
+	beforeQuotes, err := readKeyedJSONRecords(filepath.Join(beforeDir, "quotes-v3.jsonl"), "k", true)
+	if err != nil {
+		return err
+	}
+	afterQuotes, err := readKeyedJSONRecords(filepath.Join(afterDir, "quotes-v3.jsonl"), "k", true)
+	if err != nil {
+		return err
+	}
+	segments := []preservationSegment{
+		{name: "entry", before: idsToPreservationRecords(beforeIDs), after: idsToPreservationRecords(afterIDs)},
+		{name: "evidence", before: evidencePreservationRecords(beforeEvidence, quoteTextMap(beforeQuotes)), after: evidencePreservationRecords(afterEvidence, quoteTextMap(afterQuotes)), equalRowCount: true},
+		{name: "quote", before: beforeQuotes, after: afterQuotes, exactContent: true},
+		{name: "person_index", before: countPreservationRecord(beforeCold.Counts.PersonKeys), after: countPreservationRecord(afterCold.Counts.PersonKeys), allowCountGrowth: true},
+	}
+	if beforeCold.Counts.DigestBodies > 0 {
+		beforePath := evidenceBackfillSegmentPath(beforeDir, beforeCold, "digest_bodies")
+		afterPath := evidenceBackfillSegmentPath(afterDir, afterCold, "digest_bodies")
+		if beforePath == "" || afterPath == "" {
+			return errors.New("cold digest-body segment missing from manifest; refusing swap")
+		}
+		beforeDigest, err := readKeyedJSONRecords(beforePath, "k", true)
+		if err != nil {
+			return err
+		}
+		afterDigest, err := readKeyedJSONRecords(afterPath, "k", true)
+		if err != nil {
+			return err
+		}
+		segments = append(segments, preservationSegment{name: "digest_body", before: beforeDigest, after: afterDigest, exactContent: true})
+	}
+	for _, seg := range segments {
+		if err := checkPreservationSegment(seg); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func readColdDigestBodies(path string) (map[string]any, error) {
+func idsToPreservationRecords(ids map[string]bool) map[string]preservationRecord {
+	out := make(map[string]preservationRecord, len(ids))
+	for id := range ids {
+		out[id] = preservationRecord{count: 1}
+	}
+	return out
+}
+
+func countPreservationRecord(n int) map[string]preservationRecord {
+	return map[string]preservationRecord{"__total__": {count: n}}
+}
+
+func evidenceLocationIdentity(ev entry.Evidence) string {
+	day := strings.TrimSpace(ev.Day)
+	if len(day) >= 10 {
+		day = day[:10]
+	}
+	return strings.Join([]string{
+		strings.TrimSpace(ev.Ref), strings.TrimSpace(ev.Source),
+		day, strconv.Itoa(ev.N),
+	}, "\x1f")
+}
+
+func evidenceRowIdentity(ev entry.Evidence, quotes map[string]string) string {
+	quote := ""
+	if ev.N == 0 {
+		quote = ev.Quote
+		if quote == "" {
+			quote = quotes[ev.QuoteRef]
+		}
+	}
+	return evidenceLocationIdentity(ev) + "\x1f" + quote
+}
+
+// Cold and hot projections can both carry the same entry, and either side may
+// be partially dehydrated. Merge by row location with the maximum multiplicity
+// seen on either side instead of letting one projection replace the other.
+func mergeEvidenceRows(dst, src []entry.Evidence) []entry.Evidence {
+	if len(src) == 0 {
+		return dst
+	}
+	counts := map[string]int{}
+	for _, ev := range dst {
+		counts[evidenceLocationIdentity(ev)]++
+	}
+	srcCounts := map[string]int{}
+	for _, ev := range src {
+		key := evidenceLocationIdentity(ev)
+		srcCounts[key]++
+		if counts[key] < srcCounts[key] {
+			dst = append(dst, ev)
+			counts[key]++
+		}
+	}
+	return dst
+}
+
+func evidencePreservationRecords(byEntry map[string][]entry.Evidence, quotes map[string]string) map[string]preservationRecord {
+	out := make(map[string]preservationRecord, len(byEntry))
+	for id, evs := range byEntry {
+		rec := preservationRecord{count: len(evs), tokens: map[string]int{}}
+		for _, ev := range evs {
+			rec.tokens[evidenceRowIdentity(ev, quotes)]++
+		}
+		out[id] = rec
+	}
+	return out
+}
+
+func quoteTextMap(records map[string]preservationRecord) map[string]string {
+	out := make(map[string]string, len(records))
+	for key, rec := range records {
+		raw, ok := rec.canonical.(map[string]any)
+		if !ok {
+			continue
+		}
+		out[key], _ = raw["q"].(string)
+	}
+	return out
+}
+
+func readKeyedJSONRecords(path, keyField string, keepContent bool) (map[string]preservationRecord, error) {
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return map[string]preservationRecord{}, nil
+	}
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
-	out := map[string]any{}
+	out := map[string]preservationRecord{}
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	for sc.Scan() {
@@ -576,68 +750,148 @@ func readColdDigestBodies(path string) (map[string]any, error) {
 		}
 		var rec map[string]any
 		if err := json.Unmarshal(line, &rec); err != nil {
-			return nil, fmt.Errorf("parse cold digest segment: %w", err)
+			return nil, fmt.Errorf("parse %s: %w", filepath.Base(path), err)
 		}
-		key, _ := rec["k"].(string)
+		key, _ := rec[keyField].(string)
 		if key == "" {
-			return nil, errors.New("cold digest record without key")
+			return nil, fmt.Errorf("%s record without %s", filepath.Base(path), keyField)
 		}
-		out[key] = rec
+		pr := preservationRecord{count: 1}
+		if keepContent {
+			pr.canonical = rec
+		}
+		out[key] = pr
 	}
 	return out, sc.Err()
 }
 
-func allStateEntryIDs(dir string, cold *evidenceBackfillColdManifest) (map[string]bool, error) {
+func readStateEntriesForPreservation(dir string, cold *evidenceBackfillColdManifest, split *evidenceBackfillSplitManifest) (map[string]bool, map[string][]entry.Evidence, error) {
 	ids := map[string]bool{}
+	evidenceByEntry := map[string][]entry.Evidence{}
+
+	type preservationEntryProjection struct {
+		Evidence []entry.Evidence `json:"evidence"`
+	}
 	stateRaw, err := os.ReadFile(filepath.Join(dir, "state.json"))
 	if err == nil {
 		var state struct {
 			Entries map[string]json.RawMessage `json:"entries"`
 		}
 		if err := json.Unmarshal(stateRaw, &state); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		for id := range state.Entries {
+		for id, raw := range state.Entries {
 			ids[id] = true
+			var projected preservationEntryProjection
+			if err := json.Unmarshal(raw, &projected); err != nil {
+				return nil, nil, err
+			}
+			if projected.Evidence != nil {
+				evidenceByEntry[id] = mergeEvidenceRows(evidenceByEntry[id], projected.Evidence)
+			}
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, err
+		return nil, nil, err
 	}
-	hotPaths, err := filepath.Glob(filepath.Join(dir, "entries", "hot-entries-gen-*.jsonl"))
-	if err != nil {
-		return nil, err
-	}
-	if coldPath := evidenceBackfillSegmentPath(dir, cold, "entries"); coldPath != "" {
-		hotPaths = append(hotPaths, coldPath)
-	}
-	for _, path := range hotPaths {
-		f, err := os.Open(path)
-		if err != nil {
-			return nil, err
+
+	readEntryLines := func(path string, wrapped bool) error {
+		if path == "" {
+			return nil
 		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
 		for sc.Scan() {
 			var rec struct {
-				ID string `json:"id"`
+				ID string          `json:"id"`
+				E  json.RawMessage `json:"e"`
 			}
 			if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
-				_ = f.Close()
-				return nil, err
+				return err
 			}
-			if rec.ID != "" {
-				ids[rec.ID] = true
+			id, rawEvidence := rec.ID, rec.E
+			if !wrapped || len(rawEvidence) == 0 {
+				id = rec.ID
+				rawEvidence = sc.Bytes()
+				var direct struct {
+					ID string `json:"id"`
+				}
+				if err := json.Unmarshal(sc.Bytes(), &direct); err != nil {
+					return err
+				}
+				id = direct.ID
+			}
+			if id == "" {
+				continue
+			}
+			ids[id] = true
+			var projected preservationEntryProjection
+			if err := json.Unmarshal(rawEvidence, &projected); err != nil {
+				return err
+			}
+			if projected.Evidence != nil {
+				evidenceByEntry[id] = mergeEvidenceRows(evidenceByEntry[id], projected.Evidence)
 			}
 		}
-		if err := sc.Err(); err != nil {
-			_ = f.Close()
-			return nil, err
-		}
-		if err := f.Close(); err != nil {
-			return nil, err
-		}
+		return sc.Err()
 	}
-	return ids, nil
+
+	if err := readEntryLines(evidenceBackfillSegmentPath(dir, cold, "entries"), false); err != nil {
+		return nil, nil, err
+	}
+	// Only the generation named by split-manifest is authoritative. Stale older
+	// files must not mask a missing entry in the live generation.
+	if err := readEntryLines(currentGenerationPath(dir, "entries", "hot-entries", split.HotEntries.Gen), true); err != nil {
+		return nil, nil, err
+	}
+
+	readEvidenceLines := func(path string, field string) error {
+		if path == "" {
+			return nil
+		}
+		f, err := os.Open(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		for sc.Scan() {
+			var rec struct {
+				ID       string           `json:"id"`
+				Evidence []entry.Evidence `json:"evidence"`
+				Ev       []entry.Evidence `json:"ev"`
+			}
+			if err := json.Unmarshal(sc.Bytes(), &rec); err != nil {
+				return err
+			}
+			evs := rec.Evidence
+			if field == "ev" {
+				evs = rec.Ev
+			}
+			if rec.ID != "" && evs != nil {
+				evidenceByEntry[rec.ID] = mergeEvidenceRows(evidenceByEntry[rec.ID], evs)
+			}
+		}
+		return sc.Err()
+	}
+	if err := readEvidenceLines(evidenceBackfillSegmentPath(dir, cold, "evidence"), "evidence"); err != nil {
+		return nil, nil, err
+	}
+	if err := readEvidenceLines(currentGenerationPath(dir, "evidence", "hot-evidence", split.Evidence.Gen), "ev"); err != nil {
+		return nil, nil, err
+	}
+	return ids, evidenceByEntry, nil
 }
 
 func writeTreeSHA256(root, manifest string) error {
@@ -749,6 +1003,7 @@ func evidenceFileSHA256(path string) (string, error) {
 var copyDirectoryForEvidenceRestore = copyDirectory
 var saveLedgerForEvidenceBackfill = ledger.SaveState
 var renameStateDirectories = os.Rename
+var beforeEvidenceBackfillPreservationCheck = func(string) error { return nil }
 
 func probeStateDirectoryRename(stateDir, backupRoot string) error {
 	probe, err := os.MkdirTemp(filepath.Dir(stateDir), ".backfill-rename-probe-")
