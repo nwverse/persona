@@ -567,6 +567,55 @@ class TaskDomainMigrationHttpTest {
         }
     }
 
+    @Test fun transitionedTaskScheduleFieldsStayOnLegacyRoute() = runBlocking {
+        // A stale legacy mark that resolves to a Core task after the declaration: the task boundary rejects
+        // due_date/remind_at with a non-replayable 400, so schedule edits keep the legacy route; priority edits
+        // still use /tasks.
+        val features = MutableStateFlow(setOf("todo_revision"))
+        var upgraded = false
+        val (server, seen) = RecordingServer { request ->
+            val bodyText = request.body.readUtf8()
+            when {
+                path(request) == "/api/v1/tasks" -> json("""{"tasks":[]}""")
+                path(request) == "/api/v1/todos" -> json(
+                    """{"todos":[{"id":"old1","title":"Old"}]}""",
+                ).setHeader("X-Persona-Todos-Revision", "rev-old")
+                upgraded && request.method == "GET" && path(request) == "/api/v1/tasks/old1" ->
+                    json("""{"task":{"id":"old1","title":"Old"}}""")
+                request.method == "PATCH" && path(request) == "/api/v1/tasks/old1" ->
+                    if (bodyText.contains("due_date") || bodyText.contains("remind_at")) {
+                        error(400, "invalid_argument", "due_date is available only for personal to-dos")
+                    } else {
+                        json("""{"task":{"id":"old1","title":"Old","priority":"high"}}""")
+                    }
+                request.method == "PATCH" && path(request) == "/api/v1/todos/old1" ->
+                    json("""{"todo":{"id":"old1","title":"Renamed"}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it, features)
+            api.todoList()
+            upgraded = true
+            features.value = setOf("todo_revision", "tasks_contracts_v1")
+
+            api.setTodoDue("old1", TodoDue.Day(LocalDate.parse("2026-12-24")))
+            assertEquals(
+                1,
+                seen.count { it.method == "PATCH" && it.path == "/api/v1/todos/old1" },
+            )
+            assertTrue(seen.none { it.method == "PATCH" && it.path == "/api/v1/tasks/old1" })
+
+            // A non-personal-field edit on the same transitioned id still goes to the task route.
+            api.setTodoPriority("old1", "high")
+            assertEquals(
+                1,
+                seen.count { it.method == "PATCH" && it.path == "/api/v1/tasks/old1" },
+            )
+            assertEquals(1, seen.count { it.method == "GET" && it.path == "/api/v1/tasks/old1" })
+        }
+    }
+
     @Test fun knownOlderServerKeepsLegacyRevisionHistoryDetailAndWriteRoutes() = runBlocking {
         val features = MutableStateFlow(setOf("todo_revision"))
         val (server, seen) = RecordingServer { request ->

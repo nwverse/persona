@@ -190,6 +190,8 @@ class HttpTasksApi internal constructor(
     private val coreHistoryCursors = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     /** LEGACY ids confirmed on a hub that already declared Core contracts (owner-rows-less managers still serve /todos). */
     private val legacyConfirmedAfterContracts = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** Ids whose domain was re-resolved from a pre-declaration legacy mark; schedule-field writes keep /todos. */
+    private val legacyTransitionWriteIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     private enum class TaskDomain { TASK, PERSONAL, LEGACY }
 
@@ -1409,6 +1411,7 @@ class HttpTasksApi internal constructor(
             // Read once on the new routes; the result is cached either way so later writes do not re-probe.
             taskDomains.remove(id)
             staleLegacyMark = true
+            legacyTransitionWriteIds.add(id)
         } else if (cachedDomain != null) {
             return cachedDomain
         }
@@ -1493,13 +1496,29 @@ class HttpTasksApi internal constructor(
                     body,
                     headers = managerHeaders(owner),
                 )
-                TaskDomain.TASK -> callTasksTwin(
-                    coreSegments,
-                    legacySegments,
-                    method = method,
-                    body = body,
-                    manager = owner,
-                )
+                TaskDomain.TASK -> {
+                    // A stale legacy item re-resolved to a task after the declaration: the task boundary rejects
+                    // due_date/remind_at/someday_until (even null) with a non-replayable 400. Keep such a write on
+                    // the legacy route this item was read from; other task writes still use the twin.
+                    val scheduleFields = id in legacyTransitionWriteIds &&
+                        (body as? JsonObject)?.hasTaskRejectedScheduleFields() == true
+                    if (scheduleFields) {
+                        call(
+                            path(*legacySegments.toTypedArray()),
+                            method,
+                            body,
+                            headers = managerHeaders(owner),
+                        )
+                    } else {
+                        callTasksTwin(
+                            coreSegments,
+                            legacySegments,
+                            method = method,
+                            body = body,
+                            manager = owner,
+                        )
+                    }
+                }
             }
         }
         val raw = when (domain) {
@@ -2302,6 +2321,10 @@ class HttpTasksApi internal constructor(
     private fun plan(o: JsonObject): TaskPlan = JsonCodec.decodeFromJsonElement(o["plan"] ?: error("no plan in the answer"))
     private fun item(o: JsonObject): FeedItem = JsonCodec.decodeFromJsonElement(o["item"] ?: error("no item in the answer"))
 }
+
+/** Schedule fields the Core Task write boundary rejects with 400 even when present as null. */
+internal fun JsonObject.hasTaskRejectedScheduleFields(): Boolean =
+    keys.any { it == "due_date" || it == "remind_at" || it == "someday_until" }
 
 /** The PATCH body of a to-do's plan (#4636), as iOS `TodoPlanChange` encodes it: every field sent, null clears. */
 internal fun todoPlanBody(plan: persona.core.contracts.TodoPlan) = buildJsonObject {
