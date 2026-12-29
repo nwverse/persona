@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardburst"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/codexq"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardroute"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
@@ -112,8 +113,8 @@ type pending struct {
 	pushed bool
 	// handedToOwner blocks assistant answers that were in flight during an explicit standalone handoff.
 	handedToOwner bool
-	// route: on its way up to the user through its task's supervisors (ask_route.go); nil once it is the user's.
-	route *askRoute
+	// route: on its way up to the user through its task's supervisors (cardroute); nil once it is the user's.
+	route *cardroute.Route
 	// seenTTL and deadlineChanged govern owner-only timed cards whose short countdown starts only
 	// when the user views the card in an app (owner_card_expiry.go).
 	seenTTL         time.Duration
@@ -157,7 +158,7 @@ func snapshotActiveCardLocked(p *pending) fleetstate.ActiveCardView {
 		p.prepared != nil, waiting, terminal, durable, gen,
 	).WithEnding(p.graceEnded, p.expired)
 	if p.route != nil {
-		v = v.WithRoute(p.route.todo, p.route.work, p.route.wakeInFlight)
+		v = v.WithRoute(p.route.Todo(), p.route.Work(), p.route.WakeInFlight())
 	}
 	return v
 }
@@ -492,7 +493,7 @@ func (s *Service) pushQuietPlan(ix proto.Interaction) bool {
 	_, hushed := s.cardBurstTracker().ShouldSuppressNotification(ix.ID)
 	if _, waits := s.pendingUnroutedIx(ix.ID); ok && waits && !hushed && !s.muted(ix.MachineID, ix.SessionID) {
 		machine, main := s.mainChat(ctx)
-		s.push(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, ForCard: true, DeviceID: machine, SessionID: main, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
+		s.push(withCard(ctx, cardAgentCardsToOwner), Notification{CardID: ix.ID, ForCard: true, CardCreatedAt: ix.CreatedAt, DeviceID: machine, SessionID: main, Subtitle: s.machineName(ix.MachineID), Title: title, Body: body})
 	}
 	return ok
 }
@@ -2028,13 +2029,6 @@ func declaredValues(ix proto.Interaction, values map[string]string) map[string]s
 // hasSecretField: ix asks for something the history redacts (a password).
 func hasSecretField(ix proto.Interaction) bool { return cardpolicy.HasSecretField(ix) }
 
-// takePending atomically removes only the exact occurrence the caller finished.
-// A stale waiter, orphan timer or prepared finalizer must not delete a same-ID
-// replacement that has already been admitted.
-func (s *Service) takePending(expected *pending) *pending {
-	return s.fleet.takePending(expected)
-}
-
 func (s *Service) finishLogicalInteractionRoute(id string) {
 	if id == "" {
 		return
@@ -2046,8 +2040,12 @@ func (s *Service) finishLogicalInteractionRoute(id string) {
 	}
 }
 
+// Remove only the caller's occurrence, never a same-ID replacement.
 func (s *Service) finishPending(expected *pending) {
-	p := s.takePending(expected)
+	s.finishTaken(s.fleet.takePending(expected))
+}
+
+func (s *Service) finishTaken(p *pending) {
 	if p == nil {
 		return
 	}
@@ -2058,22 +2056,10 @@ func (s *Service) finishPending(expected *pending) {
 // finishInteraction is for lifecycle callers that genuinely have only an ID.
 // Occurrence-holding waiters and finalizers use finishPending instead.
 func (s *Service) finishInteraction(id string) {
-	if routes, ok := s.store().(logicalhistory.LogicalInteractionStore); ok {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		_ = routes.FinishConversationInteraction(ctx, id)
-		cancel()
-	}
+	s.finishLogicalInteractionRoute(id)
 	if p := s.fleet.takePendingByID(id); p != nil {
 		s.finished(p)
 	}
-}
-
-// finishExpiredPending retains the logical-route finalization of finishInteraction
-// while removing only the occurrence collected by the expiry pass. The database
-// call stays outside fleet.mu; a same-ID replacement admitted meanwhile is not
-// removed or announced as ended by the older card's expiry.
-func (s *Service) finishExpiredPending(expected *pending) {
-	s.finishPending(expected)
 }
 
 // finished tells everyone an interaction, already out of the pending set, is over.
@@ -2182,20 +2168,12 @@ func (s *Service) pendingOf(want map[string]map[string]bool) map[[2]string][]pro
 	if len(want) == 0 {
 		return map[[2]string][]proto.Interaction{}
 	}
-	return fleetinventory.FileCards(fleetstate.UnclaimedDisplayCards(s.fleet.activeCardViews(), false), want, s.canonical, s.foldPlace)
-}
-
-// foldPlace is sid's Fold.Placement and Fold.Via in machine's last complete list (FileCards, HeldOnlySessions).
-func (s *Service) foldPlace(machine, sid string) (underMachine, under, as, side string, via []string) {
-	s.fleet.foldMu.Lock()
-	defer s.fleet.foldMu.Unlock()
-	underMachine, under, as, side = s.fleet.folds[machine].Placement(sid)
-	return underMachine, under, as, side, s.fleet.folds[machine].Via(sid)
+	return fleetinventory.FileCards(fleetstate.UnclaimedDisplayCards(s.fleet.activeCardViews(), false), want, s.canonical, s.foldPlacement)
 }
 
 // heldOnlySessions snapshots unclaimed cards before projecting the sessions held only by a supervisor or assistant.
 func (s *Service) heldOnlySessions() map[[2]string]bool {
-	return fleetinventory.HeldOnlySessions(fleetstate.UnclaimedRawCards(s.fleet.activeCardViews()), s.canonical, s.foldPlace)
+	return fleetinventory.HeldOnlySessions(fleetstate.UnclaimedRawCards(s.fleet.activeCardViews()), s.canonical, s.foldPlacement)
 }
 
 // cardStateChanged refreshes todo views and the direction tree when a card is routed, escalated, or resolved, even if
@@ -2284,7 +2262,15 @@ func (s *Service) expireLocalInteractions(now time.Time) {
 		s.finishScreen(p)
 	}
 	for _, p := range expired {
-		s.finishExpiredPending(p)
+		if !p.codex || !p.ix.IsNativeCodexQuestion() {
+			s.finishPending(p)
+			continue
+		}
+		// Serialize expiry with the first save and retry a refused end on the next tick.
+		release := s.fleet.codexTurn.Take()
+		taken := s.fleet.takeCardIf(p, func(cur *pending) bool { return s.endNativeLocked(cur, codexq.Expired()) })
+		release()
+		s.finishTaken(taken)
 	}
 }
 
@@ -2391,7 +2377,7 @@ func (s *Service) ixInAssistant(ctx context.Context, ix proto.Interaction) bool 
 			sess = c
 		}
 	}
-	return m.isAssistant(sess)
+	return fleetIsAssistant(m, sess)
 }
 
 func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
@@ -2403,10 +2389,15 @@ func honest(ix proto.Interaction, r proto.Resolution) proto.Resolution {
 // scopes), nowhere else, and the tool gets its name for people when the catalog has one. No card the manager asks itself
 // has a computer terminal to hand back to, a question no more than a permission (#23250), so NoHandBack is always set.
 func (s *Service) ownCard(ctx context.Context, ix proto.Interaction) proto.Interaction {
+	priorReview := ix.RequiresReview
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	ix.LoopPathsVerified, ix.WorkspaceWriteVerified, ix.ReadPathsVerified, ix.ExternalReadVerified = false, false, false, false
 	ix.PlanSelfEntered = false
 	ix.NoHandBack, ix.ReadOnlyCommand, ix.ReadPathsUnconfirmed, ix.RequiresReview = true, false, false, false // only a node's shell card carries the manager's read-only proof
+	if priorReview && ix.IsOutwardCard() {
+		ix.RequiresReview = true
+	}
+	ix.EnforceMessagePreviewReviewFloor()
 	if ix.Kind != proto.IxPermission {
 		return ix
 	}
@@ -2999,7 +2990,7 @@ func (s *Service) restoreRoute(ctx context.Context, ix proto.Interaction) bool {
 	// A question may have rung the user before the restart: its timeout only puts it back on the apps. An approval is
 	// not quiet: only the user can answer it, so its timeout rings (ringAsks) instead of leaving the agent blocked
 	// with nobody told.
-	p.route = &askRoute{todo: todo, machine: home, machines: machines, ladder: ladder, routedAt: now, since: now, held: now, maybeTold: ix.Kind == proto.IxQuestion}
+	p.route = cardroute.Restored(todo, home, machines, ladder, ix.Kind == proto.IxQuestion, now)
 	p.ix.Delegating = true
 	shown := p.ix
 	s.fleet.mu.Unlock()

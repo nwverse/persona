@@ -1,5 +1,12 @@
 # Lessons: hub / node and networking
 
+## Partial outbox acknowledgments during a write pause (#45608)
+
+A hub can return a successful reply for a prefix of a batch. Use the acknowledged IDs to distinguish a missing
+receipt from an item the hub never attempted. Keep audit failures separate from receipt settlement so a database
+error cannot force a fresh replay. Exercise the transport writer with a blocked store and a full queue to prove
+that one slow write leaves other devices free to receive alerts.
+
 ## An ordered queue of whole snapshots needs a limit of its own (2026-12-28)
 
 `sessions.changed` was projected on the device worker, whose queue is held to 16 MiB per machine. Moving the projection
@@ -651,6 +658,10 @@ while retrying the latter. A task-leader Agent reference is not a conversation i
 of the conversation above that leader for scheduler-triggered worker decisions, without taking over the worker.
 
 ## Journal recovery before changing live update files (#6921)
+
+Tests that call `Confirm` directly must stage the completed marker that `SwitchTxn.replace` or `Boot.countStart`
+writes (#42316). Without `InstallComplete`, the rename succeeds but the reader cannot recognize or retire the
+ordinary update. Check the record before package publication and its removal after history is saved.
 
 A fence saying an update started cannot restore a Web directory renamed before `pending.json`
 was saved. Save all program preimages first, then sync a complete recovery journal before
@@ -1660,7 +1671,7 @@ Pitfalls, odd behavior, and the trade-offs made at the time (formerly "Lessons" 
 
 A project bucket can hold several leaders or workers. Partition it at the same point as the deduplicated request,
 including later increments of that request. Keep the original bucket authoritative and check all five counters
-before accepting a partition. Directory re-splits cannot recover ownership and must leave attributed rows intact.
+before accepting a partition. Directory partitioning cannot recover ownership and must leave attributed rows intact.
 Deleting the whole file window before replay also loses credited counts. Compare keys in the write transaction
 and discard only missing rows. Test that a filing change leaves each owner's counts intact, even when the sum agrees.
 

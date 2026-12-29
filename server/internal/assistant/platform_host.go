@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/secrets"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/idlecompact"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistant/views"
@@ -111,7 +112,7 @@ func (v *Settings) copyPreferences(resolvedFold bool) settings.CopyPreferences {
 		assistantwire.CopySupervisedTasksQuietUnread: settings.BindCopyPreference(&v.SupervisedTasksQuietUnread, v.supervisedTasksQuietUnreadOn()),
 		assistantwire.CopyMainBackgroundFolded:       settings.BindCopyPreference(&v.MainBackgroundFolded, resolvedFold),
 		assistantwire.CopyRecentTaskChats:            settings.BindCopyPreference(&v.RecentTaskChats, v.RecentTaskChats != nil && *v.RecentTaskChats),
-		assistantwire.CopyIdleAutoCompact:            settings.BindCopyPreference(&v.IdleAutoCompact, idleAutoCompactOf(*v)),
+		assistantwire.CopyIdleAutoCompact:            settings.OwnedCopyPreference(v.IdleCompact.Saved(idlecompact.OnKey), v.IdleCompact.On(idlecompact.OnKey), func(on bool) { v.IdleCompact.Turn(idlecompact.OnKey, on) }),
 	}
 }
 func (h settingsHost) ReadCopyPreferences(ctx context.Context) (settings.CopyPreferences, error) {
@@ -483,7 +484,7 @@ func (s *Service) models() *models.Component {
 		ProfileChanged:   s.ProfileChanged,
 		ModelPickChanged: func(ctx context.Context, sid string) { s.resumeSetupRelays(ctx, "", sid) },
 		ReportedModelsChanged: func(context.Context, string) {
-			for _, m := range s.fleetMachines() {
+			for _, m := range s.listFleetMachines(true) {
 				s.publishSessions(m.ID)
 			}
 		},
@@ -544,7 +545,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 			if !ok {
 				return "", nil, false
 			}
-			return m.ID, m.isAssistant, true
+			return m.ID, func(sess proto.Session) bool { return fleetIsAssistant(m, sess) }, true
 		},
 		FleetOn: s.fleetOn,
 		InteractionPages: func() agentnaming.InteractionPager {

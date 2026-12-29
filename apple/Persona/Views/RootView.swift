@@ -172,16 +172,13 @@ struct RootView: View {
         .task(id: model.checklistPending && model.hubFeatures.contains(AssistantReadiness.feature)) {
             if model.checklistPending { await model.refreshReadiness() }
         }
-        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」).
-        .task(id: extensionSource) {
-            await ExtensionSlots.shared.reload(for: extensionSource)
-        }
+        // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」),
+        // and the Health probe's sync with that catalog: owned by a child view so a badge push only re-renders it, not
+        // the whole RootView (#41753).
+        .background { ExtensionSlotsSyncDriver() }
         // Keep the default Manager's Health home probe warm even while a secondary Manager is selected in the sidebar.
         .task(id: HealthExtensionHomeProbe.scope(for: model)) {
             await HealthExtensionHomeProbe.shared.probe(scope: HealthExtensionHomeProbe.scope(for: model))
-        }
-        .onChange(of: ExtensionSlots.shared.pages) { _, _ in
-            HealthExtensionHomeProbe.shared.syncFromSharedSlots(scope: HealthExtensionHomeProbe.scope(for: model))
         }
         // Read the Inbox catalog independently, even while another extension is slow to list.
         .task(id: extensionSource) {
@@ -398,6 +395,8 @@ struct RootView: View {
         ChatsView()
             .environment(\.unifiedSidebar, unified)
             .environment(\.splitSideBars, barEdge != nil) // the columns' top margin there (#4853)
+            .environment(\.splitSideBarEdge, barEdge)
+            .modifier(SideColumnScope(own: barEdge != nil))
             .readsVerticalBarEdge($barEdge)
             .modifier(PadRoutes(router: pad))
     }
@@ -1024,5 +1023,33 @@ private struct DemoStripAbove: ViewModifier {
             }
             content
         }
+    }
+}
+
+/// Owns the shared extension catalog reload and the Health default-Manager probe's sync with that catalog.
+///
+/// These observations used to be modifiers on `RootView` itself, so every plugin badge push mutated
+/// `ExtensionSlots.pages` and re-evaluated the whole root tree. Keeping them in this always-mounted child confines the
+/// observation (and its redraw) to this view (#41753).
+struct ExtensionSlotsSyncDriver: View {
+    @Environment(AppModel.self) private var model
+    var slots: ExtensionSlots = .shared
+    var probe: HealthExtensionHomeProbe = .shared
+
+    var body: some View {
+        let source = ExtensionSlots.source(model)
+        let scope = HealthExtensionHomeProbe.scope(for: model)
+        // A real zero-size shape (not `EmptyView`) guarantees the `.task` / `.onChange` lifecycle mounts in every
+        // container and iOS version; it is hidden from accessibility and never intercepts touches.
+        Color.clear
+            .frame(width: 0, height: 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+            .task(id: source) {
+                await slots.reload(for: source)
+            }
+            .onChange(of: slots.loadedCatalog) { _, _ in
+                probe.syncFromSharedSlots(scope: scope)
+            }
     }
 }

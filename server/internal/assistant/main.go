@@ -34,6 +34,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/reviews"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -467,9 +468,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
 	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
-		// Composition root wires the concrete visitor-DM component behind the
-		// neutral extmgr/guestdm port; the manager root never imports larkxdm.
-		GuestDM:              &larkxdm.Service{},
+		// The larkx component assembles its own channel policy behind the neutral guestdm port.
+		GuestDM:              larkxdm.NewService(),
 		ScopedReview:         svc.sessionReviews.scoped,
 		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
 		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
@@ -485,6 +485,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		TracksChanged:        svc.tracksChanged,
 		MCPToolsChanged:      svc.extensionToolsChanged,
 		AssistantTools:       svc.toolsNow,
+		AnswerableCalls:      urgentcall.AnswerableCalls(svc.urgentcall(), database, time.Now, svc.extensionReadableSpaces),
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: svc.models().LauncherReferences,
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
@@ -500,6 +501,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		OnSendFact:   svc.approvalDurable().NotifySentRow,
 		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
 		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)

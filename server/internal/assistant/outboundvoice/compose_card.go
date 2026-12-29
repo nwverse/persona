@@ -398,10 +398,10 @@ func FormatMessageScopeText(l i18n.Lang, channel, target, scenario, identity str
 // CheckBasicMessageAuthorization validates a non-delegation standing message grant.
 func CheckBasicMessageAuthorization(channel, target, scenario, identity, machineID, directory string, actions, conditions []string, reversible bool) error {
 	validID := identity == "bot" || identity == "user"
-	if channel != "larkcli" || !validID ||
+	if channel != hostGroupBot.Connector || !validID ||
 		!slices.Contains([]string{"inbox_reply", "assistant_message"}, scenario) ||
 		(target != "" && !ValidMessageChat(target)) {
-		return errors.New("message scope needs channel larkcli, an exact oc_ chat (or empty for all chats), scenario inbox_reply or assistant_message, and identity bot or user")
+		return fmt.Errorf("message scope needs channel %s, an exact oc_ chat (or empty for all chats), scenario inbox_reply or assistant_message, and identity bot or user", hostGroupBot.Connector)
 	}
 	if machineID != "" || directory != "" || len(actions) != 1 || actions[0] != "send" ||
 		len(conditions) != 0 || !reversible {
@@ -436,14 +436,19 @@ func ResolveMessageSendOption(prepOptions []assistantwire.InboxOutboundOption, s
 // MessageSendAutonomousInteraction constructs the proto.Interaction verified by
 // proto.AutonomousAllowed during message_send execution, carrying SenderOptions and
 // DefaultSender so proto-level defense-in-depth requires a unique enabled bot sender.
-func MessageSendAutonomousInteraction(needsPrivacyReview bool, prepOptions []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey) proto.Interaction {
-	return proto.Interaction{
+func MessageSendAutonomousInteraction(needsPrivacyReview bool, prepOptions []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey, previews ...proto.ApprovalMessagePreview) proto.Interaction {
+	ix := proto.Interaction{
 		Kind:          proto.IxPermission,
 		ToolName:      "message_send",
 		Private:       needsPrivacyReview,
 		SenderOptions: ToProtoSenderOptions(prepOptions, outboundtext.SanitizeDisplay),
 		DefaultSender: defaultSender,
 	}
+	if len(previews) > 0 {
+		p := previews[0]
+		ix.MessagePreview = &p
+	}
+	return ix
 }
 
 // ResolveMessageSendOptionForApproval selects and validates the target InboxOutboundOption from
@@ -609,8 +614,8 @@ func PrepareMessageSendValidated(
 		err = errors.New("a valid channel, target, text (1–16000 bytes), and stable idempotency_key are required")
 		return
 	}
-	plainBotGroup = channel == "larkcli" && ValidMessageChat(target) && replyTo == "" && !replyInThread && sourceAccount == ""
-	standingBotGroup = channel == "larkcli" && GroupBotRequest(channel, target, sourceAccount, replyTo, replyInThread)
+	standingBotGroup = channel == hostGroupBot.Connector && validGroupRequest(target, sourceAccount, replyTo, replyInThread)
+	plainBotGroup = standingBotGroup && replyTo == ""
 	return
 }
 
@@ -671,7 +676,7 @@ func ApplyMessageSendEdit(
 	prepared outboundtext.Message,
 	baselineEditable string,
 	initialMentions []connectorwire.OutboundMention,
-	chosen *assistantwire.InboxOutboundOption,
+	inline bool,
 	editedText string,
 	remembered, plainAllowWithEdited bool,
 	errInvalidEdited error,
@@ -685,7 +690,7 @@ func ApplyMessageSendEdit(
 	if remembered || !plainAllowWithEdited {
 		return "", "", nil, false, errInvalidEdited
 	}
-	if chosen != nil && chosen.Connector != "larkcli" {
+	if !inline {
 		if !utf8.ValidString(editedText) {
 			return "", "", nil, false, outboundtext.ErrEditedUTF8
 		}
@@ -761,8 +766,7 @@ func ResolvePreparedMessageSendDelivery(
 	replyInThread bool,
 	identity, accountScope string,
 	chosen *assistantwire.InboxOutboundOption,
-	prepared outboundtext.Message,
-	baselineEditable, finalEditableText, finalWireText string,
+	baselineEditable, finalEditableText string,
 	survivingMentions []connectorwire.OutboundMention,
 	edited bool,
 	approvedOptions []FrozenOptionPayload,
@@ -779,11 +783,6 @@ func ResolvePreparedMessageSendDelivery(
 	auditText = finalEditableText
 	editedFrom = baselineEditable
 	sendMentions = survivingMentions
-	if chosen.Connector == "larkcli" {
-		sendText = finalWireText
-		auditText = finalWireText
-		editedFrom = prepared.WireText
-	}
 	dispatchTarget = chosen.DispatchTarget
 	if dispatchTarget == "" {
 		dispatchTarget = target
@@ -791,7 +790,7 @@ func ResolvePreparedMessageSendDelivery(
 	if !legacyNoHash {
 		resolvedText, resolvedMentions, rv, ah, eu, hErr := ResolveMessageSendApproval(
 			channel, target, sendReplyTo, sendReplyInThread, identity, accountScope,
-			chosen, finalEditableText, finalWireText, survivingMentions, edited, approvedOptions,
+			chosen, finalEditableText, "", survivingMentions, edited, approvedOptions,
 		)
 		if hErr != nil {
 			return "", false, "", "", "", "", nil, "", "", 0, hErr
@@ -834,7 +833,7 @@ func BuildMessageSendCardArtifacts(
 	targetDisplay := outboundtext.FormatTarget(lang, target, chatTitle)
 	scopeDisplay := ScopeDisplay(lang, prepOptions, defaultSender, chatTitle, outboundtext.SanitizeDisplay)
 	senderDisplay := SenderDisplay(lang, prepOptions, defaultSender, identity, outboundtext.SanitizeDisplay)
-	boundMentions, plainMentions := outboundtext.EffectivePreviewMentions(channel, prepOptions, defaultSender, prepared.Bindings)
+	boundMentions, plainMentions := outboundtext.EffectivePreviewMentions(PrimaryOption(prepOptions, defaultSender), prepared.Bindings)
 	summary = FormatOutboundSendSummary(lang, channel, targetDisplay, scopeDisplay, senderDisplay, replyTo, replyInThread, replyPreview, boundMentions, plainMentions, prepared)
 	if needsPrivacyReview {
 		summary = i18n.T(lang, "assistant-outbound.privacy_review") + "\n\n" + summary
@@ -881,7 +880,69 @@ func BuildMessageSendDurable(
 	return &d
 }
 
+// BuildMessageSendPreview builds the canonical additive message preview of a prepared message_send card.
+func BuildMessageSendPreview(
+	lang i18n.Lang,
+	channel, target, chatTitle, replyTo, replyPreview, identity string,
+	defaultSender proto.SenderKey,
+	prepOptions []assistantwire.InboxOutboundOption,
+	prepared outboundtext.Message,
+	draftSHA string,
+) proto.ApprovalMessagePreview {
+	body := prepared.EditableText
+	bound, plain := outboundtext.EffectivePreviewMentions(PrimaryOption(prepOptions, defaultSender), prepared.Bindings)
+	var mentions []string
+	for _, label := range MergeUniqueMentionLabels(bound, plain) {
+		if label = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(label), "@")); label != "" {
+			mentions = append(mentions, label)
+		}
+	}
+	if draftSHA == "" {
+		draftSHA = proto.DraftSHA256(body)
+	}
+	p := proto.ApprovalMessagePreview{
+		Channel:        "message_send",
+		Operation:      "send",
+		TargetName:     outboundtext.SanitizeDisplay(chatTitle, outboundtext.MaxChatTitleRunes),
+		TargetID:       proto.ApprovalMessageTargetID(target),
+		TargetKind:     messageSendTargetKind(target, prepOptions, defaultSender),
+		ReplyTo:        replyTo,
+		Mentions:       mentions,
+		SenderKey:      defaultSender,
+		SenderLabel:    SenderDisplay(lang, prepOptions, defaultSender, identity, outboundtext.SanitizeDisplay),
+		SenderIdentity: identity,
+		BodyFormat:     "plain",
+		Body:           body,
+		BodySHA256:     draftSHA,
+		Editable:       true,
+		OriginalRunes:  utf8.RuneCountInString(body),
+	}
+	if replyTo != "" {
+		p.ReplyPreview = outboundtext.SanitizeDisplay(replyPreview, outboundtext.MaxReplyPreviewRunes)
+	}
+	return p
+}
+
+func messageSendTargetKind(target string, options []assistantwire.InboxOutboundOption, defaultSender proto.SenderKey) proto.ApprovalMessageTargetKind {
+	if primary := PrimaryOption(options, defaultSender); primary != nil {
+		switch primary.ChatScope {
+		case connectorwire.OutboundChatScopeGroup:
+			return proto.ApprovalMessageTargetGroup
+		case connectorwire.OutboundChatScopeOwnerDM, connectorwire.OutboundChatScopeBotDM:
+			return proto.ApprovalMessageTargetDM
+		}
+	}
+	switch {
+	case strings.HasPrefix(target, "oc_"):
+		return proto.ApprovalMessageTargetGroup
+	case strings.HasPrefix(target, "ou_"):
+		return proto.ApprovalMessageTargetDM
+	}
+	return ""
+}
+
 // BuildMessageSendInteraction constructs the proto.Interaction for a prepared message_send card.
+// An optional canonical preview may be passed; otherwise a basic preview is built from editableText.
 func BuildMessageSendInteraction(
 	cardID, machine, session, summary, editableText, draftSHA string,
 	needsPrivacyReview bool,
@@ -890,64 +951,105 @@ func BuildMessageSendInteraction(
 	lintReport *proto.VoiceLintReport,
 	suggestion *proto.RuleSuggestion,
 	createdAt, expiresAt time.Time,
+	previews ...proto.ApprovalMessagePreview,
 ) proto.Interaction {
-	return proto.Interaction{
-		ID:            cardID,
-		MachineID:     machine,
-		SessionID:     session,
-		Kind:          proto.IxPermission,
-		ToolName:      "message_send",
-		SessionTitle:  "Persona",
-		OutwardWrite:  true,
-		Private:       needsPrivacyReview,
-		DecisionClass: proto.DecisionOutward,
-		Summary:       summary,
-		EditableText:  editableText,
-		SenderOptions: protoOpts,
-		DefaultSender: defaultSender,
-		LintReport:    lintReport,
-		DraftSHA256:   draftSHA,
-		Suggestion:    suggestion,
-		CreatedAt:     createdAt,
-		ExpiresAt:     expiresAt,
+	preview := proto.ApprovalMessagePreview{
+		Channel:       "message_send",
+		Operation:     "send",
+		SenderKey:     defaultSender,
+		BodyFormat:    "plain",
+		Body:          editableText,
+		BodySHA256:    draftSHA,
+		Editable:      true,
+		OriginalRunes: utf8.RuneCountInString(editableText),
 	}
+	if matched := messageSendSenderOption(protoOpts, defaultSender); matched != nil {
+		preview.SenderLabel = matched.Label
+		preview.SenderIdentity = string(matched.Identity)
+	}
+	if preview.BodySHA256 == "" {
+		preview.BodySHA256 = proto.DraftSHA256(editableText)
+	}
+	if len(previews) > 0 {
+		preview = previews[0]
+	}
+	ix := proto.Interaction{
+		ID:             cardID,
+		MachineID:      machine,
+		SessionID:      session,
+		Kind:           proto.IxPermission,
+		ToolName:       "message_send",
+		SessionTitle:   "Persona",
+		OutwardWrite:   true,
+		Private:        needsPrivacyReview,
+		DecisionClass:  proto.DecisionOutward,
+		Summary:        summary,
+		EditableText:   editableText,
+		SenderOptions:  protoOpts,
+		DefaultSender:  defaultSender,
+		LintReport:     lintReport,
+		DraftSHA256:    draftSHA,
+		Suggestion:     suggestion,
+		MessagePreview: &preview,
+		RequiresReview: true,
+		CreatedAt:      createdAt,
+		ExpiresAt:      expiresAt,
+	}
+	// Outward preview absence/truncation also keeps the prepared outward card review floor set.
+	if preview.Truncated || strings.TrimSpace(preview.Body) == "" || strings.TrimSpace(editableText) == "" {
+		ix.RequiresReview = true
+	}
+	return ix
 }
 
-// NormalizeCompositeMessageText normalizes line endings and surrounding whitespace for composite
-// one-shot message matching.
-func NormalizeCompositeMessageText(s string) string {
-	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.ReplaceAll(s, "\r", "\n")
-	return strings.TrimSpace(s)
+func messageSendSenderOption(options []proto.SenderOption, key proto.SenderKey) *proto.SenderOption {
+	for i := range options {
+		if options[i].Key == key && !options[i].Disabled {
+			return &options[i]
+		}
+	}
+	for i := range options {
+		if !options[i].Disabled {
+			return &options[i]
+		}
+	}
+	return nil
 }
 
-// ValidateCompositeBotMessageFields enforces the P0 composite one-shot boundary: strictly
-// channel="larkcli", identity="bot", exact oc_ group chat target, and valid non-empty UTF-8 text.
-func ValidateCompositeBotMessageFields(channel, identity, target, text string) (normTarget, wireText string, plainLabels []string, err error) {
+// CompositePayloadHash preserves the original whitespace normalization and
+// binds the reviewed references even when rendering leaves only a name.
+func CompositePayloadHash(channel, target, identity string, msg outboundtext.Message) string {
+	text := strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(msg.WireText, "\r\n", "\n"), "\r", "\n"))
+	return ComputeMessageSendPayloadHash(channel, target, "", false, identity, "", text, outboundtext.PreparedMentions(msg.Bindings), nil, nil)
+}
+
+// ValidateCompositeBotMessageFields requires the declared host sender, an
+// exact group address and a valid message before presenting a follow-up.
+func ValidateCompositeBotMessageFields(channel, identity, target, text string) (normTarget string, prepared outboundtext.Message, plainLabels []string, err error) {
 	ch := strings.TrimSpace(channel)
 	id := strings.TrimSpace(identity)
 	tgt := strings.TrimSpace(target)
-	if ch != "larkcli" {
-		return "", "", nil, errors.New("follow_up_message only supports channel \"larkcli\"")
+	if ch != hostGroupBot.Connector {
+		return "", prepared, nil, fmt.Errorf("follow_up_message only supports channel %q", hostGroupBot.Connector)
 	}
-	if id != "bot" {
-		return "", "", nil, errors.New("follow_up_message only supports identity \"bot\" (never \"user\" or send-as-user)")
+	if id != string(hostGroupBot.Identity) {
+		return "", prepared, nil, errors.New("follow_up_message only supports identity \"bot\" (never \"user\" or send-as-user)")
 	}
 	if !ValidMessageChat(tgt) {
-		return "", "", nil, errors.New("follow_up_message requires an exact oc_ group chat target (never empty, wildcard, or DM)")
+		return "", prepared, nil, errors.New("follow_up_message requires an exact oc_ group chat target (never empty, wildcard, or DM)")
 	}
 	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" || len(text) > outboundtext.MaxMessageBytes {
-		return "", "", nil, errors.New("follow_up_message requires valid UTF-8 text (1–16000 bytes)")
+		return "", prepared, nil, errors.New("follow_up_message requires valid UTF-8 text (1–16000 bytes)")
 	}
-	prepared, err := outboundtext.Prepare(text, nil)
+	prepared, err = outboundtext.Prepare(text, nil)
 	if err != nil {
-		return "", "", nil, fmt.Errorf("follow_up_message: %w", err)
+		return "", prepared, nil, fmt.Errorf("follow_up_message: %w", err)
 	}
 	if strings.TrimSpace(prepared.WireText) == "" || len(prepared.WireText) > outboundtext.MaxMessageBytes {
-		return "", "", nil, errors.New("follow_up_message requires valid UTF-8 text (1–16000 bytes)")
+		return "", prepared, nil, errors.New("follow_up_message requires valid UTF-8 text (1–16000 bytes)")
 	}
 	_, plainLabels = outboundtext.PreviewLabels(prepared.Bindings, true)
-	return tgt, prepared.WireText, plainLabels, nil
+	return tgt, prepared, plainLabels, nil
 }
 
 // MergeUniqueMentionLabels deduplicates non-empty trimmed mention preview labels in order.
@@ -977,28 +1079,6 @@ func CompositePreviewMessage(wireText string, storedPlain []string) (editable st
 		return prepared.EditableText, bound, MergeUniqueMentionLabels(storedPlain, plain)
 	}
 	return wireText, nil, MergeUniqueMentionLabels(storedPlain)
-}
-
-// CompositeBotOption selects the exact larkcli bot sender option from prepared outbound options
-// and strictly requires an enabled bot option targeting target with verified group ChatScope.
-func CompositeBotOption(options []assistantwire.InboxOutboundOption, target string) (*assistantwire.InboxOutboundOption, bool) {
-	for i := range options {
-		opt := &options[i]
-		if opt.Connector != "larkcli" || opt.OptionKey != "bot" || opt.Identity != connectorwire.OutboundIdentityBot {
-			continue
-		}
-		if opt.Disabled {
-			return nil, false
-		}
-		if opt.DispatchTarget != "" && opt.DispatchTarget != target {
-			return nil, false
-		}
-		if opt.ChatScope != connectorwire.OutboundChatScopeGroup {
-			return nil, false
-		}
-		return opt, true
-	}
-	return nil, false
 }
 
 // FormatCompositeFollowUpPreview renders the previewed downstream bot message for a decision card.

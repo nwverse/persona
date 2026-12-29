@@ -28,7 +28,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -626,12 +625,6 @@ type artifactMeshNode struct {
 	cancel context.CancelFunc
 }
 
-// wake is wakeDevices's push sent to every device but a Mac.
-func (p *Pusher) wake(reason string) {
-	p.sendAs(map[string]any{"aps": map[string]any{"content-available": 1}, "persona_wake": reason, compat.WakeField: reason}, "", "background", "5",
-		func(d Device) bool { return d.Kind != kindMac })
-}
-
 func (p *Pusher) notifyInteraction(ix proto.Interaction, machine string) {
 	p.sendLocalized(func(l i18n.Lang) map[string]any { return interactionPayloadIn(l, ix, machine) }, ix.ID, func(p NotifyPrefs) bool { return p.Input })
 }
@@ -856,44 +849,38 @@ func (s *settingsStore) PutPushGradingLayer(_ context.Context, _, key, _, manage
 func (s *settingsStore) SetPushGradingSwitch(_ context.Context, baseKey, mirrorKey string, enabled bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	obj := map[string]any{"version": 1}
 	if raw, ok := s.vals[baseKey]; ok {
-		var obj map[string]any
 		if err := json.Unmarshal(raw, &obj); err != nil {
 			return err
 		}
-		obj["enabled"] = enabled
-		updated, err := json.Marshal(obj)
-		if err != nil {
-			return err
-		}
-		s.vals[baseKey] = updated
 	}
-	rawSwitch, _ := json.Marshal(enabled)
-	s.vals[mirrorKey] = rawSwitch
+	obj["enabled"] = enabled
+	s.vals[baseKey], _ = json.Marshal(obj)
+	s.vals[mirrorKey], _ = json.Marshal(enabled)
 	s.puts++
 	return nil
 }
 
 func (s *settingsStore) PutPushGradingBase(_ context.Context, baseKey, _, mirrorKey string, value any) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	var base struct {
-		Enabled *bool `json:"enabled"`
-	}
-	if err := json.Unmarshal(raw, &base); err != nil {
-		return err
-	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.vals[baseKey] = raw
-	if base.Enabled != nil {
-		raw, _ := json.Marshal(*base.Enabled)
-		s.vals[mirrorKey] = raw
+	base := value.(pushGradingConfig)
+	if base.Enabled.Set && !base.Enabled.Null {
+		s.vals[mirrorKey], _ = json.Marshal(base.Enabled.Value)
+	} else if raw, ok := s.vals[baseKey]; ok {
+		var old pushGradingConfig
+		if err := json.Unmarshal(raw, &old); err != nil {
+			return err
+		}
+		if old.Enabled.Set && !old.Enabled.Null {
+			base.Enabled = old.Enabled
+		}
 	}
 	s.puts++
-	return nil
+	var err error
+	s.vals[baseKey], err = json.Marshal(base)
+	return err
 }
 
 func (s *settingsStore) Settings(_ context.Context, keys []string) (map[string]json.RawMessage, error) {

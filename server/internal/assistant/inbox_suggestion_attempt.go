@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxsend"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -253,7 +254,7 @@ func inboxAttemptPayloadSummary(a *InboxSuggestionAttempt, selectedSender proto.
 	}
 	var mentions []connectorwire.OutboundMention
 	if mailKey == "" {
-		mentions = inboxMentionsForPrepare(a.Text, a.Mentions)
+		mentions, _ = outboundtext.InboxMentionsForPrepareDetail(a.Text, a.Mentions)
 	}
 	prep := outboundvoice.PrepareInboxReplyEnvelope(a.Target, mailKey, string(selectedSender), a.Text, mentions, changes)
 	return prep.DraftPayloadHash(), prep.DraftPayloadHash(), prep.UnresolvedEntityCount()
@@ -266,7 +267,7 @@ func inboxDispatchPayloadHash(it *InboxItem, selectedSender proto.SenderKey, tex
 	}
 	var hashMentions []connectorwire.OutboundMention
 	if mailKey == "" {
-		hashMentions = inboxMentionsForPrepare(text, mentions)
+		hashMentions, _ = outboundtext.InboxMentionsForPrepareDetail(text, mentions)
 	}
 	return outboundvoice.ComputeInboxReplyPayloadHash(record.SuggestionReplyTarget(it), mailKey, string(selectedSender), text, hashMentions, changes)
 }
@@ -466,7 +467,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 			b.Release()
 			return InboxItem{}, errInboxItemDone
 		}
-		if inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility) {
+		if b.VisibilityWithMembersExcludedLocked(it, freshCfg.Visibility) {
 			out := it.Listed()
 			b.Release()
 			return out, errCannotReply
@@ -551,17 +552,23 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 			selectedAlreadySaved = true
 		} else {
 			var resolveErr error
-			chosen, resolveErr = s.resolveSelectedInboxSender(ctx, spec, text, activeMentions, in.SelectedSender)
+			var msg outboundtext.Message
+			msg, chosenWireMentions, resolveErr = outboundtext.PrepareInboxOutboundPayload(text, activeMentions)
+			if resolveErr != nil {
+				out, _ := b.SnapshotItemListed(expectedID)
+				return out, errInboxInvalidSender
+			}
+			chosen, resolveErr = s.resolveSelectedInboxSender(ctx, spec, text, chosenWireMentions, in.SelectedSender)
 			if resolveErr != nil {
 				out, _ := b.SnapshotItemListed(expectedID)
 				return out, resolveErr
 			}
-			var payloadErr error
-			chosenSendText, chosenAuditText, chosenWireMentions, payloadErr = prepareInboxOutboundPayload(text, activeMentions, chosen.Connector)
-			if payloadErr != nil {
+			chosenSendText, resolveErr = outboundtext.InboxSendText(msg, chosen)
+			if resolveErr != nil {
 				out, _ := b.SnapshotItemListed(expectedID)
 				return out, errInboxInvalidSender
 			}
+			chosenAuditText = chosenSendText
 		}
 		b.Hold()
 		var out InboxItem
@@ -647,7 +654,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 						msgIDs := inboxItemMessageIDs(it)
 						uniqueDM := liveTK.Kind() == connectorwire.TargetKindUserP2P && b.countOpenItemsMatchingPeersLocked(liveTK.Connector(), liveTK.AccountScope(), peers) == 1
 						for _, fact := range facts {
-							if ownSend(it, "") && fact.InboxItemID() == it.ID {
+							if it.OwnSend("") && fact.InboxItemID() == it.ID {
 								continue
 							}
 							fv := supervisepure.NewSendFactView(fact.Delivered(), fact.Identity(), true, fact.TargetKind(), fact.SettledSeq(), fact.At(), fact.ReplyTo(), fact.InboxItemID(), fact.SuggestionVersion(), false)
@@ -733,7 +740,7 @@ func (s *Service) confirmSuggestionReplyLocked(ctx context.Context, it *InboxIte
 	b.Hold()
 	conflict := b.replyAttemptConflict(it, a)
 	current := conflict == nil && replyPolicySendGate(it, g, freshCfg.ReplyPolicy) == nil &&
-		!inboxVisibilityWithMembersExcludedLocked(b, it, freshCfg.Visibility)
+		!b.VisibilityWithMembersExcludedLocked(it, freshCfg.Visibility)
 	policyErr := verifyReplyPolicySendAttemptLocked(it, a, livePolicy)
 	b.Release()
 	if !current {

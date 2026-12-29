@@ -1,8 +1,11 @@
 import { CapsuleSegmentButtonV2, LengthMetrics, SegmentButtonV2Items, SymbolGlyphModifier } from '@kit.ArkUI';
 import { conversationGroupOf, sidebarGroups, groupTagChoices, GROUPS_MAX } from '../core/ConversationGroups';
+import { sidebarRecentLimit } from '../core/SecondaryPlacements';
+import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
 import type { ConversationGroup, GroupColor, GroupTagChoice, SidebarGroup } from '../core/ConversationGroups';
 import { isConversationPinned, isDirectionLeader, pinnedConversationIds } from '../core/ConversationPins';
 import { Colors } from '../design/Colors';
+import { ButtonStyles } from '../design/Controls';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
 import { formatCountWith } from '../core/LocalePluralize';
@@ -199,6 +202,11 @@ export class SidebarGroupList {
   @Trace action?: GroupActionSnapshot;
   private owner?: ClientModel;
   private scope: string = '';
+  private recentLimit?: number;
+
+  budgetChanged(model: ClientModel, formFactor: UIPlacementFormFactor): boolean {
+    return this.recentLimit !== sidebarRecentLimit(model.publicPlacementRead, formFactor);
+  }
 
   private isContinuation(row: ResourceRow): boolean {
     const data = row.readData();
@@ -228,7 +236,7 @@ export class SidebarGroupList {
   }
 
   project(model: ClientModel, rows: ResourceRow[], history: ScheduledChatOrigins, actions: ConversationGroupActions,
-    filter: number, runningIds?: ReadonlySet<string>): SidebarChats {
+    filter: number, runningIds?: ReadonlySet<string>, formFactor: UIPlacementFormFactor = 'compact'): SidebarChats {
     const config = Wire.parse(model.sidebarConfig);
     const background = Wire.text(config, 'background_supervisor');
     const groupedCandidateIds = new Set<string>();
@@ -284,8 +292,9 @@ export class SidebarGroupList {
     }
     this.owner = model;
     this.scope = scope;
+    this.recentLimit = sidebarRecentLimit(model.publicPlacementRead, formFactor);
     return orthogonalSidebarChats(filtered.filter(row => !grouped.has(row)), model.mainId, model.mainMachineId, config,
-      history, model.profile.id, model.profile.manager, model.conversationOrder, runningIds, groupedIds);
+      history, model.profile.id, model.profile.manager, model.conversationOrder, runningIds, groupedIds, this.recentLimit);
   }
 }
 
@@ -499,9 +508,12 @@ export struct SidebarConversationGroups {
 
   @Builder retry(owner: GroupOwner) {
     ListItem() {
-      Button(tr('conversation_groups_retry')).fontSize(Tokens.typeSize('label')).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
-        .constraintSize({ minHeight: Tokens.touch }).accessibilityText(tr('conversation_groups_retry')).onClick(() => { void this.actions.refresh(owner); })
-    }
+      Button(tr('conversation_groups_retry'), { type: ButtonType.Capsule })
+        .attributeModifier(ButtonStyles.quiet)
+        .constraintSize({ minHeight: Tokens.controlBar })
+        .accessibilityText(tr('conversation_groups_retry'))
+        .onClick(() => { void this.actions.refresh(owner); })
+    }.width('100%')
   }
 
   build() {

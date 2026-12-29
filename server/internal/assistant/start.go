@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/instprep"
 	"github.com/nwverse/persona/server/internal/assistant/larkxdm"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth/sessionprofile"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/processpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/startops"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
@@ -402,9 +404,9 @@ func (s *Service) refreshInstructions(ctx context.Context) {
 	}
 	targets := map[string][]string{machine: spaces}
 	archived, known := s.archive().Machines()
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		if open, _ := s.nodeSessionsWhere(m.ID, func(c *proto.Session) bool {
-			return sessionauth.OpenInAssistantDir(c, m.assistantCwd(), m.manager, archived)
+			return sessionauth.OpenInAssistantDir(c, m.AssistantCwd(), m.Manager, archived)
 		}); known && len(open) > 0 && !s.sameMachine(m.ID, machine) {
 			targets[m.ID] = []string{""}
 		}
@@ -964,7 +966,7 @@ func (s *Service) startUserWith(ctx context.Context, p StartParams, start func(c
 			space := runSpace(sess)
 			text, _ := titleMessageExcerpts(p.Text, 0)
 			native := s.agentNaming().NewCodexTitle(sess, text, len(p.Images) > 0, p.Public, func() bool { return s.cachedSpaceBlocked(space) })
-			s.insertTitle(context.Background(), sess.SessionID, &convTitle{MachineID: sess.MachineID, By: titlePending, Started: time.Now().UTC(), codex: native})
+			s.titles.InsertPending(sess.MachineID, sess.SessionID, time.Now(), native)
 		} else {
 			s.titleNew(sess.MachineID, sess.SessionID, time.Now())
 		}
@@ -1330,8 +1332,7 @@ func (s *Service) messageParams(ctx context.Context, p SendParams, owner bool) (
 	}
 	delete(p.Params, assistantwire.DefaultPermissionModeParam)
 	delete(p.Params, assistantwire.PermissionModeExplicitParam)
-	delete(p.Params, "source") // app input cannot claim an automated author
-	delete(p.Params, "message_source")
+	conversationhistory.StripUntrustedParams(p.Params) // app input cannot claim an automated or verified origin
 	s.autonomyEngine().StripContentTaintParams(p.Params)
 	approvalTarget, _ := p.Params["approval_reply_to"].(string)
 	delete(p.Params, "approval_reply_to") // approval metadata is never model input, including on a failed send
@@ -1619,7 +1620,7 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		delete(p, "is_leader")
 	}
 	if role != "" {
-		p["idle_compaction"] = s.idleCompactionPolicy(ctx)
+		p["idle_compaction"] = s.settings(ctx).IdleCompact.MainPolicy()
 	}
 	s.putCacheKeepalive(ctx, machine, sid, p["is_main"] == true, p)
 	leader := s.supervisionRoleOf(ctx, sid).IsLeader()
@@ -1628,10 +1629,10 @@ func (s *Service) sendModel(ctx context.Context, machine, sid string, p map[stri
 		return err
 	}
 	putMainCompactWindow(ctx, s, cfg, machine, sid, p, leader || role != "")
-	if _, set := p["interject_background"]; !set && cfg.InterjectBackground != nil && *cfg.InterjectBackground {
+	if _, set := p["interject_background"]; !set && cfg.Process.On(processpolicy.InterjectKey) {
 		p["interject_background"] = true
 	}
-	assistantsettings.PutSessionProcessPolicies(cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive, assistantsettings.SubmitConfirmOn(cfg.TUISubmitConfirm), supervisor, p)
+	cfg.Process.PutSession(supervisor, p)
 	return nil
 }
 
@@ -1878,7 +1879,7 @@ func (s *Service) externalSessionScope(ctx context.Context, machine, sid string)
 		}
 		if sess.Cwd != "" {
 			m, known := s.fleetMachine(machine)
-			if !known || !m.isAssistant(sess) {
+			if !known || !fleetIsAssistant(m, sess) {
 				return false
 			}
 		}

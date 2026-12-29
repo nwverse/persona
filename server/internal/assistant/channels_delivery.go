@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -144,6 +146,11 @@ func (s *Service) deliverChannelAdmission(ctx context.Context, d *channelDeliver
 
 func (s *Service) executeChannelAdmission(ctx context.Context, binding threadBindingRef, d *channelDelivery) (*channel.Run, error) {
 	if turn := d.checkpoint.Turn; turn != nil {
+		if start := turn.Start; start != nil && start.Owner {
+			// Older checkpoints assumed an omitted owner flag meant true.
+			var payload channelAdmissionPayload
+			start.Owner = json.Unmarshal(d.row.Payload, &payload) == nil && payload.Message.VerifiedOwner()
+		}
 		return s.dispatchChannelTurn(ctx, binding, turn, d, true)
 	}
 	if d.checkpoint.SingleUse {
@@ -214,12 +221,12 @@ func writeChannelAdmission(ctx context.Context, d *channelDelivery, next db.Chan
 
 // applyChannelRouteCommand commits the preference and the consumed command
 // together. The same input can resume its trailing text after a crash.
-func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBindingRef, d *channelDelivery, target string) error {
+func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBindingRef, d *channelDelivery, target channel.Target) error {
 	if d.checkpoint.RouteChanged {
 		return nil
 	}
 	c := &s.chans
-	if !r.isThread() || target != channel.TargetNew {
+	if !r.movesThread(target) {
 		c.routingMu.Lock()
 		defer c.routingMu.Unlock()
 	}
@@ -229,18 +236,9 @@ func (s *Service) applyChannelRouteCommand(ctx context.Context, r *threadBinding
 	if !c.loaded {
 		return channelDeliveryRetry{errChannelsUnread}
 	}
-	if !c.bindingCurrent(*r) {
+	p, generation, ok := c.routedPrefs(*r, target)
+	if !ok {
 		return errChannelAdmissionChanged
-	}
-	p, generation := c.prefsForUpdate(r.channel), r.generation
-	if r.isThread() && target == channel.TargetNew {
-		var ok bool
-		p, generation, ok = c.resetThreadPrefs(*r)
-		if !ok {
-			return errChannelAdmissionChanged
-		}
-	} else {
-		p.Target = &channel.Target{Kind: target}
 	}
 	prefs := c.prefsWith(r.channel, p)
 	checkpoint := d.checkpoint
@@ -416,6 +414,7 @@ type channelFirstTurn struct {
 	Images        []proto.Image         `json:"images,omitempty"`
 	Main          bool                  `json:"main,omitempty"`
 	Public        bool                  `json:"public,omitempty"`
+	Owner         bool                  `json:"owner,omitempty"`
 	Purpose       string                `json:"purpose,omitempty"`
 	DefaultTags   []string              `json:"default_tags,omitempty"`
 	Pick          *models.TierCandidate `json:"pick,omitempty"`
@@ -466,18 +465,10 @@ func (s *Service) startChannelConversation(ctx context.Context, channelID, machi
 			selected.Launcher = ov.Launcher
 			selected.RequireLauncher = true
 		}
-		if ov.Runtime != "" {
-			selected.Runtime = ov.Runtime
-		}
-		if ov.Model != "" {
-			selected.Model = ov.Model
-		}
-		if ov.Effort != "" {
-			selected.Effort = ov.Effort
-		}
-		if ov.Channel != "" {
-			selected.Channel = ov.Channel
-		}
+		selected.Runtime = cmp.Or(ov.Runtime, selected.Runtime)
+		selected.Model = cmp.Or(ov.Model, selected.Model)
+		selected.Effort = cmp.Or(ov.Effort, selected.Effort)
+		selected.Channel = cmp.Or(ov.Channel, selected.Channel)
 		sess, err := s.Start(ctx, selected)
 		if err == nil && sess.SessionID != "" {
 			if _, saved, readErr := s.models().ReadModelPick(ctx, sess.MachineID, sess.SessionID); !saved && readErr == nil && (selected.Launcher != "" || selected.Model != "" || selected.Effort != "") {
@@ -550,7 +541,10 @@ func (s *Service) dispatchChannelTurn(ctx context.Context, binding threadBinding
 		if err != nil {
 			return nil, err
 		}
-		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text)
+		if start.Owner {
+			sharedelegation.RecordAssistantOwnerText(ctx, s.store(), sess.MachineID, sess.SessionID, "", start.Text)
+		}
+		run.MachineID, run.SessionID, run.Probe, run.Head = s.turnResumeComponent().AdoptChannelStart(sess.MachineID, sess.SessionID, run.Channel, run.ReplyTo, start.Text, start.Owner)
 	} else if err := state.DispatchSend(run, replay, func() error { return s.sendOnce(ctx, run.MachineID, turn.Send) }, save,
 		channelpace.EchoProbe(s.runCtx(), func(pctx context.Context, echo proto.SessionEchoParams) bool {
 			var receipt proto.SessionEchoStatus

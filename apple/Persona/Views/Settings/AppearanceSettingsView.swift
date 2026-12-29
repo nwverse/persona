@@ -4,8 +4,9 @@ import SwiftUI
 // Settings › Appearance (2026-11-01): laid out like Connectors, one row per thing that changes how the app looks
 // (Avatar, Theme Color, Interface Style, Light & Dark on iPhone and iPad), each opening its own page; the first three are apart (docs/apple/ios.md「Design language」).
 // Glow While Replying is a switch in place, not a page: it is one on/off choice (iOS only, `ComposerGlow`); so are
-// Reply Animation after it (`ReplyMotion`, #26224), Return Key Sends (`ReturnSends`, #8178), and Hold to Transcribe
-// Input Box (`ComposerFieldHold`, #32910).
+// Reply Animation after it (`ReplyMotion`, #26224), Return Key Sends (`ReturnSends`, #8178), Hold to Transcribe
+// Input Box (`ComposerFieldHold`, #32910), Compact Floating Capsules (`CompactFloatingChromePrefs`, #48560), and
+// Right Edge Action Rail (`DuoTrailingActionRailPrefs`, #48627, phone-only, off by default).
 // The home screen icon is the Avatar's, not a row of its own (#3203). Picking anything
 // there rebuilds the whole tree (`AppModel.look`); the settings path lives in AppModel, so the
 // rebuilt app is back on the same page.
@@ -25,6 +26,8 @@ struct AppearanceSection: View {
     @StoredValue(ReturnSends.enabledKey) private var returnSends = false
     @StoredValue(PasteboardImages.hiddenKey) private var hideInlinePaste = false
     @StoredValue(ComposerFieldHold.enabledKey) private var holdFieldToTranscribe = ComposerFieldHold.enabledByDefault
+    @StoredValue(CompactFloatingChromePrefs.enabledKey) private var compactFloatingChrome = CompactFloatingChromePrefs.enabledByDefault
+    @StoredValue(DuoTrailingActionRailPrefs.enabledKey) private var duoTrailingActionRail = DuoTrailingActionRailPrefs.enabledByDefault
     #endif
     @StoredValue(ScreenshotBannerPrefs.enabledKey) private var screenshotBanner = ScreenshotBannerPrefs.enabledByDefault
 
@@ -131,6 +134,16 @@ struct AppearanceSection: View {
                                   detail: String(localized: "Hold unfocused input box to dictate; release to add to your draft, or slide left to cancel"),
                                   symbol: Theme.Icon.dictate, tint: Theme.Hue.blue,
                                   accessibilityID: "settings-hold-field-to-transcribe", isOn: $holdFieldToTranscribe)
+                SettingsSwitchRow(title: String(localized: "Compact Floating Capsules"),
+                                  detail: String(localized: "Collapse top and bottom bars into floating corner capsules on compact screens for full-bleed reading"),
+                                  symbol: Theme.Icon.conversation, tint: Theme.Hue.teal,
+                                  accessibilityID: "settings-compact-floating-chrome", isOn: $compactFloatingChrome)
+                if UIDevice.current.userInterfaceIdiom == .phone {
+                    SettingsSwitchRow(title: String(localized: "Right Edge Action Rail"),
+                                      detail: String(localized: "On unfolded iPhone Duo in landscape, move New Chat, Search, and Settings from the sidebar footer to the right edge under the status bar. Off by default."),
+                                      symbol: Theme.Icon.sidebar, tint: Theme.Hue.indigo,
+                                      accessibilityID: "settings-duo-trailing-action-rail", isOn: $duoTrailingActionRail)
+                }
                 SettingsSwitchRow(title: String(localized: "Hide Paste Button in Chat"),
                                   detail: String(localized: "Hide the Paste button when you tap an empty message field. You can still touch and hold to paste."),
                                   symbol: Theme.Icon.paste, tint: Theme.Hue.blue,
@@ -143,7 +156,9 @@ struct AppearanceSection: View {
                 // system has no layer to keep the bar out of a screenshot.
                 if ScreenshotBanner.isAvailable {
                     SettingsSwitchRow(title: String(localized: "Persona Banner in Screenshots"),
-                                      detail: String(localized: "Screenshots and screen recordings of chats show your assistant's picture and name at the top"),
+                                      detail: ScreenshotBanner.usesPhoneStatusBarMark
+                                          ? String(localized: "Screenshots and screen recordings of chats keep the top bar and add GitHub and nwverse/persona centered above it when space allows")
+                                          : String(localized: "Screenshots and screen recordings of chats show your assistant's picture and name at the top"),
                                       symbol: Theme.Icon.screenshotBanner, tint: Theme.persona,
                                       accessibilityID: "settings-screenshot-banner", isOn: $screenshotBanner)
                     CaptureHeaderSettingsPreview(enabled: screenshotBanner)

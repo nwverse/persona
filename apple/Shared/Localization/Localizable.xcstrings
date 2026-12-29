@@ -37752,19 +37752,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Arrives with the next message"
+            "value": "Held quietly for your next message"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "次のメッセージと一緒に届きます"
+            "value": "自動返信せず、次のメッセージに含まれます"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "随下一轮消息送达"
+            "value": "未自动唤醒，你下次发消息时带上"
           }
         }
       },
@@ -47408,7 +47408,29 @@
         }
       }
     },
-    "Conversation Rows": {
+    "Conversation Menu": {
+    "localizations": {
+      "en": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "Conversation Menu"
+        }
+      },
+      "ja": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "会話メニュー"
+        }
+      },
+      "zh-Hans": {
+        "stringUnit": {
+          "state": "translated",
+          "value": "对话菜单"
+        }
+      }
+    }
+  },
+  "Conversation Rows": {
       "localizations": {
         "en": {
           "stringUnit": {
@@ -120361,19 +120383,19 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Item %1$lld: %2$@, arrives with the next message"
+            "value": "Item %1$lld: %2$@, held quietly for your next message"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "%1$lld件目：%2$@（次のメッセージと一緒に届きます）"
+            "value": "%1$lld件目：%2$@（自動返信せず、次のメッセージに含まれます）"
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "第 %1$lld 条：%2$@，随下一轮消息送达"
+            "value": "第 %1$lld 条：%2$@，未自动唤醒，你下次发消息时带上"
           }
         }
       },
@@ -198591,6 +198613,29 @@
       },
       "extractionState": "manual"
     },
+    "Rename…": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rename…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "名前を変更…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "重命名…"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Rename [Hubs View 83c37e]": {
       "localizations": {
         "en": {
@@ -211022,6 +211067,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "截图等图片，看过一次就不再下载"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Screenshots and screen recordings of chats keep the top bar and add GitHub and nwverse/persona centered above it when space allows": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Screenshots and screen recordings of chats keep the top bar and add GitHub and nwverse/persona centered above it when space allows"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "チャットのスクリーンショットや画面収録で元のトップバーを残し、上部に余白があるときは GitHub アイコンと nwverse/persona を中央に表示します"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "聊天页截屏、录屏时保留原顶栏，上方有空间时居中显示 GitHub 图标和 nwverse/persona"
           }
         }
       },
@@ -339357,25 +339425,25 @@
         }
       }
     },
-    "These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.": {
+    "The main chat follows up its own tasks by default. Turn this off to have a separate chat follow up and review new tasks. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once.": {
       "extractionState": "manual",
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "These follow-up and waiting options are off by default. With main-chat supervision off, the background supervisor follows up tasks Persona hands out. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once."
+            "value": "The main chat follows up its own tasks by default. Turn this off to have a separate chat follow up and review new tasks. Following every Agent also covers Agents started outside the main chat and uses extra model calls. Allowing durable waits lets an opted-in execution Agent yield on an external condition instead of polling. The reply-wake choice is Persona's default for ordinary replies of an Agent it messages on a supervised task; completion, failure, blocked and questions still wake Persona at once."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "这些跟进和等待选项默认关闭。主对话督办关闭时，后台主管跟进 Persona 派出的任务。跟进每个 Agent 也覆盖主对话之外启动的 Agent，会产生额外模型调用。允许持久等待后，开启该功能的执行 Agent 可以等待外部条件而不是轮询。回复叫醒选项是 Persona 给督办任务的 Agent 补发消息后，对其普通回复采用的默认策略；完成、失败、卡住和提问仍会立刻叫醒 Persona。"
+            "value": "主对话默认跟进自己派出的任务。关闭后，单独的对话会跟进并验收新派出的任务。跟进每个 Agent 也覆盖主对话之外启动的 Agent，会产生额外模型调用。允许持久等待后，开启该功能的执行 Agent 可以等待外部条件而不是轮询。回复叫醒选项是 Persona 给督办任务的 Agent 补发消息后，对其普通回复采用的默认策略；完成、失败、卡住和提问仍会立刻叫醒 Persona。"
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "これらのフォローアップと待機オプションは既定でオフです。メインチャットの監督がオフの場合、バックグラウンドの監督者が Persona が割り当てたタスクをフォローします。すべての Agent をフォローすると、メインチャット外で開始した Agent も対象になり、追加のモデル呼び出しが発生します。永続待機を許可すると、対象の実行 Agent はポーリングせずに外部条件を待てます。返信の通知設定は、監督対象タスクの Agent に Persona が追加メッセージを送った後の通常返信に対する既定です。完了・失敗・停止・質問は引き続きすぐに Persona を起こします。"
+            "value": "通常はメインチャットが自分で依頼したタスクを確認します。オフにすると、別のチャットが新しいタスクの進捗と結果を確認します。すべての Agent をフォローすると、メインチャット外で開始した Agent も対象になり、追加のモデル呼び出しが発生します。永続待機を許可すると、対象の実行 Agent はポーリングせずに外部条件を待てます。返信の通知設定は、監督対象タスクの Agent に Persona が追加メッセージを送った後の通常返信に対する既定です。完了・失敗・停止・質問は引き続きすぐに Persona を起こします。"
           }
         }
       }
@@ -348822,6 +348890,236 @@
           "stringUnit": {
             "state": "translated",
             "value": "要继续：检查这台电脑的启动设置，或让 Persona 换个模型或电脑另开一个新任务。"
+          }
+        }
+      }
+    },
+    "Compact Floating Capsules": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Compact Floating Capsules"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンパクト浮遊カプセル"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "折叠态极简悬浮胶囊"
+          }
+        }
+      }
+    },
+    "Collapse top and bottom bars into floating corner capsules on compact screens for full-bleed reading": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Collapse top and bottom bars into floating corner capsules on compact screens for full-bleed reading"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンパクト画面で上下のバーを角の浮遊カプセルに折りたたみ、全画面で閲覧できます"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在紧凑单屏下将顶栏与输入框收起为角落悬浮胶囊，获得全屏阅读视野"
+          }
+        }
+      }
+    },
+    "Context %lld%% used, %lld%% left [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Context %1$lld%% used, %2$lld%% left"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "コンテキスト使用率 %1$lld%%、残り %2$lld%%"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上下文已用 %1$lld%%，剩余 %2$lld%%"
+          }
+        }
+      }
+    },
+    "Stop [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stop"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "停止"
+          }
+        }
+      }
+    },
+    "Attach [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Attach"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添付"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "添加附件"
+          }
+        }
+      }
+    },
+    "Dictate [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Dictate"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "音声入力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "语音输入"
+          }
+        }
+      }
+    },
+    "Interject or Message [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Interject or Message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "割り込み・メッセージ入力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "插话或发送消息"
+          }
+        }
+      }
+    },
+    "Write Message [Compact Floating]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Write Message"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "メッセージを入力"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "输入消息"
+          }
+        }
+      }
+    },
+    "Right Edge Action Rail": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Right Edge Action Rail"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "右端アクションレール"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "右侧边缘快捷栏"
+          }
+        }
+      }
+    },
+    "On unfolded iPhone Duo in landscape, move New Chat, Search, and Settings from the sidebar footer to the right edge under the status bar. Off by default.": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "On unfolded iPhone Duo in landscape, move New Chat, Search, and Settings from the sidebar footer to the right edge under the status bar. Off by default."
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "開いた横向きの iPhone Duo で、サイドバー下部の新規チャット・検索・設定を右端のステータスバー下へ移動し、サイドバーの表示領域を広げます。デフォルトはオフです。"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在展开横屏的 iPhone Duo 上，将侧边栏底部的「新对话」「搜索」「设置」移至右侧状态栏下方边缘栏，释放侧边栏空间。默认关闭。"
           }
         }
       }

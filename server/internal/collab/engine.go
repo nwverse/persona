@@ -290,12 +290,11 @@ func (e *Engine) CreateGroupWithMembers(ctx context.Context, req collabwire.Crea
 			return collabwire.Group{}, nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 		}
 	}
-	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
 	var (
 		g   collabwire.Group
 		out []collabwire.GroupMember
 	)
-	err := e.atomically(func() error {
+	err := e.commitTurnChange(func() error {
 		var err error
 		if g, err = e.createGroupLocked(ctx, req); err != nil {
 			return err
@@ -310,7 +309,6 @@ func (e *Engine) CreateGroupWithMembers(ctx context.Context, req collabwire.Crea
 		return nil
 	})
 	if err != nil {
-		e.pendingEvents, e.pendingMessaging = e.pendingEvents[:events], e.pendingMessaging[:messaging]
 		return collabwire.Group{}, nil, err
 	}
 	return g, out, nil
@@ -582,11 +580,19 @@ func (e *Engine) commitPostLocked(ctx context.Context, req collabwire.PostMessag
 // Publish no claim, delivery or follow-up event until the matching snapshot is durable.
 func (e *Engine) commitTurnChange(change func() error) error {
 	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
+	committed := false
+	defer func() {
+		if !committed {
+			clear(e.pendingEvents[events:])
+			clear(e.pendingMessaging[messaging:])
+			e.pendingEvents = e.pendingEvents[:events]
+			e.pendingMessaging = e.pendingMessaging[:messaging]
+		}
+	}()
 	if err := e.atomically(change); err != nil {
-		e.pendingEvents = e.pendingEvents[:events]
-		e.pendingMessaging = e.pendingMessaging[:messaging]
 		return err
 	}
+	committed = true
 	return nil
 }
 
@@ -1662,6 +1668,36 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 		chairMsgID = storedChairMsg.ID
 	}
 
+	saveDecision := func() error {
+		run.UpdatedAt = now
+		if err := e.store.PutRun(ctx, run); err != nil {
+			return err
+		}
+		g.UpdatedAt = now
+		if err := e.store.PutGroup(ctx, g); err != nil {
+			return err
+		}
+		e.emit(collabwire.CollabEvent{
+			Kind:    collabwire.CollabEventKindPhaseChanged,
+			GroupID: g.ID,
+			RunID:   run.ID,
+			Epoch:   run.Epoch,
+			Detail:  string(collabwire.RoundtablePhaseChairEval),
+			At:      now,
+		})
+		if chairMsgID != "" {
+			e.emit(collabwire.CollabEvent{
+				Kind:      collabwire.CollabEventKindMessageAppended,
+				GroupID:   g.ID,
+				RunID:     run.ID,
+				MessageID: chairMsgID,
+				Epoch:     run.Epoch,
+				At:        now,
+			})
+		}
+		return nil
+	}
+
 	if req.Converged || shouldForceStop {
 		summaryText := strings.TrimSpace(req.Summary)
 		if summaryText == "" {
@@ -1695,31 +1731,8 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 			run.StopReason = forcedReason
 			g.ActiveRunID = ""
 		}
-		run.UpdatedAt = now
-		if err := e.store.PutRun(ctx, run); err != nil {
+		if err := saveDecision(); err != nil {
 			return collabwire.GroupRun{}, err
-		}
-		g.UpdatedAt = now
-		if err := e.store.PutGroup(ctx, g); err != nil {
-			return collabwire.GroupRun{}, err
-		}
-		e.emit(collabwire.CollabEvent{
-			Kind:    collabwire.CollabEventKindPhaseChanged,
-			GroupID: g.ID,
-			RunID:   run.ID,
-			Epoch:   run.Epoch,
-			Detail:  string(collabwire.RoundtablePhaseChairEval),
-			At:      now,
-		})
-		if chairMsgID != "" {
-			e.emit(collabwire.CollabEvent{
-				Kind:      collabwire.CollabEventKindMessageAppended,
-				GroupID:   g.ID,
-				RunID:     run.ID,
-				MessageID: chairMsgID,
-				Epoch:     run.Epoch,
-				At:        now,
-			})
 		}
 		e.emit(collabwire.CollabEvent{
 			Kind:    collabwire.CollabEventKindPhaseChanged,
@@ -1747,31 +1760,8 @@ func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDe
 	run.PendingQueue = slices.Clone(nextOrder[1:])
 	permit := e.issuePermitLocked(g.ID, run.ID, run.Epoch, first, run.CurrentRound, now, run.DeadlineAt)
 	run.ActiveTurn = &permit
-	run.UpdatedAt = now
-	if err := e.store.PutRun(ctx, run); err != nil {
+	if err := saveDecision(); err != nil {
 		return collabwire.GroupRun{}, err
-	}
-	g.UpdatedAt = now
-	if err := e.store.PutGroup(ctx, g); err != nil {
-		return collabwire.GroupRun{}, err
-	}
-	e.emit(collabwire.CollabEvent{
-		Kind:    collabwire.CollabEventKindPhaseChanged,
-		GroupID: g.ID,
-		RunID:   run.ID,
-		Epoch:   run.Epoch,
-		Detail:  string(collabwire.RoundtablePhaseChairEval),
-		At:      now,
-	})
-	if chairMsgID != "" {
-		e.emit(collabwire.CollabEvent{
-			Kind:      collabwire.CollabEventKindMessageAppended,
-			GroupID:   g.ID,
-			RunID:     run.ID,
-			MessageID: chairMsgID,
-			Epoch:     run.Epoch,
-			At:        now,
-		})
 	}
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindPhaseChanged,

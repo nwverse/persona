@@ -23,6 +23,7 @@ type app struct {
 	receipts *writeStore
 	lastOK   time.Time
 	lastErr  error
+	now      func() time.Time
 }
 
 type hubNotifier interface{ Invalidate(string) error }
@@ -38,8 +39,42 @@ func (a *app) snapshot() (*client, hubNotifier, *writeStore) {
 	return a.client, a.hub, a.receipts
 }
 
+func (a *app) install(cli *client, hub *ext.Hub, receipts *writeStore) {
+	if a == nil {
+		return
+	}
+	if cli == nil {
+		cli = newClient("", "")
+	}
+	if receipts == nil {
+		receipts = newWriteStore("")
+	}
+	var notifier hubNotifier
+	if hub != nil {
+		notifier = hub
+	}
+	a.mu.Lock()
+	prev := a.client
+	a.client = cli
+	a.hub = notifier
+	a.receipts = receipts
+	a.lastOK = time.Time{}
+	a.lastErr = nil
+	a.mu.Unlock()
+	if prev != nil && prev != cli && prev.http != nil {
+		prev.http.CloseIdleConnections()
+	}
+}
+
 func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
-	if a == nil || in == nil {
+	if a == nil {
+		return nil, errors.New("Asana initialization parameters are missing")
+	}
+	clearState := func() {
+		a.install(newClient("", ""), nil, newWriteStore(""))
+	}
+	if in == nil {
+		clearState()
 		return nil, errors.New("Asana initialization parameters are missing")
 	}
 	if len(bytes.TrimSpace(in.InitializeParams.Config)) > 0 {
@@ -48,43 +83,30 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 			allowUnknown:    true,
 			exactStructKeys: true,
 		}); err != nil {
+			clearState()
 			return nil, errors.New("invalid Asana configuration")
 		}
-	}
-	var notifier hubNotifier
-	if hub != nil {
-		notifier = hub
 	}
 	token := strings.TrimSpace(in.Secrets["access_token"])
 	if token == "" {
 		store, err := openWriteStore(in.Info().DataDir)
 		if err != nil {
+			clearState()
 			return nil, err
 		}
-		a.mu.Lock()
-		defer a.mu.Unlock()
-		a.client = newClient("", "")
-		a.hub = notifier
-		a.receipts = store
-		a.lastOK = time.Time{}
-		a.lastErr = nil
+		a.install(newClient("", ""), hub, store)
 		return nil, nil
 	}
 	if err := validateToken(token); err != nil {
+		clearState()
 		return nil, err
 	}
 	store, err := openWriteStore(in.Info().DataDir)
 	if err != nil {
+		clearState()
 		return nil, err
 	}
-	c := newClient(defaultAPIBase, token)
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.client = c
-	a.hub = notifier
-	a.receipts = store
-	a.lastOK = time.Time{}
-	a.lastErr = nil
+	a.install(newClient(defaultAPIBase, token), hub, store)
 	return nil, nil
 }
 
@@ -177,7 +199,12 @@ func (a *app) connector(ctx context.Context, method string, raw json.RawMessage)
 	case "actions.list":
 		return toolsResult{Tools: actionTools}, nil
 	case "actions.describe":
-		return describeAction(in.Name, in.Args)
+		c, _, _ := a.snapshot()
+		token := ""
+		if c != nil {
+			token = c.token
+		}
+		return describeActionWithToken(in.Name, in.Args, token)
 	case "actions.do":
 		if !validRequestID(in.RequestID) {
 			return nil, errors.New("actions.do needs a nonempty request_id of at most 128 characters")

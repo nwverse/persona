@@ -766,14 +766,45 @@ start a new round from the saved plan, anchor journal and chat checkpoints. Disa
 program cancels its work and leaves the archive and sent ledger in place.
 The assistant's `kb_history_*` tools control the import. It is **off by default**.
 
+#### Owner approval and page verification (#45673)
+
+The current scheduler still uses the installed program's ordering request. Existing sandbox settings and
+the official catalog default stay in effect. The separate page exchange can bind a connector only when the
+running program is sandboxed.
+The private, versioned page exchange in `server/internal/knowledgeuihost/historyadapt/step.go` uses the installation's
+existing API. Each answer can request one read, present a partition of one observed page, wait or end the round.
+It carries no archive authority. The host retains the real messages, account, chat IDs, raw boundaries and file paths.
+The extension receives round-local references, times, relative positions, owner and mention flags, limits and
+checkpoint facts. A reaction by the owner with a nonblank key can keep that row under the mine rule without
+opening a context window. A version mismatch stops the exchange until the programs are updated.
+
+The program chooses the source, time range, fill mode and page limit for a search. A single source page can
+contain hits from several approved chats. The host discards unrelated hits and gives each remaining hit a chat
+reference. It merges positions by chat before saving the boundary in the existing source anchor file. After a
+restart, the same range and fill mode can continue with a fresh reference for the saved cursor. A partial
+range does not prove coverage. The program decides when to fall back to backward reads.
+
+After binding the account, the host checks it once before each source read and once after the last grant
+lookup before committing. Preparing the next request and downloading media use local generation checks.
+An account change without a generation change is detected at the next identity check before publication.
+
+At the switch, the owner reviews delegation through the existing plan tool. For an already approved listing,
+the first confirmed resume records the handoff in that plan and leaves any stop intact. A separate resume can
+clear the stop. Listing and background work cannot approve it. The account comes from the messaging source
+served by the archive's own process. An empty account selector is valid for a single-account source. The user
+identifier must be present. A missing or changed identity, unreadable selection or stale process stops the round.
+A replacement can start with the last committed progress after its own checks. A legacy plan has no account
+evidence before that first confirmation.
+
 #### Writing
 
-- **`Engine.WriteHistory`**: messages in any order go through the same line format as the live archive (the owner as `我`, an unknown sender as `?`), then
-  `Store.MergeMessages` puts each into the day file it belongs to, in time order. A day file it touches is rewritten atomically, and every line it held stays byte for byte and in
-  its order (headers, blank lines, hand edits, lines out of order or doubled); new lines go in front of the first existing message of a later minute. Day files carry no message
-  id, so a duplicate is the same minute, sender and text, where an attachment counts the same however it was written (a saved link, `[附件]` or the placeholders below):
-  the boundary with the live archive and a page read twice after a restart add nothing. A property test over thousands of
-  random files and a fuzz target check that no existing line changes or goes missing.
+- **`Engine.WriteHistory`** uses the live archive's message receipts, day merge, retention ledger and atomic write
+  recovery. Each stable message ID is counted once within its source and chat, including when history arrives while
+  the live reader downloads an image. Distinct IDs can have the same rendered line. Older rows with no receipts
+  and messages without IDs retain the minute, sender and body comparison. Those files alone cannot establish
+  different identities for identical rows. Existing day text, including manual edits, stays in place.
+  The checkpoint follows the archive write. A crash between them can undercount new lines in the import's
+  written counter. Replaying the page reuses the archive receipts and advances the original checkpoint.
 - **Archive only**: imported lines are searchable and counted in `messages`, and their senders are noted as people, but they add nothing to `pending` (no compression, tagging
   or project linking), never move the live archive's `cursor` or `last_at`, note no documents and reach neither the Inbox nor reminders. Messages past their rule's days
   (without a selection, `text_days`) are skipped ("Selection" above).
@@ -2109,6 +2140,23 @@ Without a readable `.lexicon.json`, direct name, slug and alias lookup still wor
 Project rewrite prompts name the owner in the third person and can return an optional `my_role` sentence. A non-locked, non-empty generated role is saved on refresh. Compression only fills an empty role when the chat contains owner-authored speech; it never replaces an existing role. Project-input memory lines identify user-written and agent-reported records, and injected project memory states that a residual first-person pronoun in a legacy summary refers to the owner.
 
 ## Search
+
+For Assistant tool callers, `kb_search` defaults to a JSON coverage line followed by text.
+Set `format=structured` for one JSON object with the same coverage fields and a `hits` array
+(empty on no matches). Each hit gives `path`, `snippet`, `layer` (original or derived),
+`kind` and `id` when available for `kb_get`, and inclusive one-based `start_line` and `end_line`.
+Lines refer to the searched file as visible to the caller, including blank lines. A nearby match
+joins contributing lines with ` | `. Check `fallback`, `hybrid`, `skipped_extra_dirs` and the stop
+fields before treating results as exact or exhaustive. Semantic results remain separate.
+
+Both tools combine exact `tag`, connector `source`, project `status` (active, paused, done or ignored)
+and RFC3339 `since` (inclusive) and `until` (exclusive) before limiting rows. The window uses the
+list entry's updated time, such as a chat's last activity or an event's start. For example,
+`since=2026-01-02T00:00:00+08:00` includes an entry at `2026-01-01T16:00:00Z`. Missing times
+cannot match a window. Empty strings omit these filters. Scoped guests cannot filter by hidden
+connector identity. For docs, meetings and events, `body_state` accepts a list of alternatives,
+including the empty string for unspecified state. Entry filters restrict search to listed entries
+with matching metadata, excluding extra notes and semantic recall.
 
 Reworked after feedback on 2026-10-31: "I find results but can't locate them after opening; going back errors too" (`kb/find.go`):
 

@@ -892,7 +892,7 @@ extension APIClient {
     func inboxSenders(_ id: String, version: Int? = nil) async throws -> OutboundSendersResponse {
         var query: [String: String] = [:]
         if let version { query["version"] = String(version) }
-        let encodedID = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed.subtracting(["/"])) ?? id
+        let encodedID = HubPath.segment(id)
         let data = try await request("GET", "/api/v1/inbox/" + encodedID + "/senders", query: query)
         return try JSON.decoder.decode(OutboundSendersResponse.self, from: data)
     }
@@ -914,7 +914,7 @@ extension APIClient {
     /// Older hubs and managers answer 404 / 405.
     func inboxHandoff(_ id: String, text: String, clientID: UUID) async throws -> InboxHandoffAnswer {
         let data = try await request("POST", "/api/v1/inbox/" + id + "/handoff",
-                                     body: InboxHandoffBody(text: HubNaming.outbound(text, canonical: personaNaming), clientID: clientID.uuidString.lowercased()),
+                                     body: InboxHandoffBody(text: text, clientID: clientID.uuidString.lowercased()),
                                      timeout: 120)
         // The receipt is keyed on client_id, not the operation header: a repeat the hub can't answer yet comes back as
         // the bare receipt, which no answer looks like.

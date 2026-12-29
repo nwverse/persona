@@ -6,7 +6,7 @@
 // - Read-only merge train snapshot (GET /mergetrain)
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
-import { credentialOwner, errorText } from "../../lib/api";
+import { ApiError, credentialOwner, errorText } from "../../lib/api";
 import { safeWebURL } from "../../lib/format";
 import { Button, PageLoading, toast } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
@@ -38,6 +38,21 @@ import {
   type WorkspaceRetitleResult,
   type WorkspaceWriteConflict,
 } from "./api";
+import {
+  defaultWorkspaceBatchPolicy,
+  workspaceBatchAnswers,
+  workspaceBatchEligibility,
+  workspaceItemSelected,
+  workspacePruneSelection,
+  workspaceSelectableTaskIds,
+  workspaceSelectedItems,
+  workspaceSharedBatchOptions,
+  workspaceToggleSelection,
+  workspaceToggleSelectionMany,
+  type WorkspaceBatchPolicy,
+  type WorkspaceBatchSelection,
+  type WorkspaceBatchSelectionFence,
+} from "./batch-eligibility";
 import { useTaskTitleHydration } from "./useTaskTitleHydration";
 
 export interface WorkspaceTaskOption {
@@ -131,11 +146,6 @@ function mergeTrainPolicyLabel(policy: string): string {
 
 // ── 1. Batch Decision Queue Panel ────────────────────────────
 
-// A batch has no place to review a per-task permission. Keep those decisions on their task cards.
-function canBatchDecision(item: WorkspacePendingDecision): boolean {
-  return !item.ask.options?.some((option) => option.execution_permission);
-}
-
 export function WorkspaceDecisionsPanel({
   manager,
   owner,
@@ -146,6 +156,7 @@ export function WorkspaceDecisionsPanel({
   onSelectTask,
   onMutated,
   onCountChange,
+  batchPolicy,
 }: {
   manager?: string;
   owner: string;
@@ -156,7 +167,9 @@ export function WorkspaceDecisionsPanel({
   onSelectTask: (id: string, manager?: string) => void;
   onMutated: () => void;
   onCountChange?: (count: number) => void;
+  batchPolicy?: WorkspaceBatchPolicy;
 }) {
+  const policy = batchPolicy ?? defaultWorkspaceBatchPolicy;
   const scope = `${owner}\0${manager ?? ""}`;
   const [fetchState, setFetchState] = useState<{
     scope: string;
@@ -169,24 +182,41 @@ export function WorkspaceDecisionsPanel({
   const error = fetchState.scope === scope ? fetchState.error : null;
   const [reloadTick, setReloadTick] = useState(0);
 
-  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [batchOption, setBatchOption] = useState("");
-  const [batchReply, setBatchReply] = useState("");
-  const [submitting, setSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
-  const [receipt, setReceipt] = useState<WorkspaceDecisionReceipt | null>(null);
+  const emptyDecisionsUi = (nextScope: string) => ({
+    scope: nextScope,
+    selection: new Map<string, WorkspaceBatchSelectionFence>() as WorkspaceBatchSelection,
+    batchOption: "",
+    batchReply: "",
+    submitting: false,
+    submitError: null as string | null,
+    receipt: null as WorkspaceDecisionReceipt | null,
+  });
+  const [uiState, setUiState] = useState(() => emptyDecisionsUi(scope));
+  const activeUi = uiState.scope === scope ? uiState : emptyDecisionsUi(scope);
+  const { selection, batchOption, batchReply, submitting, submitError, receipt } = activeUi;
+
+  const updateUi = useCallback(
+    (updater: (cur: ReturnType<typeof emptyDecisionsUi>) => ReturnType<typeof emptyDecisionsUi>) => {
+      setUiState((prev) => updater(prev.scope === scope ? prev : emptyDecisionsUi(scope)));
+    },
+    [scope],
+  );
+
   const scopeEpochRef = useRef(0);
   const submittingRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     scopeEpochRef.current += 1;
     submittingRef.current = false;
-    setSelectedIds(new Set());
-    setBatchOption("");
-    setBatchReply("");
-    setSubmitting(false);
-    setSubmitError(null);
-    setReceipt(null);
+    setUiState(emptyDecisionsUi(scope));
     return () => {
       scopeEpochRef.current += 1;
       submittingRef.current = false;
@@ -225,12 +255,17 @@ export function WorkspaceDecisionsPanel({
   useEffect(() => {
     if (!scopedData) return;
     onCountChange?.(scopedData.total_pending);
-    const liveIds = new Set(scopedData.groups.flatMap((g) => g.items.filter(canBatchDecision).map((item) => item.task_id)));
-    setSelectedIds((prev) => {
-      const kept = new Set([...prev].filter((id) => liveIds.has(id)));
-      return kept.size === prev.size ? prev : kept;
+    const items = scopedData.groups.flatMap((group) => group.items);
+    setUiState((prev) => {
+      if (prev.scope !== scope) return prev;
+      const kept = workspacePruneSelection(prev.selection, items, policy);
+      if (kept === prev.selection) return prev;
+      if (kept.size === 0) {
+        return { ...prev, selection: kept, batchOption: "", batchReply: "" };
+      }
+      return { ...prev, selection: kept };
     });
-  }, [scopedData, onCountChange]);
+  }, [scopedData, onCountChange, scope, policy]);
 
   const allItems = useMemo(() => {
     const map = new Map<string, WorkspacePendingDecision>();
@@ -241,6 +276,11 @@ export function WorkspaceDecisionsPanel({
     }
     return map;
   }, [scopedData]);
+  const allItemList = useMemo(() => [...allItems.values()], [allItems]);
+  const allSelectableIds = useMemo(
+    () => workspaceSelectableTaskIds(allItemList, policy),
+    [allItemList, policy],
+  );
 
   const itemIds = useMemo(() => [...allItems.keys()], [allItems]);
   const { resolveTaskTitle } = useTaskTitleHydration({ taskIds: itemIds, manager, owner });
@@ -255,61 +295,68 @@ export function WorkspaceDecisionsPanel({
   );
 
   const selectedItems = useMemo(
-    () => [...selectedIds].map((id) => allItems.get(id)).filter((x): x is WorkspacePendingDecision => x !== undefined && canBatchDecision(x)),
-    [selectedIds, allItems],
+    () => workspaceSelectedItems(selection, allItemList, policy),
+    [selection, allItemList, policy],
   );
 
-  const sharedOptions = useMemo(() => {
-    if (selectedItems.length === 0) return [];
-    const first = selectedItems[0]?.ask.options?.map((o) => o.label).filter(Boolean) ?? [];
-    if (first.length === 0) return [];
-    return first.filter((label) =>
-      selectedItems.every((item) => (item.ask.options ?? []).some((opt) => opt.label === label)),
-    );
-  }, [selectedItems]);
+  const sharedOptions = useMemo(
+    () => workspaceSharedBatchOptions(selectedItems, policy),
+    [selectedItems, policy],
+  );
 
   const toggleItem = (taskId: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(taskId)) next.delete(taskId);
-      else next.add(taskId);
-      return next;
-    });
-    setSubmitError(null);
+    updateUi((cur) => ({
+      ...cur,
+      selection: workspaceToggleSelection(cur.selection, taskId, allItemList, policy),
+      submitError: null,
+    }));
   };
 
   const toggleGroup = (ids: readonly string[]) => {
-    setSelectedIds((prev) => {
-      const allSelected = ids.every((id) => prev.has(id));
-      const next = new Set(prev);
-      for (const id of ids) {
-        if (allSelected) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
-    setSubmitError(null);
+    updateUi((cur) => ({
+      ...cur,
+      selection: workspaceToggleSelectionMany(cur.selection, ids, allItemList, policy),
+      submitError: null,
+    }));
   };
 
-  const submitAnswers = async (answers: WorkspaceDecisionAnswer[]) => {
-    if (!canWrite || submittingRef.current || answers.length === 0) return;
+  const toggleSelectAll = () => {
+    updateUi((cur) => ({
+      ...cur,
+      selection: workspaceToggleSelectionMany(cur.selection, allSelectableIds, allItemList, policy),
+      submitError: null,
+    }));
+  };
+
+  const submitAnswers = async (answers: readonly WorkspaceDecisionAnswer[]) => {
+    if (
+      !canWrite ||
+      !policy.allowSubmit(submittingRef.current) ||
+      answers.length === 0 ||
+      credentialOwner() !== owner
+    ) {
+      return;
+    }
     if (answers.length > WORKSPACE_DECISION_BATCH_LIMIT) {
-      setSubmitError(t("task-workspace.decisions_batch_limit", { limit: WORKSPACE_DECISION_BATCH_LIMIT }));
+      updateUi((cur) => ({
+        ...cur,
+        submitError: t("task-workspace.decisions_batch_limit", { limit: WORKSPACE_DECISION_BATCH_LIMIT }),
+      }));
       return;
     }
     const epoch = scopeEpochRef.current;
     submittingRef.current = true;
-    setSubmitting(true);
-    setSubmitError(null);
+    updateUi((cur) => ({ ...cur, submitting: true, submitError: null }));
+    let followUp: ReturnType<WorkspaceBatchPolicy["followUpAfterReceipt"]> | null = null;
     try {
-      const res = await submitWorkspaceDecisionBatch({ items: answers }, { manager, owner });
+      const res = await submitWorkspaceDecisionBatch({ items: [...answers] }, { manager, owner });
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) {
-        if (credentialOwner() === owner) onMutated();
+        if (mountedRef.current && credentialOwner() === owner) onMutated();
         return;
       }
-      setReceipt(res);
-      setBatchOption("");
-      setBatchReply("");
+      setUiState((prev) =>
+        prev.scope === scope ? { ...prev, receipt: res, batchOption: "", batchReply: "" } : prev,
+      );
       if (res.failed === 0) {
         toast(t("task-workspace.decisions_batch_all_ok", { count: res.succeeded }), "ok");
       } else {
@@ -318,16 +365,31 @@ export function WorkspaceDecisionsPanel({
           "error",
         );
       }
-      setReloadTick((n) => n + 1);
-      onMutated();
+      followUp = policy.followUpAfterReceipt(res, answers);
+      if (followUp.refresh) setReloadTick((n) => n + 1);
+      if (mountedRef.current) onMutated();
     } catch (err) {
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) return;
-      setSubmitError(errorText(err));
+      const code = err instanceof ApiError ? err.code : undefined;
+      const msg =
+        code === "batch_item_ineligible"
+          ? t("task-workspace.decisions_result_ineligible_hint")
+          : errorText(err);
+      setUiState((prev) => (prev.scope === scope ? { ...prev, submitError: msg } : prev));
     } finally {
       if (scopeEpochRef.current === epoch) {
         submittingRef.current = false;
-        setSubmitting(false);
+        setUiState((prev) => (prev.scope === scope ? { ...prev, submitting: false } : prev));
       }
+    }
+    if (
+      followUp &&
+      followUp.replay.length > 0 &&
+      scopeEpochRef.current === epoch &&
+      credentialOwner() === owner &&
+      policy.allowSubmit(submittingRef.current)
+    ) {
+      void submitAnswers(followUp.replay);
     }
   };
 
@@ -335,34 +397,38 @@ export function WorkspaceDecisionsPanel({
     const trimmedReply = batchReply.trim();
     const chosenOption = batchOption.trim();
     if (!chosenOption && !trimmedReply) {
-      setSubmitError(t("task-workspace.decisions_answer_required"));
+      updateUi((cur) => ({ ...cur, submitError: t("task-workspace.decisions_answer_required") }));
       return;
     }
-    const answers: WorkspaceDecisionAnswer[] = selectedItems.map((item) => ({
-      task_id: item.task_id,
-      expected_ask_id: item.ask_id,
-      expected_asked_at: item.asked_at,
+    if (chosenOption && !sharedOptions.includes(chosenOption)) {
+      updateUi((cur) => ({ ...cur, submitError: t("task-workspace.decisions_option_not_allowed") }));
+      return;
+    }
+    const answers = workspaceBatchAnswers(selectedItems, {
       ...(chosenOption ? { option: chosenOption } : {}),
       ...(trimmedReply ? { reply: trimmedReply } : {}),
-    }));
+    });
     void submitAnswers(answers);
   };
 
   const handleQuickOption = (item: WorkspacePendingDecision, optionLabel: string) => {
-    void submitAnswers([
-      {
-        task_id: item.task_id,
-        expected_ask_id: item.ask_id,
-        expected_asked_at: item.asked_at,
-        option: optionLabel,
-      },
-    ]);
+    const eligibility = workspaceBatchEligibility(item, policy);
+    if (!eligibility.batchable) return;
+    if (!eligibility.quickOptions.some((option) => option.label === optionLabel)) return;
+    void submitAnswers(workspaceBatchAnswers([item], { option: optionLabel }));
   };
 
   const handleRefresh = () => {
-    setSubmitError(null);
+    updateUi((cur) => ({ ...cur, submitError: null }));
     setReloadTick((n) => n + 1);
   };
+
+  const allEligibleSelected =
+    allSelectableIds.length > 0 &&
+    allSelectableIds.every((id) => {
+      const item = allItems.get(id);
+      return item !== undefined && workspaceItemSelected(selection, item, policy);
+    });
 
   return (
     <div className="flex flex-col gap-3" data-testid="tw-decisions-panel">
@@ -371,9 +437,22 @@ export function WorkspaceDecisionsPanel({
           <h2 className="text-card-title font-semibold text-ink">{t("task-workspace.decisions_title")}</h2>
           <p className="text-submeta text-ink-3">{t("task-workspace.decisions_subtitle")}</p>
         </div>
-        <Button tone="quiet" size="sm" icon="retry" testId="tw-decisions-refresh" onClick={handleRefresh}>
-          {t("task-workspace.refresh")}
-        </Button>
+        <div className="flex items-center gap-1.5">
+          {canWrite && allSelectableIds.length > 0 && (
+            <Button
+              tone="quiet"
+              size="sm"
+              testId="tw-decisions-select-all"
+              disabled={allEligibleSelected}
+              onClick={toggleSelectAll}
+            >
+              {t("task-workspace.decisions_select_all")}
+            </Button>
+          )}
+          <Button tone="quiet" size="sm" icon="retry" testId="tw-decisions-refresh" onClick={handleRefresh}>
+            {t("task-workspace.refresh")}
+          </Button>
+        </div>
       </div>
 
       {receipt && (
@@ -396,7 +475,7 @@ export function WorkspaceDecisionsPanel({
                   {t("task-workspace.decisions_recheck")}
                 </Button>
               )}
-              <Button tone="quiet" size="sm" onClick={() => setReceipt(null)}>
+              <Button tone="quiet" size="sm" onClick={() => updateUi((cur) => ({ ...cur, receipt: null }))}>
                 {t("task-workspace.dismiss")}
               </Button>
             </div>
@@ -405,6 +484,7 @@ export function WorkspaceDecisionsPanel({
             {receipt.results.map((r, idx) => {
               const isStale = !r.ok && r.error?.code === "ask_stale";
               const isInDoubt = !r.ok && r.error?.code === "send_in_doubt";
+              const isIneligible = !r.ok && r.error?.code === "batch_item_ineligible";
               return (
                 <li
                   key={`${r.task_id}-${idx}`}
@@ -434,15 +514,23 @@ export function WorkspaceDecisionsPanel({
                       <span className="tw-chip" data-tone="orange">
                         {t("task-workspace.decisions_result_in_doubt")}
                       </span>
+                    ) : isIneligible ? (
+                      <span className="tw-chip" data-tone="attention">
+                        {t("task-workspace.decisions_result_ineligible")}
+                      </span>
                     ) : (
                       <span className="tw-chip" data-tone="danger">
                         {t("task-workspace.decisions_result_failed")}
                       </span>
                     )}
                   </div>
-                  {!r.ok && r.error?.message && (
+                  {!r.ok && isIneligible ? (
+                    <p className="text-submeta text-ink-2 [overflow-wrap:anywhere]">
+                      {t("task-workspace.decisions_result_ineligible_hint")}
+                    </p>
+                  ) : !r.ok && r.error?.message ? (
                     <p className="text-submeta text-ink-2 [overflow-wrap:anywhere]">{r.error.message}</p>
-                  )}
+                  ) : null}
                 </li>
               );
             })}
@@ -462,7 +550,18 @@ export function WorkspaceDecisionsPanel({
             <span className="text-meta font-medium text-ink tabular-nums">
               {t("task-workspace.decisions_selected_count", { count: selectedItems.length })}
             </span>
-            <Button tone="quiet" size="sm" onClick={() => setSelectedIds(new Set())}>
+            <Button
+              tone="quiet"
+              size="sm"
+              onClick={() =>
+                updateUi((cur) => ({
+                  ...cur,
+                  selection: new Map<string, WorkspaceBatchSelectionFence>(),
+                  batchOption: "",
+                  batchReply: "",
+                }))
+              }
+            >
               {t("task-workspace.clear_selection")}
             </Button>
           </div>
@@ -476,7 +575,7 @@ export function WorkspaceDecisionsPanel({
                   type="button"
                   aria-pressed={batchOption === opt}
                   data-testid="tw-batch-option-chip"
-                  onClick={() => setBatchOption((cur) => (cur === opt ? "" : opt))}
+                  onClick={() => updateUi((cur) => ({ ...cur, batchOption: cur.batchOption === opt ? "" : opt }))}
                   className="tw-choice-pill"
                 >
                   {opt}
@@ -485,24 +584,25 @@ export function WorkspaceDecisionsPanel({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center">
             <input
               type="text"
               value={batchReply}
               onChange={(e) => {
-                setBatchReply(e.target.value);
-                setSubmitError(null);
+                const nextReply = e.target.value;
+                updateUi((cur) => ({ ...cur, batchReply: nextReply, submitError: null }));
               }}
               placeholder={t("task-workspace.decisions_reply_placeholder")}
               aria-label={t("task-workspace.decisions_reply_placeholder")}
               data-testid="tw-decisions-batch-reply"
-              className={`${settingsFieldClass} flex-1`}
+              className={`${settingsFieldClass} w-full min-w-0 sm:flex-1`}
             />
             <Button
               tone="primary"
               size="sm"
               busy={submitting}
               testId="tw-decisions-submit-batch"
+              className="w-full sm:w-auto"
               onClick={handleSubmitBatch}
             >
               {t("task-workspace.decisions_submit_batch", { count: selectedItems.length })}
@@ -522,8 +622,13 @@ export function WorkspaceDecisionsPanel({
       ) : (
         <div className="flex flex-col gap-2.5">
           {scopedData.groups.map((group) => {
-            const groupIds = group.items.filter(canBatchDecision).map((item) => item.task_id);
-            const allGroupSelected = groupIds.length > 0 && groupIds.every((id) => selectedIds.has(id));
+            const groupIds = workspaceSelectableTaskIds(group.items, policy);
+            const allGroupSelected =
+              groupIds.length > 0 &&
+              groupIds.every((id) => {
+                const item = allItems.get(id);
+                return item !== undefined && workspaceItemSelected(selection, item, policy);
+              });
             const safeUrl = safeExternalUrl(group.url);
             return (
               <section
@@ -570,17 +675,21 @@ export function WorkspaceDecisionsPanel({
 
                 <div className="divide-y divide-line border-t border-line">
                   {group.items.map((item) => {
-                    const checked = selectedIds.has(item.task_id);
+                    const checked = workspaceItemSelected(selection, item, policy);
                     const promptText =
                       item.ask.question?.trim() || item.ask.verdict?.trim() || item.ask.summary?.trim() || "";
-                    const options = item.ask.options ?? [];
-                    const batchable = canBatchDecision(item);
+                    const eligibility = workspaceBatchEligibility(item, policy);
+                    const batchable = eligibility.batchable;
+                    const riskOpen = eligibility.blockReason === "risk_open";
                     return (
                       <div
                         key={`${item.task_id}-${item.ask_id}`}
                         className="flex flex-col gap-2 px-3 py-2.5"
                         data-testid="tw-decision-item"
                         data-task-id={item.task_id}
+                        data-selected={checked ? "true" : "false"}
+                        data-batchable={batchable ? "true" : "false"}
+                        data-batch-block={eligibility.blockReason ?? ""}
                       >
                         <div className="flex items-start gap-2">
                           {canWrite && batchable && (
@@ -615,28 +724,50 @@ export function WorkspaceDecisionsPanel({
                             {item.ask.summary && item.ask.summary !== promptText && (
                               <p className="text-submeta text-ink-3 [overflow-wrap:anywhere]">{item.ask.summary}</p>
                             )}
-                            {canWrite && !batchable && (
-                              <Button tone="secondary" size="sm" className="self-start" onClick={() => onSelectTask(item.task_id, manager)}>
+                            {riskOpen && (
+                              <p
+                                className="text-submeta text-ink-3 [overflow-wrap:anywhere]"
+                                data-testid={`tw-decision-open-hint-${item.task_id}`}
+                              >
+                                {t("task-workspace.decisions_risk_open_hint")}
+                              </p>
+                            )}
+                            {canWrite && !batchable && riskOpen && (
+                              <Button
+                                tone="secondary"
+                                size="sm"
+                                className="self-start"
+                                testId={`tw-decision-view-details-${item.task_id}`}
+                                onClick={() => onSelectTask(item.task_id, manager)}
+                              >
+                                {t("task-workspace.decisions_view_details")}
+                              </Button>
+                            )}
+                            {canWrite && !batchable && !riskOpen && (
+                              <Button
+                                tone="secondary"
+                                size="sm"
+                                className="self-start"
+                                testId={`tw-decision-review-${item.task_id}`}
+                                onClick={() => onSelectTask(item.task_id, manager)}
+                              >
                                 {t("assistant-decisionrow.execution_review")}
                               </Button>
                             )}
-                            {canWrite && batchable && options.length > 0 && (
+                            {canWrite && batchable && eligibility.quickOptions.length > 0 && (
                               <div className="mt-0.5 flex flex-wrap gap-1.5">
-                                {options.map((opt) => {
-                                  const isRec = Boolean(item.ask.recommend && item.ask.recommend === opt.label);
-                                  return (
-                                    <Button
-                                      key={opt.id || opt.label}
-                                      tone={isRec ? "primary" : "secondary"}
-                                      size="sm"
-                                      disabled={submitting}
-                                      testId={`tw-decision-quick-${item.task_id}-${opt.label}`}
-                                      onClick={() => handleQuickOption(item, opt.label)}
-                                    >
-                                      {opt.label}
-                                    </Button>
-                                  );
-                                })}
+                                {eligibility.quickOptions.map((opt) => (
+                                  <Button
+                                    key={opt.id || opt.label}
+                                    tone="primary"
+                                    size="sm"
+                                    disabled={submitting}
+                                    testId={`tw-decision-quick-${item.task_id}-${opt.label}`}
+                                    onClick={() => handleQuickOption(item, opt.label)}
+                                  >
+                                    {opt.label}
+                                  </Button>
+                                ))}
                               </div>
                             )}
                           </div>
@@ -675,52 +806,78 @@ export function WorkspaceMaintenancePanel({
   onSelectTask: (id: string, manager?: string) => void;
   onMutated: () => void;
 }) {
+  const scope = `${owner}\0${manager ?? ""}`;
   const [subTab, setSubTab] = useState<"reorganize" | "retitle">("reorganize");
 
-  // Reorganize state
-  const [search, setSearch] = useState("");
-  const [selectedIds, setSelectedIds] = useState<ReadonlySet<string>>(() => new Set());
-  const [parentMode, setParentMode] = useState<FieldMode>("keep");
-  const [parentTarget, setParentTarget] = useState("");
-  const [directionMode, setDirectionMode] = useState<FieldMode>("keep");
-  const [directionTarget, setDirectionTarget] = useState("");
-  const [includeChildren, setIncludeChildren] = useState(false);
-  const [transferSupervision, setTransferSupervision] = useState(false);
-  const [reorgBusy, setReorgBusy] = useState(false);
-  const [reorgError, setReorgError] = useState<string | null>(null);
-  const [reorgResult, setReorgResult] = useState<WorkspaceReorganizeResult | null>(null);
+  const emptyMaintState = (nextScope: string) => ({
+    scope: nextScope,
+    search: "",
+    selectedIds: new Set<string>() as ReadonlySet<string>,
+    parentMode: "keep" as FieldMode,
+    parentTarget: "",
+    directionMode: "keep" as FieldMode,
+    directionTarget: "",
+    includeChildren: false,
+    transferSupervision: false,
+    reorgBusy: false,
+    reorgError: null as string | null,
+    reorgResult: null as WorkspaceReorganizeResult | null,
+    retitleBusy: false,
+    retitleError: null as string | null,
+    retitlePreview: null as WorkspaceRetitleResult | null,
+    retitleApplied: null as WorkspaceRetitleResult | null,
+  });
 
-  // Retitle state
-  const [retitleBusy, setRetitleBusy] = useState(false);
-  const [retitleError, setRetitleError] = useState<string | null>(null);
-  const [retitlePreview, setRetitlePreview] = useState<WorkspaceRetitleResult | null>(null);
-  const [retitleApplied, setRetitleApplied] = useState<WorkspaceRetitleResult | null>(null);
+  const [maintState, setMaintState] = useState(() => emptyMaintState(scope));
+  const activeMaint = maintState.scope === scope ? maintState : emptyMaintState(scope);
+  const {
+    search,
+    selectedIds,
+    parentMode,
+    parentTarget,
+    directionMode,
+    directionTarget,
+    includeChildren,
+    transferSupervision,
+    reorgBusy,
+    reorgError,
+    reorgResult,
+    retitleBusy,
+    retitleError,
+    retitlePreview,
+    retitleApplied,
+  } = activeMaint;
+
+  const updateMaint = useCallback(
+    (updater: (cur: ReturnType<typeof emptyMaintState>) => ReturnType<typeof emptyMaintState>) => {
+      setMaintState((prev) => updater(prev.scope === scope ? prev : emptyMaintState(scope)));
+    },
+    [scope],
+  );
+
   const scopeEpochRef = useRef(0);
   const reorgBusyRef = useRef(false);
   const retitleBusyRef = useRef(false);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     scopeEpochRef.current += 1;
     reorgBusyRef.current = false;
     retitleBusyRef.current = false;
-    setSelectedIds(new Set());
-    setParentMode("keep");
-    setParentTarget("");
-    setDirectionMode("keep");
-    setDirectionTarget("");
-    setReorgBusy(false);
-    setReorgError(null);
-    setReorgResult(null);
-    setRetitleBusy(false);
-    setRetitleError(null);
-    setRetitlePreview(null);
-    setRetitleApplied(null);
+    setMaintState(emptyMaintState(scope));
     return () => {
       scopeEpochRef.current += 1;
       reorgBusyRef.current = false;
       retitleBusyRef.current = false;
     };
-  }, [owner, manager]);
+  }, [scope]);
 
   const filteredTasks = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -739,13 +896,12 @@ export function WorkspaceMaintenancePanel({
   );
 
   const toggleTask = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
+    updateMaint((cur) => {
+      const next = new Set(cur.selectedIds);
       if (next.has(id)) next.delete(id);
       else next.add(id);
-      return next;
+      return { ...cur, selectedIds: next, reorgError: null };
     });
-    setReorgError(null);
   };
 
   const canApplyReorg = useMemo(() => {
@@ -756,15 +912,14 @@ export function WorkspaceMaintenancePanel({
   }, [canWrite, selectedIds.size, parentMode, parentTarget, directionMode, directionTarget]);
 
   const handleApplyReorganize = async () => {
-    if (!canApplyReorg || reorgBusyRef.current) return;
+    if (!canApplyReorg || reorgBusyRef.current || credentialOwner() !== owner) return;
     if (parentMode === "set" && selectedIds.has(parentTarget.trim())) {
-      setReorgError(t("task-workspace.reorganize_self_parent_error"));
+      updateMaint((cur) => ({ ...cur, reorgError: t("task-workspace.reorganize_self_parent_error") }));
       return;
     }
     const epoch = scopeEpochRef.current;
     reorgBusyRef.current = true;
-    setReorgBusy(true);
-    setReorgError(null);
+    updateMaint((cur) => ({ ...cur, reorgBusy: true, reorgError: null }));
     try {
       const res = await reorganizeWorkspaceTasks(
         {
@@ -781,69 +936,67 @@ export function WorkspaceMaintenancePanel({
         { manager, owner },
       );
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) {
-        if (credentialOwner() === owner) onMutated();
+        if (mountedRef.current && credentialOwner() === owner) onMutated();
         return;
       }
-      setReorgResult(res);
-      setSelectedIds(new Set());
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, reorgResult: res, selectedIds: new Set() } : prev));
       toast(t("task-workspace.reorganize_applied", { count: res.updated.length }), "ok");
-      onMutated();
+      if (mountedRef.current) onMutated();
     } catch (err) {
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) return;
-      setReorgError(errorText(err));
+      const msg = errorText(err);
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, reorgError: msg } : prev));
     } finally {
       if (scopeEpochRef.current === epoch) {
         reorgBusyRef.current = false;
-        setReorgBusy(false);
+        setMaintState((prev) => (prev.scope === scope ? { ...prev, reorgBusy: false } : prev));
       }
     }
   };
 
   const handlePreviewRetitle = async () => {
-    if (!canWrite || retitleBusyRef.current) return;
+    if (!canWrite || retitleBusyRef.current || credentialOwner() !== owner) return;
     const epoch = scopeEpochRef.current;
     retitleBusyRef.current = true;
-    setRetitleBusy(true);
-    setRetitleError(null);
-    setRetitleApplied(null);
+    updateMaint((cur) => ({ ...cur, retitleBusy: true, retitleError: null, retitleApplied: null }));
     try {
       const res = await retitleWorkspaceTasks(true, { manager, owner });
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) return;
-      setRetitlePreview(res);
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, retitlePreview: res } : prev));
     } catch (err) {
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) return;
-      setRetitleError(errorText(err));
+      const msg = errorText(err);
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, retitleError: msg } : prev));
     } finally {
       if (scopeEpochRef.current === epoch) {
         retitleBusyRef.current = false;
-        setRetitleBusy(false);
+        setMaintState((prev) => (prev.scope === scope ? { ...prev, retitleBusy: false } : prev));
       }
     }
   };
 
   const handleApplyRetitle = async () => {
-    if (!canWrite || retitleBusyRef.current) return;
+    if (!canWrite || retitleBusyRef.current || credentialOwner() !== owner) return;
     const epoch = scopeEpochRef.current;
     retitleBusyRef.current = true;
-    setRetitleBusy(true);
-    setRetitleError(null);
+    updateMaint((cur) => ({ ...cur, retitleBusy: true, retitleError: null }));
     try {
       const res = await retitleWorkspaceTasks(false, { manager, owner });
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) {
-        if (credentialOwner() === owner) onMutated();
+        if (mountedRef.current && credentialOwner() === owner) onMutated();
         return;
       }
-      setRetitlePreview(null);
-      setRetitleApplied(res);
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, retitlePreview: null, retitleApplied: res } : prev));
       toast(t("task-workspace.retitle_applied", { count: res.todos.length }), "ok");
-      onMutated();
+      if (mountedRef.current) onMutated();
     } catch (err) {
       if (scopeEpochRef.current !== epoch || credentialOwner() !== owner) return;
-      setRetitleError(errorText(err));
+      const msg = errorText(err);
+      setMaintState((prev) => (prev.scope === scope ? { ...prev, retitleError: msg } : prev));
     } finally {
       if (scopeEpochRef.current === epoch) {
         retitleBusyRef.current = false;
-        setRetitleBusy(false);
+        setMaintState((prev) => (prev.scope === scope ? { ...prev, retitleBusy: false } : prev));
       }
     }
   };
@@ -881,7 +1034,7 @@ export function WorkspaceMaintenancePanel({
                 <span className="text-meta font-semibold text-ink">
                   {t("task-workspace.reorganize_receipt_summary", { count: reorgResult.updated.length })}
                 </span>
-                <Button tone="quiet" size="sm" onClick={() => setReorgResult(null)}>
+                <Button tone="quiet" size="sm" onClick={() => updateMaint((cur) => ({ ...cur, reorgResult: null }))}>
                   {t("task-workspace.dismiss")}
                 </Button>
               </div>
@@ -914,12 +1067,12 @@ export function WorkspaceMaintenancePanel({
                 <Button
                   tone="quiet"
                   size="sm"
-                  onClick={() => setSelectedIds(new Set(filteredTasks.map((item) => item.id)))}
+                  onClick={() => updateMaint((cur) => ({ ...cur, selectedIds: new Set(filteredTasks.map((item) => item.id)) }))}
                 >
                   {t("task-workspace.select_all")}
                 </Button>
                 {selectedIds.size > 0 && (
-                  <Button tone="quiet" size="sm" onClick={() => setSelectedIds(new Set())}>
+                  <Button tone="quiet" size="sm" onClick={() => updateMaint((cur) => ({ ...cur, selectedIds: new Set() }))}>
                     {t("task-workspace.clear_selection")}
                   </Button>
                 )}
@@ -930,7 +1083,7 @@ export function WorkspaceMaintenancePanel({
               tone="inset"
               size="sm"
               value={search}
-              onChange={setSearch}
+              onChange={(nextSearch) => updateMaint((cur) => ({ ...cur, search: nextSearch }))}
               placeholder={t("task-workspace.reorganize_search_placeholder")}
             />
 
@@ -980,7 +1133,10 @@ export function WorkspaceMaintenancePanel({
                   aria-label={t("task-workspace.reorganize_parent_mode")}
                   data-testid="tw-reorg-parent-mode"
                   value={parentMode}
-                  onChange={(e) => setParentMode(e.target.value as FieldMode)}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as FieldMode;
+                    updateMaint((cur) => ({ ...cur, parentMode: nextMode }));
+                  }}
                   className={settingsFieldClass}
                 >
                   <option value="keep">{t("task-workspace.field_keep")}</option>
@@ -992,7 +1148,10 @@ export function WorkspaceMaintenancePanel({
                     aria-label={t("task-workspace.reorganize_parent_target")}
                     data-testid="tw-reorg-parent-target"
                     value={parentTarget}
-                    onChange={(e) => setParentTarget(e.target.value)}
+                    onChange={(e) => {
+                      const nextTarget = e.target.value;
+                      updateMaint((cur) => ({ ...cur, parentTarget: nextTarget }));
+                    }}
                     className={`${settingsFieldClass} flex-1`}
                   >
                     <option value="">{t("task-workspace.choose_parent_placeholder")}</option>
@@ -1015,7 +1174,10 @@ export function WorkspaceMaintenancePanel({
                   aria-label={t("task-workspace.reorganize_direction_mode")}
                   data-testid="tw-reorg-direction-mode"
                   value={directionMode}
-                  onChange={(e) => setDirectionMode(e.target.value as FieldMode)}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as FieldMode;
+                    updateMaint((cur) => ({ ...cur, directionMode: nextMode }));
+                  }}
                   className={settingsFieldClass}
                 >
                   <option value="keep">{t("task-workspace.field_keep")}</option>
@@ -1027,7 +1189,10 @@ export function WorkspaceMaintenancePanel({
                     aria-label={t("task-workspace.reorganize_direction_target")}
                     data-testid="tw-reorg-direction-target"
                     value={directionTarget}
-                    onChange={(e) => setDirectionTarget(e.target.value)}
+                    onChange={(e) => {
+                      const nextTarget = e.target.value;
+                      updateMaint((cur) => ({ ...cur, directionTarget: nextTarget }));
+                    }}
                     className={`${settingsFieldClass} flex-1`}
                   >
                     <option value="">{t("task-workspace.choose_direction_placeholder")}</option>
@@ -1046,7 +1211,10 @@ export function WorkspaceMaintenancePanel({
                 <input
                   type="checkbox"
                   checked={includeChildren}
-                  onChange={(e) => setIncludeChildren(e.target.checked)}
+                  onChange={(e) => {
+                    const nextChecked = e.target.checked;
+                    updateMaint((cur) => ({ ...cur, includeChildren: nextChecked }));
+                  }}
                   data-testid="tw-reorg-include-children"
                   className="tw-check-input sr-only"
                 />
@@ -1057,7 +1225,10 @@ export function WorkspaceMaintenancePanel({
                 <input
                   type="checkbox"
                   checked={transferSupervision}
-                  onChange={(e) => setTransferSupervision(e.target.checked)}
+                  onChange={(e) => {
+                    const nextChecked = e.target.checked;
+                    updateMaint((cur) => ({ ...cur, transferSupervision: nextChecked }));
+                  }}
                   data-testid="tw-reorg-transfer-supervision"
                   className="tw-check-input sr-only"
                 />
@@ -1107,7 +1278,7 @@ export function WorkspaceMaintenancePanel({
                   >
                     {t("task-workspace.retitle_confirm_apply", { count: retitlePreview.todos.length })}
                   </Button>
-                  <Button tone="quiet" size="sm" onClick={() => setRetitlePreview(null)}>
+                  <Button tone="quiet" size="sm" onClick={() => updateMaint((cur) => ({ ...cur, retitlePreview: null }))}>
                     {t("task-workspace.cancel")}
                   </Button>
                 </>
@@ -1160,7 +1331,7 @@ export function WorkspaceMaintenancePanel({
                 <span className="text-meta font-semibold text-ink">
                   {t("task-workspace.retitle_applied", { count: retitleApplied.todos.length })}
                 </span>
-                <Button tone="quiet" size="sm" onClick={() => setRetitleApplied(null)}>
+                <Button tone="quiet" size="sm" onClick={() => updateMaint((cur) => ({ ...cur, retitleApplied: null }))}>
                   {t("task-workspace.dismiss")}
                 </Button>
               </div>

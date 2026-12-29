@@ -30,6 +30,10 @@ import PersonaWire
     private var listedCards: [ExtensionUIPlace] = []
     private var cardModels: [String: ExtensionViewModel] = [:]
     private var loadedSource: Source?
+    /// The source whose catalog was applied successfully. Distinguishes "still reading / read failed" from a
+    /// successfully read empty catalog (#41753). Cleared whenever the active source changes; retained across a
+    /// same-source refresh failure, which keeps the previously read catalog.
+    private var catalogLoadedSource: Source?
     @ObservationIgnored private var reloadGeneration = 0
     @ObservationIgnored private let deps: ExtensionViewModel.Deps
     @ObservationIgnored private let currentSource: () -> Source
@@ -42,7 +46,7 @@ import PersonaWire
         self.init(deps: deps, source: { Source(api: deps.api(), features: features()) })
     }
 
-    private init(deps: ExtensionViewModel.Deps, source: @escaping () -> Source) {
+    init(deps: ExtensionViewModel.Deps, source: @escaping () -> Source) {
         self.deps = deps
         self.currentSource = source
     }
@@ -72,6 +76,7 @@ import PersonaWire
             listedCards = []
             cardModels = [:]
             loadedSource = requested
+            catalogLoadedSource = nil
         }
         guard requested.slots == true, let api = deps.api(), let scope = requested.scope else { return }
         let pinned = deps.pinned(to: api)
@@ -100,6 +105,7 @@ import PersonaWire
             )
         }
         cardModels = models
+        catalogLoadedSource = requested
     }
 
     /// Badge events carry a manager stamp normalized by the receiving Hub's roster.
@@ -146,29 +152,66 @@ import PersonaWire
 
     nonisolated struct Source: Hashable, Sendable {
         let scope: Scope?
+        /// The default Manager this source's catalog belongs to. Only populated while `scope.manager == nil`
+        /// (the default Manager is shown); nil when a specific assistant Manager is picked or the source is built
+        /// from an `APIClient`. It lives here — not in `Scope` — because `Scope` is page/inbox identity and must stay
+        /// stable when the roster first arrives or the default Manager changes (#41753).
+        let defaultManagerID: String?
         /// Nil before hello, when opening an Inbox item may still try discovery.
         let slots: Bool?
 
-        init(scope: Scope?, slots: Bool?) {
+        init(scope: Scope?, defaultManagerID: String? = nil, slots: Bool?) {
             self.scope = scope
+            self.defaultManagerID = defaultManagerID
             self.slots = slots
         }
 
         init(scope: Scope?, features: Set<String>) {
-            self.init(scope: scope, slots: features.isEmpty ? nil : features.hasExtensionFeature("ui_slots"))
+            self.init(scope: scope, defaultManagerID: nil, features: features)
+        }
+
+        init(scope: Scope?, defaultManagerID: String? = nil, features: Set<String>) {
+            self.init(scope: scope, defaultManagerID: defaultManagerID,
+                      slots: features.isEmpty ? nil : features.hasExtensionFeature("ui_slots"))
         }
 
         init(api: APIClient?, features: Set<String>) {
             let scope = api.map { Scope(hub: $0.config.url.absoluteString, group: $0.group, manager: $0.managerID ?? $0.shownManager) }
-            self.init(scope: scope, features: features)
+            self.init(scope: scope, defaultManagerID: nil, features: features)
         }
 
-        var inbox: Source { Source(scope: scope, slots: slots != false) }
+        var inbox: Source {
+            Source(scope: scope, defaultManagerID: defaultManagerID, slots: slots != false)
+        }
+    }
+
+    /// A catalog that was successfully read and still belongs to the active source. `nil` while the current source
+    /// is loading, after a source switch (until its reload succeeds), or after a failed first read. A failed refresh
+    /// of the same source keeps returning the previously read catalog.
+    struct LoadedCatalog: Equatable {
+        let scope: Scope
+        let defaultManagerID: String?
+        let pages: [ExtensionUIPlace]
+    }
+
+    var loadedCatalog: LoadedCatalog? {
+        guard let successSource = catalogLoadedSource,
+              successSource == source,
+              let scope = successSource.scope else { return nil }
+        return LoadedCatalog(scope: scope,
+                              defaultManagerID: successSource.defaultManagerID,
+                              pages: listedPages)
     }
 
     static func source(_ app: AppModel) -> Source {
-        let scope = app.hub.map { Scope(hub: $0.config.url.absoluteString, group: $0.group, manager: app.assistantManagerID) }
-        return Source(scope: scope, features: app.hubFeatures)
+        let manager = app.assistantManagerID
+        let scope = app.hub.map {
+            Scope(hub: $0.config.url.absoluteString, group: $0.group, manager: manager)
+        }
+        // Ownership is only meaningful while the default Manager itself is the active assistant; an explicit
+        // assistant pick keeps its own catalog and must stay stable across default-Manager changes.
+        let defaultManagerID = manager == nil ? app.managerRoster?.defaultID : nil
+        return Source(scope: scope, defaultManagerID: defaultManagerID, features: app.hubFeatures)
     }
 
     /// An entry's icon: one of the few a plugin may ask for, anything else the plugin's.
@@ -212,6 +255,7 @@ struct ExtensionNavPage: View {
             ExtensionPageView(plugin: route.owner, ui: route.ui, title: route.title,
                               group: route.scope.group, manager: route.scope.manager)
                 .id(route.id)
+                .devScreen("extensions")
         }
     }
 }

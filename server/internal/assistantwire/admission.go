@@ -135,6 +135,48 @@ type AdmissionSettings struct {
 	// has both signals disabled. The node-local file paths are configured on each node; the Hub only resolves freshness
 	// and the host freeze threshold from this setting.
 	ExternalSignals map[string]ExternalSignalConfig `json:"external_signals,omitempty"`
+	// SlowCandidateBackoff configures optional per-(task, machine) short cooldown and safe failover across ranked
+	// candidates during automatic placement fallback. Nil or Enabled=false (the default) keeps the legacy behavior.
+	SlowCandidateBackoff *SlowCandidateBackoffConfig `json:"slow_candidate_backoff,omitempty"`
+	// AdaptivePlacement configures optional resource-driven adaptive workload-to-machine matching for light,
+	// standard, and heavy workloads. Nil or Enabled=false (the default) keeps legacy admission and ranking.
+	AdaptivePlacement *AdaptivePlacementConfig `json:"adaptive_placement,omitempty"`
+}
+
+// AdaptivePlacementConfig controls optional resource-driven adaptive workload-to-machine matching.
+// Enabled defaults to false so legacy behavior is unchanged unless explicitly opted in. Zero byte fields
+// select pure cluster-relative adaptive matching without hardcoding machine sizes or names.
+type AdaptivePlacementConfig struct {
+	// Enabled turns on adaptive heavy OOM safety headroom and cluster-relative placement ranking for light,
+	// standard, and heavy workloads. False (the default) preserves legacy admission and placement ranking.
+	Enabled bool `json:"enabled,omitempty"`
+	// HeavyMinTotalBytes is an optional advanced hard minimum physical RAM (mem_total >= heavy_min_total_bytes)
+	// for heavy tasks. Zero (the default) applies no fixed total-memory floor so small or single-host clusters
+	// remain runnable when they satisfy safety headroom.
+	HeavyMinTotalBytes int64 `json:"heavy_min_total_bytes,omitempty"`
+	// HeavyPreferredTotalBytes is an optional advanced soft preference threshold (mem_total >= threshold)
+	// for heavy tasks. Zero (the default) derives the large-memory tier relatively from the current eligible fleet.
+	HeavyPreferredTotalBytes int64 `json:"heavy_preferred_total_bytes,omitempty"`
+	// HeavyMinHeadroomBytes is an optional advanced per-session headroom budget for heavy tasks. Zero (the default)
+	// scales the safety headroom proportionally from each host's physical memory (or session_memory_bytes when set).
+	HeavyMinHeadroomBytes int64 `json:"heavy_min_headroom_bytes,omitempty"`
+}
+
+// SlowCandidateBackoffConfig controls optional per-(task, machine) short cooldown and read-only probe failover
+// during automatic placement fallback. Zero fields select built-in defaults; Enabled defaults to false.
+type SlowCandidateBackoffConfig struct {
+	// Enabled turns on per-candidate read-only probe timeouts, short (task, machine) cooldowns, and safe failover
+	// to the next healthy candidate before workspace preparation. False (the default) disables the feature.
+	Enabled bool `json:"enabled,omitempty"`
+	// ProbeTimeoutMS bounds one candidate's read-only placement probes in milliseconds when positive; zero uses the
+	// built-in default (2500 ms), always clamped to the remaining assignment budget.
+	ProbeTimeoutMS int `json:"probe_timeout_ms,omitempty"`
+	// CooldownSeconds is how long a timed-out candidate cools down for the same task before retrying; zero uses the
+	// built-in default (45 s).
+	CooldownSeconds int `json:"cooldown_seconds,omitempty"`
+	// MaxCandidates caps how many ranked candidates one fallback pass may probe within the assignment budget; zero
+	// leaves the pass bounded by the remaining assignment budget and the kernel's candidate limit.
+	MaxCandidates int `json:"max_candidates,omitempty"`
 }
 
 // ExternalSignalConfig is the Hub-side policy for the node-reported external signals. Zero durations select the

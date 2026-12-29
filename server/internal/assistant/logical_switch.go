@@ -200,7 +200,7 @@ func (s *Service) convswitch() *convswitch.Component {
 			fb convswitch.ConversationSwitchFallback) (valid, held bool) {
 			machine, id := item.Machine, item.ConversationID
 			valid = s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
-				s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
+				s.models().CheckLimitFallbackTarget(ctx, item.Target, time.Now()) == nil
 			return valid, fb.FailedTurnAt.IsZero() &&
 				(s.conversationSwitchBusy(machine, id, row) || s.meetingHooks().TurnNow(machine, id))
 		},
@@ -213,8 +213,9 @@ func (s *Service) convswitch() *convswitch.Component {
 		MachineID: func(ctx context.Context) string {
 			return s.settings(ctx).MachineID
 		},
-		Models:  func() convswitch.SwitchModels { return s.models() },
-		Refusal: logicalRefusal,
+		Models:              func() convswitch.SwitchModels { return s.models() },
+		PendingBatchCleared: func(ctx context.Context, id string) { s.resumeSetupRelays(ctx, "", id) },
+		Refusal:             logicalRefusal,
 	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
 	return s.convswitchComponent.Load()
 }
@@ -314,7 +315,7 @@ func (s *Service) conversationExecutionViewWith(ctx context.Context, machine, id
 	if !loaded && (s.store() != nil || b.st.Queue == nil) {
 		loaded = s.relayLocked(ctx)
 	}
-	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.draining[id], supervisequeue.OnlyChangeHelps(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock())
+	mq, known, draining, held := len(b.st.Queue[id]), loaded || b.st.Queue != nil, b.sending.Sending(id), supervisequeue.QueueYieldsToSwitch(b.holdsLocked(&b.st), id, b.st.Queue[id], b.sentByLocked(id), b.clock(), !fresh && s.convswitch().HasPendingBatch(id))
 	b.mu.Unlock()
 	rec, blocker := s.relays.patrol.Load().Status(id)
 	return reconcile.DeriveConversationState(reconcile.NewConversationSignals(row, hasPending, mq, known, draining, logicalSwitchPending, false, rec, blocker).Held(held && !draining))
@@ -633,7 +634,7 @@ func (l logicalSwitches) beginWithBinding(ctx context.Context, machine, id strin
 			return convswitch.Receipt{}, logicalRefusal(ctx, "unavailable")
 		}
 	}
-	if !p.AllowOfflineSource && s.conversationSwitchBusy(machine, id, row) {
+	if !p.AllowOfflineSource && s.conversationExecutionView(machine, id, row, fresh || p.FreshSegment || p.AutoFreshSegment).BusyForSwitch() {
 		return convswitch.Receipt{}, logicalRefusal(ctx, "busy")
 	}
 	target, err := s.logicalTarget(ctx, p.MachineID, p.Launcher)
@@ -916,9 +917,9 @@ func (s *Service) logicalSwitchNoticeContext(ctx context.Context, c *db.LogicalC
 		title = strings.TrimSpace(row.Title)
 	}
 	if title == "" {
-		titles, _ := s.conversationTitles()
+		titles, _ := s.titles.Snapshot()
 		names := s.directionNames(ctx, s.settings(ctx), titles, true)
-		title = cmp.Or(strings.TrimSpace(names[c.SessionID]), strings.TrimSpace(titles[c.SessionID].title), i18n.T(l, "assistant-conversation_segments.switch_expired_untitled"))
+		title = cmp.Or(strings.TrimSpace(names[c.SessionID]), strings.TrimSpace(titles[c.SessionID].Title()), i18n.T(l, "assistant-conversation_segments.switch_expired_untitled"))
 	}
 	for _, seg := range c.Segments {
 		if seg.ID == op.SourceSegment {
@@ -1750,7 +1751,7 @@ func (s *Service) putSegmentProcessPolicies(ctx context.Context, c *db.LogicalCo
 	if strings.TrimSpace(source.Role) == "" {
 		p["model_source"] = s.conversationModelSource(ctx, c.MachineID, c.SessionID)
 	}
-	settings.PutSessionProcessPolicies(cfg.ClaudeInteractive != nil && *cfg.ClaudeInteractive, settings.SubmitConfirmOn(cfg.TUISubmitConfirm), leader || s.isBackground(ctx, c.SessionID), p)
+	cfg.Process.PutSession(leader || s.isBackground(ctx, c.SessionID), p)
 	putMainCompactWindow(ctx, s, cfg, c.MachineID, c.SessionID, p, leader || clear || s.compactRole(ctx, cfg, c.MachineID, c.SessionID) != "")
 	s.putCacheKeepalive(ctx, c.MachineID, c.SessionID, main, p)
 }

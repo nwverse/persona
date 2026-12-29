@@ -481,13 +481,6 @@ func (n *Node) findGuestRoomSession(roomID string) string {
 	return nodeassistant.W122GuestFindRoomSession(w122GuestDeps{n: n}, roomID)
 }
 
-// guestMCPAndTools are a guest conversation's process flags: Persona's MCP server alone, told it is a guest's, and
-// only its tools allowed. Meeting rooms expose WebSearch by default and add WebFetch only when the hub
-// explicitly requests web_read=true; ordinary guests always keep --tools empty, and local shell, file, edit,
-// agent, and skill tools always remain stripped.
-func (n *Node) guestMCPAndTools(id, kind string, tools []string, webRead bool, legacyMCP bool) []string {
-	return nodekit.GuestMCPFlags(n.bin, nodekit.AssistantMCPEnv(id, n.dir), kind, meetingGuestDefaultBuiltinTools, meetingGuestWebReadBuiltinTools, tools, webRead, kind == guestMeeting, legacyMCP)
-}
 func (n *Node) logVisitorWithoutIsolation(id, runtime string) {
 	n.logf("%s", nodekit.VisitorUnisolatedLog(id, runtime))
 }
@@ -753,7 +746,7 @@ func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
 func (d w122GuestDeps) TerminalsStarted() bool {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()
-	return d.n.lastPanes == nil
+	return d.n.panes.LastPanesKnown() == false
 }
 func (d w122GuestDeps) RefreshHosts(ctx context.Context) error { return d.n.refreshHosts(ctx) }
 func (d w122GuestDeps) LocalLineRoots(line []int) ([]int, map[int]string) {
@@ -866,7 +859,7 @@ func (d w122GuestDeps) StateSessionIDs() []string {
 func (d w122GuestDeps) NodeSessionIDs() (agents, codexWaiting []string) {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()
-	for id := range d.n.agents {
+	for id := range d.n.panes.Agents() {
 		agents = append(agents, id)
 	}
 	for _, w := range d.n.panes.Waits() {

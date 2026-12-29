@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/larkgateport"
 	"github.com/nwverse/persona/server/internal/node/secgate/cmdrules"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/voicelint"
 	"github.com/nwverse/persona/server/internal/writeboundary"
 )
@@ -62,6 +63,18 @@ type larkCheckOutcome struct {
 func (n *Node) larkCheck(ctx context.Context, session, cwd, command string, ix proto.Interaction) (string, string, error) {
 	out, err := n.larkCheckOutcome(ctx, session, cwd, command, ix)
 	return out.decision, out.reason, err
+}
+
+// enforceLarkOutboundPreviewReviewFloor requires full-card review for outward lark-cli cards that
+// produce no usable preview (multi-call, dynamic, inline preview off) or a truncated/empty body.
+func enforceLarkOutboundPreviewReviewFloor(ix *proto.Interaction) {
+	if ix == nil || !ix.OutwardWrite {
+		return
+	}
+	ix.EnforceMessagePreviewReviewFloor()
+	if p := ix.MessagePreview; p == nil || p.Truncated || strings.TrimSpace(p.Body) == "" {
+		ix.RequiresReview = true
+	}
 }
 
 func (n *Node) larkCheckOutcome(ctx context.Context, session, cwd, command string, ix proto.Interaction) (larkCheckOutcome, error) {
@@ -380,6 +393,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 			ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 			ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 			ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
+			enforceLarkOutboundPreviewReviewFloor(&ix)
 			larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, write, i18n.From(ctx))
 			if familyScope && !confirmWrites {
 				ix.FamilyKeys = larkgate.LarkFamilyKeys(v.Calls, staticBound)
@@ -487,6 +501,7 @@ func (n *Node) larkCheckOutcomeCore(ctx context.Context, session, cwd, command s
 		ix.FamilyKeys = larkgate.LarkFamilyKeys(ask, staticBound)
 	}
 	ix.OutwardWrite = slices.ContainsFunc(ask, func(c larkCall) bool { return larkgate.LarkCallOutwardWrite(cfg.Gates, c) })
+	enforceLarkOutboundPreviewReviewFloor(&ix)
 	larkgate.DescribeLarkDownloadApproval(&ix, cfg.Gates, v, command, false, lang)
 	out, err := n.confirmLark(ctx, session, ix, remember, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, ix.ToolName)
 	if out.decision == "allow" {
@@ -530,6 +545,7 @@ func (n *Node) confirmCustomRule(ctx context.Context, snapshot execpolicy.Snapsh
 	ix.WriteOperation = knownGateWrite || slices.ContainsFunc(v.Calls, larkgate.LarkKnownWrite)
 	ix.OutwardWrite = larkgate.WholeCommandOutwardWrite(cfg.Gates, v, write, title)
 	ix.MessagePreview = n.larkMessagePreviewForVerdict(ctx, cfg, v)
+	enforceLarkOutboundPreviewReviewFloor(&ix)
 	out, err := n.confirmLark(ctx, session, ix, nil, confirmWrites, cfg.OutboundVoiceGate == proto.OutboundVoiceGateModeStrict, title)
 	if err != nil || out.decision != "allow" {
 		return out, err
@@ -716,12 +732,7 @@ func (n *Node) assistantLarkKnown(ctx context.Context) (proto.AssistantLark, boo
 }
 
 func (n *Node) policySnapshot(ctx context.Context) execpolicy.Snapshot {
-	n.observeAssistantLarkTransport()
-	snap := n.policy.Snapshot()
-	if time.Since(snap.FetchedAt()) < time.Minute || n.peer == nil {
-		return snap
-	}
-	return n.pullPolicy(ctx)
+	return n.pullPolicyWithAge(ctx, time.Minute)
 }
 
 // pullAssistantLark commits a response only at the generation at which its call started. An invalidation during the
@@ -732,40 +743,42 @@ func (n *Node) pullAssistantLark(ctx context.Context) proto.AssistantLark {
 }
 
 func (n *Node) pullPolicy(ctx context.Context) execpolicy.Snapshot {
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	for attempt := 0; attempt < 2; attempt++ {
-		before := n.policy.Snapshot()
-		if n.peer == nil {
-			return before
-		}
-		var cfg proto.AssistantLark
-		err := n.peer.Call(ctx, "assistant.lark", struct{}{}, &cfg)
-		n.observeAssistantLarkTransport()
-		if err != nil {
-			current := n.policy.Snapshot()
-			if attempt == 0 && current.Generation() != before.Generation() {
-				continue
-			}
-			n.logf("assistant: Feishu gate config from hub: %v", err)
-			return current
-		}
-		relayGates(&cfg)
-		snap, changed, ok := n.policy.Publish(before, cfg, time.Now())
-		if !ok {
-			if attempt == 0 {
-				continue
-			}
-			return snap
-		}
-		policy, generation, _ := snap.Boundary()
-		n.recordWriteBoundary(policy, snap.Sequence())
-		if changed {
-			go n.refreshRuntimeWriteProfiles(policy, generation)
-		}
+	return n.pullPolicyWithAge(ctx, 0)
+}
+
+func (n *Node) pullPolicyWithAge(ctx context.Context, maxAge time.Duration) execpolicy.Snapshot {
+	n.observeAssistantLarkTransport()
+	if snap := n.policy.Snapshot(); (maxAge > 0 && snap.Fresh(maxAge)) || n.peer == nil {
 		return snap
 	}
-	panic("unreachable")
+	return execpolicy.Refresh(ctx, &n.policy, 10*time.Second, maxAge,
+		func() (*rpc.Peer, uint64, bool, bool) {
+			peer := n.peer
+			if peer == nil {
+				return nil, 0, false, false
+			}
+			n.observeAssistantLarkTransport()
+			epoch, live := peer.TransportEpoch()
+			return peer, epoch, live, true
+		},
+		func(callCtx context.Context, peer *rpc.Peer) (proto.AssistantLark, error) {
+			var cfg proto.AssistantLark
+			if err := peer.Call(callCtx, "assistant.lark", struct{}{}, &cfg); err != nil {
+				return proto.AssistantLark{}, err
+			}
+			relayGates(&cfg)
+			return cfg, nil
+		},
+		n.observeAssistantLarkTransport,
+		func(snap execpolicy.Snapshot, changed bool) {
+			policy, generation, _ := snap.Boundary()
+			n.recordWriteBoundary(policy, snap.Sequence())
+			if changed {
+				go n.refreshRuntimeWriteProfiles(policy, generation)
+			}
+		},
+		func(err error) { n.logf("assistant: Feishu gate config from hub: %v", err) },
+	)
 }
 
 // gateRefreshInterval: how often gatePolicy asks the hub again when a gate's address is missing.

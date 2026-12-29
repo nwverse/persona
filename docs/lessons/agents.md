@@ -1,5 +1,42 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
+## A Codex startup review can precede the first user message (#48770)
+
+In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
+After the owner chose to continue without trust, the CLI submitted its original argument once. Pasting it again
+would duplicate the task. A prepared thread follows a different path and still needs its first turn after review.
+Test both paths with the owner acting in the terminal while an app answer is in flight.
+
+## A history refresh cannot update a saved address (#48658)
+
+Test a changed item ID against both the browser's reading anchors and the manager's saved snapshots.
+Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
+original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
+An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
+
+## A submitted Orca row can move after handover (#48621)
+
+A single quoted answer had one accepted send and one delivered prompt, yet its journal row changed position twice.
+A fresh page showed only the last position. The live chat kept both visible positions as separate turns and marked
+the first one unanswered. Test a read between handovers and replay the catch-up over it. Keep the row identity
+and block index stable across moves so independent answers with identical words stay distinct.
+
+## A waiting Orca chat can have no blocking requests (#48553)
+
+Check the main agent's state alongside the journal. A Codex asynchronous question leaves the turn running and
+can sit several pages behind newer tool calls. Test a live structured block, a later owner reply and a dismissal
+that changes only the waiting state. Keep the owner's quoted reply separate from approvals restricted to Orca.
+
 ## A partial Cursor login line can follow a ready composer (#39457)
 
 Cursor can leave its composer text in the PTY output before drawing a login prompt. A quiet period can end after
@@ -55,6 +92,10 @@ Never include the account diagnostic in that text.
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
 For an origin or availability check, give the simulated companion the current package hash. Keep a different
 instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+Run `bash scripts/ci/dist_budget_check.sh` for companion changes, including small fixes (#48870).
+The release check measures all packed runtimes together. Moving self-contained helpers from the runtime
+entry point into the existing source build can save space while keeping their implementation readable.
 
 ## Reconnect a fresh node when testing the first message (#34460)
 
@@ -952,7 +993,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   the model saw the picture but had no file to copy or resize. A line starting with a word (`path: <path>`) stays text, so the node adds one per path for Claude (`keepImagePaths`).
   The apps take only block lines starting with `/` or `~` as photos; reading `path:` lines as photos would show each picture twice next to the transcript's image item.
   The `path:` lines and the block's tags make a message with words more than the two line breaks Claude shows inline (2.1.316 folds a paste with more into `[Pasted text #n +k lines]`, or one over 800 characters),
-  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`ensureSubmitted`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
+  so its box shows `[Image #1][Pasted text #2 +3 lines]`: the stuck-prompt check (`claude.Confirm`) takes that placeholder after image chips as the message (`pastePlaceholder`, `longPaste`).
 - Startup submission needs the same placeholder recognition as ordinary sends (#4794, Claude Code 2.1.322):
   `stillPrompted` removes `[Image #n]` and `[Pasted text #n +k lines]`; a chip-only draft has no visible words left,
   so using it alone both skips recovery Enter and reports the owned draft as someone else's. Use `pendingPrompt`
@@ -975,7 +1016,7 @@ may legitimately repeat an earlier answer, so retirement follows the landed stre
   after readiness waits before re-pasting. The normal and swallowed-Enter real tests must both record exactly
   one image prompt.
 - An image message once remained unsent in Claude's input box (2026-10-31, Claude Code 2.1.206: `[Image #1]` and text in the box, Agent `done`, Enter on the computer sent it).
-  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`ensureSubmitted`): 2 seconds after sending,
+  Forty-two later attempts in a separate herdr session (small PNG, 1.8 MB JPEG, saturated CPU) didn't reproduce it; cause unknown. On 11-01 a phone photo did it again. node fallback (`claude.Confirm`): 2 seconds after sending,
   read the input box once; if it's still the just-sent text (strip `[Image #n]` / `[Pasted text #n]`, compare the first few words), press Enter once more. If empty or different, press nothing.
   Use only that post-wait read: the first version read immediately and gave up on a mismatch, which missed the 11-01 case (right after pasting the box may not yet contain this text).
 - Codex app-server integration (2026-11-02): Unix sockets carry WebSocket, not JSON-lines; external stdio has no second attach port. Directory discovery doesn't resume; control goes only to the original loaded owner. Unknown / cancelled requests must not send error / decline, which could consume the desktop approval callback. `serverRequest/resolved` withdraws cards as dismissed without fabricating approval; deduplicate using generation and typed request ID together. Generic server errors after send admission aren't "definitely not sent" and must not auto-retry; old outbox operation ids don't expire after one day (`docs/integrations/codex-app-server.md`).
@@ -3149,7 +3190,7 @@ published idle row. Include that change in the session list key even when no rec
 - **herdr's blocked status lags the screen.** After an interrupt's Esc closed the picker, the next instruction passed
   the node's screen check and was then refused by herdr's `agent.prompt` as `agent_blocked`. When the host refuses a
   Claude prompt as blocked and the screen shows no dialog, read the screen again and retry for a few seconds
-  (`promptPastStaleBlock`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
+  (`claude.Type`). A dialog that appears meanwhile refuses the send as that dialog, and nothing is typed.
 - To see the real picker, start `claude` in a throwaway `tmux` session in an empty directory and type `/effort`. Its
   footer changes between versions (2.1.325: `←/→ to adjust · Enter to confirm · s for this session only · Esc to
   cancel`), so recognise it by the `Effort` heading and the `←/→ … adjust … Esc … cancel` footer, not by the keys in

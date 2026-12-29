@@ -99,7 +99,9 @@ struct MorePage: View {
             main: pages,
             away: catalog.away,
             omitting: nav.snapshot.sidebarOmitted,
-            enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures)
+            enabling: nav.effectiveSidebarEnabled(features: model.hubFeatures),
+            healthExtensionBacked: SidebarNavigationCatalog.hasHealthExtensionHomeSlot(in: ExtensionSlots.shared.pages),
+            arrangement: nav.confirmedArrangement
         )
         #else
         let cards = (main: pages, away: catalog.away)
@@ -184,54 +186,70 @@ struct MorePage: View {
     }
 
     private var searchField: some View {
-        Self.searchInput(query: $query, focused: $searching)
-            .padding(.horizontal, Theme.Space.l)
-            .frame(minHeight: Theme.Size.tapTarget)
-            .chromeSurface(in: Capsule())
-            .padding(.horizontal, Theme.Space.l)
-            .padding(.bottom, Theme.Space.s)
+        SearchCapsuleField(
+            prompt: String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+            text: $query,
+            focused: $searching,
+            surface: .chrome(minHeight: Theme.Size.tapTarget),
+            horizontalPadding: Theme.Space.l,
+            font: Theme.Font.body,
+            iconHiddenFromAccessibility: true,
+            clearSymbol: Theme.Icon.close,
+            clearTint: .secondary,
+            clearLabel: String(localized: "Clear"),
+            fieldID: "more-search"
+        )
+        .padding(.horizontal, Theme.Space.l)
+        .padding(.bottom, Theme.Space.s)
     }
 
+    @ViewBuilder
     static func searchInput(query: Binding<String>, focused: FocusState<Bool>.Binding,
                             phoneHint: Color? = nil, height: CGFloat = Theme.Size.tapTarget) -> some View {
-        let phone = phoneHint != nil
-        let centered = phone && query.wrappedValue.isEmpty
-        let prompt = phoneHint.map { Text("shell.more.search").foregroundColor($0) }
-        let field = TextField(String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
-                              text: query, prompt: prompt)
-            .focused(focused)
-            .multilineTextAlignment(centered ? .center : .leading)
-            .submitLabel(.search)
-            .accessibilityIdentifier("more-search")
-        return HStack(spacing: phone ? Theme.Space.flush : Theme.Space.s) {
-            if phone {
-                field.textInputAutocapitalization(.never).autocorrectionDisabled()
+        if let phoneHint {
+            let centered = query.wrappedValue.isEmpty
+            let prompt = Text("shell.more.search").foregroundColor(phoneHint)
+            HStack(spacing: Theme.Space.flush) {
+                TextField(String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+                          text: query, prompt: prompt)
+                    .focused(focused)
+                    .multilineTextAlignment(centered ? .center : .leading)
+                    .submitLabel(.search)
+                    .accessibilityIdentifier("more-search")
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                     .padding(.leading, centered ? Theme.Space.flush : Theme.Space.xs + Theme.Size.tapTarget)
                     .frame(maxWidth: .infinity, minHeight: height)
                     .contentShape(.capsule)
-            } else {
-                ThemedIcon(Theme.Icon.search).foregroundStyle(.secondary).accessibilityHidden(true)
-                field
-            }
-            if !query.wrappedValue.isEmpty {
-                Button {
-                    query.wrappedValue = ""
-                    if phone { focused.wrappedValue = true }
-                } label: {
-                    if phone {
+                if !query.wrappedValue.isEmpty {
+                    Button {
+                        query.wrappedValue = ""
+                        focused.wrappedValue = true
+                    } label: {
                         ThemedIcon(Theme.Icon.clear).foregroundStyle(.secondary)
                             .frame(width: Theme.Size.tapTarget, height: Theme.Size.tapTarget).contentShape(.circle)
-                    } else {
-                        ThemedIcon(Theme.Icon.close).foregroundStyle(.secondary).contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(String(localized: "Clear"))
+                    .accessibilityIdentifier("more-search-clear")
+                    .padding(.trailing, Theme.Space.xs)
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(String(localized: "Clear"))
-                .accessibilityIdentifier("more-search-clear", isEnabled: phone)
-                .padding(.trailing, phone ? Theme.Space.xs : Theme.Space.flush)
             }
+            .font(Theme.Font.body)
+        } else {
+            SearchCapsuleField(
+                prompt: String(localized: "shell.more.search", defaultValue: "Search", comment: "The More tab's search field: narrows the pages by name"),
+                text: query,
+                focused: focused,
+                surface: .plain(adaptBeautifulUI: false),
+                font: Theme.Font.body,
+                iconHiddenFromAccessibility: true,
+                clearSymbol: Theme.Icon.close,
+                clearTint: .secondary,
+                clearLabel: String(localized: "Clear"),
+                fieldID: "more-search"
+            )
         }
-        .font(Theme.Font.body)
     }
 
     /// Two columns of cards in rows, each row as tall as its taller card and both cards offered that height, so the two
@@ -337,7 +355,7 @@ struct MorePage: View {
         )
         for page in SidebarNavigationCatalog.orderedCatalog(available, using: nav.confirmedArrangement) {
             guard let card = card(page, place: byID[page.id], model: model) else { continue }
-            if nav.confirmedArrangement.visibility(of: page.id) == .hidden { away.append(card) } else { main.append(card) }
+            if SidebarNavigationCatalog.visibility(of: page, in: nav.confirmedArrangement) == .hidden { away.append(card) } else { main.append(card) }
         }
         #endif
         return (main, away)
@@ -351,10 +369,17 @@ struct MorePage: View {
         main: [Card],
         away: [Card],
         omitting omitted: Set<NavigationPageID>,
-        enabling enabled: Set<NavigationPageID> = []
+        enabling enabled: Set<NavigationPageID> = [],
+        healthExtensionBacked: Bool = false,
+        arrangement: NavigationArrangement? = nil,
+        placementRule: HealthExtensionPlacementRule = .production
     ) -> (main: [Card], away: [Card]) {
         func included(_ card: Card) -> Bool {
-            SidebarNavigationCatalog.showsEntry(card.id, omitting: omitted, enabling: enabled)
+            SidebarNavigationCatalog.showsEntry(
+                card.id, omitting: omitted, enabling: enabled,
+                healthExtensionBacked: healthExtensionBacked, arrangement: arrangement,
+                placementRule: placementRule
+            )
         }
         return (main.filter(included), away.filter(included))
     }
@@ -884,11 +909,13 @@ struct PhoneMorePage<Controls: View>: View {
                 .modifier(ComposerSurface(phoneCorner: height / 2))
             if searchActive {
                 Button(role: .cancel) { searchActive = false } label: {
-                    ThemedIcon(Theme.Icon.close).font(Theme.Font.heading)
-                        .frame(width: height, height: height)
-                        .contentShape(.circle)
+                    ChromeCircleLabel(
+                        symbol: Theme.Icon.close,
+                        style: .glass,
+                        metrics: .fixed(diameter: height, font: Theme.Font.heading)
+                    )
                 }
-                .buttonStyle(.plain).chromeSurface(in: Circle())
+                .buttonStyle(.plain)
                 .accessibilityLabel(String(localized: "Close"))
                 .accessibilityIdentifier("more-search-close")
             }

@@ -154,11 +154,6 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			out, err = h.inboxThreadPage(ctx, a)
 		}
-	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundPrepare:
-		var a assistantwire.InboxOutboundPrepareParams
-		if err = json.Unmarshal(p.Params, &a); err == nil {
-			out, err = h.outboundPrepare(ctx, a)
-		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxOutboundSend:
 		var a assistantwire.InboxOutboundSendParams
 		if err = json.Unmarshal(p.Params, &a); err == nil {
@@ -228,7 +223,9 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, inboxSendRefusal(errCannotReply) // its connector is not here (the plugin switched off)
 			}
 			var sent assistantwire.InboxSent
-			if a.SenderIdentity != "" && (a.Source != "larkcli" || a.SenderIdentity != "bot" && a.SenderIdentity != "user") {
+			// Check the actual reply target, including subscription redirects.
+			// A program proxy cannot inherit a host sender's identity on replacement.
+			if c, ok := in.(connector.Connector); a.SenderIdentity != "" && (!ok || c.Manifest().Proxy || !connectorwire.OutboundIdentity(a.SenderIdentity).Valid()) {
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			var messageRef string

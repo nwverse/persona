@@ -76,6 +76,8 @@ export struct AssistantHTMLCard {
   private instanceNonce: string = '';
   private loadedSignature: string = '';
   private loadedHtmlSource: string = '';
+  private renderedOwner: ExtensionPresentation | undefined = undefined;
+  private renderedKey: string = '';
   private executionOwner: string = util.generateRandomUUID();
   private actionState: HTMLCardActionState = new HTMLCardActionState();
   private mcpBridge: McpAppsHostBridge | undefined = undefined;
@@ -87,6 +89,8 @@ export struct AssistantHTMLCard {
 
   aboutToAppear(): void {
     this.mounted = true;
+    this.renderedOwner = this.model;
+    this.renderedKey = this.componentKey;
     this.unsubscribeBudget = HTMLExecutionBudget.shared.subscribe(() => {
       this.syncBudget();
     });
@@ -95,6 +99,8 @@ export struct AssistantHTMLCard {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.renderedOwner = undefined;
+    this.renderedKey = '';
     this.unsubscribeBudget?.();
     this.unsubscribeBudget = undefined;
     this.teardownExecution();
@@ -336,9 +342,21 @@ export struct AssistantHTMLCard {
     }
   }
 
-  @Monitor('item', 'model.viewVersion', 'model.revision')
+  @Computed private get presentationRevision(): number { return this.model.revision; }
+  @Computed private get presentationVersion(): number { return this.model.viewVersion; }
+  @Computed private get projectedHTML(): string { return this.htmlSource(); }
+
+  @Monitor('model', 'componentKey', 'item', 'projectedHTML', 'presentationVersion', 'presentationRevision')
   sourceChanged(): void {
     this.actionState.dismiss();
+    if (this.renderedOwner !== this.model || this.renderedKey !== this.componentKey) {
+      this.renderedOwner = this.model;
+      this.renderedKey = this.componentKey;
+      this.expanded = false;
+      this.running = false;
+      this.stopped = false;
+      this.resetWebControllers();
+    }
     const nextHtml = this.htmlSource();
     if (this.isExecuting() && this.instanceNonce && this.loadedHtmlSource && nextHtml !== this.loadedHtmlSource) {
       const streaming = Wire.bool(this.item, 'streaming');
@@ -615,50 +633,81 @@ export struct AssistantHTMLCard {
       .clip(true)
   }
 
+  private badgeFontSize(floating: boolean): number {
+    return floating ? Tokens.typeSize('label', true) : Tokens.typeSize('caption', this.env.isCompactSlab);
+  }
+
+  private badgeMinScale(floating: boolean): number {
+    return floating ? Tokens.typeMinScale('label') : Tokens.typeMinScale('caption');
+  }
+
+  private badgeMaxScale(floating: boolean): number {
+    return floating ? Tokens.typeMaxScale('label') : Tokens.typeMaxScale('caption');
+  }
+
+  @Builder
+  private sandboxBadge(floating: boolean) {
+    Text(tr('html_card_sandbox_badge'))
+      .fontSize(this.badgeFontSize(floating))
+      .minFontScale(this.badgeMinScale(floating))
+      .maxFontScale(this.badgeMaxScale(floating))
+      .fontColor(Colors.v35InkTertiary)
+      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+      .backgroundColor(floating ? Colors.v35Wash : Colors.v35Inset)
+      .borderRadius(Tokens.radiusCapsule)
+      .flexShrink(0)
+      .id('assistant.html.badge')
+  }
+
+  @Builder
+  private expandCardButton(floating: boolean) {
+    if (this.isExecuting()) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize(floating ? '15vp' : '17vp').fontColor([Colors.v35InkSecondary])
+      }
+      .width(floating ? 28 : 32)
+      .height(floating ? 28 : 32)
+      .padding(0)
+      .backgroundColor(floating ? Colors.v35Wash : Colors.v35ButtonBg)
+      .responseRegion(ButtonStyles.touchRegion(floating ? 28 : 32))
+      .accessibilityText(tr('html_card_expand'))
+      .bindTips(tr('html_card_expand'))
+      .onClick((): void => {
+        this.modalAttached = false;
+        this.loadedSignature = '';
+        this.expanded = true;
+      })
+      .id('assistant.html.expand')
+    }
+  }
+
+  @Builder
+  private stopCardButton(floating: boolean) {
+    if (this.isExecuting()) {
+      Button({ type: ButtonType.Circle }) {
+        SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize(floating ? '15vp' : '17vp').fontColor([Colors.v35Ink])
+      }
+      .width(floating ? 28 : 32)
+      .height(floating ? 28 : 32)
+      .padding(0)
+      .backgroundColor(floating ? Colors.v35Wash : Colors.v35ButtonBg)
+      .responseRegion(ButtonStyles.touchRegion(floating ? 28 : 32))
+      .accessibilityText(tr('html_card_stop'))
+      .bindTips(tr('html_card_stop'))
+      .onClick((): void => {
+        this.stopExecution();
+      })
+      .id('assistant.html.stop')
+    }
+  }
+
   @Builder
   private floatingControls() {
     Row({ space: Tokens.fine }) {
-      Text(tr('html_card_sandbox_badge'))
-        .fontSize(Tokens.typeSize('label', true))
-        .minFontScale(Tokens.typeMinScale('label'))
-        .maxFontScale(Tokens.typeMaxScale('label'))
-        .fontColor(Colors.v35InkTertiary)
-        .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-        .backgroundColor(Colors.v35Wash)
-        .borderRadius(Tokens.radiusCapsule)
-        .id('assistant.html.badge')
+      this.sandboxBadge(true)
       if (this.isExecuting()) {
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('15vp').fontColor([Colors.v35InkSecondary])
-        }
-        .width(28)
-        .height(28)
-        .padding(0)
-        .backgroundColor(Colors.v35Wash)
-        .responseRegion(ButtonStyles.touchRegion(28))
-        .accessibilityText(tr('html_card_expand'))
-        .bindTips(tr('html_card_expand'))
-        .onClick((): void => {
-          this.modalAttached = false;
-          this.loadedSignature = '';
-          this.expanded = true;
-        })
-        .id('assistant.html.expand')
-
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('15vp').fontColor([Colors.v35Ink])
-        }
-        .width(28)
-        .height(28)
-        .padding(0)
-        .backgroundColor(Colors.v35Wash)
-        .responseRegion(ButtonStyles.touchRegion(28))
-        .accessibilityText(tr('html_card_stop'))
-        .bindTips(tr('html_card_stop'))
-        .onClick((): void => {
-          this.stopExecution();
-        })
-        .id('assistant.html.stop')
+        this.expandCardButton(true)
+        this.stopCardButton(true)
       }
     }
     .alignItems(VerticalAlign.Center)
@@ -726,49 +775,11 @@ export struct AssistantHTMLCard {
       }
       if (!this.isDenoised()) {
         Row({ space: Tokens.spaceSm }) {
-          Text(tr('html_card_sandbox_badge'))
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.v35InkTertiary)
-            .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-            .backgroundColor(Colors.v35Inset)
-            .borderRadius(Tokens.radiusCapsule)
-            .flexShrink(0)
-            .id('assistant.html.badge')
+          this.sandboxBadge(false)
           Blank().layoutWeight(1)
           if (this.isExecuting()) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph($r('sys.symbol.arrow_up_left_and_arrow_down_right')).fontSize('17vp').fontColor([Colors.v35InkSecondary])
-            }
-            .width(32)
-            .height(32)
-            .padding(0)
-            .backgroundColor(Colors.v35ButtonBg)
-            .responseRegion(ButtonStyles.touchRegion(32))
-            .accessibilityText(tr('html_card_expand'))
-            .bindTips(tr('html_card_expand'))
-            .onClick((): void => {
-              this.modalAttached = false;
-              this.loadedSignature = '';
-              this.expanded = true;
-            })
-            .id('assistant.html.expand')
-
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph(IconActions.symbol('knowledge_recording_stop')).fontSize('17vp').fontColor([Colors.v35Ink])
-            }
-            .width(32)
-            .height(32)
-            .padding(0)
-            .backgroundColor(Colors.v35ButtonBg)
-            .responseRegion(ButtonStyles.touchRegion(32))
-            .accessibilityText(tr('html_card_stop'))
-            .bindTips(tr('html_card_stop'))
-            .onClick((): void => {
-              this.stopExecution();
-            })
-            .id('assistant.html.stop')
+            this.expandCardButton(false)
+            this.stopCardButton(false)
           }
         }
         .width('100%')

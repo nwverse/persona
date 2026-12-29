@@ -1235,11 +1235,15 @@ struct AppGlyph: View {
     var size: CGFloat
     /// Scaled with the text size, as a mark in a row (`BrandMark`); the headers' are a fixed size.
     var scaled = false
+    @State private var loadedFace: (key: String, image: UIImage)?
 
     var body: some View {
         let p = model.persona
+        let faceKey = "\(p.id)|\(p.rev)|\(Int(size))|\(Int(displayScale))|\(model.personas.pictures)"
+        let cached = p.isBuiltin ? nil : model.personas.cachedAvatar(p, points: size, scale: displayScale)
+        let face = cached ?? (loadedFace?.key == faceKey ? loadedFace?.image : nil)
         Group {
-            if !p.isBuiltin, let face = model.personas.avatar(p, points: size, scale: displayScale) {
+            if !p.isBuiltin, let face {
                 Image(uiImage: face).resizable().interpolation(.high).scaledToFill()
             } else {
                 let icon = p.appIcon
@@ -1253,6 +1257,11 @@ struct AppGlyph: View {
         .clipShape(AppIconShape())
         .overlay(AppIconShape().stroke(Theme.cardStroke, lineWidth: scaled ? Theme.Size.hairline : Theme.Size.line))
         .accessibilityHidden(true) // decoration: Persona's name is beside it
+        .task(id: faceKey) {
+            guard !p.isBuiltin, model.personas.cachedAvatar(p, points: size, scale: displayScale) == nil else { return }
+            guard let decoded = await model.personas.loadAvatar(p, points: size, scale: displayScale), !Task.isCancelled else { return }
+            loadedFace = (faceKey, decoded)
+        }
     }
 
     /// Under Match System the page's look (read here so the glyph redraws when the system's changes); else the screen's.
@@ -2171,38 +2180,20 @@ extension EnvironmentValues {
     @Entry var phoneSettings = false
 }
 
-/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo) to prevent
-/// UIKit's collapsible drawer search bar from entering a safe-area layout loop during interactive back-swipes (#12777).
+/// Applies Settings' `.pageSearchable` with `.automatic` placement under vertical side bars (iPhone Duo or DEBUG
+/// `-sideBars YES`) to prevent UIKit's collapsible drawer search bar from entering a safe-area layout loop during
+/// interactive back-swipes (#12777).
 struct SettingsSearchable: ViewModifier {
     @Binding var text: String
     let prompt: String
 
-    #if compiler(>=6.4) && os(iOS)
-    @available(iOS 27.1, *)
-    private struct VerticalEdgeAware: ViewModifier {
-        @Environment(\.toolbarVerticalEdge) private var edge
-        @Binding var text: String
-        let prompt: String
-
-        func body(content: Content) -> some View {
+    func body(content: Content) -> some View {
+        WithVerticalBars { sideBars in
             content.pageSearchable(
                 text: $text,
-                placement: SettingsView.searchPlacement(verticalBars: edge != nil),
+                placement: SettingsView.searchPlacement(verticalBars: sideBars),
                 prompt: prompt
             )
         }
-    }
-    #endif
-
-    func body(content: Content) -> some View {
-        #if compiler(>=6.4) && os(iOS)
-        if #available(iOS 27.1, *) {
-            content.modifier(VerticalEdgeAware(text: $text, prompt: prompt))
-        } else {
-            content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        }
-        #else
-        content.pageSearchable(text: $text, placement: SettingsView.searchPlacement(verticalBars: false), prompt: prompt)
-        #endif
     }
 }

@@ -299,20 +299,13 @@ export interface NodeRuntime {
 }
 
 /**
- * What the program on computers asks for there: hosts it reaches, files outside its data directory, macOS's privacy
- * permissions, or to register agents through the computer's runtime socket.
+ * What the program on computers asks for there: hosts it reaches, files outside its data directory, or macOS's
+ * privacy permissions.
  */
 export interface NodePermissions {
   network?: string[];
   files?: boolean;
   macos_privacy?: boolean;
-  /**
-   * Its program is an agent runtime that connects to this computer's node: the node creates a private 0600 relay
-   * socket in the program's run directory and points PERSONA_RUNTIME_SOCKET at it, forwarding only to the node's
-   * runtime.sock. The program must have a legal node.command. Without a signed relay ticket it is confined to an
-   * extension-namespaced runtime id and cannot claim a built-in family.
-   */
-  agent_runtimes?: boolean;
 }
 
 export interface SecretSpec {
@@ -1392,6 +1385,12 @@ export interface ConnectorItem {
   agent_tools?: string[];
   unlisted?: string[];
   confirm_always?: string[];
+  /**
+   * Action argument names holding an absolute path on the hub machine (for example "image" or "file"). When the
+   * connector runs in the extension sandbox, the hub validates that host file and relays only it into the extension
+   * data directory, which the sandbox mounts at the same path. At most 4 flat argument names.
+   */
+  local_file_args?: string[];
   /**
    * Promises about some write actions (docs/extensions/connectors.md "Write policies"): each exact action at most
    * once. reversible: what it does can be undone, so one approval card may cover a batch of the same action on the

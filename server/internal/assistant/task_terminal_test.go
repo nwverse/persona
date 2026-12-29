@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -36,7 +37,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 		{name: "clean profile"},
 		{name: "uncertain ownership", optIn: true, noReceipt: true},
 		{name: "withdrawn", optIn: true, withdraw: true},
-		{name: "cannot", optIn: true, outcome: outcomeCannot},
+		{name: "cannot", optIn: true, outcome: acceptance.OutcomeCannot},
 		{name: "owner verification", optIn: true, userCheck: true},
 		{name: "owner viewing", optIn: true, change: func(s *proto.Session) { s.SeenAt = time.Now() }},
 		{name: "queued", optIn: true, change: func(s *proto.Session) { s.Queued = []string{"More work"} }},
@@ -50,7 +51,7 @@ func TestTaskTerminalReviewOnlyAfterAcceptance(t *testing.T) {
 	} {
 		t.Run(scenario.name, func(t *testing.T) {
 			s, f, task := dispatchTerminalTask(t, scenario.optIn, !scenario.noReceipt)
-			path := "/api/v1/todos/" + task.ID + "/terminal-cleanup"
+			path := "/api/v1/tasks/" + task.ID + "/terminal-cleanup"
 			r := httptest.NewRequest("DELETE", path, nil)
 			r.Header.Set(RoleHeader, roleExtension)
 			w := httptest.NewRecorder()
@@ -185,7 +186,7 @@ func TestTaskTerminalDurableAcceptanceAndWithdrawalDuringProbe(t *testing.T) {
 		if err != nil || row.DoneAt == nil || !row.DoneAt.Equal(req.AcceptedAt) || row.DoneBy != db.DoneByReview {
 			t.Errorf("node received attempt before durable acceptance: %+v, %v", row, err)
 		}
-		if r := request(s, "DELETE", "/api/v1/todos/"+task.ID+"/terminal-cleanup", ""); r.Code != http.StatusOK {
+		if r := request(s, "DELETE", "/api/v1/tasks/"+task.ID+"/terminal-cleanup", ""); r.Code != http.StatusOK {
 			t.Errorf("withdraw during node probe: %d %s", r.Code, r.Body)
 		}
 		if s.authorizeTaskTerminal(ctx, machine, req) {

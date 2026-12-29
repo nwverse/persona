@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	"github.com/nwverse/persona/server/internal/node/subagentlife"
 	"github.com/nwverse/persona/server/internal/node/turnresume"
@@ -113,14 +114,11 @@ type assistantProc struct {
 	reaped atomic.Bool
 	// pidStart is procStartMark of its pid when it started ("" where the system does not tell): a pid whose mark has
 	// changed since belongs to another process (localAssistantRoots).
-	pidStart string
-	born     time.Time
-	// personaMCPOnly is fixed at a Claude or Codex process start. A warm spare must still match
-	// the hub's current capability before it becomes a new conversation.
-	personaMCPOnly bool
-	mcpStartup     mcpcatalog.ClaudeStartup
-	startNotice    mcpcatalog.TurnNotice
-	codexRoutine   string // immutable read-only routine tool scope of this app-server
+	pidStart     string
+	born         time.Time
+	mcpStartup   mcpcatalog.ClaudeStartup
+	startNotice  mcpcatalog.TurnNotice
+	codexRoutine string // immutable read-only routine tool scope of this app-server
 	// writeLaunchPolicy is immutable for the process, like its registered hooks and sandbox.
 	writeLaunchPolicy proto.AssistantWriteBoundary
 	// categories is the (PERSONA_CATEGORIES value, known) state its commands start with (categories_env.go): from the immutable
@@ -394,7 +392,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 	}
 	n.mu.Lock()
 	ok := n.processes.Has(id)
-	a := n.agents[id]
+	a := n.panes.Agent(id)
 	knownPath := n.paths[id]
 	n.mu.Unlock()
 	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
@@ -1369,7 +1367,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	} else if executionOption(options).ConfigDir != "" {
 		return "", errors.New(assistantwire.ConfigDirClaudeOnly)
 	}
-	execution.StartupContext = ctx
+	execution.StartupContext = telemetry.WithNodeSend(ctx, timing)
 	// Validate the file scope before taking a spare or persisting a conversation.
 	fileCwd := cwd
 	if guest != nil {
@@ -1399,7 +1397,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if !isolated && execution.IsMain && execution.Origin != originInbox && execution.External == nil && !n.preparedPrompt(prepCwd).direct {
 			sup = nodekit.GuidedMainPolicy(prepCwd, n.preparedPrompt(prepCwd).guidedReference, execution.SupervisionRole, sup)
 		}
-		eff, next, frozen := nodeassistant.ResolveExecutionOpening(resume, st.Opening, isolated, nodeassistant.NewOpeningInputs(
+		eff, next, frozen := nodeassistant.ResolveExecutionOpening(resume, st.Opening, isolated, record.NewOpeningInputs(
 			fixed, sup, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt,
 		))
 		execution.FixedInstructions, execution.SupervisionInstructions, execution.SupervisionRole, execution.StyleInstructions, execution.SystemPrompt = eff.Parts()
@@ -2113,7 +2111,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				codexLive = stoppedNote
 			}
 		}
-		if err := p.cx.deliver(ctx, codexLive, text, images, selected...); err != nil {
+		if err := p.cx.deliver(telemetry.WithNodeSend(ctx, timing), codexLive, text, images, selected...); err != nil {
 			p.mu.Lock()
 			p.busy = p.cx.turn() != ""
 			p.mu.Unlock()
@@ -2126,10 +2124,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}
 			return "", fmt.Errorf("send to %s: %w", p.agent, err)
 		}
+		timing.Mark("codex_input_accepted", true)
 		n.inputAccepted(ctx, id, previousStopAt, false)
 		n.commitModelChoice(id, execution)
 		commit()
-		nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
+		timing.Mark("codex_list_wait", true)
+		released := nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
+		timing.Mark("codex_list_wait_done", released) // ok=false when the timer won
 		return id, nil
 	}
 
@@ -2557,7 +2558,7 @@ func (n *Node) readAssistant(p *assistantProc, r io.Reader) {
 				p.mu.Unlock()
 				p.started()          // a round's process's start; any other's started with its first line
 				if ev.Tools != nil { // an interactive Claude Code's bridge names none (assistant_tui.go)
-					p.startNotice.Set(n.toolsAtStart(p.id, ev.Tools, !p.guest && p.personaMCPOnly && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, p.model.Source.Routine, p.toolSet)))
+					p.startNotice.Set(n.toolsAtStart(p.id, ev.Tools, !p.guest && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.cwd), p.origin == originInbox, p.guest || p.visitor, p.model.Source.Routine, p.toolSet)))
 				}
 				if resumed {
 					n.ttft.arm(p.id, time.Now(), "")
@@ -3014,7 +3015,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 		modelChanged := !fromRecovery && (st.Model != execution.Model || st.ModelFingerprint != execution.Fingerprint ||
 			st.ModelEffort != execution.Effort || st.ModelFromRecovery && !execution.PersistedModel)
 		awaitingInput := !resume && !hasInput && !st.AwaitingFirstMessage
-		mergedOpening := nodeassistant.PersistOpening(st.Opening, opening, st.Guest != nil || execution.Visitor || st.Visitor)
+		mergedOpening := record.PersistOpening(st.Opening, opening, st.Guest != nil || execution.Visitor || st.Visitor)
 		if !launcherChanged && !modelChanged && !awaitingInput && st.Cwd == cwd && st.Opening.Equal(mergedOpening) &&
 			st.Origin == execution.Origin && st.OriginKnown == execution.OriginKnown && (st.Visitor || !execution.Visitor) && st.ModelSource == execution.Source &&
 			st.IsMain == execution.IsMain && st.IsLeader == execution.IsLeader && st.MainCompactWindow == execution.MainCompactWindow &&

@@ -15,8 +15,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
+	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
@@ -24,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
@@ -253,11 +256,11 @@ type PlanTask struct {
 	HandoffID                   string                     `json:"handoff_id,omitempty"`
 	HandoffOperationID          string                     `json:"handoff_operation_id,omitempty"`
 	ScopeRevision               string                     `json:"scope_revision,omitempty"`
-	DistinctFrom                []TaskDistinctFrom         `json:"distinct_from,omitempty"`
+	DistinctFrom                []briefs.TaskDistinctFrom  `json:"distinct_from,omitempty"`
 	RepositoryDuplicateWarnings []string                   `json:"-"`
 	// StartedWhy: why the assistant starts this on its own, when the owner did not just ask for it.
-	StartedWhy string     `json:"started_why,omitempty"`
-	Brief      *TaskBrief `json:"brief,omitempty"`
+	StartedWhy string            `json:"started_why,omitempty"`
+	Brief      *briefs.TaskBrief `json:"brief,omitempty"`
 	// Supervisor: optional initial direction lead chosen by main. Otherwise a planning lead supervises its own
 	// work and ordinary conversations use main. The durable task ledger takes precedence after a transfer.
 	Supervisor string `json:"supervisor,omitempty"`
@@ -329,11 +332,11 @@ type PlanTask struct {
 	// StartOpID is the durable idempotency key for this planned task's in-flight/latest session.start RPC,
 	// persisted before dispatch so automatic retries and manual task_retry reconcile via start.status (#21106).
 	// Hub-owned; incoming tool arguments and plan edits clear or ignore it.
-	StartOpID          string `json:"start_op_id,omitempty"`
-	startAttempt       *taskStartAttempt
-	reconnectReplay    bool
-	dropInFlightLocked func()
-	startSince         time.Time
+	StartOpID       string `json:"start_op_id,omitempty"`
+	startAttempt    *taskStartAttempt
+	reconnectReplay bool
+	startClaim      taskapp.StartClaim
+	startSince      time.Time
 	// preStartSessionIDs and startAttemptAt capture the pre-start session snapshot and start time once on the
 	// first attempt so late-arriving sessions can still be identified across automatic retries (#21106). Never serialized.
 	preStartSessionIDs map[string]bool
@@ -501,14 +504,16 @@ func (s *Service) settleDelay(ctx context.Context) time.Duration {
 }
 
 type tasksState struct {
-	timings struct {
+	deliveryGates deliveryverify.GateCache
+	timings       struct {
 		ReportDelay, ReportRetry, AcceptTick, DeployTick, CloseEvery, CloseIdle, QuietMarkKeep time.Duration
 	}
-	budget         atomic.Pointer[workflowbudget.Controller]
-	stopLoss       atomic.Pointer[stoploss.Controller]
-	replyWaits     agentwait.ReplyWaits
-	mu             sync.Mutex
-	closedTurnLogs []closedTurnLog // least recently seen first, protected by mu
+	budget          atomic.Pointer[workflowbudget.Controller]
+	stopLoss        atomic.Pointer[stoploss.Controller]
+	replyWaits      agentwait.ReplyWaits
+	compactFailures agentdelivery.CompactDeliveryBook
+	mu              sync.Mutex
+	closedTurnLogs  []closedTurnLog // least recently seen first, protected by mu
 	// recoverBefore excludes starts admitted by this service before its background loops begin.
 	recoverBefore time.Time
 	// completionMu serializes a resumed turn with committing an earlier judgment.
@@ -529,6 +534,8 @@ type tasksState struct {
 	// at service construction so in-flight rechecks never read package globals mutated by another test.
 	limitLooks map[SessionRef]time.Time
 	rechecks   taskapp.TimerGroup
+	// replyImages keeps the images sent with the owner's answers where the store takes none.
+	replyImages taskapp.ReplyImageCache
 	// settle tracks each session's pending task-turn settlement timer (scheduleTaskTurnSettle).
 	settle        taskapp.SettleTimers[SessionRef]
 	reachAttempts int
@@ -556,23 +563,14 @@ type tasksState struct {
 	closedTurnLogged map[closedTurnLogKey]struct{}
 	sendFailures     *taskapp.SendFailureWatch
 	softFail         atomic.Pointer[softfail.Tracker]
-	// retrying: the tasks whose agent is starting (again), one start at a time: a Retry after a failed start (#1396), a
-	// Continue, a new agent after all of the task's stopped (startTaskSuccessor), or a plan taking the to-do over
-	// (todo_id, takeTodoForTask: taking). A message on the card that would start another waits for that one and goes
-	// to the agent it started (routeAfterStart).
-	retrying map[string]*taskStart
+	starts           taskapp.StartClaims
 	// starting: the agent_start calls on their way, for the duplicate hints of other conversations' starts
 	// (startDuplicates); under its own lock.
 	starting duphints.Starts
-	// taking: the start a plan taking a to-do over claimed, by to-do, ended with its reusing hold (releaseTakenTodo).
-	taking map[string]*taskStart
 	// outcomes: the completions whose outcome was recorded (todo_outcome.go, outcomeKey).
 	outcomes map[string]time.Time
 	// outcomeAsk: tests replace the model pullOutcome asks (nil: the kb.project model).
 	outcomeAsk func(context.Context, prompts.TodoOutcomeInput) (taskOutcome, error)
-	// reusing holds taken-over todos and newly created Inbox tasks until their first Agent is linked or failed.
-	// Another plan cannot take a task while its source binding or first start is still being admitted.
-	reusing map[string]bool
 	// outcomeRuns are the outcome recordings still going (goRecordTaskOutcome; the tests wait on them).
 	outcomeRuns sync.WaitGroup
 	// terminalRuns are the terminal cleanups an owner's Pass started (goFinishTaskTerminal; the tests wait on them).
@@ -583,18 +581,8 @@ type tasksState struct {
 	reviews    cardLocks
 	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
 	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
-	trustMu sync.Mutex
-	// Admission is serialized through claiming the resolved cwd; claims last until
-	// the task's agent link or failure is recorded.
-	workspaceMu     sync.Mutex
-	workspaceClaims map[string]string
-	// workspaceQueueMu serializes deterministic FIFO dequeues for occupied existing workspaces (task_workspace_queue.go).
-	workspaceQueueMu     sync.Mutex
-	workspaceDispatching map[string]bool
-	// stoppedHolders: the (machine, session) Agents of open to-dos last seen ended in their machine's list, so their
-	// folder's waiters are drained once on that transition (drainStoppedWorkspaceHolders).
-	stoppedHolders       map[[2]string]bool
-	lastWorkspaceQueueAt time.Time
+	trustMu    sync.Mutex
+	workspaces managedworkspace.Occupancy
 	// turns: the turns completion handling took up, kept in the database (task_turns.go).
 	turns turnsState
 	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (silent_turns.go).
@@ -607,24 +595,19 @@ type tasksState struct {
 	overlapRefresh map[string]uint64
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
 	admissionClaimsRecovered atomic.Bool
-	// admissionDispatching tracks admission-queue retries currently in flight in this process (by todo ID), under mu.
-	admissionDispatching map[string]int
-	// planTaskStarting tracks todo IDs whose plan start goroutine is currently running (startPlanTaskAsync), under mu.
-	planTaskStarting map[string]int
 }
 
 func newTasksState() tasksState {
 	return tasksState{recoverBefore: time.Now(), planBook: records.NewPlans(), feed: map[string][]FeedItem{}, sendFailures: taskapp.NewSendFailureWatch(),
-		working: map[string]time.Time{}, receipted: map[string]time.Time{}, retrying: map[string]*taskStart{},
-		outcomes: map[string]time.Time{}, reusing: map[string]bool{}, taking: map[string]*taskStart{}, sendsOut: map[[2]string]*sendsOut{},
-		workspaceDispatching: map[string]bool{},
-		planTaskStarting:     map[string]int{},
-		sendsRetryAfter:      sendsRetryEvery,
-		reachAttempts:        agentReachAttempts,
-		reachBackoff:         agentReachBackoff,
-		reachMax:             agentReachMax,
-		overlapCache:         map[string]planOverlapCache{},
-		overlapRefresh:       map[string]uint64{},
+		working: map[string]time.Time{}, receipted: map[string]time.Time{}, starts: taskapp.NewStartClaims(),
+		outcomes: map[string]time.Time{}, sendsOut: map[[2]string]*sendsOut{},
+		workspaces:      managedworkspace.NewOccupancy(),
+		sendsRetryAfter: sendsRetryEvery,
+		reachAttempts:   agentReachAttempts,
+		reachBackoff:    agentReachBackoff,
+		reachMax:        agentReachMax,
+		overlapCache:    map[string]planOverlapCache{},
+		overlapRefresh:  map[string]uint64{},
 		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
 			retry: map[turnRecoveryKey]turnRetry{}}}
 }
@@ -905,7 +888,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 	}
 	it = FeedItem{ID: id, Conversation: conversation, At: at.UTC(), Kind: kind, Ref: ref}
 	if kind == feedTask || kind == feedPlan {
-		it.TodoWriteSeq = s.trevision.writes.Load()
+		it.TodoWriteSeq = s.revision.Writes()
 	}
 	if body != nil {
 		raw, err := json.Marshal(body)
@@ -1446,11 +1429,11 @@ func (s *Service) taskRoutes() {
 			return
 		}
 		p, err := s.dismissPlan(r.Context(), r.PathValue("id"))
-		// Don't Start on a card already started, dismissed or withdrawn elsewhere (another device, the conversation's
-		// task_plan_withdraw) while no event reached this client: answer with the plan as it is, so the client's card
-		// shows what happened instead of a 409 the user can only tap again (an iOS app held such a card until restarted).
-		if errors.Is(err, errPlanNotOpen) {
-			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && cur.State != planOpen {
+		if err == nil && p.State == planDismissed {
+			s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
+		} else if err == nil || errors.Is(err, errPlanNotOpen) {
+			// A stale tap succeeds only if no decision remains on the card. A sibling can have saved progress since.
+			if cur, lerr := s.loadPlan(r.Context(), r.PathValue("id")); lerr == nil && !planPending(cur) {
 				p, err = cur, nil
 			}
 		}
@@ -1458,7 +1441,6 @@ func (s *Service) taskRoutes() {
 			planErr(w, err)
 			return
 		}
-		s.recordSecondOpinionPlanOutcome(r.Context(), p, assistantwire.SecondOpinionActionRejected)
 		apierr.WriteJSON(w, map[string]any{"plan": s.planWithSpace(r.Context(), p)})
 	})
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/retry", assistantwire.RouteTaskRetry, func(w http.ResponseWriter, r *http.Request) {
@@ -1487,6 +1469,8 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, http.StatusNotFound, err)
 		case errors.Is(err, permconfirm.ErrExecutionPermissionChanged):
 			writeTypedNothing(w, http.StatusConflict, "execution_permission_changed", err)
+		case apierr.WriteStartUnavailable(w, err):
+			return
 		case errors.Is(err, errTaskNotRetryable), errors.Is(err, errTaskNotInPlan), errors.Is(err, errMachineOffline), errors.As(err, &refused):
 			apierr.Write(w, http.StatusConflict, err)
 		default:
@@ -1549,18 +1533,20 @@ func (s *Service) taskRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
-		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		var pending []*TaskPlan
 		var pendingIDs []string
 		if main && (!read.Tail() || tail.IncludesPending()) {
-			pending, readErr := s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs())
-			if readErr != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, readErr)
+			// Read before the plans: it can settle one, and an older copy here would bring the card back.
+			if pending, err = s.feedMainPendingPlans(ctx, read.Tail(), tail.OpenPlanIDs()); err != nil {
+				apierr.Write(w, http.StatusServiceUnavailable, err)
 				return
 			}
 			pendingIDs = make([]string, 0, len(pending))
-			for _, p := range pending {
+		}
+		plans := s.feedPlans(ctx, items, tail.PlanIDs()...)
+		for _, p := range pending {
+			if plans[p.ID] = cmp.Or(plans[p.ID], p); planPending(plans[p.ID]) {
 				pendingIDs = append(pendingIDs, p.ID)
-				plans[p.ID] = p
 			}
 		}
 

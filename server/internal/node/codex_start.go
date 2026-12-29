@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
@@ -36,15 +37,9 @@ import (
 	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
-// Starting a Codex from the phone (docs/integrations/codex.md "Starting from the phone"). A Codex launcher (plain `codex`, or an alias whose
-// command is codex) runs in a new herdr tab with an optional first message as its prompt argument: Codex makes the thread
-// itself — on the shared app-server daemon for a plain 0.163, where #220 joins it (codex_daemon.go); in its own process
-// for 0.153 or a launcher with -c, on the terminal route. Launcher words (an alias can carry a key) stay in a private
-// file: the tab runs `personad codex-start <file>`. The helper passes the message as one native argv value after
-// "--" on every OS. Windows terminal input is a character stream and cannot carry a long first message reliably;
-// no prompt is typed through it, and no shell parses the native argument. A start with a message answers once the new thread is known — the rollout in that directory, begun after the
-// launch, whose first message is exactly this one — with that thread's id, so the phone opens the session that is
-// there; it fails, with what the tab shows, when none comes in time. Without a message it returns a waiting row (codex_waiting.go).
+// A prepared thread needs one turn/start. An ordinary CLI takes the prompt as
+// one native argument through a private start file. Neither path types it.
+// See docs/integrations/codex.md for the startup and recovery protocol.
 
 // PERSONA_CODEX_START_WAIT is a positive Go duration such as "90s" or "4m" on the node.
 const codexStartWaitEnv = codexstart.StartWaitEnv
@@ -139,24 +134,20 @@ func codexOwnProcess(argv []string) string { return codexstart.OwnProcess(argv) 
 // A managed launcher's -- can precede every caller argument. Defer injection until Launch has assembled its argv.
 const codexBypassEnv = "PERSONA_CODEX_BYPASS_PERMISSIONS"
 
-func codexBypassArgs(argv []string) []string {
-	return codexstart.BypassArgs(argv, codexValueFlags)
-}
-
 // codexBypassArgv is launcher's words argv with the flag that runs Codex without approvals or sandbox, for a start in
 // bypassPermissions: a managed launcher whose own arguments end in "--" gets it through Launch (codexBypassEnv).
 func (n *Node) codexBypassArgv(launcher string, argv []string) []string {
 	if managed, ok := n.managedLauncher(launcher); ok && len(argv) >= 3 && slices.Equal(argv[:3], []string{n.bin, "launch", launcher}) {
 		// Only this wrapper executes managed Args; a same-name shell alias takes precedence.
 		args := append(slices.Clone(managed.Args), argv[3:]...)
-		if len(codexBypassArgs(args)) == len(args) {
+		if len(codexstart.BypassArgs(args, codexstart.ValueFlags)) == len(args) {
 			return argv
 		}
 		if slices.Contains(managed.Args, "--") {
 			return append([]string{codexBypassEnv + "=1"}, argv...)
 		}
 	}
-	return codexBypassArgs(argv)
+	return codexstart.BypassArgs(argv, codexstart.ValueFlags)
 }
 
 // insertBeforeDashDash puts extra in the option region of args, leaving the separator and prompt suffix in place.
@@ -166,7 +157,7 @@ func insertBeforeDashDash(args, extra []string) []string {
 
 // codexArgvHasModelOrProfile reports whether argv specifies a model, profile, or local-provider flag before "--".
 func codexArgvHasModelOrProfile(argv []string) bool {
-	return codexstart.HasModelOrProfile(argv, codexValueFlags)
+	return codexstart.HasModelOrProfile(argv, codexstart.ValueFlags)
 }
 
 func (n *Node) codexConfigHomeForArgv(argv []string) (codexHome string, plainCodex bool) {
@@ -200,10 +191,8 @@ func codexExecutionArgs(argv []string, e modelExecution) []string {
 	return codexstart.ExecutionArgs(argv, e.Model, e.Effort, e.ServiceTier, agentexec.WithoutModelArgs)
 }
 
-// startCodex starts a Codex launcher in a new tab with the first message and returns its session once the thread is
-// known, its record naming the model and effort asked for (execution), which a resume runs again (retire.go). With no message it returns the waiting row once Codex's input box is up (codex_waiting.go). In a pane it was
-// given (adoptedPane: a switch from Claude Code, engine_switch.go) it starts there, and a start that fails leaves that
-// pane open: what it left in front is for the caller to clear.
+// startCodex owns the original command, pane and prepared thread until the
+// first turn is confirmed. A switch retains ownership of its adopted pane.
 func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launcher string, argv []string, execution modelExecution, prompt, ws, tabName, mode string) (*proto.Session, error) {
 	startedAt, remote, hookActive := time.Now(), codexOnRemote(argv), launchhook.Configured(os.Environ())
 	doubt, script := n.codexWrapperDoubt(launcher, argv, false)
@@ -354,7 +343,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	file := filepath.Join(dir, "start.json")
 	owner, _ := launch.(interface{ Kind() string })
 	isolateHooks := owner != nil && owner.Kind() == host.Orca
-	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: sourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
+	b, _ := json.Marshal(codexStartFile{Visitor: execution.Visitor, Source: execution.Source, SourceHosts: modelswitch.SourceHostsFor(execution.Source), Argv: argv, Prompt: filePrompt, Agent: herdrAgentFor(launch, "codex"), IsolateHooks: isolateHooks, Dir: cwd, ReadonlyReportToken: fileReportToken})
 	if err := os.WriteFile(file, b, 0o600); err != nil {
 		return nil, err
 	}
@@ -371,7 +360,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.mu.Lock()
 	opening := n.panes.MarkStarting(pane) // no guessing a thread for it meanwhile (setAgentsAt)
 	n.mu.Unlock()
-	defer func() { n.mu.Lock(); n.panes.EndStarting(opening); n.mu.Unlock() }()
+	defer func(origin *Node) { origin.mu.Lock(); origin.panes.EndStarting(opening); origin.mu.Unlock() }(n)
 	began := time.Now()
 	if err := n.settleShell(ctx, pane); err != nil { // the fresh shell at rest first (shellsettle.go, #2570)
 		return nil, n.startTabFailed(ctx, launch, created, ws, anchor, err)
@@ -388,12 +377,11 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	defer typed.done()
 	exited := paneStartExit{file: file}
 	var id string
-	if prepared != nil {
-		id = prepared.raw
+	if prepared != nil || waiting {
 		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
-	} else if waiting {
-		err = n.waitCodexBox(ctx, pane, codexStartWait, &exited)
-		if errors.Is(err, errCodexBoxLate) && clearingSession(ctx) == nil {
+		if prepared != nil {
+			id = prepared.raw
+		} else if errors.Is(err, errCodexBoxLate) && clearingSession(ctx) == nil {
 			// Codex runs but its box has not come up yet: the row all the same, and its tab stays. Nothing is queued in it
 			// that could run later; the first message waits for the box itself (codexBoxFor).
 			n.logf("codex %s: its input box did not come within %s; offering the row anyway", pane, codexStartWait)
@@ -402,26 +390,45 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	} else {
 		id, err = n.waitCodexThread(ctx, pane, cwd, prompt, began, &exited)
 	}
-	if err != nil {
-		shown, _ := n.readPane(ctx, pane, "recent-unwrapped", 30)
-		if strings.TrimSpace(shown) == "" { // a screen Codex draws from the top of a tall pane: the bottom rows are blank
-			shown, _ = n.readPane(ctx, pane, "visible", screen.DialogLines)
-		} else if isCodexHooksReviewRefusal(err) && !screen.CodexHooksReview(shown) {
-			// A tall pane whose footer sits near the bottom leaves recent-unwrapped non-empty with only the footer.
-			if vis, visErr := n.readPane(ctx, pane, "visible", screen.DialogLines); visErr == nil && strings.TrimSpace(vis) != "" {
-				shown = vis
+	var review *codexstart.Review
+	if errors.As(err, &review) && n.peer != nil && adoptedPane(ctx) == nil && !execution.Visitor && clearingSession(ctx) == nil {
+		h, _, hostErr := n.paneHost(pane)
+		if hostErr != nil {
+			keep = true
+			return nil, startreceipt.UnknownOutcome()
+		}
+		ref, _ := ctx.Value(startOwnerKey{}).(*startOwnerRef)
+		var cancel context.CancelFunc
+		ctx, cancel = codexstart.ReviewContext(ctx, n.peer, ref != nil && n.keeper() != nil)
+		defer cancel()
+		p := codexstart.ReviewPorts{Host: h, Created: created, Session: anchor, RawThread: id, CardID: randHex(16), Wait: n.codexWaitPorts(ctx, nil),
+			Ask: n.askCodexReview, Connected: func() bool { return n.reviewOwner() != nil },
+			Owners: func() map[string]string { return n.codexHeldThreads().owner }, MatchesThread: n.codexSessionMatchesThread}
+		id, err = review.Wait(ctx, p, cwd, filePrompt, began)
+		if err != nil && review.Uncertain(filePrompt != "") {
+			keep = true
+			return nil, failure(proto.CodeStartOutcomeUnknown, i18n.T(i18n.From(ctx), "node-codex-start.review_unknown"), map[string]any{"delivered": deliveredUnknown})
+		}
+		if err == nil {
+			startedAt = time.Now()
+			if next := n.reviewOwner(); ref != nil && next != nil && next != n {
+				if prepared == nil && id != "" {
+					defer n.unclaimCodexThread(id)
+					if !next.claimCodexThread(pane, id) {
+						return nil, startreceipt.UnknownOutcome()
+					}
+				}
+				n, ref.owner = next, next
 			}
 		}
+	}
+	if err != nil {
+		shown := codexstart.FailureScreen(ctx, pane, isCodexHooksReviewRefusal(err), n.readPane)
 		// Preserve the self-deleting start script and the pane at the failure before cleanup can close it (#21297).
 		scriptName, scriptContent := typed.preserveScript()
-		var failCode string
-		var coded0 *rpc.Error
-		if errors.As(err, &coded0) {
-			failCode = coded0.Code
-		}
 		n.saveStartEvidence(startEvidenceRecord{
 			Engine: "Codex", Pane: pane, Workspace: ws, Cwd: cwd, Launcher: launcher,
-			Code: failCode, Error: err.Error(),
+			Code: rpcCode(err), Error: err.Error(),
 		}, scriptName, scriptContent, shown)
 		if adoptedPane(ctx) != nil && filePrompt != "" && n.codexMessageMayHaveGone(ctx, pane, file) {
 			// A switch's message (engine_switch.go) may be in the Codex the line started: no other start may get it too.
@@ -444,20 +451,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 		if prepared != nil {
 			prepared.path = "" // the pane may still be using it
 		}
-		message := fmt.Sprintf("%v\n%s", err, lastLines(shown, 12))
-		var coded *rpc.Error
-		if cleanupErr != nil {
-			// A start that met Codex's sign-in screen stays that refusal: what stopped it is the launcher's sign-in,
-			// whatever became of its tab (the cleanup's words follow).
-			if errors.As(err, &coded) && coded.Code == proto.CodeCodexNotLoggedIn {
-				return nil, &rpc.Error{Code: coded.Code, Message: message + "\n" + cleanupErr.Error(), Data: coded.Data}
-			}
-			return nil, &rpc.Error{Code: proto.CodeAgentStartStalled, Message: message + "\n" + cleanupErr.Error()}
-		}
-		if errors.As(err, &coded) {
-			return nil, &rpc.Error{Code: coded.Code, Message: message, Data: coded.Data}
-		}
-		return nil, fmt.Errorf("%w\n%s", err, lastLines(shown, 12))
+		return nil, codexstart.StartFailure(err, cleanupErr, lastLines(shown, 12))
 	}
 	if waiting && prepared == nil {
 		s := n.openCodexWait(ctx, pane, cwd, launcher, mode, execution, began, reportToken)
@@ -477,22 +471,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	}
 	n.bindPane(pane, id)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
-	st := sessionState{Visitor: execution.Visitor, ModelSource: execution.Source, Pane: pane, Launcher: launcher, Cwd: cwd, StartedAt: began.UTC(), Model: execution.Model, ModelEffort: execution.Effort, CodexStartTier: execution.ServiceTier, DispatchReadonly: execution.EnforceReadonly, TaskInstructions: execution.TaskInstructions}
-	if dedicatedInstructions {
-		st.TaskInstructionChannel = "codex"
-	}
-	switch {
-	case codexModeIsReadOnly(mode):
-		st.AppMode, st.PlanThen = proto.ModePlan, proto.PlanAfterMode(execution.PlanThen)
-	case mode == proto.ModeBypass:
-		// Kept, so Clear Context restarts it the same way: the bypass flag is on Codex's command line
-		// (codexBypassArgv). Any other mode leaves the launcher's own permissions, so none is kept, as on a resume.
-		st.AppMode = mode
-	}
-	if legs, ok := engineHistoryOf(ctx); ok { // a switch from Claude Code starts it (engine_switch.go)
-		st.EngineHistory = legs
-	}
-	n.putAgentState(ctx, launch, id, st)
+	n.state.startCodex(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, mode, execution, began, dedicatedInstructions)
 	n.bindReadonlyReports(reportToken, pane, id)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
@@ -511,6 +490,15 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 			}
 		}
 		if prompt != "" {
+			if review != nil {
+				if n != prepared.server.n {
+					previous := prepared.server.spec
+					prepared.server = n.readyStartRemote(previous.Home, previous.Endpoint)
+				}
+				if prepared.server == nil || codexstart.HasTurn(prepared.raw, prepared.server.wire.call) || !review.Ready(ctx) {
+					return nil, startreceipt.UnknownOutcome()
+				}
+			}
 			if err := prepared.sendFirst(ctx, prompt, startedAt); err != nil {
 				return nil, n.firstMessageFailed(ctx, key, codexAbandonedStart{launch: launch, created: created, workspace: ws, session: prepared.public, thread: prepared}, prepared, err)
 			}
@@ -586,14 +574,16 @@ func (n *Node) unclaimCodexThread(id string) {
 	n.mu.Unlock()
 }
 
-// waitCodexThread claims and returns the public ID of the thread a start made: a rollout in the directory (as given, or resolved: Codex records
-// the shell's resolved working directory, or -C as given), begun after the launch, whose first user message is the
-// prompt. Codex's own dialogs on the way are answered as the user would for a start they asked
-// for: the folder is trusted (they chose it), an update is skipped. A launcher that fails ends the wait at once.
+// waitCodexThread matches the CLI argument against a fresh rollout in the launch directory.
 func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, began time.Time, exit ...*paneStartExit) (string, error) {
-	poll := n.readinessPoll()
-	return codexstart.WaitThread(ctx, pane, cwd, prompt, began, codexstart.ThreadWaitPorts{
-		Poll:        poll,
+	p := n.codexWaitPorts(ctx, exit)
+	p.Poll = n.readinessPoll()
+	return codexstart.WaitThread(ctx, pane, cwd, prompt, began, p)
+}
+
+func (n *Node) codexWaitPorts(ctx context.Context, exit []*paneStartExit) codexstart.ThreadWaitPorts {
+	return codexstart.ThreadWaitPorts{
+		Poll:        codexStartPoll,
 		MaxWait:     codexStartWait,
 		DialogPause: codexDialogPause,
 		HomeBudget:  n.codexHomeListBudget,
@@ -622,7 +612,7 @@ func (n *Node) waitCodexThread(ctx context.Context, pane, cwd, prompt string, be
 		StallError: func(message string) error {
 			return &rpc.Error{Code: proto.CodeAgentStartStalled, Message: message}
 		},
-	})
+	}
 }
 
 func (n *Node) leafFirstMessageRollouts(home string, by time.Time) []codexstart.Rollout {
@@ -634,12 +624,6 @@ func (n *Node) leafFirstMessageRollouts(home string, by time.Time) []codexstart.
 	return out
 }
 
-// codexTrustKeys are the keys that answer Codex's folder trust dialog by trusting the folder, nil when the screen does
-// not show that dialog with its cursor. The dialog is known by its question asking about trust (0.163 and 0.167 "Trust
-// this folder?", 0.153 "Do you trust the contents of this directory?"), and the option to pick by what it says
-// ("Trust and continue", "Yes, continue"), not by its number or the other option's label: 0.167 has "2. Back to Agent
-// Command Center" where 0.163 had "2. Quit". The cursor is walked to it and enter picks it. Only the question counts:
-// an approval's command above its "Yes, proceed" may say trust too.
 func codexTrustKeys(text string) []string { return codexstart.TrustKeys(text) }
 
 // codexNotLoggedIn is the refusal of a start that met Codex's sign-in screen (codexstart.SignInScreen). Its code is what the hub words in the user's language and counts as the launcher's sign-in (launcher health's auth), never as a stalled start.
@@ -649,9 +633,7 @@ func codexNotLoggedIn() error {
 
 const codexHooksReviewReason = "hooks_review"
 
-// codexHooksReview is the refusal of a fresh start paused on Codex's native
-// "Hooks need review" prompt before the composer. Persona never trusts or
-// skips hooks on the user's behalf.
+// codexHooksReview is the fallback when a paused start cannot be resumed.
 func codexHooksReview(ctx context.Context) error {
 	return refusal(proto.CodeAgentStartStalled, i18n.T(i18n.From(ctx), "node-codex-start.hooks_review"), map[string]any{"reason": codexHooksReviewReason})
 }
@@ -809,10 +791,10 @@ func codexRunnerPorts() codexstart.RunnerPorts {
 		OpGuardCarrier:         func() string { return secgate.OpGuardBinCarrierEnv },
 		OpGuardBinDir:          secgate.OpGuardBinDir,
 		NodeDataDir:            nodeclient.DataDir,
-		ModelSourceEnv:         modelSourceEnvironment,
-		AdoptSourceHosts:       adoptSourceHosts,
+		ModelSourceEnv:         modelswitch.ModelSourceEnvironment,
+		AdoptSourceHosts:       modelswitch.AdoptSourceHosts,
 		EnvNames:               envNames,
-		CodexModelSource:       codexModelSource,
+		CodexModelSource:       modelswitch.CodexModelSource,
 		GuardSymlinks:          guardCodexWritableSymlinks,
 		IdentityDataDir:        identity.DataDir,
 		InnerSandboxReason:     codexInnerReason,

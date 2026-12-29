@@ -76,7 +76,7 @@ func ClearRelayAttempt[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt, m.DoubtedAt, m.LookAfter = time.Time{}, time.Time{}, time.Time{}
 	m.Looks, m.ConfirmFails, m.DeliveryQueued, m.ConfirmPending = 0, 0, false, false
 	m.ScanFrom, m.ScanThrough, m.ReadFailures = 0, 0, 0
-	m.CancellationCount, m.RetryStopped = 0, false
+	m.CancellationCount, m.RetryStopped, m.UnreadableTold = 0, false, false
 }
 
 // AttemptWaitKey describes why the queue is waiting for this attempt.
@@ -135,7 +135,7 @@ func SaveCheck[R, C any](head, m *db.RelayMessage[R, C]) {
 	head.Looks, head.LookAfter, head.ConfirmFails = m.Looks, m.LookAfter, m.ConfirmFails
 	head.DeliveryQueued, head.ConfirmPending = m.DeliveryQueued, m.ConfirmPending
 	head.ScanFrom, head.ScanThrough, head.ReadFailures = m.ScanFrom, m.ScanThrough, m.ReadFailures
-	head.CancellationCount = m.CancellationCount
+	head.CancellationCount, head.UnreadableTold = m.CancellationCount, m.UnreadableTold
 }
 
 // NormalizeTimes compares attempts by instant after JSON round trips.
@@ -149,16 +149,4 @@ func NormalizeTimes[R, C any](m *db.RelayMessage[R, C]) {
 	m.TriedAt = m.TriedAt.Round(0).UTC()
 	m.LookAfter = m.LookAfter.Round(0).UTC()
 	m.DoubtedAt = m.DoubtedAt.Round(0).UTC()
-}
-
-// FirstDoubt pins the start of the verification window across attempts.
-func FirstDoubt(times *map[string]time.Time, id string, at time.Time) time.Time {
-	if *times == nil {
-		*times = make(map[string]time.Time)
-	}
-	if first, ok := (*times)[id]; ok {
-		return first
-	}
-	(*times)[id] = at
-	return at
 }

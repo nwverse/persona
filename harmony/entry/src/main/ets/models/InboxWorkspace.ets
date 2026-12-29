@@ -1,9 +1,12 @@
 import { util } from '@kit.ArkTS';
 import { ClientModel } from './ClientModel';
+import { InboxMailComposeSnapshot, InboxMailDraft } from './InboxMailDraft';
+import { InboxDraftStore, InboxReplyChoice } from './InboxDraftStore';
 import { HubRepository, segment } from './HubRepository';
 import { MutationRecord } from './MutationStore';
 import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
+import { OperationSlot } from '../core/OperationSlot';
 import type { ThreadChat, ThreadMessage } from '../core/ConnectorThread';
 import type {
   ExternalEntityDisplayInfo,
@@ -47,6 +50,7 @@ import type {
   InboxHandoffTarget,
   InboxItemTarget,
   InboxMergeReply,
+  InboxSkipEntry,
   InboxMute,
   InboxParentRef,
   InboxParentUpdateResult,
@@ -122,6 +126,14 @@ import {
   resolveRememberedHandoffTarget,
   serializeInboxHandoffQueueRequest
 } from '../core/InboxActions';
+import type { InboxRetryBatch, InboxRetryRowLike, InboxRetrySummary } from '../core/InboxBulkRetry';
+import {
+  buildInboxRetryBatches,
+  INBOX_BULK_RETRY_BATCH_SIZE,
+  inboxRetryRequestManagerHeaders,
+  isInboxItemRetryable,
+  summarizeInboxBulkRetry
+} from '../core/InboxBulkRetry';
 import type {
   InboxFiledItemLike,
   InboxFolderCountSummary,
@@ -159,7 +171,6 @@ import {
   isDeliveredUnknown,
   isEligibleInboxSenderDetail,
   isEligibleSenderSource,
-  outboundSenderErrorKey,
   OutboundSendersCache,
   parseOutboundMentions,
   pickAvailableSenderKey,
@@ -188,6 +199,93 @@ import {
   primaryConfirmedLinkedTask,
   resolveInboxFollowTarget
 } from '../core/TasksKernel';
+import type { InboxHttpErrorInput, InboxSourceOption } from '../core/InboxMessageHelpers';
+import {
+  addressLabel,
+  buildHandoffMachineInput,
+  buildHandoffSessionInput,
+  buildInboxDraftStorageKey,
+  buildInboxMessagePagePath,
+  buildInboxReplyDraftPayload,
+  buildMessageMediaPath,
+  buildReferenceDetailPayload,
+  buildTasksKernelRosterEntry,
+  collectInboxLabelChoicesFromData,
+  computeInboxReadFlushPlan,
+  decodeInboxMailFields,
+  decodeInboxMessageFields,
+  extractAttachmentMime,
+  genericConversationFromData,
+  htmlToText,
+  INBOX_MAX_IMAGE_UPLOAD_BYTES,
+  INBOX_MAX_MAIL_ATTACHMENT_BYTES,
+  INBOX_NOISE_REVIEW_WINDOW_MS,
+  INBOX_SOURCE_LABEL_PREFIX,
+  INBOX_SOURCE_LABELS_FEATURE,
+  INBOX_TIERS,
+  inboxDisplaySourceLabel,
+  inboxJsonNull,
+  inboxLineKeyFromData,
+  inboxQuestionPreview,
+  inboxRowMatchesFilters,
+  inboxRowSourceLabel,
+  inboxSourceGroupFromData,
+  inboxSourceGroupOrder,
+  inboxSourceLabelFilter,
+  inboxTier,
+  inboxTierLabel,
+  inboxTimeGroupFromData,
+  inboxTimeOrder,
+  isDataDone,
+  isDataWaiting,
+  isFoldedNoiseInReviewWindow,
+  isMeaningfulInboxTimestamp,
+  isTodoReferenceKind,
+  isValidAttachmentDraft,
+  itemSourceFromData,
+  managerQuery,
+  messagingSource,
+  numberArray,
+  parseAddressField,
+  parseFilterAccountAddresses,
+  parseInboxSourceOptions,
+  resolveInboxAccountName,
+  resolveInboxErrorCode,
+  resolveInboxMailRecipient,
+  resolveInboxReplyAccountLabel,
+  resolveInboxReplyRecipient,
+  resolveInboxSourceName,
+  resolveInboxTaskLinkErrorMessage,
+  targetRevisionFromData,
+  validEmail,
+  wireMentionsPayload
+} from '../core/InboxMessageHelpers';
+
+export type { InboxSourceOption };
+export {
+  addressLabel,
+  htmlToText,
+  INBOX_NOISE_REVIEW_WINDOW_MS,
+  INBOX_SOURCE_LABEL_PREFIX,
+  INBOX_SOURCE_LABELS_FEATURE,
+  inboxDisplaySourceLabel,
+  inboxRowSourceLabel,
+  inboxSourceLabelFilter,
+  inboxTier,
+  inboxTierLabel,
+  isFoldedNoiseInReviewWindow,
+  isMeaningfulInboxTimestamp,
+  parseInboxSourceOptions
+};
+
+// A proposal belongs to the editor snapshot that requested it. Only the explicit
+// accept action may transfer its text, mentions and document edits into the draft.
+export interface InboxReplyPreview extends InboxDraftResult {
+  readonly mentions: OutboundMention[];
+  readonly current: () => boolean;
+}
+
+type InboxActionFeedback = 'inbox' | 'policies' | 'mutes';
 
 interface ActiveSenderTarget {
   readonly kind: 'inbox' | 'messaging';
@@ -196,24 +294,30 @@ interface ActiveSenderTarget {
   readonly prefix: string;
 }
 
-function wireMentionsPayload(mentions: readonly OutboundMention[]): Record<string, Object>[] {
-  const out: Record<string, Object>[] = [];
-  for (let i = 0; i < mentions.length; i++) {
-    const entry: Record<string, Object> = {};
-    entry['ref'] = mentions[i].ref;
-    entry['name'] = mentions[i].name;
-    out.push(entry);
+function toHttpErrorInput(error: Error): InboxHttpErrorInput {
+  if (error instanceof HttpFailure) {
+    return {
+      isHttpFailure: true,
+      status: error.status,
+      code: error.code,
+      rawBody: error.rawBody,
+      message: error.message,
+      userMessage: error.userMessage,
+      resultPending: error.resultPending,
+      resultUnknown: error.resultUnknown
+    };
   }
-  return out;
+  return {
+    isHttpFailure: false,
+    status: 0,
+    code: '',
+    rawBody: '',
+    message: error.message || '',
+    userMessage: '',
+    resultPending: false,
+    resultUnknown: false
+  };
 }
-
-function inboxJsonNull(): Object { return Wire.parse('{"value":null}')['value']; }
-
-const MAX_MESSAGE_PAGE: number = 50;
-const MAX_UPLOAD_BYTES: number = 32 * 1024 * 1024;
-const MAX_MAIL_ATTACHMENT_BYTES: number = 25 * 1024 * 1024;
-const MAX_IMAGE_PIXELS: number = 40000000;
-const MAX_IMAGE_EDGE: number = 8192;
 
 interface OwnerSnapshot {
   client: ClientModel;
@@ -221,12 +325,15 @@ interface OwnerSnapshot {
   generation: number;
   scope: string;
   pageRevision: number;
+  detailRequest?: number;
+  detailEntry?: ResourceRow;
   rowKey: string;
   managerId: string;
   groupId: string;
 }
 
 export class InboxMessage {
+  readonly viewport: number;
   id: string = '';
   position: string = '';
   sender: string = '';
@@ -235,21 +342,16 @@ export class InboxMessage {
   state: string = '';
   privateMessage: boolean = false;
   raw: string = '{}';
-  constructor(data: Record<string, Object> = {}) {
-    this.id = Wire.text(data, 'id');
-    const position = data['position'];
-    this.position = typeof position === 'string' ? position as string : typeof position === 'number' ? String(position) : '';
-    const sender = Wire.object(data, 'sender');
-    this.sender = Wire.text(sender, 'name', Wire.text(data, 'sender_name'));
-    this.mine = Wire.bool(data, 'mine', Wire.bool(data, 'is_mine'));
-    this.text = Wire.text(data, 'text');
-    this.state = Wire.text(data, 'state');
-    this.privateMessage = Wire.bool(data, 'private');
-    if (this.privateMessage && Wire.text(data, 'private_text')) this.text = Wire.text(data, 'private_text');
-    if (!this.text) this.text = Wire.rows(data, 'parts').map((part: Record<string, Object>) => {
-      const kind = Wire.text(part, 'kind');
-      return Wire.text(part, 'text', kind === 'emoji' ? Wire.text(part, 'key') : '');
-    }).join('');
+  constructor(data: Record<string, Object> = {}, viewport: number = 0) {
+    this.viewport = viewport;
+    const decoded = decodeInboxMessageFields(data);
+    this.id = decoded.id;
+    this.position = decoded.position;
+    this.sender = decoded.sender;
+    this.mine = decoded.mine;
+    this.text = decoded.text;
+    this.state = decoded.state;
+    this.privateMessage = decoded.privateMessage;
     this.raw = JSON.stringify(data);
   }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
@@ -269,11 +371,12 @@ export class InboxMailMessage {
   attachments: Record<string, Object>[] = [];
   raw: string = '{}';
   constructor(data: Record<string, Object> = {}) {
-    this.accountId = Wire.text(data, 'account_id'); this.mailbox = Wire.text(data, 'mailbox', 'INBOX');
-    this.uid = Wire.number(data, 'uid'); this.messageId = Wire.text(data, 'message_id'); this.subject = Wire.text(data, 'subject');
-    this.from = addressLabel(Wire.object(data, 'from')); this.to = Wire.rows(data, 'to').map((item: Record<string, Object>) => addressLabel(item)).join(', ');
-    this.date = Wire.text(data, 'date'); this.text = Wire.text(data, 'text'); this.html = Wire.text(data, 'html');
-    this.attachments = Wire.rows(data, 'attachments'); this.raw = JSON.stringify(data);
+    const decoded = decodeInboxMailFields(data);
+    this.accountId = decoded.accountId; this.mailbox = decoded.mailbox;
+    this.uid = decoded.uid; this.messageId = decoded.messageId; this.subject = decoded.subject;
+    this.from = decoded.from; this.to = decoded.to;
+    this.date = decoded.date; this.text = decoded.text; this.html = decoded.html;
+    this.attachments = decoded.attachments; this.raw = JSON.stringify(data);
   }
   data(): Record<string, Object> { return Wire.parse(this.raw); }
   bodyText(): string { return this.text || htmlToText(this.html); }
@@ -296,196 +399,42 @@ export interface InboxAttachmentContent {
   mime: string;
 }
 
-export class InboxMailComposeSnapshot {
-  accountId: string = '';
-  to: string = '';
-  cc: string = '';
-  bcc: string = '';
-  subject: string = '';
-  text: string = '';
-  operationId: string = '';
-  constructor(accountId: string, to: string, cc: string, bcc: string, subject: string, text: string, operationId: string) {
-    this.accountId = accountId; this.to = to; this.cc = cc; this.bcc = bcc; this.subject = subject; this.text = text; this.operationId = operationId;
-  }
-}
-
-export function addressLabel(address: Record<string, Object>): string {
-  const name = Wire.text(address, 'name'), email = Wire.text(address, 'email');
-  return name && name !== email ? name + ' <' + email + '>' : email || name;
-}
-
-export function htmlToText(html: string): string {
-  if (!html) return '';
-  return html.replace(/<\s*br\s*\/?\s*>/gi, '\n').replace(/<\s*\/p\s*>/gi, '\n\n')
-    .replace(/<\s*\/div\s*>/gi, '\n').replace(/<[^>]*>/g, ' ')
-    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>')
-    .replace(/&quot;/gi, '"').replace(/&#39;/gi, "'").replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-}
-
-function numberArray(record: Record<string, Object>, key: string): number[] {
-  const value = record[key];
-  if (!Array.isArray(value)) return [];
-  return (value as Object[]).map((item: Object) => typeof item === 'number' ? item as number : typeof item === 'string' && /^\d+$/.test(item as string) ? Number(item as string) : 0)
-    .filter((item: number) => Number.isSafeInteger(item) && item > 0);
-}
-
-function query(values: Record<string, string>): string {
-  const out: string[] = [];
-  Object.keys(values).forEach((key: string) => { if (values[key] !== '') out.push(encodeURIComponent(key) + '=' + encodeURIComponent(values[key])); });
-  return out.length ? '?' + out.join('&') : '';
-}
-
-function managerQuery(managerId: string, values: Record<string, Object> = Wire.payload([], [])): string {
-  const all: Record<string, string> = {};
-  if (managerId) all['manager'] = managerId;
-  Object.keys(values).forEach((key: string) => { const value = Wire.text(values, key); if (value) all[key] = value; });
-  return query(all);
-}
-
-function safeMessagingMedia(value: string): string {
-  if (!value || value.length > 2000 || /[\\\r\n#\u0000-\u001f]/.test(value) || value.startsWith('/') || /^https?:/i.test(value)) return '';
-  const queryAt = value.indexOf('?'), pathname = queryAt >= 0 ? value.slice(0, queryAt) : value;
-  const tail = queryAt >= 0 ? value.slice(queryAt) : '';
-  if (tail.length > 1000 || tail.includes('#') || /[\r\n\u0000-\u001f]/.test(tail)) return '';
-  if (/(?:^|[?&])(account|manager)=/i.test(tail)) return '';
-  const parts = pathname.split('/');
-  if (parts[0] === 'media' && parts.length >= 2) { /* a source media resource */ }
-  else if (parts[0] === 'messages' && parts.length >= 4 && parts[2] === 'media') { /* a message media resource */ }
-  else return '';
-  for (const part of parts) {
-    if (!part) return '';
-    let decoded = '';
-    try { decoded = decodeURIComponent(part); } catch (_) { return ''; }
-    if (!decoded || decoded === '.' || decoded === '..' || decoded.includes('/') || decoded.includes('\\')) return '';
-  }
-  return parts.map((part: string) => encodeURIComponent(decodeURIComponent(part))).join('/') + tail;
-}
-
-function isDataDone(data: Record<string, Object>): boolean {
-  if (Wire.text(data, 'done_at')) return true;
-  return Wire.text(data, 'now').trim().startsWith('done_');
-}
-function isDataWaiting(data: Record<string, Object>): boolean {
-  if (isDataDone(data)) return false;
-  const rawNow = Wire.text(data, 'now').trim();
-  if (rawNow) return rawNow === 'waiting';
-  const suggestion = Wire.object(data, 'suggestion');
-  if (Object.keys(suggestion).length > 0) return false;
-  const handling = Wire.object(data, 'handling');
-  return Wire.text(handling, 'state').trim() === 'waiting';
-}
 function done(row: ResourceRow): boolean { return isDataDone(row.readData()); }
-function mailTarget(row: ResourceRow): Record<string, Object> { return Wire.object(Wire.parse(row.raw), 'reply_target'); }
-function isTodoReference(row: ResourceRow): boolean { return row.kind === 'todo_source' || row.kind === 'todo_thread'; }
-function messagingSource(channel: string): string {
-  const value = channel.trim().toLowerCase();
-  return value === 'feishu' ? 'lark' : value;
-}
+function isTodoReference(row: ResourceRow): boolean { return isTodoReferenceKind(row.kind); }
 function targetRevision(row: ResourceRow, detail: Record<string, Object>): string {
-  const mail = Wire.object(detail, 'mail'), target = Wire.object(detail, 'reply_target');
-  const conversation = Wire.object(detail, 'conversation'), lark = Wire.object(detail, 'lark');
-  const connector = Wire.object(detail, 'connector');
-  return JSON.stringify([row.manager, Wire.text(detail, 'source', Wire.text(row.data(), 'source')), Wire.text(detail, 'account', Wire.text(row.data(), 'account')),
-    Wire.text(mail, 'account_id'), Wire.text(mail, 'mailbox'), Wire.identifier(target, 'uid'), Wire.text(target, 'version'),
-    Wire.text(conversation, 'source'), Wire.text(conversation, 'id'), Wire.identifier(lark, 'feed_id'), Wire.text(lark, 'thread_kind'),
-    Wire.identifier(lark, 'reply_to'), Wire.text(connector, 'reply_to'), Wire.bool(connector, 'can_reply'), Wire.text(row.data(), 'version'),
-    row.kind, row.session, Wire.text(row.data(), 'channel'), Wire.text(row.data(), 'chat_id'), Wire.text(row.data(), 'message_id'),
-    Wire.text(row.data(), 'anchor'), Wire.text(row.data(), 'thread_id'), Wire.text(row.data(), 'root_message_id')]);
+  return targetRevisionFromData({ manager: row.manager, kind: row.kind, session: row.session, data: row.data() }, detail);
 }
-
 function genericConversation(detail: Record<string, Object>, row: ResourceRow): Record<string, Object> {
-  const conversation = Wire.object(detail, 'conversation');
-  return Object.keys(conversation).length ? conversation : Wire.object(row.data(), 'conversation');
+  return genericConversationFromData(detail, row.data());
 }
-
 function itemSource(row: ResourceRow, detail: Record<string, Object> = row.readData()): string {
-  const source = Wire.text(detail, 'source', Wire.text(row.readData(), 'source'));
-  if (source) return source==='feishu' ? 'lark' : source;
-  if (Object.keys(Wire.object(detail, 'mail')).length) return 'mail';
-  if (Object.keys(Wire.object(detail, 'lark')).length) return 'lark';
-  return Object.keys(Wire.object(detail, 'connector')).length ? 'connector' : '';
-}
-
-/** Account and source folder as shown on both the inbox row and its detail header. */
-export const INBOX_SOURCE_LABEL_PREFIX: string = 'label:';
-export const INBOX_SOURCE_LABELS_FEATURE: string = 'inbox_source_labels';
-export const INBOX_NOISE_REVIEW_WINDOW_MS: number = 24 * 60 * 60 * 1000;
-const INBOX_MEANINGFUL_SINCE_MS: number = Date.UTC(2020, 0, 1);
-
-export interface InboxSourceOption {
-  readonly source: string;
-  readonly source_label: string;
-  readonly name: string;
-}
-
-export function isMeaningfulInboxTimestamp(value: string | number | undefined | null, nowMs: number = Date.now()): boolean {
-  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value.trim()) : Number.NaN;
-  return Number.isFinite(ms) && ms >= INBOX_MEANINGFUL_SINCE_MS && ms <= nowMs + 86_400_000;
-}
-
-/** #25965 / #26002: Folded noise keeps a 24-hour owner review window before auto-filing. */
-export function isFoldedNoiseInReviewWindow(updatedAt: string | number | undefined | null, nowMs: number = Date.now()): boolean {
-  const ms = typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt.trim()) : Number.NaN;
-  if (!isMeaningfulInboxTimestamp(ms, nowMs)) return false;
-  return nowMs - ms <= INBOX_NOISE_REVIEW_WINDOW_MS;
-}
-
-export function inboxSourceLabelFilter(source: string): string {
-  return source.startsWith(INBOX_SOURCE_LABEL_PREFIX) ? source.slice(INBOX_SOURCE_LABEL_PREFIX.length) : '';
-}
-
-export function inboxDisplaySourceLabel(data: Record<string, Object>): string {
-  const label = Wire.text(data, 'source_label');
-  if (!label) return '';
-  return Wire.text(data, 'source_label_name') || label;
-}
-
-export function parseInboxSourceOptions(raw: Object | undefined | null): InboxSourceOption[] {
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
-  const rec = raw as Record<string, Object>;
-  const list = Wire.rows(rec, 'source_options');
-  const out: InboxSourceOption[] = [];
-  for (const item of list) {
-    const slug = Wire.text(item, 'source_label');
-    if (!slug) continue;
-    out.push({
-      source: Wire.text(item, 'source'),
-      source_label: slug,
-      name: Wire.text(item, 'name') || slug
-    });
-  }
-  return out;
+  return itemSourceFromData(row.readData(), detail);
 }
 
 export function collectInboxLabelChoices(
   rows: readonly ResourceRow[],
   options: readonly InboxSourceOption[]
 ): Map<string, string> {
-  const labels = new Map<string, string>();
-  for (const row of rows) {
-    const data = row.readData();
-    const slug = Wire.text(data, 'source_label');
-    if (slug) labels.set(slug, Wire.text(data, 'source_label_name') || slug);
-  }
-  for (const option of options) {
-    if (option.source_label) {
-      labels.set(option.source_label, option.name || option.source_label);
-    }
-  }
-  return labels;
-}
-
-export function inboxRowSourceLabel(data: Record<string, Object>, source: string): string {
-  const account = Wire.text(data, 'account_name', Wire.text(data, 'account'));
-  const mailbox = Wire.text(Wire.object(data, 'mail'), 'mailbox');
-  const label = source + ' · ' + account;
-  return mailbox && mailbox.toLowerCase() !== 'inbox' ? label + ' · ' + mailbox : label;
+  return collectInboxLabelChoicesFromData(rows.map((row: ResourceRow) => row.readData()), options);
 }
 
 function updateResourceList(rows: ResourceRow[], updated: ResourceRow): ResourceRow[] {
   const index = rows.findIndex((item: ResourceRow) => item.key() === updated.key());
   if (index < 0) return rows;
   const next = rows.slice(); next[index] = updated; return next;
+}
+
+// A receipt updates existing rows only. Scan each projection once and keep
+// all unaffected row references, including the entire list on a no-op.
+function patchInboxRecords(rows: ResourceRow[], updates: Map<string, ResourceRow>): ResourceRow[] {
+  let next = rows;
+  for (let i = 0; i < rows.length; i++) {
+    const replacement = updates.get(rows[i].key());
+    if (!replacement || rows[i].matches(replacement)) continue;
+    if (next === rows) next = rows.slice();
+    next[i] = replacement;
+  }
+  return next;
 }
 
 function handoffConversation(session: Record<string, Object>, managerId: string): ResourceRow | undefined {
@@ -497,76 +446,19 @@ function handoffConversation(session: Record<string, Object>, managerId: string)
   return row;
 }
 
-const INBOX_OPEN_TIERS:string[] = ['action','working','fyi','noise'];
-const INBOX_TIERS: string[] = INBOX_OPEN_TIERS.concat(['done']);
-
-export function inboxTier(data:Record<string,Object>):string {
-  if (Wire.text(data,'done_at')) return 'done';
-  const status = Wire.text(data,'status'), tier = Wire.text(data,'tier');
-  if (INBOX_OPEN_TIERS.includes(status)) return status;
-  return ['action','fyi','noise'].includes(tier) ? tier : 'action';
+export function inboxLineKey(row: ResourceRow): string {
+  if (row.kind !== 'session') return row.key();
+  return inboxLineKeyFromData(row.kind, row.key(), row.readData());
 }
 
-export function inboxTierLabel(key:string):string {
-  if (key === 'action') return 'needs_you';
-  if (key === 'working') return 'flow_inbox_progress';
-  if (key === 'fyi') return 'flow_inbox_fyi';
-  if (key === 'done') return 'phone_inbox_done';
-  return key === 'noise' ? 'flow_inbox_collapsed' : key;
+function inboxSourceGroup(row: ResourceRow): string {
+  if (row.kind === 'session') return 'agents';
+  return inboxSourceGroupFromData(row.kind, row.readData());
 }
 
-export function inboxLineKey(row:ResourceRow):string {
-  return row.kind === 'session' ? JSON.stringify([row.key(),Wire.text(row.readData(),'inbox_interaction')]) : row.key();
-}
-
-function inboxQuestionPreview(request:Record<string,Object>):string {
-  const summary=Wire.text(request,'summary').trim(), tool=Wire.text(request,'tool_name');
-  switch (Wire.text(request,'kind')) {
-    case 'question': return Wire.text(Wire.rows(request,'questions')[0] || {},'question') || summary;
-    case 'plan': return Wire.text(request,'plan').split('\n').map((line:string) => line.trim().replace(/^[#* ]+|[#* ]+$/g,''))
-      .find((line:string) => !!line) || summary;
-    case 'permission': {
-      if (summary || tool==='secret_run' || tool==='secret_handoff') return summary;
-      const input=Wire.object(request,'tool_input');
-      for (const key of ['command','file_path','notebook_path','description','path','url','query','prompt']) {
-        const target=Wire.text(input,key).trim(); if (target) return target;
-      }
-      return tool;
-    }
-    case 'screen': return Wire.text(Wire.object(request,'dialog'),'question') || summary;
-    case 'elicitation': return Wire.text(Wire.object(request,'elicitation'),'message') || summary;
-    default: return summary;
-  }
-}
-
-function inboxSourceGroup(row:ResourceRow):string {
-  if (row.kind==='session') return 'agents';
-  const data=row.readData(), source=itemSource(row,data), account=Wire.text(data,'account');
-  if (Object.keys(Wire.object(data,'connector')).length) return 'c:'+account;
-  return source==='mail' ? 'mail:'+account : source || 'inbox';
-}
-
-// Calendar days keep local midnight boundaries across daylight-saving changes.
 function inboxTimeGroup(row: ResourceRow, now: Date): string {
   if (row.kind === 'session') return 'agents';
-  const data = row.readData();
-  const date = new Date(Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at'));
-  const ms = date.getTime();
-  if (!Number.isFinite(ms) || ms < INBOX_MEANINGFUL_SINCE_MS) return 'time:month';
-  const localDay = (value: Date): number => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / 86400000;
-  const days = localDay(now) - localDay(date);
-  if (days <= 0) return 'time:today';
-  if (days === 1) return 'time:yesterday';
-  if (days < 7) return 'time:d:' + date.getFullYear() + '-' + String(date.getMonth()+1).padStart(2,'0') + '-' + String(date.getDate()).padStart(2,'0');
-  return days < 30 ? 'time:week' : 'time:month';
-}
-
-function inboxTimeOrder(key: string): number {
-  if (key === 'agents') return 0;
-  if (key === 'time:today') return 1;
-  if (key === 'time:yesterday') return 2;
-  if (key.startsWith('time:d:')) return 3;
-  return key === 'time:week' ? 4 : 5;
+  return inboxTimeGroupFromData(row.kind, row.readData(), now);
 }
 
 export class InboxListSection {
@@ -585,6 +477,67 @@ export class InboxQuickFilter {
 export class InboxListView {
   choices:InboxQuickFilter[] = [];
   sections:InboxListSection[] = [];
+}
+
+// Selection is a snapshot of the rows the user picked, not a lookup in a
+// potentially newer list. Each new pick also has an independent object identity.
+class InboxPicks {
+  readonly scope: string;
+  readonly ids: string[];
+  readonly keys: string[] = [];
+  readonly keySet: Set<string> = new Set();
+  readonly targets: InboxItemTarget[];
+  readonly byId: Map<string, InboxItemTarget> = new Map();
+  readonly byKey: Map<string, InboxItemTarget> = new Map();
+  readonly rows: Map<string, ResourceRow> = new Map();
+  readonly rowsByKey: Map<string, ResourceRow> = new Map();
+
+  constructor(scope: string = '', targets: InboxItemTarget[] = [], snapshots?: Map<string, ResourceRow>) {
+    this.scope = scope;
+    this.targets = targets;
+    this.ids = targets.map((target: InboxItemTarget): string => target.id);
+    for (const target of targets) {
+      this.byId.set(target.id, target);
+      const row = snapshots?.get(target.id);
+      if (row) {
+        const key = row.key();
+        this.rows.set(target.id, row);
+        this.rowsByKey.set(key, row);
+        this.byKey.set(key, target);
+        this.keys.push(key);
+        this.keySet.add(key);
+      }
+    }
+  }
+}
+
+// A list read can supersede another list read without superseding metadata.
+// Each independently throttled projection owns its request and successful age.
+class InboxRefreshWindow {
+  private readonly interval: number;
+  private sequence: number = 0;
+  private running: boolean = false;
+  private stale: boolean = false;
+  private refreshed: number = 0;
+
+  constructor(interval: number) { this.interval = interval; }
+  invalidate(): void { this.sequence++; this.running = false; this.refreshed = 0; }
+  retry(): void { this.stale = true; }
+
+  async run(force: boolean, valid: () => boolean, load: (current: () => boolean) => Promise<void>): Promise<void> {
+    if (!force && (this.running || this.refreshed > 0 && Date.now() - this.refreshed < this.interval)) return;
+    const request = ++this.sequence;
+    const current = (): boolean => request === this.sequence && valid();
+    this.running = true;
+    this.stale = false;
+    this.refreshed = 0;
+    try {
+      await load(current);
+      if (current() && !this.stale) this.refreshed = Date.now();
+    } finally {
+      if (request === this.sequence) this.running = false;
+    }
+  }
 }
 
 @ObservedV2
@@ -614,12 +567,13 @@ export class InboxWorkspace {
   @Trace historyEnded: boolean = false;
   private historyBefore: string = '';
   private historyBeforeID: string = '';
-  private historyRevision: number = 0;
+  private readonly historySlot: OperationSlot = new OperationSlot((busy: boolean): void => { this.historyBusy = busy; });
   @Trace search: string = '';
   @Trace loading: boolean = false;
   @Trace detailLoading: boolean = false;
   @Trace feedLoading: boolean = false;
   @Trace error: string = '';
+  @Trace errorSource: 'main' | 'done' | '' = '';
   @Trace writeState: string = '';
   private writeOutbound: boolean = false;
   @Trace replyDraft: string = '';
@@ -637,17 +591,26 @@ export class InboxWorkspace {
   @Trace mailReadUids: number[] = [];
   @Trace mailAccounts: Record<string, Object>[] = [];
   @Trace mailComposeOpen: boolean = false;
-  @Trace mailComposeBusy: boolean = false;
-  @Trace mailComposeReady: boolean = false;
-  @Trace mailComposeBlocked: boolean = false;
-  @Trace mailComposeState: string = 'draft';
-  @Trace mailComposeAccount: string = '';
-  @Trace mailComposeTo: string = '';
-  @Trace mailComposeCc: string = '';
-  @Trace mailComposeBcc: string = '';
-  @Trace mailComposeSubject: string = '';
-  @Trace mailComposeText: string = '';
-  @Trace mailComposeError: string = '';
+  @Trace private mailEditor: InboxMailDraft | undefined = undefined;
+  @Trace private mailAccountsLoading: boolean = false;
+  @Trace private mailError: string = '';
+  private mailSession: number = 0;
+  private mailOwner: OwnerSnapshot | undefined = undefined;
+  private detachedMailWrites: Promise<void> = Promise.resolve();
+  get mailComposeBusy(): boolean {
+    const editor = this.mailEditor;
+    return this.mailAccountsLoading || !!editor && (editor.busy || !editor.ready && !editor.error);
+  }
+  get mailComposeReady(): boolean { return !!this.mailEditor?.ready; }
+  get mailComposeBlocked(): boolean { return !!this.mailEditor?.blocked(); }
+  get mailComposeState(): string { return this.mailEditor?.state || 'draft'; }
+  get mailComposeAccount(): string { return this.mailEditor?.accountId || ''; }
+  get mailComposeTo(): string { return this.mailEditor?.to || ''; }
+  get mailComposeCc(): string { return this.mailEditor?.cc || ''; }
+  get mailComposeBcc(): string { return this.mailEditor?.bcc || ''; }
+  get mailComposeSubject(): string { return this.mailEditor?.subject || ''; }
+  get mailComposeText(): string { return this.mailEditor?.text || ''; }
+  get mailComposeError(): string { return this.mailEditor?.error || this.mailError; }
   @Trace mailTranslation: Record<string, Object> = {};
   @Trace translatedMailUid: number = 0;
   @Trace translationError: string = '';
@@ -693,8 +656,17 @@ export class InboxWorkspace {
   @Trace connectorThreadUnavailable: boolean = false;
   @Trace triageStatus: InboxTriageStatus | null = null;
   @Trace selecting: boolean = false;
-  @Trace selectedIds: string[] = [];
+  @Trace private picks: InboxPicks = new InboxPicks();
+  private pickRevisionCounter: number = 0;
+  private liveRowIndexItems: readonly ResourceRow[] | undefined = undefined;
+  private liveRowsByKey: Map<string, ResourceRow> = new Map();
+  private retryableLiveKeys: Set<string> = new Set();
+  get selectedIds(): string[] { return this.picks.ids; }
+  set selectedIds(ids: string[]) { this.selectAllIds(ids); }
+  get pickRevision(): number { return this.pickRevisionCounter; }
   @Trace actionBusy: boolean = false;
+  @Trace retryingFailed: boolean = false;
+  @Trace listLoaded: boolean = false;
   @Trace policies: InboxPolicy[] = [];
   @Trace policiesLoading: boolean = false;
   @Trace policiesError: string = '';
@@ -704,10 +676,10 @@ export class InboxWorkspace {
   @Trace itemTree: InboxTreeData | null = null;
   @Trace itemTreeLoading: boolean = false;
   @Trace itemTreeError: string = '';
-  @Trace draftReplyLoading: boolean = false;
-  @Trace draftReplyError: string = '';
-  @Trace draftReplyAgent: Record<string, Object> = {};
-  @Trace draftReplyChanges: InboxDocChange[] = [];
+  private readonly actionSlot: OperationSlot = new OperationSlot((busy: boolean): void => { this.actionBusy = busy; });
+  private readonly policiesSlot: OperationSlot = new OperationSlot((busy: boolean): void => { this.policiesLoading = busy; });
+  private readonly mutesSlot: OperationSlot = new OperationSlot((busy: boolean): void => { this.mutesLoading = busy; });
+  private readonly treeSlot: OperationSlot = new OperationSlot((busy: boolean): void => { this.itemTreeLoading = busy; });
   @Trace pendingReplyChanges: InboxDocChange[] = [];
   @Trace listAsOf: string = '';
   @Trace lastBulkUndoIds: string[] = [];
@@ -751,13 +723,35 @@ export class InboxWorkspace {
   private visibleReadPositions: Record<string, string> = {};
   private visibleReadBadges: Record<string, number> = {};
   private readTimer: number = -1;
+  private messageViewport: number = 0;
+  private messagePageRequest: number = 0;
+  private threadScope: string = '';
+  private detailRequest: number = 0;
+  private draftRestoreRequest: number = 0;
   private listRequest: number = 0;
-  private lastMetaRefreshAt: number = 0;
-  private lastMessagingRefreshAt: number = 0;
-  private lastWaitingAgentsAt: number = 0;
+  private activeListReads: Map<HubRepository, Map<string, number>> = new Map();
+  private readonly listMetadata: InboxRefreshWindow = new InboxRefreshWindow(30000);
+  private readonly messagingMetadata: InboxRefreshWindow = new InboxRefreshWindow(30000);
+  private readonly waitingMetadata: InboxRefreshWindow = new InboxRefreshWindow(10000);
+  private forceListMetadata: boolean = true;
   private lastMetaOwnerKey: string = '';
   private draftWrite: Promise<void> = Promise.resolve();
-  private composeWrite: Promise<void> = Promise.resolve();
+  private replyStore: InboxDraftStore | undefined = undefined;
+  private replyRevision: number = 0;
+  private replyEditorId: string = '';
+  private replyChangesTarget: string = '';
+  private stopReplyListener: (() => void) | undefined;
+  @Trace private replySending: boolean = false;
+  private replyReload: Promise<void> = Promise.resolve();
+  @Trace replyDraftChoices: InboxReplyChoice[] = [];
+  @Trace choosingReplyDraft: boolean = false;
+  private openSeq: number = 0;
+  private generatedDraftSeq: number = 0;
+  private draftCommitSeq: number = 0;
+  private get composeWrite(): Promise<void> {
+    const editor = this.mailEditor;
+    return editor ? Promise.all([this.detachedMailWrites, editor.flushed()]).then((): void => {}) : this.detachedMailWrites;
+  }
   private currentSource: string = '';
   private currentConversation: string = '';
   private currentAccount: string = '';
@@ -782,57 +776,77 @@ export class InboxWorkspace {
     this.sendersCache = new OutboundSendersCache(now);
   }
 
+  private retireInboxOperations(): void {
+    this.historySlot.invalidate();
+    this.actionSlot.invalidate();
+    this.retryingFailed = false;
+    this.policiesSlot.invalidate();
+    this.mutesSlot.invalidate();
+    this.treeSlot.invalidate();
+  }
+
   setSourceFilter(value: string, forceReset: boolean = false): void {
     const next = (value || '').trim() || 'all';
     if (!forceReset && this.sourceFilter === next) return;
     this.sourceFilter = next;
-    this.historyRevision++;
-    this.historyBusy = false;
+    this.historySlot.invalidate();
     this.historyEnded = false;
     this.historyBefore = '';
     this.historyBeforeID = '';
     this.doneItems = [];
+    if (this.errorSource === 'done') {
+      this.error = '';
+      this.errorSource = '';
+    }
   }
 
   private matchesRowFilters(row: ResourceRow, query: string, mentionLabel: string, nowMs: number): boolean {
     const data = row.readData();
-    const source = itemSource(row, data);
-    const account = Wire.text(data, 'account');
-    if (!this.kindMatches(data, mentionLabel)) return false;
-    if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) return false;
-    const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
-    if (selectedLabel) {
-      if (Wire.text(data, 'source_label') !== selectedLabel) return false;
-    } else if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
-      !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data, 'connector')).length > 0)) {
-      return false;
-    }
-    if (this.accountFilter !== 'all' && account !== this.accountFilter) return false;
-    if (query && ![row.title, row.detail, Wire.text(data, 'sender'), Wire.text(data, 'where'), Wire.text(data, 'preview'), Wire.text(data, 'account_name')].join(' ').toLocaleLowerCase().includes(query)) {
-      return false;
-    }
-    const tier = inboxTier(data);
-    const rawNoiseAt = Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at');
-    if (
-      tier === 'noise' &&
-      !query &&
-      Object.keys(Wire.object(data, 'suggestion')).length === 0 &&
-      isMeaningfulInboxTimestamp(rawNoiseAt, nowMs) &&
-      !isFoldedNoiseInReviewWindow(rawNoiseAt, nowMs)
-    ) {
-      return false;
-    }
-    return true;
+    return inboxRowMatchesFilters({
+      rowTitle: row.title,
+      rowDetail: row.detail,
+      rowData: data,
+      kindFilter: this.kindFilter,
+      folderFilter: this.folderFilter,
+      matchesFolder: this.folderFilter ? matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter) : true,
+      sourceFilter: this.sourceFilter,
+      accountFilter: this.accountFilter,
+      query,
+      mentionLabel,
+      nowMs
+    });
   }
 
-  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date()): InboxItemTarget[] {
+  isLocalInboxRow(row: ResourceRow): boolean {
+    if (row.kind !== 'inbox' || !row.id) return false;
+    const profile = this.client?.profile;
+    if (!profile) return true;
+    return (!row.manager || row.manager === profile.manager) && (!row.group || row.group === profile.id);
+  }
+
+  isLocalInboxItem(item: Record<string, Object>): boolean {
+    const profile = this.client?.profile;
+    if (!profile) return true;
+    const manager = Wire.text(item, 'manager') || Wire.text(item, 'manager_id');
+    const group = Wire.text(item, 'group');
+    return (!manager || manager === profile.manager) && (!group || group === profile.id);
+  }
+
+  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date(),
+    presented?: readonly ResourceRow[]): InboxItemTarget[] {
     const query = this.search.trim().toLocaleLowerCase();
     const nowMs = now.getTime();
     const out: InboxItemTarget[] = [];
-    for (const row of this.items) {
-      if (row.kind !== 'inbox' || done(row)) continue;
+    const seen = new Set<string>();
+    const source = presented !== undefined ? presented : this.items;
+    for (const row of source) {
+      if (row.kind !== 'inbox' || done(row) || seen.has(row.id)) continue;
+      // /bulk is manager-scoped. The same item ID can appear in another
+      // manager's projection and must not supply the local target's version.
+      if (!this.isLocalInboxRow(row)) continue;
       if (inboxTier(row.readData()) !== tier) continue;
-      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      if (presented === undefined && !this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      seen.add(row.id);
       out.push(this.itemTargetFor(row));
     }
     return out;
@@ -843,16 +857,6 @@ export class InboxWorkspace {
     if (!previous && next) { this.beforeSearch = this.statusFilter; this.statusFilter = 'all'; }
     if (previous && !next) { this.statusFilter = this.beforeSearch || 'action'; this.beforeSearch = ''; }
     this.search = value;
-  }
-
-  private kindMatches(data:Record<string,Object>,mentionLabel:string):boolean {
-    if (!this.kindFilter) return true;
-    const kind=Wire.text(data,'kind');
-    if (this.kindFilter==='agent') return false;
-    if (kind===this.kindFilter) return true;
-    if (this.kindFilter==='group') return kind==='bot';
-    return this.kindFilter==='mention' && (kind==='doc' || kind==='moment' &&
-      (Wire.bool(data,'mentioned') || !!mentionLabel && Wire.text(data,'kind_label')===mentionLabel));
   }
 
   listView(mentionLabel:string='', requestLabel:(row:ResourceRow)=>string=() => '', byTime:boolean=false, now:Date=new Date()):InboxListView {
@@ -892,7 +896,7 @@ export class InboxWorkspace {
             }
             if (groups.size > 1) section.groups = Array.from(groups.values()).sort((a:InboxListSection,b:InboxListSection) =>
               byTime ? inboxTimeOrder(a.key) - inboxTimeOrder(b.key) || b.key.localeCompare(a.key) :
-                this.sourceGroupOrder(a.key) - this.sourceGroupOrder(b.key));
+                inboxSourceGroupOrder(a.key) - inboxSourceGroupOrder(b.key));
           }
           result.sections.push(section);
         }
@@ -900,12 +904,6 @@ export class InboxWorkspace {
     }
     result.choices.push(new InboxQuickFilter('all',0));
     return result;
-  }
-  private sourceGroupOrder(key:string):number {
-    if (key==='agents') return 0;
-    if (key==='lark' || key==='feishu') return 1;
-    if (key.startsWith('mail:')) return 2;
-    return 3;
   }
   get filteredItems():ResourceRow[] {
     // Legacy callers may explicitly request every open row in the Hub's list order.
@@ -922,17 +920,22 @@ export class InboxWorkspace {
     const row=ResourceRow.from(data,'inbox'); if (!row.manager) row.manager = owner.managerId; return row;
   }
   async loadOlderDone():Promise<void> {
-    if (this.historyBusy || this.historyEnded || this.referenceMode) return;
+    if (this.historySlot.busy || this.historyEnded || this.referenceMode) return;
     let owner:OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return; }
-    const rev = this.historyRevision;
-    const admit = ():boolean => this.owns(owner,false) && this.historyRevision === rev;
+    try { owner = this.captureScope(); } catch (error) {
+      this.error = this.errorCode(error as Error);
+      this.errorSource = 'done';
+      return;
+    }
     const query = Wire.payload(['sources','limit'],['all','100']);
     const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
     if (selectedLabel) query['source_label'] = selectedLabel;
     else if (this.sourceFilter !== 'all' && this.sourceFilter !== 'connector') query['source'] = this.sourceFilter;
     if (this.historyBefore && this.historyBeforeID) { query['before']=this.historyBefore; query['before_id']=this.historyBeforeID; }
-    this.historyBusy = true;
+    const ticket = this.historySlot.begin();
+    const admit = (): boolean => this.historySlot.owns(ticket) && this.owns(owner, false);
+    this.error = '';
+    this.errorSource = '';
     try {
       const result = await owner.repo.call('/api/v1/inbox/done' + managerQuery(owner.managerId,query));
       if (!admit()) return;
@@ -947,9 +950,12 @@ export class InboxWorkspace {
     } catch (error) {
       if (admit()) {
         if (error instanceof HttpFailure && [404,501].includes(error.status)) this.historyEnded=true;
-        else this.error=this.errorCode(error as Error);
+        else {
+          this.error = this.errorCode(error as Error);
+          this.errorSource = 'done';
+        }
       }
-    } finally { if (admit()) this.historyBusy=false; }
+    } finally { this.historySlot.finish(ticket); }
   }
   private async readWaitingAgents(owner:OwnerSnapshot,current:() => boolean):Promise<void> {
     if (!owner.client.sessions?.length) { if (current()) this.waitingAgents=[]; return; }
@@ -979,8 +985,7 @@ export class InboxWorkspace {
       }
       this.waitingAgents=found.sort((a:ResourceRow,b:ResourceRow) =>
         (Date.parse(Wire.text(a.readData(),'inbox_asked_at')) || 0)-(Date.parse(Wire.text(b.readData(),'inbox_asked_at')) || 0));
-      if (current()) this.lastWaitingAgentsAt = Date.now();
-    } catch (_) { if (current()) { this.waitingAgents=[]; this.lastWaitingAgentsAt = 0; } }
+    } catch (_) { if (current()) { this.waitingAgents=[]; this.waitingMetadata.retry(); } }
   }
   private async readDoneDays(owner:OwnerSnapshot,current:() => boolean):Promise<void> {
     try {
@@ -988,7 +993,10 @@ export class InboxWorkspace {
       const result = await owner.repo.call('/api/v1/inbox/done/days' + managerQuery(owner.managerId,Wire.payload(['sources','tz'],['all',zone])));
       if (current()) this.haveDoneDays=Wire.rows(result,'days').some((day:Record<string,Object>) =>
         /^\d{4}-\d{2}-\d{2}$/.test(Wire.text(day,'day')) && Wire.number(day,'count')>0);
-    } catch (_) { /* Older Hubs still list recent completed items in the main response. */ }
+    } catch (error) {
+      // Older Hubs list recent completed items in the main response.
+      if (current() && !(error instanceof HttpFailure && [404, 405, 501].includes(error.status))) this.listMetadata.retry();
+    }
   }
 
   labelChoices(): Map<string, string> {
@@ -1017,7 +1025,7 @@ export class InboxWorkspace {
     } catch (error) {
       // Older or offline managers still retain source_label choices from listed items.
       if (current() && !(error instanceof HttpFailure && [404, 405, 501].includes(error.status))) {
-        this.lastMetaRefreshAt = 0;
+        this.listMetadata.retry();
       }
     }
   }
@@ -1053,29 +1061,23 @@ export class InboxWorkspace {
     try {
       const result=await owner.repo.call('/api/v1/mail/accounts'+managerQuery(owner.managerId));
       if (!current()) return;
-      const names:Record<string,string>={};
-      for (const value of Wire.rows(result,'accounts')) {
-        const key=Wire.text(value,'id'), address=Wire.text(value,'email');
-        if (key) names[key]=address || Wire.text(value,'name') || key;
-      }
-      this.filterAddresses=names;
-    } catch (_) { if (current()) { this.filterAddresses={}; this.lastMetaRefreshAt = 0; } }
+      this.filterAddresses=parseFilterAccountAddresses(result);
+    } catch (_) { if (current()) { this.filterAddresses={}; this.listMetadata.retry(); } }
   }
   canComposeMail():boolean { return this.mailAllowed() && this.active && !!this.client?.connected && Object.keys(this.filterAddresses).length>0 && this.canWrite(); }
   sourceName(value: string): string {
     const label = inboxSourceLabelFilter(value);
-    if (label) return this.labelDisplayName(label);
-    if (value === 'all') return 'all';
-    if (value === 'mail') return 'mail';
-    if (value === 'lark') return 'inbox_source_lark';
-    if (value === 'connector') return 'inbox_source_generic';
-    const source = this.sourceDefinitions.find((item: Record<string, Object>) => Wire.text(item, 'id') === value);
-    return Wire.text(source || {}, 'name', value);
+    return resolveInboxSourceName(value, this.sourceDefinitions, label ? this.labelDisplayName(label) : '');
   }
   accountName(value: string): string {
     if (value === 'all') return 'all';
-    const row = this.items.find((item: ResourceRow) => Wire.text(item.readData(), 'account') === value);
-    return row ? Wire.text(row.readData(), 'account_name', value) : value;
+    for (let i = 0; i < this.items.length; i++) {
+      const data = this.items[i].readData();
+      if (Wire.text(data, 'account') === value) {
+        return resolveInboxAccountName(value, [data]);
+      }
+    }
+    return value;
   }
   isHandled(row: ResourceRow = this.selected): boolean {
     if (row.key() === this.selectedKey && Object.keys(this.detail).length > 0) {
@@ -1095,7 +1097,7 @@ export class InboxWorkspace {
   hasConversation(): boolean { return !!this.currentConversation && !!this.currentSource && (!this.isThreadReference() || this.referenceThreadLoaded); }
   canWrite(): boolean {
     if (this.hasUncertainGenericSend() || this.hasUncertainInboxReply()) return false;
-    return !this.handoffBusy && !this.attachmentBusy && !this.retryBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
+    return !this.replySending && !this.handoffBusy && !this.attachmentBusy && !this.retryBusy && !['sending', 'saving', 'pending', 'unknown'].includes(this.writeState);
   }
   canRetryHandling(): boolean {
     if (this.referenceMode || !this.selectedKey || !this.selected.id || done(this.selected)) return false;
@@ -1281,12 +1283,13 @@ export class InboxWorkspace {
   }
 
   setReplyMentions(mentions: readonly RawMentionInput[]): void {
+    this.generatedDraftSeq++;
+    this.draftCommitSeq++;
     this.replyMentions = sanitizeOutboundMentions(mentions);
+    void this.saveReplyEdit();
   }
 
-  clearReplyMentions(): void {
-    this.replyMentions = [];
-  }
+  clearReplyMentions(): void { this.setReplyMentions([]); }
 
   async syncOutboundSenders(force: boolean = false): Promise<OutboundSenderState> {
     const target = this.activeSenderTarget();
@@ -1372,6 +1375,7 @@ export class InboxWorkspace {
       Wire.bool(this.sourceStatus, 'connected') && Wire.bool(this.sourceStatus, 'signed_in');
   }
   canSendGeneric(): boolean {
+    if (this.threadRoot && (!this.threadReplyTo || this.feedLoading)) return false;
     const senderState = this.outboundSenderState();
     if (!senderState.canSend) return false;
     if (isAlternateMessagingSender(senderState, this.currentSource)) {
@@ -1387,35 +1391,39 @@ export class InboxWorkspace {
   }
   canReact(message: InboxMessage): boolean { return this.currentIsGeneric ? this.capability('reactions') && Wire.bool(message.data(), 'can_react', true) : this.isLark() && Wire.bool(message.data(), 'can_react', true); }
   mailRecipient(): string {
-    const mail = Wire.object(this.detail, 'mail'), target = Wire.object(this.detail, 'reply_target');
-    const targetUid = Wire.number(target, 'uid');
+    const targetUid = Wire.number(Wire.object(this.detail, 'reply_target'), 'uid');
     const message = this.mailMessages.find((item: InboxMailMessage) => item.uid === targetUid);
-    const from = message ? Wire.object(message.data(), 'from') : Wire.object(mail, 'from');
-    const value = addressLabel(from);
-    return value || Wire.text(this.detail, 'sender', this.selected.title);
+    return resolveInboxMailRecipient(this.detail, message ? Wire.object(message.data(), 'from') : undefined, this.selected.title);
   }
   replyAccountLabel(): string {
-    const data = this.selected.data(), mail = Wire.object(this.detail, 'mail'), conversation = genericConversation(this.detail, this.selected);
-    if (this.currentIsGeneric && this.currentAccountName) return this.currentAccountName;
-    return Wire.text(this.detail, 'account_name', Wire.text(data, 'account_name', Wire.text(mail, 'account_id', Wire.text(conversation, 'account', Wire.text(data, 'account')))));
+    return resolveInboxReplyAccountLabel(this.currentIsGeneric, this.currentAccountName, this.detail, this.selected.data());
   }
   replyRecipient(): string {
     if (this.isThreadReference()) return this.referenceThreadTitle || this.referenceThreadId;
-    const source = itemSource(this.selected, this.detail), lark = Wire.object(this.detail, 'lark'), connector = Wire.object(this.detail, 'connector');
-    if (source === 'mail') return this.mailRecipient();
-    if (Object.keys(connector).length) return Wire.text(connector, 'reply_to', Wire.text(connector, 'label', this.selected.title));
-    const conversation = genericConversation(this.detail, this.selected);
-    const destination = Wire.text(conversation, 'name', this.selected.title);
-    const replyTo = Wire.identifier(lark, 'reply_to');
-    return replyTo ? destination + ' · ' + replyTo : destination;
+    if (itemSource(this.selected, this.detail) === 'mail') return this.mailRecipient();
+    return resolveInboxReplyRecipient({
+      isThreadReference: false,
+      referenceThreadTitle: this.referenceThreadTitle,
+      referenceThreadId: this.referenceThreadId,
+      rowTitle: this.selected.title,
+      rowData: this.selected.readData(),
+      detail: this.detail,
+      mailRecipient: ''
+    });
   }
   setPendingReplyChanges(changes: InboxDocChange[]): void {
+    this.generatedDraftSeq++;
+    this.draftCommitSeq++;
     this.pendingReplyChanges = changes.slice();
+    this.replyChangesTarget = changes.length ? this.replyTargetSnapshot() : '';
+    void this.saveReplyEdit();
   }
   replyConfirmationSnapshot(text: string): string {
     const client = this.client;
     const base: Object[] = [client ? client.scope() : '', this.selected.manager, itemSource(this.selected, this.detail), this.replyAccountLabel(),
-      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text];
+      this.replyRecipient(), this.replyTargetSnapshot(), this.threadReplyTo, this.threadReply, text,
+      this.selectedKey, this.revision, client?.connectionGeneration() || 0, this.draftCommitSeq,
+      this.replyStore?.edits.capture() || 0];
     const senderState = this.outboundSenderState();
     if (senderState.hasOptions) {
       base.push(senderState.effectiveKey);
@@ -1443,6 +1451,8 @@ export class InboxWorkspace {
   private detailRow(data: Record<string, Object>, row: ResourceRow): ResourceRow {
     const next = ResourceRow.from(data, 'inbox');
     if (next.id && next.id !== row.id) throw new Error('identity_changed');
+    if (next.manager && row.manager && next.manager !== row.manager) throw new Error('identity_changed');
+    if (next.group && row.group && next.group !== row.group) throw new Error('identity_changed');
     next.id = row.id; next.group = row.group; next.manager = row.manager;
     next.machine = row.machine; next.session = row.session; return next;
   }
@@ -1455,28 +1465,35 @@ export class InboxWorkspace {
   }
 
   async open(client: ClientModel, row?: ResourceRow): Promise<void> {
-    this.revision++; this.active = true; this.client = client; this.boundRepo = undefined;
-    this.lastMetaRefreshAt = 0; this.lastMessagingRefreshAt = 0; this.lastWaitingAgentsAt = 0; this.lastMetaOwnerKey = '';
+    this.retireInboxOperations();
+    this.closeMailCompose();
+    this.revision++; this.openSeq++; this.generatedDraftSeq++; this.draftCommitSeq++; this.active = true; this.client = client; this.boundRepo = undefined;
+    this.resetListMetadata();
     this.sendersCache.clear(); this.sendersCacheScope = ''; this.clearAllUncertainClientIds();
     this.pendingRow = row ? this.cloneRow(row) : undefined;
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
-    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.sourceLabelOptions = []; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
-    this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
-    this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
+    this.error = ''; this.errorSource = ''; this.writeState = ''; this.sourceFilter = 'all'; this.sourceLabelOptions = []; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
+    this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
+    this.triageStatus = null; this.listAsOf = ''; this.listLoaded = false; this.retryingFailed = false; this.selecting = false; this.selectedIds = [];
+    this.policies = []; this.policiesError = ''; this.mutes = []; this.mutesError = '';
     this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
     this.taskLinkInFlight.clear();
     this.taskLinkBusyRevision++;
     this.clearDetailState();
-    try { this.boundRepo = client.repo(); } catch (_) { this.error = client.demo ? 'demo_unavailable' : 'offline'; return; }
+    try { this.boundRepo = client.repo(); } catch (_) { this.error = client.demo ? 'demo_unavailable' : 'offline'; this.errorSource = 'main'; return; }
     if (row) await this.openRow(row); else await this.refresh();
   }
 
   async close(): Promise<void> {
-    try { await this.draftWrite; } catch (_) { }
-    try { await this.composeWrite; } catch (_) { }
-    if (!this.active) return;
-    this.active = false; this.revision++;
-    this.lastMetaRefreshAt = 0; this.lastMessagingRefreshAt = 0; this.lastWaitingAgentsAt = 0; this.lastMetaOwnerKey = '';
+    this.retireInboxOperations();
+    const closeOpenSeq = this.openSeq;
+    this.closeMailCompose();
+    await this.draftWrite;
+    await this.composeWrite;
+    if (!this.active || this.openSeq !== closeOpenSeq) return;
+    this.active = false; this.revision++; this.generatedDraftSeq++; this.draftCommitSeq++;
+    this.listLoaded = false; this.retryingFailed = false;
+    this.resetListMetadata();
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     this.client = undefined; this.boundRepo = undefined; this.pendingRow = undefined; this.selected = new ResourceRow(); this.selectedKey = '';
@@ -1505,8 +1522,15 @@ export class InboxWorkspace {
   }
 
   onDisconnected(): void {
+    this.retireInboxOperations();
     this.interruptWrite();
-    this.revision++; this.lastMetaRefreshAt = 0; this.lastMessagingRefreshAt = 0; this.lastWaitingAgentsAt = 0; this.lastMetaOwnerKey = ''; this.boundRepo = undefined; this.error = 'offline'; this.loading = false; this.detailLoading = false; this.feedLoading = false; this.draftLoading = true; this.attachmentBusy = false; this.handoffBusy = false;
+    if (this.mailComposeOpen) {
+      this.mailSession++;
+      this.mailAccountsLoading = false;
+      this.mailAccounts = [];
+      this.mailError = 'offline';
+    }
+    this.revision++; this.resetListMetadata(); this.boundRepo = undefined; this.error = 'offline'; this.errorSource = 'main'; this.loading = false; this.detailLoading = false; this.feedLoading = false; this.draftLoading = true; this.attachmentBusy = false; this.handoffBusy = false;
     this.connectorThreadSeq++; this.connectorThreadSendSeq++; this.connectorThreadActiveKey = '';
     this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false; this.connectorThreadSending = false;
     this.taskLinkActionBusy = false; this.taskLinkActionTaskId = ''; this.taskLinkActionKind = ''; this.taskLinkInFlight.clear(); this.taskLinkBusyRevision++;
@@ -1516,6 +1540,7 @@ export class InboxWorkspace {
 
   async reconnect(row?: ResourceRow): Promise<void> {
     if (!this.active || !this.client) return;
+    this.retireInboxOperations();
     if (row && !this.selectedKey && !this.pendingRow) this.pendingRow = this.cloneRow(row);
     let repo: HubRepository;
     try { repo = this.client.repo(); }
@@ -1523,7 +1548,8 @@ export class InboxWorkspace {
     this.interruptWrite();
     this.boundRepo = repo;
     this.revision++;
-    this.lastMetaRefreshAt = 0; this.lastMessagingRefreshAt = 0; this.lastWaitingAgentsAt = 0; this.lastMetaOwnerKey = '';
+    if (this.mailComposeOpen) void this.loadComposeAccounts();
+    this.resetListMetadata();
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.visibleReadTarget = ''; this.visibleReadOwner = undefined; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     this.loading = false; this.detailLoading = false; this.feedLoading = false; this.attachmentBusy = false; this.handoffBusy = false;
@@ -1538,9 +1564,11 @@ export class InboxWorkspace {
     if (!this.selectedKey) { await this.refresh(); return; }
     const rowSnapshot = this.selected, previousTarget = targetRevision(rowSnapshot, this.detail);
     const previousDraftTarget = this.detailTargetRevision, draft = this.replyDraft, draftWasReady = this.draftReady;
+    const commitStartSeq = this.draftCommitSeq;
     let owner: OwnerSnapshot;
     try { owner = this.capture(rowSnapshot); }
     catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return; }
+    const priorDraftKey = draftWasReady ? (this.replyStore?.key || this.draftStorageKey(owner, rowSnapshot)) : '';
     this.detailLoading = true; this.draftLoading = true;
     if (this.referenceMode) {
       const previousThreadRoot = this.isThreadReference() ? '' : this.threadRoot;
@@ -1563,31 +1591,82 @@ export class InboxWorkspace {
           } else { this.threadReplyTo = ''; this.threadReply = false; }
         } else { this.threadRoot = ''; this.threadReplyTo = ''; this.threadReply = false; replyTargetChangedDuringRestore = true; }
       }
-      if (!draftWasReady) await this.restoreDraft(owner, rowSnapshot);
+      if (this.draftCommitSeq === commitStartSeq && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, this.selected))) {
+        await this.restoreDraft(owner, this.selected);
+      }
       if (!this.owns(owner)) return;
       await this.syncOutboundSenders();
-      if (!this.owns(owner)) return;
-      const currentTarget = targetRevision(this.selected, this.detail);
-      if (draftWasReady) this.replyDraft = draft;
-      const expectedTarget = this.detailTargetRevision || previousDraftTarget || (draftWasReady ? previousTarget : '');
-      this.detailTargetRevision = expectedTarget || currentTarget;
-      this.replyTargetChanged = this.replyTargetChanged || replyTargetChangedDuringRestore || (!!expectedTarget && expectedTarget !== currentTarget);
-      this.draftLoading = false;
-      if (this.draftReady && this.replyDraft && !this.replyTargetChanged) await this.persistDraft(owner, rowSnapshot, this.replyDraft);
+      await this.finishReconnectDraft(owner, priorDraftKey, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, replyTargetChangedDuringRestore);
     } else {
-      await this.loadDetail(owner, rowSnapshot);
-      if (!this.owns(owner)) return;
-      if (!draftWasReady) await this.restoreDraft(owner, rowSnapshot);
-      if (this.owns(owner)) this.draftLoading = false;
+      const completed = await this.loadDetail(owner, rowSnapshot);
+      if (!completed || !this.owns(owner)) return;
+      if (this.draftCommitSeq === commitStartSeq && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, this.selected))) {
+        await this.restoreDraft(owner, this.selected);
+      }
+      await this.finishReconnectDraft(owner, priorDraftKey, draft, draftWasReady, previousTarget, previousDraftTarget, commitStartSeq, false);
+    }
+  }
+
+  private async finishReconnectDraft(
+    owner: OwnerSnapshot,
+    priorDraftKey: string,
+    draft: string,
+    draftWasReady: boolean,
+    previousTarget: string,
+    previousDraftTarget: string,
+    commitStartSeq: number,
+    replyTargetChangedDuringRestore: boolean
+  ): Promise<void> {
+    if (!this.owns(owner)) return;
+    const activeRow = this.selected;
+    const resolvedKey = this.draftStorageKey(owner, activeRow);
+    const sameDraftKey = !!priorDraftKey && priorDraftKey === resolvedKey;
+    const currentTarget = targetRevision(activeRow, this.detail);
+    const expectedTarget = this.detailTargetRevision || previousDraftTarget || (draftWasReady ? previousTarget : '');
+    this.detailTargetRevision = expectedTarget || currentTarget;
+    const draftMutatedDuringReconnect = this.draftCommitSeq !== commitStartSeq;
+    if (!draftMutatedDuringReconnect && draftWasReady && !sameDraftKey) {
+      // Default account or resolved mailbox key changed across reconnect.
+      // Never overwrite the new account's restored draft with the old account's text.
+      if (this.writeState === 'unknown') { this.draftLoading = false; return; }
+      if (!this.draftReady || this.replyStore?.key !== resolvedKey) {
+        await this.restoreDraft(owner, activeRow);
+      }
+      this.draftLoading = false;
+      return;
+    }
+    if (!draftMutatedDuringReconnect && draftWasReady && !this.ownsReplyDraft(owner, activeRow)) {
+      // A disconnected screen keeps its read-only uncertain-send context.
+      // Never persist that presentation over the captured delivery's receipt.
+      if (this.writeState === 'unknown') { this.draftLoading = false; return; }
+      await this.restoreDraft(owner, activeRow);
+      return;
+    }
+    if (!draftMutatedDuringReconnect && draftWasReady && sameDraftKey) this.replyDraft = draft;
+    this.replyTargetChanged = this.replyTargetChanged || replyTargetChangedDuringRestore ||
+      (!draftMutatedDuringReconnect && !!expectedTarget && expectedTarget !== currentTarget);
+    this.draftLoading = false;
+    if (!draftMutatedDuringReconnect && draftWasReady && sameDraftKey && this.draftReady && this.replyDraft && !this.replyTargetChanged) {
+      await this.persistDraft(owner, activeRow, this.replyDraft);
     }
   }
 
   private clearDetailState(): void {
+    this.draftRestoreRequest++;
+    this.stopReplyListener?.();
+    this.stopReplyListener = undefined;
+    this.replySending = false;
+    this.replyDraftChoices = [];
+    this.replyEditorId = '';
+    this.replyChangesTarget = '';
+    this.choosingReplyDraft = false;
+    this.replyStore?.release();
+    this.replyStore = undefined;
     if (this.readTimer !== -1) clearTimeout(this.readTimer); this.readTimer = -1;
     this.detailTargetRevision = ''; this.replyDraft = ''; this.replyTargetChanged = false; this.draftLoading = false; this.draftReady = false;
     this.feedMessages = []; this.mailMessages = []; this.mailReadUids = []; this.visibleReadTarget = ''; this.visibleReadOwner = undefined;
     this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {}; this.feedHasOlder = false;
-    this.feedBefore = ''; this.threadRoot = ''; this.isTopicList = false; this.currentSource = ''; this.currentConversation = '';
+    this.messageViewport++; this.messagePageRequest++; this.threadScope = ''; this.feedBefore = ''; this.threadRoot = ''; this.isTopicList = false; this.currentSource = ''; this.currentConversation = '';
     this.currentAccount = ''; this.currentAccountName = ''; this.currentIsGeneric = false; this.sourceCapabilities = [];
     this.sourceStatus = {}; this.sourceMe = {}; this.quickReactions = []; this.mailTranslation = {}; this.translationError = '';
     this.translatedMailUid = 0; this.translationBusy = false; this.showOriginal = true; this.writeState = ''; this.writeOutbound = false; this.attachment = undefined; this.attachmentBusy = false;
@@ -1609,8 +1688,8 @@ export class InboxWorkspace {
     this.connectorThreadChat = undefined; this.connectorThreadMessages = []; this.connectorThreadBefore = '';
     this.connectorThreadLoaded = false; this.connectorThreadLoading = false; this.connectorThreadLoadingOlder = false;
     this.connectorThreadSending = false; this.connectorThreadError = ''; this.connectorThreadUnavailable = false;
-    this.itemTree = null; this.itemTreeLoading = false; this.itemTreeError = '';
-    this.draftReplyLoading = false; this.draftReplyError = ''; this.draftReplyAgent = {}; this.draftReplyChanges = [];
+    this.treeSlot.invalidate();
+    this.itemTree = null; this.itemTreeError = '';
     this.pendingReplyChanges = [];
     this.sendersSeq++;
     this.outboundSenders = EMPTY_SENDERS_SNAPSHOT; this.outboundSendersLoading = false;
@@ -1674,13 +1753,17 @@ export class InboxWorkspace {
     );
   }
 
-  private capture(row: ResourceRow | undefined = this.selected): OwnerSnapshot {
+  private captureScope(): OwnerSnapshot {
+    return this.capture(null);
+  }
+
+  private capture(row: ResourceRow | null = this.selected): OwnerSnapshot {
     const client = this.client, repo = this.boundRepo;
     if (!this.active || !client || !repo) throw new Error('offline');
     if (!client.connected) throw new Error('offline');
-    if (client.connectionGeneration() < 1 || client.scope() === '') throw new Error('scope_changed');
+    if ((!client.profile?.debugMock && client.connectionGeneration() < 1) || client.scope() === '') throw new Error('request_updated');
     return { client: client, repo: repo, generation: client.connectionGeneration(), scope: client.scope(), pageRevision: this.revision,
-      rowKey: row?.key() || '', managerId: row?.manager || client.profile.manager, groupId: client.profile.id };
+      rowKey: row ? row.key() : '', managerId: (row && row.manager) ? row.manager : client.profile.manager, groupId: client.profile.id };
   }
 
   private ownsScope(owner: OwnerSnapshot): boolean {
@@ -1696,6 +1779,8 @@ export class InboxWorkspace {
   }
 
   private owns(owner: OwnerSnapshot, rowRequired: boolean = true): boolean {
+    if (owner.detailRequest !== undefined &&
+      (owner.detailRequest !== this.detailRequest || this.selected !== owner.detailEntry)) return false;
     if (!this.ownsScope(owner) || this.revision !== owner.pageRevision) return false;
     const client = this.client;
     if (!client) return false;
@@ -1703,20 +1788,77 @@ export class InboxWorkspace {
     return true;
   }
 
+  private resetListMetadata(): void {
+    this.lastMetaOwnerKey = '';
+    this.forceListMetadata = true;
+    this.listMetadata.invalidate();
+    this.waitingMetadata.invalidate();
+    this.messagingMetadata.invalidate();
+  }
+
+  private async refreshListMetadata(owner: OwnerSnapshot, force: boolean): Promise<void> {
+    const valid = (): boolean => this.owns(owner, false);
+    if (!this.selectedKey) {
+      void this.listMetadata.run(force, valid, async (current: () => boolean): Promise<void> => {
+        await Promise.allSettled([
+          this.readDoneDays(owner, current), this.readFilterAccounts(owner, current),
+          this.readFolders(owner, current), this.readInboxSources(owner, current)
+        ]);
+      });
+      void this.waitingMetadata.run(force, valid, (current: () => boolean): Promise<void> =>
+        this.readWaitingAgents(owner, current));
+    }
+    await this.messagingMetadata.run(force, valid, async (current: () => boolean): Promise<void> => {
+      try {
+        const sources = await owner.repo.call('/api/v1/messaging' + managerQuery(owner.managerId));
+        if (current()) this.sourceDefinitions = Wire.rows(sources, 'sources');
+      } catch (_) {
+        if (current()) this.messagingMetadata.retry();
+      }
+    });
+  }
+
   async refresh(forceMeta: boolean = true): Promise<void> {
     if (this.referenceMode) { await this.refreshConversation(); return; }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return; }
+    try { owner = this.captureScope(); } catch (error) { this.error = this.errorCode(error as Error); this.errorSource = 'main'; return; }
     if (!this.owns(owner, false)) return;
+    if (this.picks.ids.length && this.picks.scope !== this.pickScope()) this.exitSelecting();
+    const metaOwner = JSON.stringify([owner.scope, owner.generation, owner.managerId]);
+    // Invalidate older projections as soon as a forced read starts. The next
+    // admitted list response inherits this demand even if it was a passive read.
+    if (forceMeta || metaOwner !== this.lastMetaOwnerKey) {
+      this.resetListMetadata();
+      this.lastMetaOwnerKey = metaOwner;
+    }
     const request = ++this.listRequest;
     const current = (): boolean => request === this.listRequest && this.owns(owner, false);
-    this.loading = true; this.error = '';
+    const inboxPath = '/api/v1/inbox' + managerQuery(owner.managerId, Wire.payload(['sources'], ['all']));
+    let repoReads = this.activeListReads.get(owner.repo);
+    if (repoReads && (repoReads.get(inboxPath) || 0) > 0 && typeof owner.repo.invalidateInFlightGets === 'function') {
+      owner.repo.invalidateInFlightGets(inboxPath);
+    }
+    this.loading = true; this.error = ''; this.errorSource = '';
+    if (!repoReads) {
+      repoReads = new Map<string, number>();
+      this.activeListReads.set(owner.repo, repoReads);
+    }
+    repoReads.set(inboxPath, (repoReads.get(inboxPath) || 0) + 1);
+    let result: Record<string, Object>;
     try {
-      // An explicit refresh supersedes a still-running list read. Detach its dedupe
-      // entry so the new request is issued independently; the old promise remains
-      // fenced by `current()` and cannot settle the newer workspace state.
-      owner.repo.invalidateInFlightGets('/api/v1/inbox');
-      const result = await owner.repo.call('/api/v1/inbox' + managerQuery(owner.managerId, Wire.payload(['sources'], ['all'])));
+      try {
+        result = await owner.repo.call(inboxPath);
+      } finally {
+        const curMap = this.activeListReads.get(owner.repo);
+        if (curMap && curMap === repoReads) {
+          const rem = (curMap.get(inboxPath) || 0) - 1;
+          if (rem > 0) curMap.set(inboxPath, rem);
+          else {
+            curMap.delete(inboxPath);
+            if (curMap.size === 0) this.activeListReads.delete(owner.repo);
+          }
+        }
+      }
       if (!current()) return;
       this.listAsOf = Wire.text(result, 'as_of') || new Date().toISOString();
       this.triageStatus = parseInboxTriageStatus(result);
@@ -1728,57 +1870,20 @@ export class InboxWorkspace {
       // List reads rebuild membership; detail acknowledgements patch their existing row.
       const reconciledItems = ResourceRow.reconcile(this.items, rows);
       if (reconciledItems !== this.items) this.items = reconciledItems;
+      this.listLoaded = true;
       const recentIds=new Set<string>(reconciledItems.map((row:ResourceRow) => row.key()));
       const nextDone = this.doneItems.filter((row:ResourceRow) => !recentIds.has(row.key()));
       if (nextDone.length !== this.doneItems.length) this.doneItems = nextDone;
-      const nowMs = Date.now();
-      const metaOwnerKey = owner.scope + '/' + String(owner.generation) + '/' + owner.managerId;
-      const scopeChanged = metaOwnerKey !== this.lastMetaOwnerKey;
-      if (scopeChanged) {
-        this.lastMetaOwnerKey = metaOwnerKey;
-        this.lastMetaRefreshAt = 0;
-        this.lastMessagingRefreshAt = 0;
-        this.lastWaitingAgentsAt = 0;
-      }
-      if (!this.selectedKey) {
-        const shouldRefreshMeta = forceMeta || this.lastMetaRefreshAt === 0 || (nowMs - this.lastMetaRefreshAt >= 30000);
-        const shouldRefreshWaiting = forceMeta || this.lastWaitingAgentsAt === 0 || (nowMs - this.lastWaitingAgentsAt >= 10000);
-        if (shouldRefreshMeta) {
-          this.lastMetaRefreshAt = nowMs;
-          void Promise.allSettled([
-            this.readDoneDays(owner, current),
-            this.readFilterAccounts(owner, current),
-            this.readFolders(owner, current),
-            this.readInboxSources(owner, current)
-          ]).then((): void => {
-            if (current() && this.lastMetaRefreshAt === nowMs) this.lastMetaRefreshAt = Date.now();
-          });
-        }
-        if (shouldRefreshWaiting) {
-          this.lastWaitingAgentsAt = nowMs;
-          void this.readWaitingAgents(owner, current);
-        }
-      }
-      const shouldRefreshMessaging = forceMeta || this.lastMessagingRefreshAt === 0 || (nowMs - this.lastMessagingRefreshAt >= 30000);
-      if (shouldRefreshMessaging) {
-        try {
-          const sources = await owner.repo.call('/api/v1/messaging' + managerQuery(owner.managerId));
-          if (!current()) return;
-          this.sourceDefinitions = Wire.rows(sources, 'sources');
-          this.lastMessagingRefreshAt = Date.now();
-        } catch (_) {
-          if (current()) {
-            this.lastMessagingRefreshAt = 0;
-            if (!this.sourceDefinitions.length) this.sourceDefinitions = [];
-          }
-        }
-      }
-    } catch (error) { if (current()) this.error = this.errorCode(error as Error); }
+      const force = this.forceListMetadata;
+      this.forceListMetadata = false;
+      await this.refreshListMetadata(owner, force);
+    } catch (error) { if (current()) { this.error = this.errorCode(error as Error); this.errorSource = 'main'; } }
     finally { if (current()) this.loading = false; }
   }
 
   async openRow(row: ResourceRow): Promise<void> {
     if (!this.active || !this.client || !this.boundRepo) return;
+    this.historySlot.invalidate();
     this.pendingRow = undefined;
     const next = this.cloneRow(row);
     next.manager = row.manager || this.client.profile.manager;
@@ -1803,15 +1908,27 @@ export class InboxWorkspace {
       await this.loadReference(owner, next);
       if (!this.owns(owner)) return;
     }
-    await this.restoreDraft(owner, next);
-    if (!this.owns(owner)) return;
+    // A linked route may carry only the item ID. A provisional empty-source
+    // key must not open the editor before the detail resolves its account.
+    const initial = next.readData();
+    const detailStart = this.detailRequest;
+    if (this.referenceMode || (Wire.text(initial, 'source') && Wire.text(initial, 'account'))) {
+      await this.restoreDraft(owner, next);
+      if (!this.owns(owner) || this.detailRequest !== detailStart) return;
+    }
     if (this.referenceMode) {
       await this.syncOutboundSenders();
       if (!this.owns(owner)) return;
     }
     if (!this.referenceMode) {
-      await this.loadDetail(owner, next);
-      if (!this.owns(owner)) return;
+      const completed = await this.loadDetail(owner, next);
+      if (!completed || !this.owns(owner)) return;
+      if (this.draftReady && this.replyStore?.key !== this.draftStorageKey(owner, this.selected)) {
+        await this.restoreDraft(owner, this.selected);
+        if (!this.owns(owner)) return;
+      }
+      if (!this.draftReady && !this.error) this.error = 'draft_restore_failed';
+      else if (this.replyStore?.failed()) this.error = 'draft_save_failed';
     }
     if (this.hasUncertainGenericSend() || this.hasUncertainInboxReply()) {
       this.writeState = 'unknown';
@@ -1819,30 +1936,58 @@ export class InboxWorkspace {
   }
 
   private draftStorageKey(owner: OwnerSnapshot, row: ResourceRow): string {
-    const data = row.data(), source = itemSource(row), account = Wire.text(data, 'account') || (row.key() === this.selectedKey ? this.currentAccount : '');
-    if (isTodoReference(row)) {
-      return 'inbox:reply:todo-reference:' + JSON.stringify([owner.groupId, row.manager, row.kind,
-        messagingSource(Wire.text(data, 'channel')), account, Wire.text(data, 'chat_id', row.id),
-        Wire.text(data, 'message_id', row.kind === 'todo_source' ? row.session : ''),
-        Wire.text(data, 'anchor'), Wire.text(data, 'thread_id', row.kind === 'todo_thread' ? row.session : '')]);
-    }
-    return 'inbox:reply:' + JSON.stringify([owner.groupId, row.manager, source, account, row.id]);
+    return buildInboxDraftStorageKey({
+      groupId: owner.groupId,
+      manager: row.manager,
+      kind: row.kind,
+      id: row.id,
+      session: row.session,
+      data: row.data(),
+      currentAccount: row.key() === this.selectedKey ? this.currentAccount : ''
+    });
   }
 
-  private async restoreDraft(owner: OwnerSnapshot, row: ResourceRow): Promise<void> {
+  private async restoreDraft(owner: OwnerSnapshot, row: ResourceRow, clearedRevision: number = -1): Promise<void> {
+    const restoreSeq = ++this.draftRestoreRequest;
     this.draftLoading = true; this.draftReady = false;
     const key = this.draftStorageKey(owner, row);
     try {
-      const saved = await owner.client.loadView(key);
-      if (!this.owns(owner)) return;
+      const store = InboxDraftStore.acquire(owner.client, key);
+      this.stopReplyListener?.();
+      this.replyStore?.release();
+      this.replyStore = store;
+      const stillCurrent = (): boolean => restoreSeq === this.draftRestoreRequest && this.owns(owner) && this.replyStore === store;
+      await store.load(stillCurrent);
+      if (!stillCurrent()) return;
+      this.replyRevision = store.edits.capture();
+      this.replyEditorId = util.generateRandomUUID();
+      this.replyDraftChoices = store.replyChoices();
+      this.replySending = store.sendingReply();
+      const stopConflict = store.onReplyConflict(() => this.replyConflictChanged(store));
+      const stopDelivery = store.onReplyDelivery((state: string, cleared: number): Promise<void> =>
+        this.replyDeliveryChanged(store, state, cleared));
+      this.stopReplyListener = (): void => { stopConflict(); stopDelivery(); };
+      if (store.failed()) this.error = 'draft_save_failed';
+      else if (this.error === 'draft_restore_failed') this.error = '';
+      const saved = store.value();
+      this.replyDraft = '';
+      this.replyMentions = [];
+      this.pendingReplyChanges = [];
+      this.replyChangesTarget = '';
       if (saved) {
         const record = Wire.parse(saved);
         this.replyDraft = Wire.text(record, 'text');
         this.replyMentions = parseOutboundMentions(record['mentions']);
+        this.pendingReplyChanges = parseAgentDocChanges(record);
         this.detailTargetRevision = Wire.text(record, 'target_revision');
+        if (this.pendingReplyChanges.length) this.replyChangesTarget = Wire.text(record, 'changes_target', this.detailTargetRevision);
         this.replyTargetChanged = !!this.detailTargetRevision && this.detailTargetRevision !== targetRevision(this.selected, this.detail);
         const savedReplyTo = Wire.text(record, 'reply_to'), savedThread = Wire.bool(record, 'thread');
-        if (this.isThreadReference()) {
+        // Consuming a draft clears a child reply, not the open thread. Rebind
+        // the live route only for that exact consumed revision, never a later edit.
+        if (store.edits.current(clearedRevision) && this.threadRoot) {
+          this.bindThreadRoot();
+        } else if (this.isThreadReference()) {
           if (this.referenceThreadLoaded && this.currentThreadRootMessage && this.currentThreadCanReply) {
             this.threadReplyTo = this.currentThreadRootMessage; this.threadReply = true;
           } else { this.threadReplyTo = ''; this.threadReply = false; }
@@ -1865,8 +2010,8 @@ export class InboxWorkspace {
         }
       }
       this.draftReady = true;
-    } catch (_) { if (this.owns(owner)) { this.replyDraft = ''; this.draftReady = true; this.error = 'draft_restore_failed'; } }
-    finally { if (this.owns(owner)) this.draftLoading = false; }
+    } catch (_) { if (restoreSeq === this.draftRestoreRequest && this.owns(owner)) { this.draftReady = false; this.error = 'draft_restore_failed'; } }
+    finally { if (restoreSeq === this.draftRestoreRequest && this.owns(owner)) this.draftLoading = false; }
   }
 
   private async openReferenceThread(owner: OwnerSnapshot, rootMessageId: string): Promise<boolean> {
@@ -1895,19 +2040,18 @@ export class InboxWorkspace {
   }
 
   private referenceDetail(row: ResourceRow): Record<string, Object> {
-    const data = row.data(), source = messagingSource(Wire.text(data, 'channel'));
-    const conversationId = Wire.text(data, 'chat_id', row.id), account = Wire.text(data, 'account');
-    const conversation = Wire.payload(['source', 'id', 'account', 'name', 'start_position'],
-      [source, conversationId, account, conversationId, '']);
-    const detail = Wire.payload(['id', 'kind', 'source', 'account', 'account_name', 'title', 'manager', 'conversation', 'channel',
-      'chat_id', 'message_id', 'anchor', 'thread_id', 'root_message_id'],
-    [conversationId, 'message', source, account, Wire.text(data, 'account_name'), row.title, row.manager, conversation,
-      Wire.text(data, 'channel'), conversationId, Wire.text(data, 'message_id', row.kind === 'todo_source' ? row.session : ''),
-      Wire.text(data, 'anchor'), Wire.text(data, 'thread_id', row.kind === 'todo_thread' ? row.session : ''), Wire.text(data, 'root_message_id')]);
-    return detail;
+    return buildReferenceDetailPayload({
+      id: row.id,
+      title: row.title,
+      manager: row.manager,
+      kind: row.kind,
+      session: row.session,
+      data: row.data()
+    });
   }
 
   private async loadReference(owner: OwnerSnapshot, row: ResourceRow): Promise<void> {
+    this.draftRestoreRequest++;
     const detail = this.detail, data = row.data();
     const conversation = Wire.object(detail, 'conversation'), source = Wire.text(conversation, 'source');
     const conversationId = Wire.text(conversation, 'id');
@@ -1950,8 +2094,7 @@ export class InboxWorkspace {
         const nextConversation = Wire.object(next, 'conversation'); nextConversation['start_position'] = start;
         next['conversation'] = nextConversation; this.detail = next;
       }
-      if (this.currentIsGeneric) await this.loadGenericMessages(owner, conversationId, this.currentAccount, start, false);
-      else await this.loadLegacyLarkMessages(owner, conversationId, this.currentAccount, start, false);
+      await this.refreshMessagePage(owner, start, false);
       if (this.owns(owner)) await this.syncOutboundSenders();
     } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
     finally { if (this.owns(owner)) this.detailLoading = false; }
@@ -1977,42 +2120,165 @@ export class InboxWorkspace {
   }
 
   setReplyDraft(value: string): void {
-    if (!this.draftReady || !this.selectedKey) return;
+    this.generatedDraftSeq++;
+    void this.writeReplyDraft(value);
+  }
+
+  private writeReplyDraft(value: string): Promise<string> {
+    if (!this.draftReady || !this.selectedKey) return Promise.resolve('');
+    this.draftCommitSeq++;
     this.replyDraft = value;
-    this.replyTargetChanged = false;
+    this.replyTargetChanged = this.replyChangesStale();
+    return this.saveReplyEdit();
+  }
+
+  private saveReplyEdit(): Promise<string> {
+    if (!this.draftReady || !this.selectedKey || !this.replyStore) return Promise.resolve('');
     let owner: OwnerSnapshot;
-    try { owner = this.capture(); } catch (_) { return; }
-    const text = value, target = targetRevision(this.selected, this.detail), replyTo = this.threadReplyTo, thread = this.threadReply;
-    const threadRoot = this.referenceMode ? this.threadRoot : '', key = this.draftStorageKey(owner, this.selected);
-    const mentions = this.replyMentions.slice();
-    this.draftWrite = this.draftWrite.catch(() => {}).then(async () => {
-      if (!this.ownsScope(owner)) return;
-      const payload = Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, replyTo, thread, threadRoot]);
-      if (mentions.length > 0) payload['mentions'] = wireMentionsPayload(mentions);
-      await owner.client.saveView(key, JSON.stringify(payload));
-      if (this.owns(owner)) this.detailTargetRevision = target;
-    }).catch(() => { if (this.owns(owner)) this.error = 'draft_save_failed'; });
+    try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return Promise.resolve('request_updated'); }
+    return this.persistDraft(owner, this.selected, this.replyDraft, true);
   }
 
-  private async persistDraft(owner: OwnerSnapshot, row: ResourceRow, text: string): Promise<void> {
-    if (!this.owns(owner)) return;
-    const key = this.draftStorageKey(owner, row), target = targetRevision(row, this.detail), threadRoot = this.referenceMode ? this.threadRoot : '';
-    const payload = Wire.payload(['text', 'target_revision', 'reply_to', 'thread', 'thread_root'], [text, target, this.threadReplyTo, this.threadReply, threadRoot]);
-    if (text && this.replyMentions.length > 0) payload['mentions'] = wireMentionsPayload(this.replyMentions);
-    await owner.client.saveView(key, JSON.stringify(payload));
-    if (!this.owns(owner)) return;
-    this.detailTargetRevision = target;
+  private replyConflictChanged(store: InboxDraftStore): void {
+    if (this.replyStore !== store) return;
+    const previous = this.replyDraftChoices.length;
+    this.replyDraftChoices = store.replyChoices();
+    if (this.replyDraftChoices.length || !previous || !this.client?.connected) return;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return; }
+    if (this.draftStorageKey(owner, this.selected) === store.key) {
+      this.replyReload = this.restoreDraft(owner, this.selected);
+    }
   }
 
-  private async loadDetail(owner: OwnerSnapshot, row: ResourceRow): Promise<void> {
-    if (isTodoReference(row)) { await this.loadReference(owner, row); return; }
+  async chooseReplyDraft(choice: InboxReplyChoice): Promise<boolean> {
+    const store = this.replyStore;
+    if (!store || !this.replyDraftChoices.includes(choice) || this.choosingReplyDraft) return false;
+    let owner: OwnerSnapshot;
+    try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return false; }
+    if (!this.owns(owner) || this.draftStorageKey(owner, this.selected) !== store.key) return false;
+    this.choosingReplyDraft = true;
+    try {
+      if (!await store.chooseReply(choice)) return false;
+      await this.replyReload;
+      if (!this.owns(owner) || this.replyStore !== store) return false;
+      this.error = '';
+      return !this.replyDraftChoices.length && this.draftReady;
+    } catch (error) {
+      if (this.owns(owner)) this.error = (error as Error).message === 'request_updated' ? 'request_updated' : 'draft_save_failed';
+      return false;
+    } finally {
+      if (this.replyStore === store) this.choosingReplyDraft = false;
+    }
+  }
+
+  replyChangesStale(): boolean {
+    return this.pendingReplyChanges.length > 0 && this.replyChangesTarget !== this.replyTargetSnapshot();
+  }
+
+  private ownsReplyDraft(owner: OwnerSnapshot, row: ResourceRow): boolean {
+    const store = this.replyStore;
+    return !!store && store.valid() && store.hasBaseline() && store.key === this.draftStorageKey(owner, row) &&
+      !this.replyDraftChoices.length && store.edits.current(this.replyRevision);
+  }
+
+  private async persistDraft(owner: OwnerSnapshot, row: ResourceRow, text: string, editing: boolean = false): Promise<string> {
+    const store = this.replyStore;
+    if (!store || !store.valid() || store.key !== this.draftStorageKey(owner, row) || !this.ownsScope(owner)) return '';
+    if (!editing && !this.ownsReplyDraft(owner, row)) return '';
+    const target = targetRevision(row, this.detail), threadRoot = this.referenceMode ? this.threadRoot : '';
+    const payload = buildInboxReplyDraftPayload({
+      text,
+      targetRevision: target,
+      replyTo: this.threadReplyTo,
+      thread: this.threadReply,
+      threadRoot,
+      mentions: text && this.replyMentions.length > 0 ? this.replyMentions : []
+    });
+    if (this.pendingReplyChanges.length) {
+      payload['agent'] = Wire.payload(['changes'], [buildReplyDocChangesPayload(this.pendingReplyChanges)]);
+      payload['changes_target'] = this.replyChangesTarget;
+    }
+    const raw = JSON.stringify(payload);
+    const hadBaseline = store.hasBaseline();
+    const saving = editing ? store.editReply(this.replyRevision, this.replyEditorId, raw) : store.saveReplyState(raw);
+    if (editing && hadBaseline) this.replyRevision = store.edits.capture();
+    const revision = this.replyRevision;
+    const current = (): boolean => this.owns(owner) && this.replyStore === store && this.replyRevision === revision;
+    const write = saving.then((): string => {
+      if (current()) {
+        this.detailTargetRevision = target;
+        if (this.error === 'draft_save_failed') this.error = '';
+      }
+      return '';
+    }, (failure: Error): string => {
+      const code = failure.message === 'request_updated' ? 'request_updated' : 'draft_save_failed';
+      if (current()) this.error = code;
+      return code;
+    });
+    this.draftWrite = Promise.all([this.draftWrite, write]).then((): void => undefined);
+    return await write;
+  }
+
+  async applyGeneratedDraft(
+    row: ResourceRow | undefined,
+    expectedItemId: string,
+    text: string,
+    changes: InboxDocChange[],
+    stillCurrent?: () => boolean,
+    preview?: InboxReplyPreview
+  ): Promise<string> {
+    if (!this.active || !row || !row.id) return '';
+    if (preview && (!preview.current() || this.selected.key() !== row.key())) return '';
+    if (expectedItemId && row.id !== expectedItemId) return '';
+    if (stillCurrent && !stillCurrent()) return '';
+    const alreadySelected = !!this.selectedKey && this.selected.key() === row.key() && this.selected.id === row.id;
+    if (alreadySelected && !this.draftReady) return '';
+    const startClient = this.client;
+    const startScope = startClient ? startClient.scope() : '';
+    const startGen = startClient ? startClient.connectionGeneration() : 0;
+    const draftSeq = ++this.generatedDraftSeq;
+    let expectedRevision = this.revision;
+    if (!alreadySelected) {
+      await this.openRow(row);
+      expectedRevision = expectedRevision + 1;
+    }
+    if (!this.active ||
+      draftSeq !== this.generatedDraftSeq ||
+      this.revision !== expectedRevision ||
+      this.client !== startClient ||
+      !this.client ||
+      this.client.scope() !== startScope ||
+      this.client.connectionGeneration() !== startGen ||
+      (stillCurrent && !stillCurrent()) ||
+      !this.selectedKey ||
+      this.selected.key() !== row.key() ||
+      this.selected.id !== row.id ||
+      (expectedItemId && this.selected.id !== expectedItemId) ||
+      !this.draftReady) {
+      return '';
+    }
+    if (preview) this.replyMentions = preview.mentions.slice();
+    this.pendingReplyChanges = changes.slice();
+    this.replyChangesTarget = changes.length ? this.replyTargetSnapshot() : '';
+    return await this.writeReplyDraft(text);
+  }
+
+  private async loadDetail(parent: OwnerSnapshot, row: ResourceRow): Promise<boolean> {
+    if (isTodoReference(row)) { await this.loadReference(parent, row); return this.owns(parent); }
+    if (!this.owns(parent)) return false;
+    const owner = this.capture(row);
+    owner.detailRequest = ++this.detailRequest;
+    this.draftRestoreRequest++;
+    owner.detailEntry = this.selected;
     try {
       const result = await owner.repo.call(this.targetPath(row));
-      if (!this.owns(owner)) return;
+      if (!this.owns(owner)) return false;
       const item = Wire.object(result, 'item'); const data = Object.keys(item).length ? item : result;
       const updated = this.detailRow(data, row);
-      if (updated.id && updated.id !== row.id) { this.error = 'identity_changed'; return; }
+      if (updated.id && updated.id !== row.id) { this.error = 'identity_changed'; return true; }
       updated.id = row.id; this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
+      owner.detailEntry = this.selected;
       this.syncDetailProjection(data);
       const topKbChat = Wire.object(result, 'kb_chat');
       this.kbChat = Object.keys(topKbChat).length ? topKbChat : Wire.object(data, 'kb_chat');
@@ -2020,21 +2286,33 @@ export class InboxWorkspace {
       if (this.detailTargetRevision) this.replyTargetChanged = this.detailTargetRevision !== nextTargetRevision;
       this.detailTargetRevision = nextTargetRevision;
       this.items = updateResourceList(this.items, updated);
-      this.draftReplyAgent = Wire.object(data, 'agent');
-      this.draftReplyChanges = parseAgentDocChanges(data);
       this.error = '';
-      if (!this.itemTree || this.itemTree.node.id !== row.id || this.itemTree.node.kind !== 'inbox') {
-        void this.loadTree('inbox', row.id);
+      if (this.isLocalInboxRow(updated) && (!this.itemTree || this.itemTree.node.id !== row.id || this.itemTree.node.kind !== 'inbox')) {
+        void this.loadTree('inbox', row.id, updated);
       }
       const source = itemSource(updated, data);
+      const conversation = genericConversation(data, updated);
+      const deferredAccount = !!Wire.text(conversation, 'id') && !Wire.text(data, 'account') &&
+        !Wire.text(conversation, 'account');
+      if (!deferredAccount && (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) {
+        await this.restoreDraft(owner, updated);
+        if (!this.owns(owner)) return false;
+      }
       if (source === 'mail') {
         if (this.mailAllowed(owner.client)) await this.loadMail(owner, updated, data);
         else this.mailMessages = [];
       }
       else if (Object.keys(genericConversation(data, updated)).length || Object.keys(Wire.object(data, 'lark')).length) await this.loadConversation(owner, updated, data);
+      const accountResolved = !!this.currentAccount || (!this.error && !this.sourceCapabilities.includes('accounts'));
+      if (this.owns(owner) && deferredAccount && accountResolved &&
+        (!this.draftReady || this.replyStore?.key !== this.draftStorageKey(owner, updated))) await this.restoreDraft(owner, updated);
       if (this.owns(owner)) await this.syncOutboundSenders();
-    } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
-    finally { if (this.owns(owner)) this.detailLoading = false; }
+      return this.owns(owner);
+    } catch (error) {
+      if (this.owns(owner)) { this.error = this.errorCode(error as Error); return true; }
+      return false;
+    }
+    finally { if (owner.detailRequest === this.detailRequest && this.owns(parent)) this.detailLoading = false; }
   }
 
   async refreshDetail(): Promise<void> {
@@ -2081,38 +2359,25 @@ export class InboxWorkspace {
     const id = Wire.text(attachment, 'id'), name = Wire.text(attachment, 'filename', 'attachment'), declaredMime = Wire.text(attachment, 'mime');
     const mime = declaredMime || 'application/octet-stream';
     const size = Wire.number(attachment, 'size');
-    if (!id || !Number.isSafeInteger(size) || size < 0 || size > MAX_MAIL_ATTACHMENT_BYTES || !message.accountId || !Number.isSafeInteger(message.uid) || message.uid <= 0) throw new Error('attachment_limit');
+    if (!id || !Number.isSafeInteger(size) || size < 0 || size > INBOX_MAX_MAIL_ATTACHMENT_BYTES || !message.accountId || !Number.isSafeInteger(message.uid) || message.uid <= 0) throw new Error('attachment_limit');
     const path = '/api/v1/mail/messages/' + segment(message.accountId) + '/' + String(message.uid) + '/attachments/' + segment(id) + managerQuery(owner.managerId, Wire.payload(['mailbox'], [message.mailbox]));
     const response = await owner.repo.transport.requestBytes(path, 'GET');
-    if (!this.owns(owner) || response.data.byteLength > MAX_MAIL_ATTACHMENT_BYTES || size > 0 && response.data.byteLength !== size) throw new Error('attachment_changed');
-    const actualMime = response.contentType.split(';')[0].trim().toLowerCase();
+    if (!this.owns(owner) || response.data.byteLength > INBOX_MAX_MAIL_ATTACHMENT_BYTES || size > 0 && response.data.byteLength !== size) throw new Error('attachment_changed');
+    const actualMime = extractAttachmentMime(response.contentType);
     if (declaredMime && actualMime && declaredMime.toLowerCase() !== actualMime) throw new Error('attachment_mime_changed');
     return { data: response.data, name: name, mime: actualMime || mime };
   }
 
   async downloadMessageMedia(media: string, name: string = 'attachment', expectedMime: string = ''): Promise<InboxAttachmentContent> {
     const owner = this.capture();
-    let path = '';
-    if (this.currentIsGeneric) {
-      const relative = safeMessagingMedia(media);
-      if (!relative || /(?:^|[?&])account=/i.test(relative)) throw new Error('media_unsupported');
-      const queryAt = relative.indexOf('?'), pathname = queryAt >= 0 ? relative.slice(0, queryAt) : relative;
-      const tail = queryAt >= 0 ? relative.slice(queryAt) : '';
-      const accountQuery = managerQuery(owner.managerId, Wire.payload(['account'], [this.currentAccount]));
-      const combined = tail ? tail + (accountQuery ? '&' + accountQuery.slice(1) : '') : accountQuery;
-      path = '/api/v1/messaging/' + segment(this.currentSource) + '/' + pathname + combined;
-    } else {
-      const key = media.replace(/^media\//, '');
-      if (!key || key.length > 2000 || /[\/\\\r\n#\u0000-\u001f]/.test(key) || key.split('/').some((part: string) => part === '.' || part === '..'))
-        throw new Error('media_unsupported');
-      path = '/api/v1/lark/media/' + segment(key) + managerQuery(owner.managerId, Wire.payload(['ol_account'], [this.currentAccount]));
-    }
+    const path = buildMessageMediaPath(this.currentIsGeneric, this.currentSource, this.currentAccount, owner.managerId, media);
+    if (!path) throw new Error('media_unsupported');
     const response = await owner.repo.transport.requestBytes(path, 'GET');
-    if (!this.owns(owner)) throw new Error('scope_changed');
-    if (!response.data.byteLength || response.data.byteLength > MAX_MAIL_ATTACHMENT_BYTES) throw new Error('attachment_limit');
-    const actualMime = response.contentType.split(';')[0].trim().toLowerCase();
+    if (!this.owns(owner)) throw new Error('request_updated');
+    if (!response.data.byteLength || response.data.byteLength > INBOX_MAX_MAIL_ATTACHMENT_BYTES) throw new Error('attachment_limit');
+    const actualMime = extractAttachmentMime(response.contentType);
     if (!actualMime || expectedMime && expectedMime.toLowerCase() !== actualMime) throw new Error('attachment_mime_changed');
-    if (actualMime.startsWith('image/') && response.data.byteLength > 7.5 * 1024 * 1024) throw new Error('attachment_limit');
+    if (actualMime.startsWith('image/') && response.data.byteLength > INBOX_MAX_IMAGE_UPLOAD_BYTES) throw new Error('attachment_limit');
     return { data: response.data, name: name, mime: actualMime };
   }
 
@@ -2164,48 +2429,119 @@ export class InboxWorkspace {
         if (!this.owns(owner)) return;
         this.quickReactions = Wire.strings(quick, 'keys').slice(0, 8);
       }
-      if (loadMessages) await this.loadGenericMessages(owner, conversationId, this.currentAccount, Wire.text(conversation, 'start_position'), Wire.bool(conversation, 'topic'));
+      if (loadMessages) await this.refreshMessagePage(owner, Wire.text(conversation, 'start_position'), Wire.bool(conversation, 'topic'));
     } else {
       this.sourceCapabilities = Wire.strings(Wire.object(detail, 'capabilities'), 'capabilities');
       const start = Wire.text(lark, 'start_position');
       const topic = Wire.bool(lark, 'is_topic');
-      if (loadMessages) await this.loadLegacyLarkMessages(owner, conversationId, account, start, topic);
+      if (loadMessages) await this.refreshMessagePage(owner, start, topic);
     }
   }
 
-  private async loadGenericMessages(owner: OwnerSnapshot, conversationId: string, account: string, start: string, topic: boolean): Promise<void> {
-    if (!this.owns(owner)) return;
-    this.feedLoading = true;
-    const path = '/api/v1/messaging/' + segment(this.currentSource) + '/conversations/' + segment(conversationId) + '/messages' + managerQuery(owner.managerId,
-      Wire.payload(['limit', 'around', 'topic', 'account'], [String(MAX_MESSAGE_PAGE), start, topic ? '1' : '', account]));
-    try {
-      const result = await owner.repo.call(path);
-      if (!this.owns(owner)) return;
-      if (!this.messageAccountMatches(result, false)) return;
-      this.applyMessagePage(result, false);
-    } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
-    finally { if (this.owns(owner)) this.feedLoading = false; }
+  private messagePageScope(): string {
+    return JSON.stringify([this.currentIsGeneric, this.currentSource, this.currentConversation, this.currentAccount]);
   }
 
-  private async loadLegacyLarkMessages(owner: OwnerSnapshot, feedId: string, account: string, start: string, topic: boolean): Promise<void> {
-    if (!this.owns(owner)) return;
-    this.feedLoading = true;
-    const path = '/api/v1/lark/conversations/' + segment(feedId) + '/messages' + managerQuery(owner.managerId,
-      Wire.payload(['limit', 'around', 'topic', 'ol_account'], [String(MAX_MESSAGE_PAGE), start, topic ? '1' : '', account]));
-    try {
-      const result = await owner.repo.call(path);
-      if (!this.owns(owner)) return;
-      this.applyMessagePage(result, true);
-    } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
-    finally { if (this.owns(owner)) this.feedLoading = false; }
+  private retireVisibleRead(): void {
+    if (this.readTimer !== -1) clearTimeout(this.readTimer);
+    this.readTimer = -1;
+    this.visibleReadTarget = '';
+    this.visibleReadOwner = undefined;
+    this.visibleReadIds = [];
+    this.visibleReadPositions = {};
+    this.visibleReadBadges = {};
   }
 
-  private applyMessagePage(result: Record<string, Object>, legacy: boolean): void {
-    this.feedMessages = Wire.rows(result, 'messages').map((item: Record<string, Object>) => new InboxMessage(item));
-    this.isTopicList = Wire.bool(result, 'topic') || this.feedMessages.some((message: InboxMessage) => Wire.text(message.data(), 'thread_kind') === 'topic');
-    this.feedHasOlder = Wire.bool(result, 'has_older');
-    this.feedBefore = Wire.text(result, 'older_cursor', Wire.text(result, 'older_before', ''));
-    const root = Wire.object(result, 'root'); this.threadRoot = Wire.text(root, 'id', this.threadRoot);
+  private messagePagePath(owner: OwnerSnapshot, root: string, before: string, start: string, topic: boolean): string {
+    return buildInboxMessagePagePath({
+      isGeneric: this.currentIsGeneric,
+      source: this.currentSource,
+      conversation: this.currentConversation,
+      account: this.currentAccount,
+      managerId: owner.managerId,
+      root,
+      before,
+      start,
+      topic
+    });
+  }
+
+  private applyMessagePage(result: Record<string, Object>, before: string): void {
+    if (!before) {
+      this.retireVisibleRead();
+      this.messageViewport++;
+    }
+    const page = Wire.rows(result, 'messages').map((item: Record<string, Object>) => new InboxMessage(item, this.messageViewport));
+    const existing: InboxMessage[] = before ? this.feedMessages : [];
+    const seen = new Set<string>(existing.map((item: InboxMessage) => item.id));
+    const fresh: InboxMessage[] = [];
+    for (const item of page) {
+      if (!item.id || seen.has(item.id)) continue;
+      seen.add(item.id);
+      fresh.push(item);
+    }
+    this.feedMessages = fresh.concat(existing);
+    if (!before) this.isTopicList = !this.threadRoot && (Wire.bool(result, 'topic') ||
+      fresh.some((item: InboxMessage) => Wire.text(item.data(), 'thread_kind') === 'topic'));
+    // Extensions may use an opaque cursor or decimal positions larger than
+    // a safe JS integer. Both must pass through without numeric conversion.
+    const oldest = page.find((item: InboxMessage) => /^\d+$/.test(item.position));
+    const cursor = Wire.text(result, 'older_cursor') || Wire.text(result, 'older_before') || oldest?.position || '';
+    this.feedHasOlder = Wire.bool(result, 'has_older') && !!cursor && cursor !== before;
+    this.feedBefore = this.feedHasOlder ? cursor : '';
+  }
+
+  private bindThreadRoot(): void {
+    this.threadReplyTo = this.currentThreadCanReply && this.threadScope === this.messagePageScope() &&
+      this.canReplyReferenceThread() ? this.threadRoot : '';
+    this.threadReply = !!this.threadReplyTo;
+  }
+
+  private async refreshMessagePage(owner: OwnerSnapshot, start: string, topic: boolean): Promise<void> {
+    if (this.threadRoot && this.threadScope !== this.messagePageScope()) {
+      this.retireVisibleRead();
+      this.threadRoot = ''; this.threadScope = '';
+      this.threadReplyTo = ''; this.threadReply = false;
+      this.replyTargetChanged = true;
+    }
+    await this.readMessagePage(owner, this.threadRoot, '', start, topic, this.currentThreadCanReply);
+  }
+
+  private async readMessagePage(owner: OwnerSnapshot, root: string, before: string, start: string,
+    topic: boolean, rootAllowed: boolean, opening: boolean = false): Promise<void> {
+    if (!this.owns(owner)) return;
+    const ticket = ++this.messagePageRequest, scope = this.messagePageScope();
+    const current = (): boolean => this.owns(owner) && this.messagePageRequest === ticket &&
+      this.messagePageScope() === scope && this.threadRoot === root;
+    const path = this.messagePagePath(owner, root, before, start, topic);
+    this.feedLoading = true;
+    try {
+      const result = await owner.repo.call(path);
+      if (!current() || !this.messageAccountMatches(result, !this.currentIsGeneric)) return;
+      const returned = Wire.object(result, 'root'), rootId = Wire.text(returned, 'id');
+      if ((rootId && rootId !== root) || (this.isThreadReference() && !before && rootId !== this.currentThreadRootMessage)) {
+        this.error = 'inbox_reference_changed';
+        return;
+      }
+      this.applyMessagePage(result, before);
+      if (root && !before) {
+        this.currentThreadCanReply = rootAllowed && (!this.currentIsGeneric || Wire.bool(returned, 'can_reply', true));
+        if (this.isThreadReference()) this.referenceThreadLoaded = true;
+        if (opening || this.threadReplyTo === root) {
+          this.bindThreadRoot();
+        } else if (this.threadReplyTo) {
+          const chosen = this.feedMessages.find((row: InboxMessage) => row.id === this.threadReplyTo);
+          if (!chosen || !Wire.bool(chosen.data(), 'can_reply', true)) {
+            this.threadReplyTo = ''; this.threadReply = false; this.replyTargetChanged = true;
+          }
+        }
+        await this.syncOutboundSenders();
+      }
+    } catch (error) {
+      if (current()) this.error = this.errorCode(error as Error);
+    } finally {
+      if (this.messagePageRequest === ticket) this.feedLoading = false;
+    }
   }
 
   private messageAccountMatches(result: Record<string, Object>, legacy: boolean): boolean {
@@ -2216,80 +2552,44 @@ export class InboxWorkspace {
   }
 
   async loadOlder(): Promise<void> {
-    if (!this.feedHasOlder || this.feedLoading || !this.selectedKey) return;
-    const owner = this.capture();
-    const source = this.currentSource, conversationId = this.currentConversation, account = this.currentAccount, before = this.feedBefore;
-    if (!before || !conversationId) return;
-    this.feedLoading = true;
-    try {
-      let path = '';
-      if (this.currentIsGeneric) path = '/api/v1/messaging/' + segment(source) + '/conversations/' + segment(conversationId) + '/messages' + managerQuery(owner.managerId,
-        Wire.payload(['limit', 'before', 'topic', 'account'], [String(MAX_MESSAGE_PAGE), before, this.isTopicList ? '1' : '', account]));
-      else path = '/api/v1/lark/conversations/' + segment(conversationId) + '/messages' + managerQuery(owner.managerId,
-        Wire.payload(['limit', 'before', 'topic', 'ol_account'], [String(MAX_MESSAGE_PAGE), before, this.isTopicList ? '1' : '', account]));
-      const result = await owner.repo.call(path);
-      if (!this.owns(owner)) return;
-      if (!this.messageAccountMatches(result, !this.currentIsGeneric)) return;
-      const older = Wire.rows(result, 'messages').map((item: Record<string, Object>) => new InboxMessage(item));
-      const seen = new Set<string>(this.feedMessages.map((item: InboxMessage) => item.id));
-      this.feedMessages = older.filter((item: InboxMessage) => item.id && !seen.has(item.id)).concat(this.feedMessages);
-      this.feedHasOlder = Wire.bool(result, 'has_older'); this.feedBefore = Wire.text(result, 'older_cursor', before);
-    } catch (error) { if (this.owns(owner)) this.error = this.errorCode(error as Error); }
-    finally { if (this.owns(owner)) this.feedLoading = false; }
+    if (!this.feedHasOlder || this.feedLoading || !this.selectedKey || !this.feedBefore || !this.currentConversation) return;
+    await this.readMessagePage(this.capture(), this.threadRoot, this.feedBefore, '', this.isTopicList, this.currentThreadCanReply);
   }
 
   async openThread(message: InboxMessage): Promise<void> {
-    const openingReferenceThread = this.isThreadReference() && this.currentThreadRootMessage === message.id && !!this.currentConversation;
-    if (!this.selectedKey || !message.id || !this.hasConversation() && !openingReferenceThread) return;
+    const openingReference = this.isThreadReference() && this.currentThreadRootMessage === message.id && !!this.currentConversation;
+    if (!this.selectedKey || !message.id || (!this.hasConversation() && !openingReference)) return;
     if (this.currentIsGeneric && !(this.capability('threads') || this.capability('topics'))) return;
-    const owner = this.capture(), source = this.currentSource, account = this.currentAccount;
+    const owner = this.capture();
+    const allowed = this.isThreadReference() ? this.currentThreadCanReply :
+      !this.currentIsGeneric || Wire.bool(message.data(), 'can_reply', true);
     if (this.isThreadReference()) this.referenceThreadLoaded = false;
-    const root = message.id; this.threadRoot = root;
-    this.threadReplyTo = this.currentIsGeneric && !Wire.bool(message.data(), 'can_reply', true) ? '' : root;
-    this.threadReply = !!this.threadReplyTo; this.feedLoading = true;
-    try {
-      const path = this.currentIsGeneric ? '/api/v1/messaging/' + segment(source) + '/messages/' + segment(message.id) + '/thread' + managerQuery(owner.managerId,
-        Wire.payload(['limit', 'account'], [String(MAX_MESSAGE_PAGE), account]))
-        : '/api/v1/lark/messages/' + segment(message.id) + '/thread' + managerQuery(owner.managerId, Wire.payload(['limit', 'ol_account'], [String(MAX_MESSAGE_PAGE), account]));
-      const result = await owner.repo.call(path);
-      if (!this.owns(owner)) return;
-      if (!this.messageAccountMatches(result, !this.currentIsGeneric)) return;
-      const returnedRoot = Wire.text(Wire.object(result, 'root'), 'id');
-      if (this.isThreadReference() && returnedRoot !== this.currentThreadRootMessage) {
-        this.error = 'inbox_reference_changed'; this.threadRoot = ''; this.threadReplyTo = ''; this.threadReply = false; return;
-      }
-      this.applyMessagePage(result, !this.currentIsGeneric);
-      this.threadRoot = Wire.text(Wire.object(result, 'root'), 'id', root);
-      const canReply = this.isThreadReference() ? this.currentThreadCanReply : !this.currentIsGeneric || Wire.bool(message.data(), 'can_reply', true);
-      this.threadReplyTo = canReply ? this.threadRoot : '';
-      this.threadReply = !!this.threadReplyTo;
-      this.feedHasOlder = Wire.bool(result, 'has_older'); this.feedBefore = Wire.text(result, 'older_cursor');
-      if (this.isThreadReference()) this.referenceThreadLoaded = true;
-      await this.syncOutboundSenders();
-    } catch (error) {
-      if (this.owns(owner)) {
-        this.error = this.errorCode(error as Error);
-        if (this.isThreadReference()) { this.threadRoot = ''; this.threadReplyTo = ''; this.threadReply = false; this.referenceThreadLoaded = false; }
-      }
-    }
-    finally { if (this.owns(owner)) this.feedLoading = false; }
+    this.retireVisibleRead();
+    this.threadScope = this.messagePageScope();
+    this.threadRoot = message.id;
+    this.currentThreadCanReply = false;
+    this.threadReplyTo = ''; this.threadReply = false;
+    this.feedMessages = []; this.feedBefore = ''; this.feedHasOlder = false;
+    await this.readMessagePage(owner, message.id, '', '', false, allowed, true);
   }
 
   async closeThread(): Promise<void> {
     if (!this.threadRoot || !this.selectedKey || !this.currentConversation) return;
-    const owner = this.capture(), source = this.currentSource, conversation = this.currentConversation, account = this.currentAccount;
+    const owner = this.capture();
     const start = Wire.text(Wire.object(this.detail, 'conversation'), 'start_position', Wire.text(Wire.object(this.detail, 'lark'), 'start_position'));
-    this.threadRoot = ''; this.threadReplyTo = ''; this.threadReply = false; this.feedBefore = ''; this.feedHasOlder = false;
-    if (this.currentIsGeneric) await this.loadGenericMessages(owner, conversation, account, start, false);
-    else await this.loadLegacyLarkMessages(owner, conversation, account, start, false);
-    if (!this.owns(owner)) return;
-    await this.syncOutboundSenders();
+    this.retireVisibleRead();
+    this.threadRoot = ''; this.threadScope = ''; this.threadReplyTo = ''; this.threadReply = false;
+    this.feedMessages = []; this.feedBefore = ''; this.feedHasOlder = false;
+    await this.readMessagePage(owner, '', '', start, false, true);
+    if (this.owns(owner) && !this.threadRoot) await this.syncOutboundSenders();
   }
 
   async markMessageVisible(message: InboxMessage): Promise<void> {
-    if (!this.hasConversation() || !message.id || !message.position || message.mine || ['pending', 'failed'].includes(message.state)) return;
+    if (message.viewport !== this.messageViewport || (this.currentIsGeneric && !this.capability('read')) ||
+      !this.hasConversation() || !message.id || !message.position || message.mine || ['pending', 'failed'].includes(message.state)) return;
     let owner: OwnerSnapshot; try { owner = this.capture(); } catch (_) { return; }
-    const target = JSON.stringify([owner.scope, owner.generation, owner.pageRevision, owner.rowKey, this.currentSource, this.currentConversation, this.currentAccount]);
+    const target = JSON.stringify([owner.scope, owner.generation, owner.pageRevision, owner.rowKey, this.currentSource,
+      this.currentConversation, this.currentAccount, this.threadRoot, this.messageViewport]);
     if (this.visibleReadTarget !== target) {
       this.visibleReadTarget = target; this.visibleReadOwner = owner; this.visibleReadIds = []; this.visibleReadPositions = {}; this.visibleReadBadges = {};
     }
@@ -2309,16 +2609,13 @@ export class InboxWorkspace {
 
   private async flushVisibleRead(target: string): Promise<void> {
     if (!this.hasConversation() || this.visibleReadTarget !== target || !this.visibleReadIds.length) return;
+    if (this.currentIsGeneric && !this.capability('read')) { this.retireVisibleRead(); return; }
     const owner = this.visibleReadOwner;
     if (!owner || !this.owns(owner) || owner.rowKey !== this.selected.key()) return;
     const source = this.currentSource, conversation = this.currentConversation, account = this.currentAccount, generic = this.currentIsGeneric;
-    const ids = this.visibleReadIds.slice(0, 100), sentPositions: Record<string, string> = {};
-    let position = '', positionId = '';
-    ids.forEach((id: string) => {
-      const value = this.visibleReadPositions[id] || '';
-      sentPositions[id] = value;
-      if (value && (!position || comparePosition(value, position) > 0)) { position = value; positionId = id; }
-    });
+    const plan = computeInboxReadFlushPlan(this.visibleReadIds, this.visibleReadPositions, 100);
+    const ids = plan.ids, sentPositions = plan.sentPositions;
+    const position = plan.position, positionId = plan.positionId;
     if (!position) return;
     const path = generic ? '/api/v1/messaging/' + segment(source) + '/conversations/' + segment(conversation) + '/read' + managerQuery(owner.managerId, Wire.payload(['account'], [account]))
       : '/api/v1/lark/conversations/' + segment(conversation) + '/read' + managerQuery(owner.managerId, Wire.payload(['ol_account'], [account]));
@@ -2327,7 +2624,7 @@ export class InboxWorkspace {
     const body: Record<string, Object> = Wire.payload(['position', 'message_ids'], [generic ? position : numeric, ids]);
     if (!generic) body['badge_count'] = this.visibleReadBadges[positionId] || 0;
     await owner.repo.call(path, 'POST', body);
-    if (!this.owns(owner)) return;
+    if (!this.owns(owner) || target !== this.visibleReadTarget) return;
     const remaining: string[] = [], positions: Record<string, string> = {}, badges: Record<string, number> = {};
     this.visibleReadIds.forEach((id: string) => {
       if (ids.includes(id) && this.visibleReadPositions[id] === sentPositions[id]) return;
@@ -2344,7 +2641,7 @@ export class InboxWorkspace {
 
   private async readCurrentMe(owner: OwnerSnapshot): Promise<Record<string, Object>> {
     const result = await owner.repo.call('/api/v1/messaging/' + segment(this.currentSource) + '/me' + managerQuery(owner.managerId, Wire.payload(['account'], [this.currentAccount])));
-    if (!this.owns(owner)) throw new Error('scope_changed');
+    if (!this.owns(owner)) throw new Error('request_updated');
     const account = Wire.text(result, 'account', this.currentAccount);
     if (this.currentAccount && account !== this.currentAccount) throw new HttpFailure(409, 'account_changed');
     if (!Wire.text(result, 'user_id')) throw new HttpFailure(403, 'unknown_sender');
@@ -2386,6 +2683,9 @@ export class InboxWorkspace {
       this.error = 'result_unknown';
       return false;
     }
+    if (this.threadRoot && (cleanReplyTo !== this.threadReplyTo || effectiveThread !== this.threadReply)) {
+      this.error = 'request_updated'; return false;
+    }
     if (this.isThreadReference() && (cleanReplyTo !== this.currentThreadRootMessage || !effectiveThread)) { this.error = 'write_unsupported'; return false; }
     const senderState = this.outboundSenderState();
     if (senderState.loading || !senderState.canSend) {
@@ -2394,11 +2694,18 @@ export class InboxWorkspace {
     }
     if (!value || !this.canSendGeneric() || !this.currentConversation) { this.error = 'write_unsupported'; return false; }
     const owner = this.capture(), source = this.currentSource, conversation = this.currentConversation, account = this.currentAccount;
+    if (!this.ownsReplyDraft(owner, this.selected)) { this.error = 'request_updated'; return false; }
     const opKey = JSON.stringify(['msg', owner.scope, owner.managerId, source, conversation, account]);
     const clientId = this.uncertainClientIds.get(opKey) || util.generateRandomUUID();
     const cleanMentions = mentionsOverride !== undefined ? sanitizeOutboundMentions(mentionsOverride) : this.replyMentions.slice();
     const useOutbound = isAlternateMessagingSender(senderState, source);
     const senderTarget = this.activeSenderTarget();
+    // The confirmation precedes account lookup. A successor entered during
+    // that lookup belongs to a different revision even before transport starts.
+    const delivery = this.replyStore;
+    if (!delivery || !delivery.beginReplyDelivery(clientId, this.replyRevision)) {
+      this.error = 'request_updated'; return false;
+    }
     this.writeOutbound = false; this.writeState = 'sending'; this.error = '';
     let path = '';
     let body: Record<string, Object> = {};
@@ -2408,8 +2715,12 @@ export class InboxWorkspace {
     } else {
       let me: Record<string, Object>;
       try { me = await this.readCurrentMe(owner); }
-      catch (error) { if (this.owns(owner)) { this.error = this.errorCode(error as Error); this.writeState = 'failed'; } return false; }
-      if (!this.owns(owner)) return false;
+      catch (error) {
+        await delivery.finishReplyDelivery(clientId, 'failed');
+        if (this.owns(owner)) { this.error = this.errorCode(error as Error); this.writeState = 'failed'; }
+        return false;
+      }
+      if (!this.owns(owner)) { await delivery.finishReplyDelivery(clientId, 'failed'); return false; }
       body = Wire.payload(['client_id', 'text', 'expect_user'], [clientId, value, Wire.text(me, 'user_id')]);
       if (cleanReplyTo) {
         body['reply_to'] = cleanReplyTo;
@@ -2418,20 +2729,19 @@ export class InboxWorkspace {
       if (cleanMentions.length > 0) body['mentions'] = wireMentionsPayload(cleanMentions);
       path = '/api/v1/messaging/' + segment(source) + '/conversations/' + segment(conversation) + '/messages' + managerQuery(owner.managerId, Wire.payload(['account'], [account]));
     }
-    this.writeState = 'sending'; this.error = '';
     let acknowledged = false;
     try {
       await owner.repo.call(path, 'POST', body, clientId, () => this.admitWrite(owner));
-      if (!this.owns(owner)) return false;
       acknowledged = true;
-      this.clearUncertainClientId(opKey);
-      this.replyDraft = ''; this.replyMentions = []; this.threadReplyTo = ''; this.threadReply = false; this.writeState = 'sent';
-      if (this.draftReady) await this.persistDraft(owner, this.selected, '');
+      await delivery.finishReplyDelivery(clientId, 'sent');
       if (!this.owns(owner)) return false;
+      this.clearUncertainClientId(opKey);
+      this.writeState = 'sent';
       await this.refreshConversation();
       if (this.owns(owner)) await this.syncOutboundSenders();
       return this.owns(owner);
     } catch (error) {
+      if (!acknowledged) await delivery.finishReplyDelivery(clientId, this.writeFailureState(error as Error));
       if (acknowledged) { if (this.owns(owner)) this.error = this.errorCode(error as Error); return this.owns(owner); }
       if (this.owns(owner)) {
         const failure = error as Error;
@@ -2477,11 +2787,7 @@ export class InboxWorkspace {
       await this.openThread(message); return;
     }
     if (this.referenceMode && this.threadRoot) { await this.openReferenceThread(owner, this.threadRoot); return; }
-    if (this.threadRoot) {
-      const message = this.feedMessages.find((item: InboxMessage) => item.id === this.threadRoot);
-      if (message) await this.openThread(message);
-    } else if (this.currentIsGeneric) await this.loadGenericMessages(owner, this.currentConversation, this.currentAccount, start, this.isTopicList);
-    else await this.loadLegacyLarkMessages(owner, this.currentConversation, this.currentAccount, start, this.isTopicList);
+    await this.refreshMessagePage(owner, start, this.isTopicList);
   }
 
   private receiptEntry(receipt: Record<string, Object>): Record<string, Object> {
@@ -2496,6 +2802,29 @@ export class InboxWorkspace {
       }
       return true;
     };
+  }
+
+  private async replyDeliveryChanged(store: InboxDraftStore, state: string, clearedRevision: number): Promise<void> {
+    if (this.replyStore !== store) return;
+    this.replySending = store.sendingReply();
+    if (!this.active || !this.boundRepo || !this.client?.connected) return;
+    if (state === 'unknown' || state === 'pending') {
+      this.writeState = state;
+      this.error = 'result_unknown';
+      return;
+    }
+    if (state !== 'sent' && state !== 'draft_save_failed') return;
+    // Only a reader displaying an obsolete version needs rehydrating. A
+    // successor editor, including one with identical text, keeps its input.
+    if (!store.edits.current(this.replyRevision)) {
+      let owner: OwnerSnapshot;
+      try { owner = this.capture(); } catch (_) { this.error = 'request_updated'; return; }
+      if (this.draftStorageKey(owner, this.selected) !== store.key) return;
+      this.generatedDraftSeq++;
+      this.draftCommitSeq++;
+      await this.restoreDraft(owner, this.selected, clearedRevision);
+    }
+    if (this.replyStore === store && state === 'draft_save_failed') this.error = state;
   }
 
   async replyInbox(
@@ -2523,6 +2852,11 @@ export class InboxWorkspace {
     if ((!value && !wireChanges.length) || !this.canReplyToItem()) { this.error = 'reply_unsupported'; return false; }
     if (!confirmation || confirmation !== this.replyConfirmationSnapshot(value)) { this.error = 'confirmation_required'; return false; }
     const row = this.selected, detail = this.detail, owner = this.capture(row);
+    if (!this.ownsReplyDraft(owner, row) || this.replyChangesStale() ||
+      JSON.stringify(wireChanges) !== JSON.stringify(buildReplyDocChangesPayload(this.pendingReplyChanges))) {
+      this.error = 'request_updated';
+      return false;
+    }
     const opKey = JSON.stringify(['inbox', owner.scope, owner.managerId, row.id]);
     const clientId = this.uncertainClientIds.get(opKey) || util.generateRandomUUID();
     const senderTarget = this.activeSenderTarget();
@@ -2537,23 +2871,28 @@ export class InboxWorkspace {
       body['expected_uid'] = uid; body['expected_version'] = version;
     }
     const path = this.targetActionPath(row, 'reply');
+    const sendDraftSeq = this.generatedDraftSeq, delivery = this.replyStore;
+    if (!delivery || !delivery.beginReplyDelivery(clientId, this.replyRevision)) {
+      this.error = 'request_updated'; return false;
+    }
     this.writeOutbound = false; this.writeState = 'sending'; this.error = '';
     let acknowledged = false;
     try {
       const result = await owner.repo.call(path, 'POST', body, clientId, () => this.admitWrite(owner), false,
         this.acknowledgeEntry(row));
+      acknowledged = true;
+      await delivery.finishReplyDelivery(clientId, 'sent');
       if (!this.owns(owner)) return false;
       this.clearUncertainClientId(opKey);
       const data = this.receiptEntry(result);
       const updated = this.detailRow(data, row); this.selected = updated; this.selectedKey = updated.key(); this.detail = data;
       this.syncDetailProjection(data);
       this.items = updateResourceList(this.items, updated);
-      this.replyDraft = ''; this.replyMentions = []; this.pendingReplyChanges = []; this.writeState = 'sent'; acknowledged = true;
-      if (this.draftReady) await this.persistDraft(owner, row, '');
-      if (!this.owns(owner)) return false;
+      this.writeState = 'sent';
       await this.syncOutboundSenders();
       return this.owns(owner);
     } catch (error) {
+      if (!acknowledged) await delivery.finishReplyDelivery(clientId, this.writeFailureState(error as Error));
       if (acknowledged) { if (this.owns(owner)) this.error = this.errorCode(error as Error); return this.owns(owner); }
       if (!this.owns(owner)) return false;
       const failure = error as Error;
@@ -2578,30 +2917,27 @@ export class InboxWorkspace {
       if (error instanceof HttpFailure && error.code === 'mail_reply_target_changed') {
         // A stale target is reread, but the retained text never gets submitted again without a new confirmation.
         await this.refreshDetail();
-        if (this.owns(owner)) { this.replyDraft = value; this.replyTargetChanged = true; this.writeState = 'target_changed'; }
+        if (this.owns(owner)) {
+          if (this.generatedDraftSeq === sendDraftSeq) this.replyDraft = value;
+          this.replyTargetChanged = true; this.writeState = 'target_changed';
+        }
       }
       return false;
     }
   }
 
   async processInboxRow(row: ResourceRow): Promise<boolean> {
-    if (!this.canWrite() || this.referenceMode || row.kind !== 'inbox' || !row.id || !this.client?.connected) return false;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(row); }
-    catch (error) { this.error = error instanceof Error ? error.message : 'offline'; return false; }
-    const nextDone = !done(row), path = this.targetActionPath(row, 'done');
-    this.writeOutbound = false; this.writeState = 'saving'; this.error = '';
-    try {
-      const result = await owner.repo.call(path, 'POST', Wire.payload(['done'], [nextDone]), '', () => this.owns(owner, false), false, this.acknowledgeEntry(row));
-      if (!this.owns(owner, false)) return false;
-      const data = this.receiptEntry(result), updated = this.detailRow(data, row);
-      if (this.selected.key() === row.key()) { this.selected = updated; this.selectedKey = updated.key(); this.detail = data; this.syncDetailProjection(data); }
-      this.items = updateResourceList(this.items, updated);
-      this.doneItems = done(updated) ? updateResourceList(this.doneItems, updated) : this.doneItems.filter((item: ResourceRow) => item.key() !== updated.key());
-      this.writeState = '';
-      if (this.selected.key() === row.key()) await this.syncOutboundSenders();
-      return true;
-    } catch (error) { if (this.owns(owner, false)) { this.writeState = this.writeFailureState(error as Error); this.error = this.errorCode(error as Error); } return false; }
+    const client = this.client;
+    if (!client?.connected || !this.canWrite() || this.actionBusy || this.referenceMode || row.kind !== 'inbox' || !row.id) return false;
+    // Swipe, row menu and keyboard commands all operate on the version the
+    // user saw. A later list refresh must never supply a newer version.
+    const target = this.itemTargetFor(row);
+    if (!target.version?.trim() || (row.manager && row.manager !== client.profile.manager) ||
+      (row.group && row.group !== client.profile.id)) { this.error = 'request_updated'; return false; }
+    const nextDone = !this.isHandled(row);
+    const reply = await this.doneBatch(nextDone, [target]);
+    if (!reply || !this.settleBulkAction([target], reply, false)) return false;
+    return reply.changed.length === 1;
   }
 
   async processInbox(): Promise<boolean> {
@@ -2679,50 +3015,15 @@ export class InboxWorkspace {
     const rawMachines: ResourceRow[] = Array.isArray(client.machines) ? client.machines : [];
     const machineMap = new Map<string, InboxHandoffMachineInput>();
     for (const m of rawMachines) {
-      const mData = m.readData();
-      const mid = (m.id || Wire.text(mData, 'id')).trim();
-      if (!mid) continue;
-      machineMap.set(mid, {
-        id: mid,
-        title: (m.title || Wire.text(mData, 'title') || mid).trim(),
-        manager: m.manager || Wire.text(mData, 'manager'),
-        online: Wire.bool(mData, 'online', m.state !== 'offline'),
-        pending: Wire.bool(mData, 'pending', false)
-      });
+      const entry = buildHandoffMachineInput(m.id, m.title, m.manager, m.state, m.readData());
+      if (entry) machineMap.set(entry.id, entry);
     }
     const rawSessions: ResourceRow[] = Array.isArray(client.sessions) ? client.sessions : [];
     const candidateAgents: InboxHandoffDestination[] = [];
     for (const s of rawSessions) {
-      const sData = s.readData();
-      const caps = Wire.object(sData, 'capabilities');
-      const hasRead = Wire.has(caps, 'read') ? Wire.bool(caps, 'read', true) : undefined;
-      const hasSend = Wire.has(caps, 'send') ? Wire.bool(caps, 'send', true) : undefined;
-      const hasTerminal = Wire.has(caps, 'terminal') ? Wire.bool(caps, 'terminal', false) : undefined;
-      const sessionInput: InboxHandoffSessionInput = {
-        machine_id: (s.machine || Wire.text(sData, 'machine_id')).trim(),
-        session_id: (s.session || s.id || Wire.text(sData, 'session_id')).trim(),
-        manager: s.manager || Wire.text(sData, 'manager'),
-        title: (s.title || Wire.text(sData, 'title')).trim(),
-        cwd: Wire.text(sData, 'cwd'),
-        updated_at: Wire.text(sData, 'updated_at'),
-        activity_at: Wire.text(sData, 'activity_at'),
-        assistant: Wire.bool(sData, 'assistant', false),
-        is_agent_introduced: Wire.bool(sData, 'is_agent_introduced', false),
-        origin: Wire.text(sData, 'origin'),
-        deleted: Wire.bool(sData, 'deleted', false),
-        archived: Wire.bool(sData, 'archived', false),
-        hidden_by_directory: Wire.bool(sData, 'hidden_by_directory', false),
-        folded_under: Wire.text(sData, 'folded_under'),
-        status: s.state || Wire.text(sData, 'status'),
-        state: s.state || Wire.text(sData, 'state'),
-        stopped: s.state === 'stopped' || Wire.text(sData, 'status') === 'stopped',
-        turn_error_kind: Wire.text(sData, 'turn_error_kind'),
-        read_only_reason: Wire.text(sData, 'read_only_reason'),
-        capabilities_read: hasRead,
-        capabilities_send: hasSend,
-        capabilities_terminal: hasTerminal,
-        capabilities_stop_cause: Wire.text(caps, 'stop_cause')
-      };
+      const sessionInput: InboxHandoffSessionInput = buildHandoffSessionInput(
+        s.machine, s.session, s.id, s.manager, s.title, s.state, s.readData()
+      );
       const dest = evaluateAgentHandoffDestination(
         sessionInput,
         machineMap.get(sessionInput.machine_id),
@@ -3221,131 +3522,147 @@ export class InboxWorkspace {
 
   async openMailCompose(): Promise<void> {
     if (!this.mailAllowed()) return;
-    let owner: OwnerSnapshot; try { owner = this.capture(undefined); } catch (error) { this.error = this.errorCode(error as Error); return; }
-    this.mailComposeError = ''; this.mailComposeOpen = true; this.mailComposeBusy = true; this.mailComposeReady = false;
-    this.mailComposeBlocked = false; this.mailComposeState = 'draft'; this.mailComposeAccount = '';
-    this.mailComposeTo = ''; this.mailComposeCc = ''; this.mailComposeBcc = ''; this.mailComposeSubject = ''; this.mailComposeText = '';
-    try {
-      const result = await owner.repo.call('/api/v1/mail/accounts' + managerQuery(owner.managerId));
-      if (!this.owns(owner, false) || !this.mailComposeOpen) return;
-      this.mailAccounts = Wire.rows(result, 'accounts');
-      if (!this.mailAccounts.length) { this.mailComposeError = 'mail_account_unknown'; return; }
-      const firstId = Wire.text(this.mailAccounts[0], 'id');
-      this.mailComposeAccount = firstId;
-      await this.selectMailComposeAccount(firstId);
-    } catch (error) { if (this.owns(owner, false)) this.mailComposeError = this.errorCode(error as Error); }
-    finally { if (this.owns(owner, false) && this.mailComposeOpen) this.mailComposeBusy = false; }
+    this.closeMailCompose();
+    this.mailComposeOpen = true;
+    await this.loadComposeAccounts();
   }
 
-  private composeDraftKey(owner: OwnerSnapshot, accountId: string): string {
-    return 'inbox:mail-compose:' + JSON.stringify([owner.groupId, owner.managerId, accountId]);
-  }
-  private composeDraftRecord(accountId: string, state: string, operationId: string, to: string, cc: string, bcc: string, subject: string, text: string): string {
-    const value: Record<string, Object> = Wire.payload(['account_id', 'state', 'operation_id', 'to', 'cc', 'bcc', 'subject', 'text'],
-      [accountId, state, operationId, to, cc, bcc, subject, text]);
-    return JSON.stringify(value);
-  }
-  private clearMailComposeFields(): void {
-    this.mailComposeTo = ''; this.mailComposeCc = ''; this.mailComposeBcc = ''; this.mailComposeSubject = ''; this.mailComposeText = '';
-  }
-  async selectMailComposeAccount(accountId: string): Promise<void> {
-    if (!this.mailComposeOpen || !accountId || !this.mailAccounts.some((item: Record<string, Object>) => Wire.text(item, 'id') === accountId)) {
-      this.mailComposeError = 'account_changed'; return;
-    }
-    let owner: OwnerSnapshot; try { owner = this.capture(undefined); } catch (error) { this.mailComposeError = this.errorCode(error as Error); return; }
-    if (this.mailComposeAccount === accountId && this.mailComposeReady) return;
-    this.mailComposeAccount = accountId; this.mailComposeReady = false; this.mailComposeBlocked = false;
-    this.mailComposeState = 'draft'; this.clearMailComposeFields(); this.mailComposeError = '';
-    const key = this.composeDraftKey(owner, accountId);
+  private async loadComposeAccounts(): Promise<void> {
+    if (!this.mailAllowed()) { this.closeMailCompose(); return; }
+    const session = ++this.mailSession;
+    this.mailAccounts = [];
+    this.mailAccountsLoading = true;
+    this.mailError = '';
     try {
-      const saved = await owner.client.loadView(key);
-      if (!this.ownsScope(owner) || !this.mailComposeOpen || this.mailComposeAccount !== accountId) return;
-      if (saved) {
-        const record = Wire.parse(saved), state = Wire.text(record, 'state', 'draft');
-        this.mailComposeTo = Wire.text(record, 'to'); this.mailComposeCc = Wire.text(record, 'cc'); this.mailComposeBcc = Wire.text(record, 'bcc');
-        this.mailComposeSubject = Wire.text(record, 'subject'); this.mailComposeText = Wire.text(record, 'text');
-        this.mailComposeState = state;
-        this.mailComposeBlocked = ['sending', 'pending', 'unknown'].includes(state) || state === 'sent' && !!this.mailComposeText;
-        if (state === 'sent' && !this.mailComposeText) this.mailComposeState = 'draft';
+      const previous = this.mailOwner, owner = this.capture(new ResourceRow());
+      if (previous && (previous.client !== owner.client || previous.scope !== owner.scope ||
+        previous.groupId !== owner.groupId || previous.managerId !== owner.managerId)) {
+        this.closeMailCompose();
+        return;
       }
-    } catch (_) { if (this.ownsScope(owner) && this.mailComposeOpen && this.mailComposeAccount === accountId) this.mailComposeError = 'draft_restore_failed'; }
-    finally { if (this.ownsScope(owner) && this.mailComposeOpen && this.mailComposeAccount === accountId) this.mailComposeReady = true; }
+      this.mailOwner = owner;
+      const result = await owner.repo.call('/api/v1/mail/accounts' + managerQuery(owner.managerId));
+      if (session !== this.mailSession || !this.ownsScope(owner)) return;
+      this.mailAccounts = Wire.rows(result, 'accounts');
+      if (!this.mailAccounts.length) { this.mailError = 'mail_account_unknown'; return; }
+      this.mailAccountsLoading = false;
+      // Reconnect may change the available senders. Never silently move an open draft.
+      await this.selectMailComposeAccount(this.mailComposeAccount || Wire.text(this.mailAccounts[0], 'id'));
+    } catch (error) {
+      if (session === this.mailSession) this.mailError = this.errorCode(error as Error);
+    } finally {
+      if (session === this.mailSession) this.mailAccountsLoading = false;
+    }
   }
+
+  private detachMailEditor(): void {
+    this.mailSession++;
+    if (this.mailEditor) {
+      this.detachedMailWrites = this.composeWrite;
+      this.mailEditor.release();
+      this.mailEditor = undefined;
+    }
+  }
+
+  async selectMailComposeAccount(accountId: string): Promise<void> {
+    const owner = this.mailOwner;
+    if (!owner || !this.ownsScope(owner) || !this.mailComposeOpen || this.mailAccountsLoading ||
+      !accountId || !this.mailAccounts.some((item: Record<string, Object>) => Wire.text(item, 'id') === accountId)) {
+      this.mailError = 'account_changed'; return;
+    }
+    let editor = this.mailEditor;
+    if (!editor || editor.accountId !== accountId || !editor.ready) {
+      this.detachMailEditor();
+      this.mailError = '';
+      const key = 'inbox:mail-compose:' + JSON.stringify([owner.groupId, owner.managerId, accountId]);
+      editor = InboxMailDraft.acquire(owner.client, key, accountId);
+      this.mailEditor = editor;
+    }
+    const session = this.mailSession;
+    await editor.loaded;
+    const current = (): boolean => this.mailSession === session && this.mailEditor === editor && this.ownsScope(owner);
+    if (current()) await editor.reconcile(owner.repo, owner.managerId, owner.client.features.includes('client_ops'), current);
+  }
+
+  mailComposeFieldChanged(field: string): (value: string) => void {
+    const editor = this.mailEditor;
+    return (value: string): void => {
+      if (editor && this.mailEditor === editor) this.setMailComposeField(field, value);
+    };
+  }
+
   setMailComposeField(field: string, value: string): void {
-    if (!this.mailComposeReady || this.mailComposeBlocked || !this.mailComposeOpen) return;
-    if (field === 'to') this.mailComposeTo = value;
-    else if (field === 'cc') this.mailComposeCc = value;
-    else if (field === 'bcc') this.mailComposeBcc = value;
-    else if (field === 'subject') this.mailComposeSubject = value;
-    else if (field === 'text') this.mailComposeText = value;
-    else return;
-    this.mailComposeState = 'draft';
-    let owner: OwnerSnapshot; try { owner = this.capture(undefined); } catch (_) { return; }
-    const accountId = this.mailComposeAccount, to = this.mailComposeTo, cc = this.mailComposeCc, bcc = this.mailComposeBcc;
-    const subject = this.mailComposeSubject, text = this.mailComposeText, key = this.composeDraftKey(owner, accountId);
-    this.composeWrite = this.composeWrite.catch(() => {}).then(async () => {
-      if (!this.ownsScope(owner) || !this.mailComposeOpen || this.mailComposeAccount !== accountId) return;
-      await owner.client.saveView(key, this.composeDraftRecord(accountId, 'draft', '', to, cc, bcc, subject, text));
-    }).catch(() => { if (this.owns(owner, false) && this.mailComposeOpen && this.mailComposeAccount === accountId) this.mailComposeError = 'draft_save_failed'; });
+    this.mailEditor?.edit(field, value);
   }
-  closeMailCompose(): void { this.mailComposeOpen = false; this.mailComposeReady = false; this.mailComposeError = ''; }
+
+  closeMailCompose(): void {
+    this.detachMailEditor();
+    this.mailOwner = undefined;
+    this.mailComposeOpen = false;
+    this.mailAccountsLoading = false;
+    this.mailError = '';
+  }
   mailAccountName(id: string): string { const item = this.mailAccounts.find((value: Record<string, Object>) => Wire.text(value, 'id') === id); return Wire.text(item || {}, 'email', Wire.text(item || {}, 'name', id)); }
   mailComposeSnapshot(): InboxMailComposeSnapshot {
-    return new InboxMailComposeSnapshot(this.mailComposeAccount, this.mailComposeTo, this.mailComposeCc, this.mailComposeBcc,
-      this.mailComposeSubject, this.mailComposeText, util.generateRandomUUID());
+    return this.mailEditor?.snapshot(true) || new InboxMailComposeSnapshot('', '', '', '', '', '', '', 0);
   }
   mailComposeRecipients(snapshot: InboxMailComposeSnapshot): string { return parseAddressField(snapshot.to).map((item: Record<string, Object>) => addressLabel(item)).join(', '); }
   mailComposeCcRecipients(snapshot: InboxMailComposeSnapshot): string { return parseAddressField(snapshot.cc).map((item: Record<string, Object>) => addressLabel(item)).join(', '); }
   mailComposeBccRecipients(snapshot: InboxMailComposeSnapshot): string { return parseAddressField(snapshot.bcc).map((item: Record<string, Object>) => addressLabel(item)).join(', '); }
   mailComposeConfirmation(snapshot: InboxMailComposeSnapshot): string {
     const client = this.client;
-    return JSON.stringify([client ? client.scope() : '', snapshot.accountId, this.mailComposeRecipients(snapshot),
+    return JSON.stringify([client ? client.scope() : '', this.mailSession, snapshot.revision, snapshot.accountId, this.mailComposeRecipients(snapshot),
       this.mailComposeCcRecipients(snapshot), this.mailComposeBccRecipients(snapshot), snapshot.subject, snapshot.text]);
   }
   mailComposeValid(snapshot?: InboxMailComposeSnapshot): boolean {
-    const value = snapshot || new InboxMailComposeSnapshot(this.mailComposeAccount, this.mailComposeTo, this.mailComposeCc, this.mailComposeBcc, this.mailComposeSubject, this.mailComposeText, '');
+    const value = snapshot || this.mailEditor?.snapshot(false);
+    if (!value || !this.mailAccounts.some((item: Record<string, Object>) => Wire.text(item, 'id') === value.accountId)) return false;
     return this.mailComposeReady && !this.mailComposeBlocked && !!value.accountId && parseAddressField(value.to).length > 0 && parseAddressField(value.to).every((item: Record<string, Object>) => validEmail(Wire.text(item, 'email')))
       && parseAddressField(value.cc).every((item: Record<string, Object>) => validEmail(Wire.text(item, 'email')))
       && parseAddressField(value.bcc).every((item: Record<string, Object>) => validEmail(Wire.text(item, 'email')))
       && !!value.subject.trim() && !!value.text.trim();
   }
   async sendMailCompose(snapshot: InboxMailComposeSnapshot, confirmation: string): Promise<boolean> {
-    if (!this.mailComposeValid(snapshot) || this.mailComposeBusy || !this.mailComposeOpen || this.mailComposeBlocked) { this.mailComposeError = 'mail_compose_invalid'; return false; }
-    let owner: OwnerSnapshot; try { owner = this.capture(undefined); } catch (error) { this.mailComposeError = this.errorCode(error as Error); return false; }
-    const current = new InboxMailComposeSnapshot(this.mailComposeAccount, this.mailComposeTo, this.mailComposeCc, this.mailComposeBcc,
-      this.mailComposeSubject, this.mailComposeText, snapshot.operationId);
-    const sameDraft = JSON.stringify([current.accountId, current.to, current.cc, current.bcc, current.subject, current.text]) ===
-      JSON.stringify([snapshot.accountId, snapshot.to, snapshot.cc, snapshot.bcc, snapshot.subject, snapshot.text]);
-    if (confirmation !== this.mailComposeConfirmation(snapshot) || !sameDraft) { this.mailComposeError = 'confirmation_required'; return false; }
-    if (!this.mailAccounts.some((item: Record<string, Object>) => Wire.text(item, 'id') === snapshot.accountId)) { this.mailComposeError = 'account_changed'; return false; }
+    const editor = this.mailEditor, owner = this.mailOwner, session = this.mailSession;
+    if (!editor || !owner || !this.mailComposeValid(snapshot) || this.mailComposeBusy || !this.mailComposeOpen) {
+      if (!this.mailError) this.mailError = 'mail_compose_invalid'; return false;
+    }
+    if (confirmation !== this.mailComposeConfirmation(snapshot) || !editor.matches(snapshot)) {
+      this.mailError = 'confirmation_required'; return false;
+    }
+    const current = (): boolean => session === this.mailSession && this.mailEditor === editor && this.ownsScope(owner);
+    const admit = (): boolean => current() && editor.matches(snapshot) && this.mailAllowed() &&
+      this.mailAccounts.some((item: Record<string, Object>) => Wire.text(item, 'id') === snapshot.accountId);
+    if (!admit()) { this.mailError = 'account_changed'; return false; }
     const body: Record<string, Object> = Wire.payload(['account_id', 'to', 'subject', 'text'], [snapshot.accountId, parseAddressField(snapshot.to), snapshot.subject, snapshot.text]);
     const cc = parseAddressField(snapshot.cc), bcc = parseAddressField(snapshot.bcc);
     if (cc.length) body['cc'] = cc; if (bcc.length) body['bcc'] = bcc;
-    this.mailComposeBusy = true; this.mailComposeError = '';
-    const key = this.composeDraftKey(owner, snapshot.accountId);
+    this.mailError = '';
+    if (!await editor.begin(snapshot)) return false;
     try {
-      await this.composeWrite;
-      if (!this.ownsScope(owner) || !this.mailComposeOpen || this.mailComposeAccount !== snapshot.accountId) return false;
-      await owner.client.saveView(key, this.composeDraftRecord(snapshot.accountId, 'sending', snapshot.operationId,
-        snapshot.to, snapshot.cc, snapshot.bcc, snapshot.subject, snapshot.text));
-      if (!this.ownsScope(owner) || !this.mailComposeOpen || this.mailComposeAccount !== snapshot.accountId) return false;
-      this.mailComposeState = 'sending';
-      await owner.repo.call('/api/v1/mail/send' + managerQuery(owner.managerId), 'POST', body, snapshot.operationId);
-      if (!this.ownsScope(owner) || !this.mailComposeOpen || this.mailComposeAccount !== snapshot.accountId) return false;
-      this.clearMailComposeFields(); this.mailComposeState = 'sent'; this.mailComposeBlocked = false; this.mailComposeOpen = false; this.mailComposeReady = false;
-      try { await owner.client.saveView(key, this.composeDraftRecord(snapshot.accountId, 'sent', snapshot.operationId, '', '', '', '', '')); }
-      catch (_) { if (this.ownsScope(owner)) { this.mailComposeBlocked = true; this.mailComposeState = 'unknown'; this.mailComposeError = 'draft_save_failed'; } }
-      return true;
+      if (!admit()) { await editor.finish(snapshot, 'draft', 'request_updated'); return false; }
+      await owner.repo.call('/api/v1/mail/send' + managerQuery(owner.managerId), 'POST', body, snapshot.operationId, admit,
+        false, (result: Record<string, Object>): boolean => Wire.bool(result, 'ok') || Wire.text(result, 'state') === 'sent');
     } catch (error) {
-      if (!this.ownsScope(owner)) return false;
-      const failure = error as Error, unknown = failure instanceof HttpFailure && (failure.resultUnknown || failure.resultPending);
-      this.mailComposeBlocked = unknown; this.mailComposeState = unknown ? failure instanceof HttpFailure && failure.resultPending ? 'pending' : 'unknown' : 'draft';
-      this.mailComposeError = this.errorCode(failure);
-      try { await owner.client.saveView(key, this.composeDraftRecord(snapshot.accountId, this.mailComposeState,
-        unknown ? snapshot.operationId : '', snapshot.to, snapshot.cc, snapshot.bcc, snapshot.subject, snapshot.text)); }
-      catch (_) { this.mailComposeBlocked = true; this.mailComposeState = 'unknown'; }
+      const failure = error as Error;
+      // A different pending send can reject journal admission before this operation exists.
+      const refused = failure instanceof HttpFailure && failure.code === 'pending_action' &&
+        !!owner.repo.mutations && !owner.repo.mutations.record(snapshot.operationId);
+      const state = refused ? 'draft' : failure instanceof HttpFailure && failure.resultPending ? 'pending' :
+        failure instanceof HttpFailure && !failure.resultUnknown ? 'draft' : 'unknown';
+      await editor.finish(snapshot, state, this.errorCode(failure));
+      // The sheet may have reopened while this request was in flight. Its original
+      // editor still owns the journal handoff, independently of presentation lifetime.
+      await editor.reconcile(owner.repo, owner.managerId);
       return false;
-    } finally { if (this.ownsScope(owner) && this.mailComposeOpen) this.mailComposeBusy = false; }
+    }
+    // Delivery belongs to the captured editor. Only its original presentation can close.
+    const saved = await editor.finish(snapshot, 'sent', '');
+    if (current() && editor.state === 'sent') {
+      if (saved) this.closeMailCompose();
+      else this.mailError = editor.error || 'draft_save_failed';
+    }
+    return true;
   }
 
   async translateMail(message: InboxMailMessage): Promise<void> {
@@ -3361,8 +3678,7 @@ export class InboxWorkspace {
 
   setAttachment(value: InboxAttachmentDraft): void {
     if (!this.canWrite()) return;
-    if (!value.data.byteLength || value.data.byteLength > MAX_UPLOAD_BYTES || !value.name || !value.mime) { this.error = 'attachment_limit'; return; }
-    if (value.kind === 'image' && (value.data.byteLength > 7.5 * 1024 * 1024 || !/^image\/(jpeg|png|webp|gif)$/.test(value.mime))) { this.error = 'attachment_limit'; return; }
+    if (!isValidAttachmentDraft(value.data.byteLength, value.name, value.mime, value.kind)) { this.error = 'attachment_limit'; return; }
     this.attachment = value; this.error = '';
   }
   removeAttachment(): void { if (this.canWrite()) this.attachment = undefined; }
@@ -3426,17 +3742,8 @@ export class InboxWorkspace {
   }
 
   private errorCode(error: Error): string {
-    if (error instanceof HttpFailure) {
-      if (error.resultPending) return 'pending';
-      if (error.resultUnknown || isDeliveredUnknown(error.rawBody, false)) return 'result_unknown';
-      const senderKey = outboundSenderErrorKey(error.status, error.code, error.rawBody, error.message);
-      if (senderKey) return senderKey;
-      if (error.code === 'mail_reply_target_changed') return 'mail_reply_target_changed';
-      if (error.code === 'account_changed') return 'account_changed';
-      if (error.status === 404 || error.status === 405) return 'unsupported';
-      if (error.status === 401 || error.status === 403) return 'permission_denied';
-    }
-    return error.message || 'failed';
+    const code = resolveInboxErrorCode(toHttpErrorInput(error));
+    return code === 'scope_changed' ? 'request_updated' : code;
   }
 
   connectorThreadId(): string {
@@ -3637,30 +3944,127 @@ export class InboxWorkspace {
   }
 
   toggleSelecting(): void {
-    this.selecting = !this.selecting;
-    if (!this.selecting) this.selectedIds = [];
+    if (this.selecting) this.exitSelecting();
+    else this.selecting = true;
   }
 
   exitSelecting(): void {
     this.selecting = false;
-    this.selectedIds = [];
+    this.picks = new InboxPicks();
+    this.pickRevisionCounter++;
+  }
+
+  private ensureLiveRowIndex(): void {
+    if (this.liveRowIndexItems === this.items) return;
+    const byKey = new Map<string, ResourceRow>();
+    const retryable = new Set<string>();
+    for (let i = 0; i < this.items.length; i++) {
+      const row = this.items[i];
+      if (row.kind !== 'inbox' || !row.id) continue;
+      const key = row.key();
+      byKey.set(key, row);
+      if (isInboxItemRetryable(row.readData())) retryable.add(key);
+    }
+    this.liveRowsByKey = byKey;
+    this.retryableLiveKeys = retryable;
+    this.liveRowIndexItems = this.items;
+  }
+
+  liveInboxRow(key: string): ResourceRow | undefined {
+    this.ensureLiveRowIndex();
+    return this.liveRowsByKey.get(key);
+  }
+
+  isLiveRowRetryable(key: string): boolean {
+    this.ensureLiveRowIndex();
+    return this.retryableLiveKeys.has(key);
+  }
+
+  private pickScope(): string {
+    const client = this.client;
+    return client ? JSON.stringify([client.scope(), client.profile.id, client.profile.manager]) : '';
+  }
+
+  hasPick(id: string): boolean { return this.picks.scope === this.pickScope() && this.picks.byId.has(id); }
+
+  hasRowPick(row: ResourceRow): boolean {
+    return this.isLocalInboxRow(row) && this.picks.scope === this.pickScope() && this.picks.keySet.has(row.key());
+  }
+
+  selectedRowKeys(): string[] {
+    if (this.picks.scope !== this.pickScope()) return [];
+    return this.picks.keys.slice();
   }
 
   toggleSelectedId(id: string): void {
     if (!id) return;
-    if (this.selectedIds.includes(id)) {
-      this.selectedIds = this.selectedIds.filter((item: string) => item !== id);
-    } else {
-      this.selectedIds = this.selectedIds.concat([id]);
-    }
+    const ids = this.hasPick(id) ? this.selectedIds.filter((item: string) => item !== id) : this.selectedIds.concat([id]);
+    this.selectAllIds(ids, this.items, true);
   }
 
-  selectAllIds(ids: string[]): void {
-    const clean = ids.filter((id: string) => !!id);
-    this.selectedIds = Array.from(new Set<string>(clean));
+  selectRowKeys(keys: readonly string[], presented: ResourceRow[] = this.items, extend: boolean = false): void {
+    const scope = this.pickScope();
+    const wanted = new Set<string>(keys);
+    const captured = new Map<string, InboxItemTarget>();
+    const snapshots = new Map<string, ResourceRow>();
+    const capturedIds = new Set<string>();
+    if (extend && this.picks.scope === scope) {
+      for (const key of this.picks.keys) {
+        const pick = this.picks.byKey.get(key);
+        const row = this.picks.rowsByKey.get(key);
+        if (!pick || !row || !wanted.has(key) || capturedIds.has(pick.id)) continue;
+        captured.set(key, pick);
+        snapshots.set(pick.id, row);
+        capturedIds.add(pick.id);
+      }
+    }
+    for (const row of presented) {
+      if (!wanted.size || captured.size === wanted.size) break;
+      const key = row.key();
+      if (!this.isLocalInboxRow(row) || !wanted.has(key) || captured.has(key) || capturedIds.has(row.id)) continue;
+      captured.set(key, this.itemTargetFor(row));
+      snapshots.set(row.id, row.copy());
+      capturedIds.add(row.id);
+    }
+    const targets: InboxItemTarget[] = [];
+    for (const key of wanted) {
+      const pick = captured.get(key);
+      if (pick) targets.push(pick);
+    }
+    this.picks = new InboxPicks(scope, targets, snapshots);
+    this.pickRevisionCounter++;
+  }
+
+  selectAllIds(ids: readonly string[], presented: ResourceRow[] = this.items, extend: boolean = false): void {
+    const scope = this.pickScope();
+    const wanted = new Set<string>(ids);
+    const captured = new Map<string, InboxItemTarget>();
+    const snapshots = new Map<string, ResourceRow>();
+    if (extend && this.picks.scope === scope) {
+      for (const pick of this.picks.targets) {
+        const row = this.picks.rows.get(pick.id);
+        if (!row || !wanted.has(pick.id)) continue;
+        captured.set(pick.id, pick);
+        snapshots.set(pick.id, row);
+      }
+    }
+    for (const row of presented) {
+      if (!wanted.size || captured.size === wanted.size) break;
+      if (!this.isLocalInboxRow(row) || !wanted.has(row.id) || captured.has(row.id)) continue;
+      captured.set(row.id, this.itemTargetFor(row));
+      snapshots.set(row.id, row.copy());
+    }
+    const targets: InboxItemTarget[] = [];
+    for (const id of wanted) {
+      const pick = captured.get(id);
+      if (pick) targets.push(pick);
+    }
+    this.picks = new InboxPicks(scope, targets, snapshots);
+    this.pickRevisionCounter++;
   }
 
   itemTargetFor(row: ResourceRow): InboxItemTarget {
+    if (!this.isLocalInboxRow(row)) return { id: '' };
     const data = row.data();
     return {
       id: row.id,
@@ -3669,31 +4073,101 @@ export class InboxWorkspace {
     };
   }
 
+  selectedInboxRows(): ResourceRow[] {
+    if (this.picks.scope !== this.pickScope()) return [];
+    return Array.from(this.picks.rows.values());
+  }
+
   selectedItemTargets(): InboxItemTarget[] {
-    const selected = new Set<string>(this.selectedIds);
-    const out: InboxItemTarget[] = [];
-    for (const row of this.items) {
-      if (row.kind === 'inbox' && selected.has(row.id)) out.push(this.itemTargetFor(row));
+    if (!this.picks.targets.length) return [];
+    if (this.picks.scope !== this.pickScope() || this.picks.targets.some((pick: InboxItemTarget) => !pick.version?.trim())) {
+      this.error = 'request_updated';
+      return [];
     }
-    return out;
+    return this.picks.targets.slice();
+  }
+
+  // Consume only the captured pick objects. A new pick for the same ID
+  // may already refer to another version by the time the receipt arrives.
+  private settleTargets(submitted: InboxItemTarget[], accepted: Set<string>, skipped: InboxSkipEntry[],
+    failed: string[], selected: boolean, unchangedTodo?: string[], minimum: number = 1): number {
+    for (const id of failed) accepted.delete(id);
+    for (const skip of skipped) accepted.delete(skip.id);
+    if (unchangedTodo) for (const id of unchangedTodo) accepted.delete(id);
+    const completed = new Set<InboxItemTarget>(submitted.filter((pick: InboxItemTarget) => accepted.has(pick.id)));
+    if (completed.size < submitted.length || completed.size < minimum) {
+      if (unchangedTodo) {
+        this.error = failed.length ? 'inbox_todo_failed' : skipped.length ? 'inbox_todo_skipped' :
+          unchangedTodo.length ? 'inbox_todo_unchanged' : 'inbox_todo_unconfirmed';
+      } else this.error = failed.length ? 'failed' : 'request_updated';
+    }
+    if (completed.size < minimum) return 0;
+    if (selected && this.picks.scope === this.pickScope()) {
+      const remaining = this.picks.targets.filter((pick: InboxItemTarget) => !completed.has(pick));
+      if (remaining.length !== this.picks.targets.length) {
+        if (remaining.length) {
+          this.picks = new InboxPicks(this.picks.scope, remaining, this.picks.rows);
+          this.pickRevisionCounter++;
+        } else {
+          this.exitSelecting();
+        }
+      }
+    }
+    return completed.size;
+  }
+
+  settleBulkAction(submitted: InboxItemTarget[], reply: InboxBulkReply, selected: boolean): boolean {
+    if (selected && this.picks.scope !== this.pickScope()) return false;
+    const settled = new Set<string>(reply.ids.concat(reply.unchanged));
+    for (const row of reply.changed) settled.add(Wire.text(row, 'id'));
+    return this.settleTargets(submitted, settled, reply.skipped, reply.failed, selected) > 0;
+  }
+
+  settleMerge(submitted: InboxItemTarget[], reply: InboxMergeReply): number {
+    const merged = new Set<string>(reply.members);
+    merged.add(Wire.text(reply.item, 'id'));
+    return this.settleTargets(submitted, merged, reply.skipped, [], true, undefined, 2);
+  }
+
+  private settleTodos(submitted: InboxItemTarget[], reply: InboxTodoReply): InboxTodoReply {
+    // Filing can roll back a provisional to-do. Only returned item/to-do
+    // pairs identify creations. Unchanged rows did not create a to-do.
+    const wanted = new Set<string>(submitted.map((target: InboxItemTarget) => target.id));
+    const accepted = new Set<string>();
+    const pairs = new Map<string, InboxTodoMadeRef>();
+    for (const pair of reply.todos) {
+      if (!wanted.has(pair.id) || !pair.todo_id.trim()) continue;
+      const previous = pairs.get(pair.id);
+      if (previous && previous.todo_id !== pair.todo_id) accepted.delete(pair.id);
+      else if (!previous) { pairs.set(pair.id, pair); accepted.add(pair.id); }
+    }
+    this.settleTargets(submitted, accepted, reply.skipped, reply.failed, true, reply.unchanged);
+    const todos = Array.from(pairs.values()).filter((pair: InboxTodoMadeRef) => accepted.has(pair.id));
+    const allowed = new Map<string, string>();
+    for (const item of reply.undoItems) allowed.set(item.id, item.todo_id);
+    const undo = todos.filter((pair: InboxTodoMadeRef) => allowed.get(pair.id) === pair.todo_id);
+    const changed = reply.changed.filter((row: Record<string, Object>) => accepted.has(Wire.text(row, 'id')));
+    this.applyUpdatedInboxRecords(changed);
+    if (todos.length) this.lastTodoUndoItems = undo;
+    return { changed: changed, unchanged: reply.unchanged, skipped: reply.skipped, failed: reply.failed,
+      todos: todos, undoItems: undo };
   }
 
   private applyUpdatedInboxRecords(changed: Record<string, Object>[]): void {
-    let nextItems = this.items.slice();
-    let nextDone = this.doneItems.slice();
-    let doneChanged = false;
+    if (!changed.length) return;
+    const updates = new Map<string, ResourceRow>();
+    const profileManager = this.client?.profile?.manager || '';
     for (const raw of changed) {
       const id = Wire.text(raw, 'id');
       if (!id) continue;
       const row = ResourceRow.from(raw, 'inbox');
       row.id = id;
-      if (!row.manager && this.client) row.manager = this.client.profile.manager;
-      nextItems = updateResourceList(nextItems, row);
-      if (nextDone.some((item: ResourceRow) => item.key() === row.key())) {
-        nextDone = updateResourceList(nextDone, row);
-        doneChanged = true;
-      }
-      if (this.selected.kind === 'inbox' && this.selected.id === id) {
+      if (!row.manager && profileManager) row.manager = profileManager;
+      if (!this.isLocalInboxRow(row)) continue;
+      updates.set(row.key(), row);
+      if (this.selected.kind === 'inbox' && this.selected.id === id && this.isLocalInboxRow(this.selected) &&
+        (!row.manager || (this.selected.manager || profileManager) === row.manager) &&
+        (!row.group || !this.selected.group || this.selected.group === row.group)) {
         const detail = this.detailRow(raw, this.selected);
         this.selected = detail;
         this.selectedKey = detail.key();
@@ -3701,100 +4175,277 @@ export class InboxWorkspace {
         this.syncDetailProjection(raw);
       }
     }
-    this.items = nextItems;
-    if (doneChanged) this.doneItems = nextDone;
+    const items = patchInboxRecords(this.items, updates);
+    const history = patchInboxRecords(this.doneItems, updates);
+    if (items !== this.items) this.items = items;
+    if (history !== this.doneItems) this.doneItems = history;
+  }
+
+  private actionFeedback(channel: InboxActionFeedback, message: string): void {
+    if (channel === 'mutes') this.mutesError = message;
+    else if (channel === 'policies') this.policiesError = message;
+    else { this.error = message; this.errorSource = ''; }
+  }
+
+  // A list action may outlive a row selection. It must never continue a batch or
+  // publish its receipt after the list closes or the connection is replaced.
+  private async runInboxAction<T>(
+    channel: InboxActionFeedback,
+    declined: T,
+    run: (owner: OwnerSnapshot, current: () => boolean) => Promise<T>,
+    failed?: (failure: Error) => T
+  ): Promise<T> {
+    if (this.actionSlot.busy) return declined;
+    let owner: OwnerSnapshot;
+    try { owner = this.captureScope(); } catch (error) {
+      if (failed) return failed(error as Error);
+      this.actionFeedback(channel, error instanceof Error ? error.message : 'offline');
+      return declined;
+    }
+    if (!this.ownsScope(owner)) return declined;
+    const ticket = this.actionSlot.begin();
+    const current = (): boolean => this.actionSlot.owns(ticket) && this.ownsScope(owner);
+    try {
+      this.actionFeedback(channel, '');
+      const result = await run(owner, current);
+      return current() ? result : declined;
+    } catch (error) {
+      if (!current()) return declined;
+      if (failed) return failed(error as Error);
+      this.actionFeedback(channel, this.errorCode(error as Error));
+      return declined;
+    } finally {
+      this.actionSlot.finish(ticket);
+    }
   }
 
   async mergeItems(targets: InboxItemTarget[]): Promise<InboxMergeReply | null> {
-    if (!canMergeCount(targets.length) || this.actionBusy) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
-      return null;
-    }
-    this.actionBusy = true; this.error = '';
-    try {
-      const path = inboxMergePath(owner.managerId);
-      const raw = await owner.repo.call(path, 'POST', buildInboxMergeBody(targets), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const reply = parseInboxMergeReply(raw);
-      this.lastMergeUndoId = reply.undoId;
-      await this.refresh();
-      return reply;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    if (!canMergeCount(targets.length)) return null;
+    return this.runInboxAction<InboxMergeReply | null>('inbox', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxMergeReply | null> => {
+        const path = inboxMergePath(owner.managerId);
+        const raw = await owner.repo.call(path, 'POST', buildInboxMergeBody(targets), util.generateRandomUUID(), current);
+        if (!current()) return null;
+        const reply = parseInboxMergeReply(raw);
+        this.lastMergeUndoId = reply.undoId;
+        await this.refresh();
+        return reply;
+      });
   }
 
   async undoMerge(undoId: string = this.lastMergeUndoId): Promise<boolean> {
-    if (!undoId.trim() || this.actionBusy) return false;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
-      return false;
-    }
-    this.actionBusy = true; this.error = '';
-    try {
-      const raw = await owner.repo.call(inboxMergeUndoPath(owner.managerId), 'POST', buildInboxMergeUndoBody(undoId), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return false;
-      this.applyUpdatedInboxRecords(Wire.rows(raw, 'changed'));
-      this.lastMergeUndoId = '';
-      await this.refresh();
-      return true;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return false;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    if (!undoId.trim()) return false;
+    return this.runInboxAction<boolean>('inbox', false,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<boolean> => {
+        const raw = await owner.repo.call(inboxMergeUndoPath(owner.managerId), 'POST', buildInboxMergeUndoBody(undoId), util.generateRandomUUID(), current);
+        if (!current()) return false;
+        const changed = Wire.rows(raw, 'changed');
+        if (!changed.some((item: Record<string, Object>) => Wire.text(item, 'id') === undoId)) {
+          this.error = 'request_updated';
+          return false;
+        }
+        this.applyUpdatedInboxRecords(changed);
+        if (this.lastMergeUndoId === undoId) this.lastMergeUndoId = '';
+        await this.refresh();
+        return true;
+      });
   }
 
   async addTodos(targets: InboxItemTarget[], dueKind: InboxDueKind, pickedAt?: Date): Promise<InboxTodoReply | null> {
-    if (!targets.length || this.actionBusy) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
+    if (!targets.length || targets.some((target: InboxItemTarget) => !target.id.trim() || !target.version?.trim())) {
+      if (targets.length) this.error = 'request_updated';
       return null;
     }
-    this.actionBusy = true; this.error = '';
-    try {
-      const body = buildInboxTodoBody(targets, dueKind, pickedAt);
-      const raw = await owner.repo.call(inboxTodoPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const reply = parseInboxTodoReply(raw);
-      this.applyUpdatedInboxRecords(reply.changed);
-      this.lastTodoUndoItems = reply.undoItems;
-      return reply;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<InboxTodoReply | null>('inbox', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxTodoReply | null> => {
+        const body = buildInboxTodoBody(targets, dueKind, pickedAt);
+        const raw = await owner.repo.call(inboxTodoPath(owner.managerId), 'POST', body, util.generateRandomUUID(), current);
+        if (!current()) return null;
+        return this.settleTodos(targets, parseInboxTodoReply(raw));
+      });
   }
 
   async undoTodos(items: InboxTodoMadeRef[] = this.lastTodoUndoItems): Promise<boolean> {
-    if (!items.length || this.actionBusy) return false;
+    if (!items.length) return false;
+    return this.runInboxAction<boolean>('inbox', false,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<boolean> => {
+        const raw = await owner.repo.call(inboxTodoUndoPath(owner.managerId), 'POST', buildInboxTodoUndoBody(items), util.generateRandomUUID(), current);
+        if (!current()) return false;
+        const reply = parseInboxBulkReply(raw);
+        const settled = new Set<string>(reply.unchanged);
+        for (const row of reply.changed) settled.add(Wire.text(row, 'id'));
+        for (const id of reply.failed) settled.delete(id);
+        for (const skip of reply.skipped) settled.delete(skip.id);
+        const completed = new Set<string>();
+        for (const pair of items) if (settled.has(pair.id)) completed.add(JSON.stringify([pair.id, pair.todo_id]));
+        this.applyUpdatedInboxRecords(reply.changed.filter((row: Record<string, Object>) => settled.has(Wire.text(row, 'id'))));
+        this.lastTodoUndoItems = this.lastTodoUndoItems.filter((item: InboxTodoMadeRef) =>
+          !completed.has(JSON.stringify([item.id, item.todo_id])));
+        if (completed.size === items.length) return true;
+        this.error = reply.failed.length ? 'failed' : 'request_updated';
+        return false;
+      });
+  }
+
+  canRetryFailedInView(): boolean {
+    const client = this.client;
+    if (!this.active || !client || client.demo || !client.connected || !this.boundRepo) return false;
+    if (this.referenceMode || !this.listLoaded || this.loading || (!!this.error && this.errorSource !== 'done')) return false;
+    return this.canWrite();
+  }
+
+  /**
+   * Bulk retry failed inbox items (`POST /api/v1/inbox/bulk` with `action: "retry"`).
+   * Groups strictly by manager (`X-Persona-Manager` + `?manager=`), chunks into `<= 1000`-ID
+   * sequential batches, never offers Undo, never falls back to filing, and preserves unsent drafts.
+   */
+  async retryFailedItems(
+    rows: readonly ResourceRow[],
+    clearSelectionOnSuccess: boolean = true
+  ): Promise<InboxRetrySummary | null> {
+    if (!rows.length || !this.canRetryFailedInView() || this.retryingFailed || this.actionSlot.busy) return null;
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
-      return false;
+    try { owner = this.captureScope(); } catch (_) { return null; }
+    if (!this.ownsScope(owner)) return null;
+
+    const retryRows: InboxRetryRowLike[] = [];
+    const keyByManagerId = new Map<string, string>();
+    this.ensureLiveRowIndex();
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
+      if (row.kind !== 'inbox' || !row.id) continue;
+      if (row.group && row.group !== owner.groupId) continue;
+      const key = row.key();
+      // Always resolve against the current live row in `this.items` so items that
+      // transitioned to `looking`/done since selection or confirmation are never retried.
+      const live = this.liveRowsByKey.get(key);
+      if (!live || !this.retryableLiveKeys.has(key)) continue;
+      if (live.group && live.group !== owner.groupId) continue;
+      const effectiveMgr = (live.manager || owner.managerId || '').trim();
+      const pairKey = JSON.stringify([effectiveMgr, live.id]);
+      if (!keyByManagerId.has(pairKey)) keyByManagerId.set(pairKey, key);
+      retryRows.push({ key, id: live.id, manager: live.manager, data: live.readData() });
     }
-    this.actionBusy = true; this.error = '';
+    const batches = buildInboxRetryBatches(retryRows, owner.managerId, INBOX_BULK_RETRY_BATCH_SIZE);
+    if (!batches.length) return null;
+
+    const ticket = this.actionSlot.begin();
+    this.retryingFailed = true;
+    // Capture the exact InboxItemTarget pick instances submitted so a late response
+    // can never clear a newer selection (even for the same key after exit+reselect)
+    // and only confirmed (non-skipped, non-failed) picks are removed from selection.
+    const submittedPickByKey = new Map<string, InboxItemTarget>();
+    if (clearSelectionOnSuccess && this.picks.scope === this.pickScope()) {
+      for (let i = 0; i < retryRows.length; i++) {
+        const pick = this.picks.byKey.get(retryRows[i].key);
+        if (pick) submittedPickByKey.set(retryRows[i].key, pick);
+      }
+    }
+    const confirmedPicks = new Set<InboxItemTarget>();
+    const current = (): boolean => this.actionSlot.owns(ticket) && this.ownsScope(owner);
+    const dispatchedBatches: InboxRetryBatch[] = [];
+    const replies: InboxBulkReply[] = [];
+    let lostIds: string[] = [];
+    let firstError: string = '';
     try {
-      const raw = await owner.repo.call(inboxTodoUndoPath(owner.managerId), 'POST', buildInboxTodoUndoBody(items), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return false;
-      this.applyUpdatedInboxRecords(Wire.rows(raw, 'changed'));
-      this.lastTodoUndoItems = [];
-      return true;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return false;
+      for (let i = 0; i < batches.length; i++) {
+        if (!current()) return null;
+        const batch = batches[i];
+        // Revalidate each batch against live rows right before dispatching batch i so
+        // items that transitioned to `looking`/done while earlier batches awaited are skipped.
+        this.ensureLiveRowIndex();
+        const liveIds: string[] = [];
+        for (let j = 0; j < batch.ids.length; j++) {
+          const id = batch.ids[j];
+          const rowKey = keyByManagerId.get(JSON.stringify([batch.manager, id]));
+          if (!rowKey || !this.retryableLiveKeys.has(rowKey)) continue;
+          const live = this.liveRowsByKey.get(rowKey);
+          if (!live || (live.group && live.group !== owner.groupId)) continue;
+          liveIds.push(id);
+        }
+        if (!liveIds.length) continue;
+        const liveBatch: InboxRetryBatch = { manager: batch.manager, ids: liveIds };
+        dispatchedBatches.push(liveBatch);
+        const batchAdmit = (): boolean => {
+          if (!current()) return false;
+          this.ensureLiveRowIndex();
+          for (let j = 0; j < liveIds.length; j++) {
+            const rowKey = keyByManagerId.get(JSON.stringify([liveBatch.manager, liveIds[j]]));
+            if (!rowKey || !this.retryableLiveKeys.has(rowKey)) return false;
+          }
+          return true;
+        };
+        try {
+          const raw = typeof owner.repo.retryFailedInbox === 'function'
+            ? await owner.repo.retryFailedInbox(liveBatch.ids, liveBatch.manager, batchAdmit)
+            : await owner.repo.call(
+                inboxBulkPath(liveBatch.manager),
+                'POST',
+                buildInboxBulkBody('retry', undefined, liveBatch.ids),
+                util.generateRandomUUID(),
+                batchAdmit,
+                false,
+                undefined,
+                false,
+                undefined,
+                inboxRetryRequestManagerHeaders(liveBatch.manager)
+              );
+          if (!current()) return null;
+          const parsed = parseInboxBulkReply(raw);
+          replies.push(parsed);
+          if (parsed.changed.length > 0 && (!liveBatch.manager || liveBatch.manager === owner.managerId)) {
+            this.applyUpdatedInboxRecords(parsed.changed);
+          }
+          if (submittedPickByKey.size > 0) {
+            const acceptedIds = new Set<string>(parsed.ids.concat(parsed.unchanged));
+            for (let k = 0; k < parsed.changed.length; k++) {
+              const changedId = Wire.text(parsed.changed[k], 'id');
+              if (changedId) acceptedIds.add(changedId);
+            }
+            for (let k = 0; k < parsed.failed.length; k++) acceptedIds.delete(parsed.failed[k]);
+            for (let k = 0; k < parsed.skipped.length; k++) acceptedIds.delete(parsed.skipped[k].id);
+            for (let k = 0; k < liveBatch.ids.length; k++) {
+              const id = liveBatch.ids[k];
+              if (!acceptedIds.has(id)) continue;
+              const rowKey = keyByManagerId.get(JSON.stringify([liveBatch.manager, id]));
+              const pick = rowKey ? submittedPickByKey.get(rowKey) : undefined;
+              if (pick) confirmedPicks.add(pick);
+            }
+          }
+        } catch (error) {
+          if (!current()) return null;
+          if (!firstError) {
+            const err = error as Error;
+            const code = this.errorCode(err);
+            const serverMsg = err instanceof HttpFailure ? err.userMessage.trim() : '';
+            firstError = (code === 'unsupported' || code === 'permission_denied' || code === 'pending' ||
+              code === 'result_unknown' || code === 'offline' || code === 'request_updated')
+              ? code
+              : (serverMsg || code);
+          }
+          lostIds = lostIds.concat(liveBatch.ids);
+        }
+      }
+      if (!current() || !dispatchedBatches.length) return null;
+      const summary = summarizeInboxBulkRetry(dispatchedBatches, replies, lostIds, firstError);
+      if (clearSelectionOnSuccess && confirmedPicks.size > 0 && this.picks.scope === this.pickScope()) {
+        const remaining = this.picks.targets.filter((pick: InboxItemTarget): boolean => !confirmedPicks.has(pick));
+        if (remaining.length !== this.picks.targets.length) {
+          if (remaining.length) {
+            this.picks = new InboxPicks(this.picks.scope, remaining, this.picks.rows);
+            this.pickRevisionCounter++;
+          } else {
+            this.exitSelecting();
+          }
+        }
+      }
+      return summary;
     } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
+      this.actionSlot.finish(ticket);
+      if (this.ownsScope(owner)) {
+        this.retryingFailed = false;
+        void this.refresh(false);
+      }
     }
   }
 
@@ -3805,314 +4456,286 @@ export class InboxWorkspace {
     filter?: InboxBulkFilter,
     asOf?: string
   ): Promise<InboxBulkReply | null> {
-    if (this.actionBusy) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
-      return null;
-    }
-    this.actionBusy = true; this.error = '';
-    try {
-      const effectiveAsOf = asOf || (filter ? (this.listAsOf || new Date().toISOString()) : undefined);
-      // Named items go in batches, one after another (a hub from before #31188 refuses more than INBOX_BULK_BATCH in
-      // one request); a batch that fails keeps its items and the others' still count.
-      const replies: InboxBulkReply[] = [];
-      let lost: string[] = [];
-      let firstError: Error | null = null;
-      for (const batch of inboxBulkBatches(targets, ids, filter !== undefined)) {
-        try {
-          const body = buildInboxBulkBody(action, batch.targets, batch.ids, filter, effectiveAsOf);
-          const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
-          if (!this.ownsScope(owner)) return null;
-          replies.push(parseInboxBulkReply(raw));
-        } catch (error) {
-          if (!this.ownsScope(owner)) return null;
-          if (!firstError) firstError = error as Error;
-          lost = lost.concat(inboxBulkBatchIds(batch));
+    return this.runInboxAction<InboxBulkReply | null>('inbox', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxBulkReply | null> => {
+        const effectiveAsOf = asOf || (filter ? (this.listAsOf || new Date().toISOString()) : undefined);
+        // Named items go in batches, one after another (a hub from before #31188 refuses more than INBOX_BULK_BATCH in
+        // one request); a batch that fails keeps its items and the others' still count.
+        const replies: InboxBulkReply[] = [];
+        let lost: string[] = [];
+        let firstError: Error | null = null;
+        for (const batch of inboxBulkBatches(targets, ids, filter !== undefined)) {
+          try {
+            const body = buildInboxBulkBody(action, batch.targets, batch.ids, filter, effectiveAsOf);
+            const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), current);
+            if (!current()) return null;
+            replies.push(parseInboxBulkReply(raw));
+          } catch (error) {
+            if (!current()) return null;
+            if (!firstError) firstError = error as Error;
+            lost = lost.concat(inboxBulkBatchIds(batch));
+          }
         }
-      }
-      if (!replies.length) {
-        this.error = this.errorCode(firstError || new Error('offline'));
-        return null;
-      }
-      const reply = mergeInboxBulkReplies(replies, lost);
-      this.applyUpdatedInboxRecords(reply.changed);
-      this.lastBulkUndoIds = reply.undoIds.length ? reply.undoIds : reply.ids;
-      if (reply.ids.length || reply.changed.length || lost.length) void this.refresh();
-      if (firstError) this.error = this.errorCode(firstError); // after refresh() clears it
-      return reply;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+        if (!replies.length) {
+          this.error = this.errorCode(firstError || new Error('offline'));
+          return null;
+        }
+        const reply = mergeInboxBulkReplies(replies, lost);
+        this.applyUpdatedInboxRecords(reply.changed);
+        this.lastBulkUndoIds = reply.undoIds.length ? reply.undoIds : reply.ids;
+        if (reply.ids.length || reply.changed.length || lost.length) void this.refresh();
+        if (firstError) this.error = this.errorCode(firstError); // after refresh() clears it
+        return reply;
+      });
   }
 
   async doneBatch(doneFlag: boolean, targets: InboxItemTarget[]): Promise<InboxBulkReply | null> {
-    if (!targets.length || this.actionBusy) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.error = error instanceof Error ? error.message : 'offline';
-      return null;
-    }
-    this.actionBusy = true; this.error = '';
-    try {
-      const raw = await owner.repo.call(inboxDoneBatchPath(owner.managerId), 'POST', buildInboxDoneBatchBody(doneFlag, targets), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const reply = parseInboxBulkReply(raw);
-      this.applyUpdatedInboxRecords(reply.changed);
-      void this.refresh();
-      return reply;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    if (!targets.length) return null;
+    return this.runInboxAction<InboxBulkReply | null>('inbox', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxBulkReply | null> => {
+        const raw = await owner.repo.call(inboxDoneBatchPath(owner.managerId), 'POST', buildInboxDoneBatchBody(doneFlag, targets), util.generateRandomUUID(), current);
+        if (!current()) return null;
+        const reply = parseInboxBulkReply(raw);
+        // /done's changed rows are the only proof of a write. Reject
+        // contradictory or foreign records before updating any local detail.
+        const eligible = new Set<string>(targets.map((target: InboxItemTarget) => target.id));
+        for (const id of reply.unchanged.concat(reply.failed)) eligible.delete(id);
+        for (const skip of reply.skipped) eligible.delete(skip.id);
+        for (const entry of reply.changed) {
+          const manager = Wire.text(entry, 'manager') || Wire.text(entry, 'manager_id');
+          if (!eligible.delete(Wire.text(entry, 'id')) || (manager && manager !== owner.managerId) ||
+            isDataDone(entry) !== doneFlag) {
+            void this.refresh();
+            this.error = 'request_updated';
+            return null;
+          }
+        }
+        this.applyUpdatedInboxRecords(reply.changed);
+        void this.refresh();
+        return reply;
+      });
   }
 
-  async loadTree(kind: string, id: string): Promise<InboxTreeData | null> {
+  async loadTree(kind: string, id: string, row?: ResourceRow): Promise<InboxTreeData | null> {
     if (!kind || !id) return null;
+    if ((row && !this.isLocalInboxRow(row)) ||
+      (!row && kind === 'inbox' && this.selected.kind === 'inbox' && this.selected.id === id && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return null;
+    }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return null; }
-    this.itemTreeLoading = true; this.itemTreeError = '';
+    try { owner = this.captureScope(); } catch (_) { return null; }
+    const ticket = this.treeSlot.begin();
+    const current = (): boolean => this.treeSlot.owns(ticket) && this.ownsScope(owner);
+    this.itemTreeError = '';
     try {
       const raw = await owner.repo.call(inboxTreePath(kind, id, owner.managerId));
-      if (!this.ownsScope(owner)) return null;
+      if (!current()) return null;
       const tree = parseInboxTreeData(raw);
       this.itemTree = tree;
       return tree;
     } catch (error) {
-      if (this.ownsScope(owner)) this.itemTreeError = this.errorCode(error as Error);
+      if (current()) this.itemTreeError = this.errorCode(error as Error);
       return null;
     } finally {
-      if (this.ownsScope(owner)) this.itemTreeLoading = false;
+      this.treeSlot.finish(ticket);
     }
   }
 
-  async setParent(itemId: string, parent: InboxParentRef | null): Promise<InboxParentUpdateResult> {
+  async setParent(itemId: string, parent: InboxParentRef | null, row?: ResourceRow,
+    item?: Record<string, Object>): Promise<InboxParentUpdateResult> {
     if (!itemId) return { ok: false, conflict: false, error: 'invalid_item' };
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      const msg = error instanceof Error ? error.message : 'offline';
-      return { ok: false, conflict: false, error: msg };
+    const declined: InboxParentUpdateResult = { ok: false, conflict: false, error: 'request_updated' };
+    if ((row && !this.isLocalInboxRow(row)) || (item && !this.isLocalInboxItem(item)) ||
+      (!row && (!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return declined;
     }
-    this.actionBusy = true; this.error = '';
-    try {
-      const raw = await owner.repo.call(inboxParentPath(itemId, owner.managerId), 'PUT', buildInboxParentBody(parent), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return { ok: false, conflict: false, error: 'request_updated' };
-      const itemObj = Object.keys(Wire.object(raw, 'item')).length ? Wire.object(raw, 'item') : raw;
-      if (Wire.text(itemObj, 'id')) this.applyUpdatedInboxRecords([itemObj]);
-      await this.loadTree('inbox', this.selected.id || itemId);
-      return { ok: true, conflict: false, error: '' };
-    } catch (error) {
-      const status = error instanceof HttpFailure ? error.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
-      const code = error instanceof HttpFailure ? error.code : this.errorCode(error as Error);
-      const conflict = isParentCycleError(status, code);
-      const message = conflict ? 'inbox_parent_cycle' : this.errorCode(error as Error);
-      if (this.ownsScope(owner)) this.error = message;
-      return { ok: false, conflict, error: message };
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<InboxParentUpdateResult>('inbox', declined,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxParentUpdateResult> => {
+        const raw = await owner.repo.call(inboxParentPath(itemId, owner.managerId), 'PUT', buildInboxParentBody(parent), util.generateRandomUUID(), current);
+        if (!current()) return declined;
+        const itemObj = Object.keys(Wire.object(raw, 'item')).length ? Wire.object(raw, 'item') : raw;
+        if (Wire.text(itemObj, 'id')) this.applyUpdatedInboxRecords([itemObj]);
+        if (this.selected.kind === 'inbox' && this.selected.id && this.isLocalInboxRow(this.selected)) {
+          await this.loadTree('inbox', this.selected.id, this.selected);
+        } else if (!this.selected.id) {
+          await this.loadTree('inbox', itemId, row);
+        }
+        return { ok: true, conflict: false, error: '' };
+      }, (error: Error): InboxParentUpdateResult => {
+        const status = error instanceof HttpFailure ? error.status : Wire.number(error as Object as Record<string, Object>, 'status', 0);
+        const code = error instanceof HttpFailure ? error.code : this.errorCode(error as Error);
+        const conflict = isParentCycleError(status, code);
+        const message = conflict ? 'inbox_parent_cycle' : this.errorCode(error as Error);
+        this.error = message;
+        return { ok: false, conflict, error: message };
+      });
   }
 
   async loadPolicies(): Promise<InboxPolicy[]> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.policiesError = error instanceof Error ? error.message : 'offline';
       return [];
     }
-    this.policiesLoading = true; this.policiesError = '';
+    const ticket = this.policiesSlot.begin();
+    const current = (): boolean => this.policiesSlot.owns(ticket) && this.ownsScope(owner);
+    this.policiesError = '';
     try {
       const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId));
-      if (!this.ownsScope(owner)) return [];
+      if (!current()) return [];
       const list = parseInboxPoliciesList(raw);
       this.policies = list;
       return list;
     } catch (error) {
-      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
+      if (current()) this.policiesError = this.errorCode(error as Error);
       return [];
     } finally {
-      if (this.ownsScope(owner)) this.policiesLoading = false;
+      this.policiesSlot.finish(ticket);
     }
   }
 
-  async createPolicy(itemId: string, tag: string, tier: InboxPolicyTier, twin: InboxPolicyTwin): Promise<InboxPolicy | null> {
+  async createPolicy(itemId: string, tag: string, tier: InboxPolicyTier, twin: InboxPolicyTwin,
+    item?: Record<string, Object>): Promise<InboxPolicy | null> {
     if (!itemId || !tag) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.policiesError = error instanceof Error ? error.message : 'offline';
+    if ((item && !this.isLocalInboxItem(item)) ||
+      ((!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
       return null;
     }
-    this.actionBusy = true; this.policiesError = '';
-    try {
-      const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId), 'POST', buildCreateInboxPolicyBody(itemId, tag, tier, twin), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const created = parseInboxPolicy(Wire.object(raw, 'policy'));
-      await this.loadPolicies();
-      await this.refresh();
-      return created;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<InboxPolicy | null>('policies', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxPolicy | null> => {
+        const raw = await owner.repo.call(inboxPoliciesPath(owner.managerId), 'POST', buildCreateInboxPolicyBody(itemId, tag, tier, twin), util.generateRandomUUID(), current);
+        if (!current()) return null;
+        const created = parseInboxPolicy(Wire.object(raw, 'policy'));
+        await this.loadPolicies();
+        if (current()) await this.refresh();
+        return created;
+      });
   }
 
   async patchPolicy(policyId: string, tier: InboxPolicyTier, twin: InboxPolicyTwin): Promise<boolean> {
     if (!policyId) return false;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.policiesError = error instanceof Error ? error.message : 'offline';
-      return false;
-    }
-    this.actionBusy = true; this.policiesError = '';
-    try {
-      await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'PATCH', buildUpdateInboxPolicyBody(tier, twin), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return false;
-      await this.loadPolicies();
-      await this.refresh();
-      return true;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
-      return false;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<boolean>('policies', false,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<boolean> => {
+        await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'PATCH', buildUpdateInboxPolicyBody(tier, twin), util.generateRandomUUID(), current);
+        if (!current()) return false;
+        await this.loadPolicies();
+        if (current()) await this.refresh();
+        return true;
+      });
   }
 
   async deletePolicy(policyId: string): Promise<boolean> {
     if (!policyId) return false;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.policiesError = error instanceof Error ? error.message : 'offline';
-      return false;
-    }
-    this.actionBusy = true; this.policiesError = '';
-    try {
-      await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return false;
-      this.policies = this.policies.filter((p: InboxPolicy) => p.id !== policyId);
-      await this.refresh();
-      return true;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.policiesError = this.errorCode(error as Error);
-      return false;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<boolean>('policies', false,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<boolean> => {
+        await owner.repo.call(inboxPolicyPath(policyId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), current);
+        if (!current()) return false;
+        this.policiesSlot.invalidate();
+        this.policies = this.policies.filter((p: InboxPolicy) => p.id !== policyId);
+        await this.refresh();
+        return true;
+      });
   }
 
   async loadMutes(): Promise<InboxMute[]> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.mutesError = error instanceof Error ? error.message : 'offline';
       return [];
     }
-    this.mutesLoading = true; this.mutesError = '';
+    const ticket = this.mutesSlot.begin();
+    const current = (): boolean => this.mutesSlot.owns(ticket) && this.ownsScope(owner);
+    this.mutesError = '';
     try {
       const raw = await owner.repo.call(inboxMutesPath(owner.managerId));
-      if (!this.ownsScope(owner)) return [];
+      if (!current()) return [];
       const list = parseInboxMutesList(raw);
       this.mutes = list;
       return list;
     } catch (error) {
-      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
+      if (current()) this.mutesError = this.errorCode(error as Error);
       return [];
     } finally {
-      if (this.ownsScope(owner)) this.mutesLoading = false;
+      this.mutesSlot.finish(ticket);
     }
   }
 
-  async muteItem(itemId: string, tag: string): Promise<InboxMute | null> {
+  async muteItem(itemId: string, tag: string, item?: Record<string, Object>): Promise<InboxMute | null> {
     if (!itemId || !tag) return null;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.mutesError = error instanceof Error ? error.message : 'offline';
+    if ((item && !this.isLocalInboxItem(item)) ||
+      ((!item || item === this.detail) && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
       return null;
     }
-    this.actionBusy = true; this.mutesError = '';
-    try {
-      const raw = await owner.repo.call(inboxMutesPath(owner.managerId), 'POST', buildCreateInboxMuteBody(itemId, tag), util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const mute = parseInboxMute(Wire.object(raw, 'mute'));
-      await this.loadMutes();
-      await this.refresh();
-      return mute;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<InboxMute | null>('mutes', null,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<InboxMute | null> => {
+        const raw = await owner.repo.call(inboxMutesPath(owner.managerId), 'POST', buildCreateInboxMuteBody(itemId, tag), util.generateRandomUUID(), current);
+        if (!current()) return null;
+        const mute = parseInboxMute(Wire.object(raw, 'mute'));
+        await this.loadMutes();
+        if (current()) await this.refresh();
+        return mute;
+      });
   }
 
   async deleteMute(muteId: string): Promise<boolean> {
     if (!muteId) return false;
-    let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.mutesError = error instanceof Error ? error.message : 'offline';
-      return false;
-    }
-    this.actionBusy = true; this.mutesError = '';
-    try {
-      await owner.repo.call(inboxMutePath(muteId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return false;
-      this.mutes = this.mutes.filter((m: InboxMute) => m.id !== muteId);
-      return true;
-    } catch (error) {
-      if (this.ownsScope(owner)) this.mutesError = this.errorCode(error as Error);
-      return false;
-    } finally {
-      if (this.ownsScope(owner)) this.actionBusy = false;
-    }
+    return this.runInboxAction<boolean>('mutes', false,
+      async (owner: OwnerSnapshot, current: () => boolean): Promise<boolean> => {
+        await owner.repo.call(inboxMutePath(muteId, owner.managerId), 'DELETE', {}, util.generateRandomUUID(), current);
+        if (!current()) return false;
+        this.mutesSlot.invalidate();
+        this.mutes = this.mutes.filter((m: InboxMute) => m.id !== muteId);
+        return true;
+      });
   }
 
-  async fetchDraftReply(itemId: string, instruction: string = ''): Promise<InboxDraftResult | null> {
-    if (!itemId) return null;
+  private replyPreviewCurrent(owner: OwnerSnapshot, itemId: string): () => boolean {
+    const edit = this.draftCommitSeq, target = this.replyTargetSnapshot();
+    return (): boolean => this.owns(owner) && this.selected.id === itemId && this.draftReady &&
+      this.draftCommitSeq === edit && this.replyTargetSnapshot() === target && this.ownsReplyDraft(owner, this.selected);
+  }
+
+  private replyPreview(data: Record<string, Object>, draft: string, mentions: Object | undefined,
+    current: () => boolean): InboxReplyPreview {
+    const agent = Wire.object(data, 'agent');
+    return {
+      draft,
+      rawAgent: agent,
+      changes: parseAgentDocChanges(data),
+      sessionKey: isAgentSessionKeyAvailable(data),
+      mentions: parseOutboundMentions(mentions || agent['mentions'] || data['mentions']),
+      current
+    };
+  }
+
+  savedReplyPreview(itemId: string): InboxReplyPreview | null {
+    if (!itemId || itemId !== this.selected.id || !this.draftReady) return null;
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
-      this.draftReplyError = error instanceof Error ? error.message : 'offline';
-      return null;
-    }
-    this.draftReplyLoading = true; this.draftReplyError = '';
+    try { owner = this.capture(); } catch (_) { return null; }
+    const draft = Wire.text(Wire.object(this.detail, 'agent'), 'draft');
+    return this.replyPreview(this.detail, draft, undefined, this.replyPreviewCurrent(owner, itemId));
+  }
+
+  async fetchDraftReply(itemId: string, instruction: string = ''): Promise<InboxReplyPreview | null> {
+    if (!itemId || itemId !== this.selected.id || !this.draftReady) return null;
+    if (!this.isLocalInboxRow(this.selected)) { this.error = 'request_updated'; return null; }
+    const owner = this.capture(), current = this.replyPreviewCurrent(owner, itemId);
     try {
       const body: Record<string, Object> = instruction.trim() ? Wire.payload(['instruction'], [instruction.trim()]) : {};
-      const raw = await owner.repo.call(inboxDraftPath(itemId, owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const itemObj = Wire.object(raw, 'item');
-      const data = Object.keys(itemObj).length ? itemObj : raw;
-      const rawAgent = Wire.object(data, 'agent');
-      const existingAgent = Wire.object(this.detail, 'agent');
-      const agent = Object.keys(rawAgent).length ? rawAgent : existingAgent;
-      const draft = Wire.text(raw, 'text', Wire.text(raw, 'draft', Wire.text(agent, 'draft')));
-      if (Wire.text(data, 'id')) {
-        this.applyUpdatedInboxRecords([data]);
-      } else {
-        this.draftReplyAgent = agent;
-      }
-      const nextDetail = Wire.parse(JSON.stringify(this.detail));
-      if (Object.keys(agent).length) nextDetail['agent'] = agent;
-      const changes = parseAgentDocChanges(nextDetail);
-      this.draftReplyChanges = changes;
-      this.draftReplyAgent = agent;
-      const draftMentions = parseOutboundMentions(raw['mentions'] || agent['mentions'] || data['mentions']);
-      if (draftMentions.length > 0) this.replyMentions = draftMentions;
-      if (draft && !this.replyDraft.trim()) this.setReplyDraft(draft);
-      return {
-        draft,
-        rawAgent: agent,
-        changes,
-        sessionKey: isAgentSessionKeyAvailable(nextDetail)
-      };
+      const raw = await owner.repo.call(inboxDraftPath(itemId, owner.managerId), 'POST', body, util.generateRandomUUID(), current);
+      if (!current()) return null;
+      const item = Wire.object(raw, 'item');
+      const data = Object.keys(item).length ? item : raw;
+      if (Wire.text(data, 'id', itemId) !== itemId) return null;
+      const draft = Wire.text(raw, 'text', Wire.text(raw, 'draft', Wire.text(Wire.object(data, 'agent'), 'draft')));
+      return this.replyPreview(data, draft, raw['mentions'], current);
     } catch (error) {
-      if (this.ownsScope(owner)) this.draftReplyError = this.errorCode(error as Error);
-      return null;
-    } finally {
-      if (this.ownsScope(owner)) this.draftReplyLoading = false;
+      if (!current()) return null;
+      throw new Error(this.errorCode(error as Error));
     }
   }
 
@@ -4133,14 +4756,14 @@ export class InboxWorkspace {
         this.foldersEnabled = false;
         this.folders = [];
       } else {
-        this.lastMetaRefreshAt = 0;
+        this.listMetadata.retry();
       }
     }
   }
 
   async loadFolders(): Promise<void> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (_) { return; }
+    try { owner = this.captureScope(); } catch (_) { return; }
     const current = (): boolean => this.ownsScope(owner);
     await this.readFolders(owner, current);
   }
@@ -4181,7 +4804,7 @@ export class InboxWorkspace {
 
   async saveFolderSettings(enabled?: boolean, rules?: string): Promise<boolean> {
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.foldersError = error instanceof Error ? error.message : 'offline';
       return false;
     }
@@ -4212,10 +4835,15 @@ export class InboxWorkspace {
     }
   }
 
-  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = ''): Promise<boolean> {
+  async moveItemToFolder(itemId: string, mode: InboxFolderMoveMode, folderPath: string = '', row?: ResourceRow): Promise<boolean> {
     if (!itemId) return false;
+    if ((row && !this.isLocalInboxRow(row)) ||
+      (!row && this.selected.kind === 'inbox' && this.selected.id === itemId && !this.isLocalInboxRow(this.selected))) {
+      this.error = 'request_updated';
+      return false;
+    }
     let owner: OwnerSnapshot;
-    try { owner = this.capture(undefined); } catch (error) {
+    try { owner = this.captureScope(); } catch (error) {
       this.foldersError = error instanceof Error ? error.message : 'offline';
       return false;
     }
@@ -4443,20 +5071,7 @@ export class InboxWorkspace {
   private rosterEntriesOf(client: ClientModel): TasksKernelManagerEntry[] {
     const rawManagers = client.managers;
     if (!Array.isArray(rawManagers)) return [];
-    const out: TasksKernelManagerEntry[] = [];
-    for (let i = 0; i < rawManagers.length; i++) {
-      const m = rawManagers[i];
-      const data = m.data();
-      const entry: TasksKernelManagerEntry = {
-        id: m.id,
-        online: Wire.has(data, 'online') ? Wire.bool(data, 'online', false) : m.state === 'online',
-        tasks_contracts_v1: Wire.has(data, 'tasks_contracts_v1') ? Wire.bool(data, 'tasks_contracts_v1') : undefined,
-        tasks_write_routes_v1: Wire.has(data, 'tasks_write_routes_v1') ? Wire.bool(data, 'tasks_write_routes_v1') : undefined,
-        tasks_inbox_v1: Wire.has(data, 'tasks_inbox_v1') ? Wire.bool(data, 'tasks_inbox_v1') : undefined
-      };
-      out.push(entry);
-    }
-    return out;
+    return rawManagers.map((m: ResourceRow): TasksKernelManagerEntry => buildTasksKernelRosterEntry(m.id, m.state, m.data()));
   }
 
   private viewerRoleOf(client: ClientModel | undefined = this.client): string {
@@ -4531,64 +5146,7 @@ export class InboxWorkspace {
   }
 
   private taskLinkErrorMessage(error: Error): string {
-    if (error instanceof HttpFailure) {
-      if (error.resultPending) return 'pending';
-      if (error.resultUnknown || isDeliveredUnknown(error.rawBody, false)) return 'result_unknown';
-
-      const isMachineCode = (value: string): boolean => /^[a-z][a-z0-9]*([_-][a-z0-9]+)*$/.test(value);
-      let bodyCode = '';
-      const raw = (error.rawBody || '').trim();
-      if (raw) {
-        let parsed: Record<string, Object> = {};
-        if (raw.startsWith('{')) {
-          try { parsed = Wire.parse(raw); } catch (_) { parsed = {}; }
-        }
-        const parsedKeys = Object.keys(parsed);
-        if (parsedKeys.length > 0) {
-          const bodyUserMsg = Wire.text(parsed, 'user_message').trim();
-          if (bodyUserMsg) return bodyUserMsg;
-          const bodyMsg = Wire.text(parsed, 'message').trim();
-          if (bodyMsg) return bodyMsg;
-          const bodyErr = Wire.text(parsed, 'error').trim();
-          if (bodyErr) {
-            if (!isMachineCode(bodyErr)) return bodyErr;
-            bodyCode = bodyErr;
-          }
-        } else if (!raw.startsWith('<') && !raw.startsWith('{') && raw.length <= 240) {
-          return raw;
-        }
-      }
-
-      const userMsg = (error.userMessage || '').trim();
-      if (userMsg && !isMachineCode(userMsg)) return userMsg;
-
-      const code = (bodyCode || error.code || userMsg).trim().toLowerCase();
-      if (code === 'task_not_found' || code === 'inbox_item_not_found' || code === 'link_not_found' || code === 'not_found') {
-        return 'inbox_linked_task_error_not_found';
-      }
-      if (code === 'tasks_inbox_unavailable' || code === 'tasks_contracts_unavailable' || code === 'assistant_offline') {
-        return 'inbox_linked_task_error_unavailable';
-      }
-      if (code === 'permission_denied' || code === 'forbidden' || code === 'read_only' || code === 'unauthorized') {
-        return 'permission_denied';
-      }
-      if (code === 'conflict' || code === 'stale' || code === 'already_confirmed' || code === 'already_linked') {
-        return 'inbox_linked_task_error_conflict';
-      }
-      if (code === 'invalid_argument' || code === 'invalid_request' || code === 'bad_request' || code === 'invalid_path') {
-        return 'inbox_linked_task_error_invalid';
-      }
-
-      if (error.status === 401 || error.status === 403) return 'permission_denied';
-      if (error.status === 404) return 'inbox_linked_task_error_not_found';
-      if (error.status === 405 || error.status === 501) return 'unsupported';
-      if (error.status === 409) return 'inbox_linked_task_error_conflict';
-      if (error.status === 400 || error.status === 422) return 'inbox_linked_task_error_invalid';
-      if (error.status === 503) return 'inbox_linked_task_error_unavailable';
-      return 'failed';
-    }
-    const msg = (error.message || '').trim();
-    return msg || 'failed';
+    return resolveInboxTaskLinkErrorMessage(toHttpErrorInput(error));
   }
 
   private reportTaskLinkAuthFailure(owner: OwnerSnapshot, error: Error): void {
@@ -4808,35 +5366,4 @@ export class InboxWorkspace {
       this.syncSelectedTaskLinkBusy();
     }
   }
-}
-
-function comparePosition(left: string, right: string): number {
-  const a = left.replace(/^0+(?=\d)/, ''), b = right.replace(/^0+(?=\d)/, '');
-  if (a.length !== b.length) return a.length > b.length ? 1 : -1;
-  return a === b ? 0 : a > b ? 1 : -1;
-}
-
-function parseAddressField(value: string): Record<string, Object>[] {
-  const parts: string[] = []; let start = 0, quoted = false, angle = false;
-  for (let index = 0; index < value.length; index++) {
-    const char = value[index];
-    if (quoted && char === '\\') { index++; continue; }
-    if (char === '"' && !angle) { quoted = !quoted; continue; }
-    if (quoted) continue;
-    if (char === '<') angle = true; else if (char === '>') angle = false;
-    else if (!angle && (char === ',' || char === ';' || char === '，' || char === '；')) { parts.push(value.slice(start, index)); start = index + 1; }
-  }
-  parts.push(value.slice(start));
-  return parts.map((part: string) => part.trim()).filter((part: string) => !!part).map((part: string) => {
-    const left = part.lastIndexOf('<'), right = part.lastIndexOf('>');
-    if (left >= 0 && right > left) return Wire.payload(['name', 'email'], [part.slice(0, left).trim().replace(/^"|"$/g, ''), part.slice(left + 1, right).trim()]);
-    return Wire.payload(['name', 'email'], ['', part.trim()]);
-  });
-}
-
-function validEmail(value: string): boolean {
-  const email = value.trim(), at = email.indexOf('@');
-  if (at <= 0 || at !== email.lastIndexOf('@') || /\s/.test(email)) return false;
-  const domain = email.slice(at + 1);
-  return domain.includes('.') && !domain.startsWith('.') && !domain.endsWith('.');
 }

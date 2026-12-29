@@ -51,6 +51,10 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	if cfg.InstanceURL == "" {
 		cfg.InstanceURL = "https://gitlab.com"
 	}
+	base, err := instanceURL(cfg.InstanceURL)
+	if err != nil {
+		return nil, err
+	}
 	token := strings.TrimSpace(in.Secrets["access_token"])
 	if token == "" {
 		store, err := openWriteStore(in.Info().DataDir)
@@ -59,7 +63,7 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		}
 		a.mu.Lock()
 		old := a.client
-		a.client = newClient("", "")
+		a.client = newClient(base, "")
 		a.hub = hub
 		a.receipts = store
 		a.lastOK = time.Time{}
@@ -69,10 +73,6 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		return nil, nil
 	}
 	if err := validAccessToken(token); err != nil {
-		return nil, err
-	}
-	base, err := instanceURL(cfg.InstanceURL)
-	if err != nil {
 		return nil, err
 	}
 	store, err := openWriteStore(in.Info().DataDir)
@@ -152,10 +152,6 @@ func instanceURL(raw string) (string, error) {
 		u.Path += "/api/v4"
 	}
 	return strings.TrimRight(u.String(), "/"), nil
-}
-
-func (a *app) record(err error) {
-	a.recordFor(nil, err)
 }
 
 func (a *app) recordFor(c *client, err error) {
@@ -308,5 +304,5 @@ var about = func() (out struct{ ID, Version string }) {
 func program(a *app) ext.Program {
 	return ext.Program{ID: about.ID, Version: about.Version, Manifest: manifest, Init: a.init,
 		UI:         map[string]ext.Page{pageUI: {Render: a.render, Action: a.action}},
-		Namespaces: map[string]ext.Handler{"connector": a.connector}}
+		Namespaces: map[string]ext.Handler{"connector": a.connector, ext.RepositoryNamespace: a.repository()}}
 }

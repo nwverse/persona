@@ -129,7 +129,7 @@ func fleetMachineByList(s *Service, id string) (fleetMachine, bool) {
 		return fleetMachine{}, false
 	}
 	canon := s.devs.Canonical(id)
-	for _, m := range s.strictFleetMachines() {
+	for _, m := range s.listFleetMachines(false) {
 		if m.ID == canon {
 			return m, true
 		}
@@ -151,7 +151,7 @@ func TestFleetMachineIsTheListedOne(t *testing.T) {
 			t.Errorf("fleetMachine(%q) = %+v, %v; through the list %+v, %v", id, got, ok, want, wok)
 		}
 	}
-	if got, ok := s.fleetMachine("box-link"); !ok || got.ID != "box" || got.Home != "/home/box" || got.manager != s.id {
+	if got, ok := s.fleetMachine("box-link"); !ok || got.ID != "box" || got.Home != "/home/box" || got.Manager != s.id {
 		t.Fatalf("the absorbed id's machine = %+v, %v", got, ok)
 	}
 	if got := s.machineName("box-link"); got != "box-link" { // no name: the id asked by, as before
@@ -477,13 +477,13 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		store.fail.Store(true)
 		s.logicalChanged()
 		checkFold("fresh outage", true)
-		machines := s.fleetMachines()
+		machines := s.listFleetMachines(true)
 		if !slices.ContainsFunc(machines, isRoot) {
 			t.Fatal("fresh outage: fleet enumeration omitted the projected root")
 		}
 		_, summaryOK := s.devs.Summary(root)
 		_, sessionOK := s.devs.Session(root, session)
-		if s.devs.Has(root) || summaryOK || sessionOK || slices.ContainsFunc(s.strictFleetMachines(), isRoot) {
+		if s.devs.Has(root) || summaryOK || sessionOK || slices.ContainsFunc(s.listFleetMachines(false), isRoot) {
 			t.Fatal("fresh outage: a strict device read used the last-good snapshot")
 		}
 		for _, m := range machines {
@@ -498,7 +498,7 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		}
 		synctest.Wait()
 		time.Sleep(fleetinventory.MaxStale + time.Millisecond) // sleep-ok: advances the synctest clock past expiry
-		if machines := s.fleetMachines(); len(machines) != 1 || machines[0].ID != "mac" {
+		if machines := s.listFleetMachines(true); len(machines) != 1 || machines[0].ID != "mac" {
 			t.Fatalf("expired outage: want only the physical machine, got %v", machines)
 		}
 		checkFold("expired outage", true)
@@ -509,13 +509,13 @@ func TestFleetLogicalIndexProjectedOnlyRoot(t *testing.T) {
 		}
 		store.fail.Store(false)
 		checkFold("recovered with root", true)
-		if !slices.ContainsFunc(s.fleetMachines(), isRoot) {
+		if !slices.ContainsFunc(s.listFleetMachines(true), isRoot) {
 			t.Fatal("recovered index omitted the projected root")
 		}
 		backend.convs = initial
 		s.logicalChanged()
 		checkFold("confirmed removal", false)
-		if slices.ContainsFunc(s.fleetMachines(), isRoot) {
+		if slices.ContainsFunc(s.listFleetMachines(true), isRoot) {
 			t.Fatal("fleet enumerated a confirmed-removed root")
 		}
 	})
@@ -693,7 +693,7 @@ func TestNodeEventProjectionKeepsTurnBoundary(t *testing.T) {
 		ft.s.fleetKeepPrevious("mac", []proto.Session{row})
 		logicalhistorytest.NewEvents(ft.s.inOrder, ft.sessions).Turn(t, row, burst)
 		got := ft.s.fleetPrevious("mac")["x"]
-		if gen, ok := donealert.TurnGen(ft.s.turnsBook(), "mac/x"); !ok || gen != 2 || got.Status != proto.StatusDone || got.Rev != 3 || burst && !slices.Equal(handed, []string{proto.StatusDone}) {
+		if gen, ok := donealert.TurnGen(&ft.s.fleet.done, "mac/x"); !ok || gen != 2 || got.Status != proto.StatusDone || got.Rev != 3 || burst && !slices.Equal(handed, []string{proto.StatusDone}) {
 			t.Fatalf("burst=%v row=%+v tracked=%v generation=%d handed=%v, want both edges and SessionsChanged on the newest list only", burst, got, ok, gen, handed)
 		}
 	}
@@ -721,8 +721,9 @@ func TestNodeEventOldConnectionListDoesNotStampNewConnection(t *testing.T) {
 		defer ft.d.mu.Unlock()
 		ft.d.machines["mac"].unlisted, ft.d.machines["mac"].connected = unlisted, time.Unix(1000, 0)
 	}, func() time.Time { return ft.s.fleetPreviousConn("mac") })
-	if _, ended := ft.s.turnsBook().EndedAt("mac/x"); ended || ft.s.fleetPrevious("mac")["x"].Status != proto.StatusUnknown {
-		t.Fatalf("first stop=%s ended=%v", ft.s.fleetPrevious("mac")["x"].Status, ended)
+	status := ft.s.fleetPrevious("mac")["x"].Status
+	if _, ended := ft.s.fleet.done.EndedAt("mac/x"); ended || status != proto.StatusUnknown {
+		t.Fatalf("first stop=%s ended=%v", status, ended)
 	}
 }
 func TestNodeEventOldDoneDoesNotSettleLaterSendWait(t *testing.T) {

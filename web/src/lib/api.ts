@@ -1,4 +1,4 @@
-import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, OP_HEADERS, compatibleEnvelope, requestForHub } from "./compatibility";
+import { type SignOutDiagnostics, type SignOutReason, storedCredentials, storeCredentials, compatibleEnvelope } from "./compatibility";
 // REST client for the hub. The page is served by the hub itself (same origin), so every path is relative.
 
 import { MANAGER_HEADER, defaultManager, managerHeaderFor, shownManager } from "./manager-choice";
@@ -13,7 +13,7 @@ import type { Item } from "./types";
 import { clearFeedCache } from "./feed-cache";
 import { credentialEpoch, renewCredentialEpoch } from "./credential-epoch";
 import { clientInstance } from "./device-id";
-import { CLIENT_FEATURES, CLIENT_HEADERS, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
+import { CLIENT_FEATURES, CLIENT_HEADER, READ_TIMEOUT_MS, setClientHeaders } from "./early-contract";
 import { settleSidebarConversationTreeMigration } from "./sidebar-conversation-tree";
 import { thumbEpoch } from "./thumb-epoch";
 
@@ -465,10 +465,8 @@ function buildHeaders(path: string, init: ApiOptions): Headers {
   if (!headers.has("Accept-Language")) headers.set("Accept-Language", currentLanguage());
   setClientHeaders(headers);
   // Match client_hello.instance so approval_mirrors cannot be borrowed from another tab.
-  headers.set(CLIENT_HEADERS[0] + "-Instance", clientInstance);
+  headers.set(CLIENT_HEADER + "-Instance", clientInstance);
   if (!headers.has("X-Persona-Features")) headers.set("X-Persona-Features", CLIENT_FEATURES.join(","));
-  const op = OP_HEADERS.map(name => headers.get(name)).find(Boolean);
-  if (op) OP_HEADERS.forEach(name => headers.set(name, op));
   // the manager the assistant page shows, on the assistant's requests (lib/manager-choice.ts); none for the default
   if (!init.skipManagerSelection && !headers.has(MANAGER_HEADER)) {
     const manager = managerHeaderFor(path);
@@ -818,7 +816,7 @@ async function request<T>(path: string, init: ApiOptions, binary = false): Promi
   let body = init.body;
   if (init.json !== undefined) {
     headers.set("Content-Type", "application/json");
-    body = JSON.stringify(requestForHub(path, init.json));
+    body = JSON.stringify(init.json);
   }
   const method = init.method ?? "GET";
   if (isRequestBlockedByCompat(method, path)) throw compatBlockedError(path);
@@ -922,6 +920,25 @@ export function isTransient(e: unknown): boolean {
   // the hub's own errors carry a code or say what was delivered (a machine offline, a node timing out): those are
   // answers, not gaps
   return e instanceof ApiError && [502, 503, 504].includes(e.status) && (!e.isJson || (!e.code && e.body.delivered === undefined));
+}
+
+const RESTART_GAP_CODES = new Set([
+  "tasks_contracts_unavailable",
+  "revision_expired",
+  "cursor_expired",
+  "assistant_offline",
+]);
+
+/** A hub restart gap: the index epoch/capability is temporarily gone while the new slot comes up. The held list is
+ *  still valid and the read retries, instead of replacing it with an error (#45541). */
+export function isRestartGapError(e: unknown): boolean {
+  return e instanceof ApiError && RESTART_GAP_CODES.has(e.code ?? "");
+}
+
+/** The manager is not connected. A restart passes through this for a moment with the same code, so the read still
+ *  retries, but the error is shown at once: only a 409 says the manager is back and merely not ready (#45541). */
+export function isManagerOfflineError(e: unknown): boolean {
+  return e instanceof ApiError && e.code === "assistant_offline";
 }
 
 /** A coded business refusal is an answer, not evidence of a hub outage. `delivered: none` marks a plainly offline

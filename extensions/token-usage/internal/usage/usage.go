@@ -5,6 +5,7 @@ package usage
 
 import (
 	"cmp"
+	"math"
 	"slices"
 	"time"
 
@@ -20,16 +21,40 @@ type Tokens struct {
 	Requests   int   `json:"req"`
 }
 
-// Total is every token, cache reads included.
-func (t Tokens) Total() int64 { return t.Input + t.CacheWrite + t.CacheRead + t.Output }
+// satAddInt64 adds two signed 64-bit counts, clamping at the range instead of wrapping.
+func satAddInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
 
-// add counts one bucket.
+// satAddInt adds two signed counts, clamping at the int range instead of wrapping.
+func satAddInt(a, b int) int {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt
+	}
+	return a + b
+}
+
+// Total is every token, cache reads included, clamped at the int64 range instead of wrapping.
+func (t Tokens) Total() int64 {
+	return satAddInt64(satAddInt64(satAddInt64(t.Input, t.CacheWrite), t.CacheRead), t.Output)
+}
+
+// add counts one bucket, clamping at the integer range instead of wrapping.
 func (t *Tokens) add(b store.Bucket) {
-	t.Input += b.Input
-	t.CacheWrite += b.CacheWrite
-	t.CacheRead += b.CacheRead
-	t.Output += b.Output
-	t.Requests += b.Requests
+	t.Input = satAddInt64(t.Input, b.Input)
+	t.CacheWrite = satAddInt64(t.CacheWrite, b.CacheWrite)
+	t.CacheRead = satAddInt64(t.CacheRead, b.CacheRead)
+	t.Output = satAddInt64(t.Output, b.Output)
+	t.Requests = satAddInt(t.Requests, b.Requests)
 }
 
 // Share is one name's sums: a model, a machine or a launcher.
@@ -133,10 +158,22 @@ func ranked(m map[string]*Tokens) []Share {
 	for name, t := range m {
 		out = append(out, Share{Name: name, Tokens: *t})
 	}
-	slices.SortFunc(out, func(a, b Share) int {
-		return cmp.Or(cmp.Compare(b.Total(), a.Total()), cmp.Compare(a.Name, b.Name))
-	})
+	RankShares(out, "tokens")
 	return out
+}
+
+// RankShares orders a complete breakdown by a validated metric, then by name.
+// Group totals use the same measures as comparisons, without taking a delta.
+func RankShares(shares []Share, metric string) {
+	value := func(s Share) int64 {
+		if metric == "tokens" {
+			return s.Total()
+		}
+		return counts(s.Tokens).metric(metric)
+	}
+	slices.SortFunc(shares, func(a, b Share) int {
+		return cmp.Or(cmp.Compare(value(b), value(a)), cmp.Compare(a.Name, b.Name))
+	})
 }
 
 // dateOf is the calendar day of t in loc, at midnight UTC so day arithmetic needs no zone.

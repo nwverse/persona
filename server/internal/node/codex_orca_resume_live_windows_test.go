@@ -39,6 +39,8 @@ import (
 	"golang.org/x/sys/windows"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	"github.com/nwverse/persona/server/internal/orcart"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,12 +64,10 @@ func TestOrcaCodexResumeLiveWindows(t *testing.T) {
 	// What TestMain and herdrNode stub for the fakes, put back for the real terminal.
 	realPaneEnv := paneEnvOfPID
 	firstWait, firstRecover, firstPoll := firstPromptWait, firstPromptRecover, firstPromptPoll
-	oldPaste := codexWaitsForPaste
 	n, _, home := herdrNode(t)
 	paneEnvOfPID = realPaneEnv
 	firstPromptWait, firstPromptRecover, firstPromptPoll = firstWait, firstRecover, firstPoll
-	codexWaitsForPaste = keysPaste
-	t.Cleanup(func() { codexWaitsForPaste = oldPaste })
+	n.codexPaste = codexstart.DefaultPasteTiming()
 	home = longPath(home)
 	n.home, n.dir, n.bin = home, filepath.Join(home, ".persona"), bin
 	n.shellSettled = false // a real shell: wait for it as a start does (shellsettle.go)
@@ -398,7 +398,7 @@ func probeLiveResume(ctx context.Context, t *testing.T, n *Node, h *orcaHost, id
 		}
 		raw, _, _ := listWinProcs(func(name string) bool { return name == "codex" }, orcaPaneEnv, orcaLegacyPaneEnv, herdrPaneEnv, herdrCorePaneEnv)
 		for _, w := range raw {
-			t.Logf("probe: codex.exe pid %d ppid %d argv0 %q agent %q env %v", w.pid, w.ppid, w.argv[0], agentOfCmd(w.argv), w.env)
+			t.Logf("probe: codex.exe pid %d ppid %d argv0 %q agent %q env %v", w.pid, w.ppid, w.argv[0], orca.AgentOf(w.argv, progName), w.env)
 		}
 		t.Logf("probe: Orca scan err %v; its panes %v; this pane %v", scanErr, keys, scanned[p.orcaPane])
 	}

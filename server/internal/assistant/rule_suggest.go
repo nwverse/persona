@@ -13,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -111,14 +113,9 @@ func ruleStandingScope(machineID, directory, action string) string {
 	return machineID + "\x00" + directory + "\x00" + action
 }
 
-// ruleMessageSendEligible strictly limits automatic send-rule learning to verified larkcli bot sends
-// targeting one exact internal group (oc_...). Personal identity ("user" / send-as-user), wildcards,
-// and non-larkcli channels are always rejected.
+// Learn only from confirmed assistant sends to the authorized group route.
 func ruleMessageSendEligible(channel, target, scenario, identity string) bool {
-	return channel == "larkcli" &&
-		identity == "bot" &&
-		scenario == "assistant_message" &&
-		validMessageChat(target)
+	return scenario == "assistant_message" && outboundvoice.AuthorizedBotGroup(channel, target, identity)
 }
 
 func ruleMessageStandingScope(channel, target, scenario, identity string) string {
@@ -368,7 +365,7 @@ func ruleOwnAnswer(row db.TodoDecisionRow, passed map[string]ruleEscalation, dec
 		return !up || e.question
 	case db.DecisionManual:
 		why, chosen := decided[row.ID]
-		return chosen && !neverDefault(why)
+		return chosen && !acceptance.NeverDefault(why)
 	}
 	return false
 }
@@ -668,8 +665,8 @@ func (s *Service) planWithSuggestion(ctx context.Context, p *TaskPlan, l i18n.La
 
 // askSuggestion is the suggestion on task id's decision a: one of its options is the go-ahead the owner gave
 // ruleSuggestAfter times for this directory. Never for a decision that cannot be undone or that others will see.
-func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptAsk, l i18n.Lang) *proto.RuleSuggestion {
-	if !decideAsk(a) || neverDefault(a.WhyOwner) || a.Response != "" {
+func (s *Service) askSuggestion(ctx context.Context, id string, a *acceptance.Ask, l i18n.Lang) *proto.RuleSuggestion {
+	if !a.IsDecision() || acceptance.NeverDefault(a.WhyOwner) || a.Response != "" {
 		return nil
 	}
 	for _, o := range a.Options {

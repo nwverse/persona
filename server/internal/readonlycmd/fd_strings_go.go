@@ -401,7 +401,8 @@ func (policy scope) safeReadonlyGo(args []string, cwd string) bool {
 				(hasParentSegment(a) || hasParentSegment(cleaned)) {
 				return false
 			}
-			isLocalPath := strings.HasPrefix(a, "/") || strings.HasPrefix(a, ".") ||
+			isLocalPath := hasWindowsDrivePrefix(a) || hasWindowsDrivePrefix(cleaned) ||
+				strings.HasPrefix(a, "/") || strings.HasPrefix(a, ".") ||
 				strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, ".")
 			isGoFile := strings.HasSuffix(a, ".go") || strings.HasSuffix(cleaned, ".go")
 			checkedRaw := false

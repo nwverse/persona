@@ -29,11 +29,12 @@ const (
 // StarSource identifies the original transcript item. Identical item IDs in
 // different conversations or transcripts remain independent.
 type StarSource struct {
-	Machine           string `json:"machine_id"`
-	Session           string `json:"session_id"`
-	Item              string `json:"item_id"`
-	Conversation      string `json:"conversation"`
-	SourceFingerprint string `json:"source_fingerprint,omitempty"`
+	Machine           string                `json:"machine_id"`
+	Session           string                `json:"session_id"`
+	Item              string                `json:"item_id"`
+	Conversation      string                `json:"conversation"`
+	SourceFingerprint string                `json:"source_fingerprint,omitempty"`
+	InputGeneration   proto.InputGeneration `json:"input_generation,omitempty"`
 }
 
 type StarInput struct {
@@ -53,14 +54,17 @@ type StarInput struct {
 
 type Star struct {
 	StarInput
-	ID        string    `json:"id"`
-	StarredAt time.Time `json:"starred_at"`
+	PreviousID string    `json:"previous_item_id,omitempty"`
+	ID         string    `json:"id"`
+	StarredAt  time.Time `json:"starred_at"`
 }
 
 type starRef struct {
 	StarSource
-	ID  string `json:"id"`
-	Seq int    `json:"seq,omitempty"`
+	Role      string     `json:"role,omitempty"`
+	WrittenAt *time.Time `json:"written_at,omitempty"`
+	ID        string     `json:"id"`
+	Seq       int        `json:"seq,omitempty"`
 }
 
 type starCollection struct {
@@ -105,6 +109,9 @@ func (in *StarInput) validate() error {
 		(in.Role != "user" && in.Role != "assistant") ||
 		in.Omitted < 0 || in.Omitted > 1_000_000_000 ||
 		in.Seq < 0 || in.Seq > proto.MaxNavigationSeq {
+		return errStarInput
+	}
+	if in.InputGeneration != "" && (!NumericInput(*in) || !in.InputGeneration.Valid()) {
 		return errStarInput
 	}
 	if in.SourceFingerprint != "" {
@@ -177,8 +184,20 @@ func (b *starBook) change(ctx context.Context, apply func(*starCollection) (bool
 }
 
 func sameStarSource(star Star, in StarInput) bool {
+	if previousSource(star, in) {
+		return true
+	}
 	if star.Machine != in.Machine || star.Session != in.Session || star.Item != in.Item || star.Conversation != in.Conversation {
 		return false
+	}
+	if NumericInput(in) || NumericInput(star.StarInput) {
+		if star.Role != in.Role || star.InputGeneration != in.InputGeneration {
+			return false
+		}
+		// A generation covers exactly this slot across verified appends. Older
+		// saves can only replay their original timestamped snapshot.
+		return in.InputGeneration != "" || (formerInput(in) && formerInput(star.StarInput) &&
+			star.WrittenAt.Equal(*in.WrittenAt) && star.Text == in.Text && star.Omitted == in.Omitted)
 	}
 	if !proto.PositionalItemID(in.Item) {
 		return true
@@ -197,6 +216,7 @@ func sameStarSource(star Star, in StarInput) bool {
 }
 
 func (b *starBook) add(ctx context.Context, in StarInput) (Star, error) {
+	previous := b.resolveAdd(ctx, &in)
 	var out Star
 	err := b.change(ctx, func(doc *starCollection) (bool, error) {
 		for _, star := range doc.Stars {
@@ -205,10 +225,18 @@ func (b *starBook) add(ctx context.Context, in StarInput) (Star, error) {
 				return false, nil
 			}
 		}
+		binding := Star{StarInput: in, PreviousID: previous}
+		for i, star := range doc.Stars {
+			if previousSource(binding, star.StarInput) {
+				star.PreviousID, star.Item = previous, in.Item
+				doc.Stars[i], out = star, star
+				return true, nil
+			}
+		}
 		if len(doc.Stars) >= StarredMax {
 			return false, errStarLimit
 		}
-		out = Star{StarInput: in, ID: "sm" + randomHex(16), StarredAt: time.Now().UTC()}
+		out = Star{StarInput: in, PreviousID: previous, ID: "sm" + randomHex(16), StarredAt: time.Now().UTC()}
 		doc.Stars = append([]Star{out}, doc.Stars...)
 		return true, nil
 	})
@@ -259,6 +287,7 @@ func (b *starBook) list(w http.ResponseWriter, r *http.Request) {
 		writeStarError(w, errStarInput)
 		return
 	}
+	b.relink(r.Context(), &doc, machine, session, b.h.Full(r))
 	stars := make([]Star, 0, len(doc.Stars))
 	refs := make([]starRef, 0, len(doc.Stars))
 	index := q.Get("index") == "1"
@@ -267,7 +296,11 @@ func (b *starBook) list(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if index {
-			refs = append(refs, starRef{StarSource: star.StarSource, ID: star.ID, Seq: star.Seq})
+			ref := starRef{StarSource: star.StarSource, ID: star.ID, Seq: star.Seq}
+			if NumericInput(star.StarInput) && star.InputGeneration == "" {
+				ref.Role, ref.WrittenAt = star.Role, star.WrittenAt
+			}
+			refs = append(refs, ref)
 		} else {
 			stars = append(stars, star)
 		}

@@ -6770,7 +6770,7 @@
     },
     {
       "name": "phone_inbox_search",
-      "value": "搜索标题、发件人、内容"
+      "value": "搜索收件箱"
     },
     {
       "name": "phone_inbox_waiting_agents",
@@ -9105,6 +9105,10 @@
       "value": "请先在 Persona 的健康空间中添加饮水记录项。"
     },
     {
+      "name": "personal_todos_module_off",
+      "value": "此服务器上的个人待办已关闭。"
+    },
+    {
       "name": "xiaoyi_recording_module_off",
       "value": "这台 hub 关闭了会议录音。"
     },
@@ -9274,7 +9278,7 @@
     },
     {
       "name": "composer_queue_arrives_next",
-      "value": "随下一条消息送达"
+      "value": "未自动唤醒，你下次发消息时带上"
     },
     {
       "name": "starred_messages",
@@ -14971,6 +14975,34 @@
     {
       "name": "timeline_scope_web_regular",
       "value": "Web 桌面端"
+    },
+    {
+      "name": "assistant_offline",
+      "value": "助手不在线，请稍后再试。"
+    },
+    {
+      "name": "shell_empty_assistant_hint",
+      "value": "从侧栏打开一个对话即可开始。"
+    },
+    {
+      "name": "shell_empty_agents_hint",
+      "value": "从侧栏选择一个 Agent 会话或项目。"
+    },
+    {
+      "name": "shell_empty_offline_hint",
+      "value": "正在等待重新连接到你的 Hub。"
+    },
+    {
+      "name": "chat_wide_width",
+      "value": "宽屏宽度"
+    },
+    {
+      "name": "chat_standard_width",
+      "value": "标准宽度"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "无法加载邮件详情。"
     }
   ]
 }
