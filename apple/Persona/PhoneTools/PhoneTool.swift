@@ -7,7 +7,16 @@ struct PhoneTool {
     var source: PhoneDataSource
     /// Writes (creating events, reminders, …) ask the user in the app before running.
     var confirmation: ((JSONValue) -> String)?
+    /// Why a write can't be done as asked, known before asking: the user is not asked to allow what then fails.
+    var refusal: ((JSONValue) -> ToolFailure?)?
     var run: (JSONValue) async throws -> [ToolContent]
+
+    /// Asks the user about a write; nil when it may go on (nothing to ask, or allowed), else what the call answers.
+    func consent(_ args: JSONValue, confirm: (String) async -> Bool) async -> String? {
+        if let refusal = refusal?(args) { return ToolErrors.describe(refusal) }
+        guard let summary = confirmation?(args) else { return nil }
+        return await confirm(summary) ? nil : "The user declined on the phone."
+    }
 }
 
 /// Groups of tools the user can switch on or off in Settings › Connectors › This iPhone (was Phone Data).

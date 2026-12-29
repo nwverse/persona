@@ -190,11 +190,8 @@ enum PhoneToolRegistry {
         }
         // The card is only a question on iOS (no write is prepared by it), so an autonomous call skips building it too.
         let skipsCard = autonomous && autonomousEligible(name: name, args: args)
-        if !skipsCard, let summary = tool.confirmation?(args) {
-            let allowed = await confirm(summary)
-            guard allowed else {
-                return ([.text("The user declined on the phone.")], true)
-            }
+        if !skipsCard, let answer = await tool.consent(args, confirm: confirm) {
+            return ([.text(answer)], true)
         }
         #if os(iOS)
         // A grant may have expired while the confirmation card was open.
