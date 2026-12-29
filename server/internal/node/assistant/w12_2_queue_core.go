@@ -2,6 +2,7 @@ package assistant
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -284,4 +285,23 @@ func W122QueueWriteUrgent(d W122QueueDeps, ctx context.Context, q W122QueueProc,
 	}
 	d.W122NotifySessions()
 	return nil
+}
+
+// SendWaitingNow asks the headless control channel to dispatch waiting inputs.
+func SendWaitingNow(ctx context.Context, waiting int, control func(context.Context, map[string]any) (json.RawMessage, error)) (bool, error) {
+	if waiting == 0 {
+		return false, queueRefusal("nothing_queued", "nothing is queued for the conversation any more", nil)
+	}
+	raw, err := control(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
+	if err != nil {
+		return false, err
+	}
+	var a struct {
+		SendNow string `json:"send_now"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.SendNow == "nothing_waiting" {
+		return false, queueRefusal("nothing_queued", "nothing is queued for the conversation any more", nil)
+	}
+	return true, nil
 }

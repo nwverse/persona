@@ -17,9 +17,10 @@ import (
 // codexWire is a Codex app server's queue. Every entry carries a tag in an input of its own, which stays with it when
 // it is added again under a new id.
 type codexWire struct {
-	entries []CodexQueueEntry
-	writes  []string
-	added   int
+	recovery QueueRecovery
+	entries  []CodexQueueEntry
+	writes   []string
+	added    int
 }
 
 func wireEntry(tag, text string) CodexQueueEntry {
@@ -85,10 +86,13 @@ func (w *codexWire) call(_ context.Context, method string, params json.RawMessag
 	return errors.New("unknown method " + method)
 }
 
-func (w *codexWire) SendNowDoubt(string) (string, string, bool) { return "", "", false }
-func (w *codexWire) RefreshQueue(string)                        {}
-func (w *codexWire) RememberQueue(context.Context, string)      {}
-func (w *codexWire) NotifySessions()                            {}
+func (w *codexWire) SendNowDoubt(string) (string, string, bool)   { return "", "", false }
+func (w *codexWire) SetSendNowDoubt(string, string, string, bool) {}
+func (w *codexWire) FinishEdit(_ context.Context, _ string, _ bool, m *QueueMove) {
+	w.recovery.Track(m)
+}
+func (w *codexWire) RememberQueue(context.Context, string) {}
+func (w *codexWire) NotifySessions()                       {}
 
 // listed is what the session list shows of the queue: the projection the clients choose their edits on.
 func (w *codexWire) listed() (shown []string, tags []string) {

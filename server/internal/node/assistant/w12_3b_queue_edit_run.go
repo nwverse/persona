@@ -3,18 +3,22 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/nwverse/persona/server/internal/node/codexqueue"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // CodexEditQueueDeps are the node-side operations the edit execution needs.
 type CodexEditQueueDeps interface {
 	SendNowDoubt(thread string) (submissionID, clientMsgID string, steerUnknown bool)
-	RefreshQueue(thread string)
-	RememberQueue(ctx context.Context, thread string)
+	SetSendNowDoubt(thread, submissionID, clientMsgID string, unknown bool)
+	FinishEdit(ctx context.Context, thread string, failed bool, move *QueueMove)
 }
 
 // CodexEditQueue lists the queue, validates keep and applies the edit,
@@ -32,45 +36,78 @@ func CodexEditQueue(ctx context.Context, call CodexQueueCallFunc, d CodexEditQue
 	if !planOK || QueueChanged(expected, texts) {
 		return answer, QueueChangedRefusal()
 	}
-	if pending, _, _ := d.SendNowDoubt(thread); pending != "" && codexQueueHasID(entries, pending) {
-		return answer, inDoubtRefusal("Check the pending Codex delivery before changing the queue.")
-	}
-
 	current := CodexQueueRevision(thread, entries)
 	if current == "" || (revision != "" && revision != current) {
-		d.RefreshQueue(thread)
+		d.FinishEdit(ctx, thread, true, nil)
 		return answer, QueueChangedRefusal()
 	}
-	if revision == "" {
-		for _, i := range drop {
-			if !entries[i].TextOnly() {
-				return answer, queueRefusal("queue_attachment_identity_required", "Update the app or use the latest web client to remove attachments safely.", nil)
+	pending, _, _ := d.SendNowDoubt(thread)
+	for _, i := range again {
+		if entries[i].ID() == pending {
+			return answer, inDoubtRefusal("Check this delivery before moving it.")
+		}
+	}
+	for _, i := range drop {
+		if revision != "" {
+			continue
+		}
+		if entries[i].ID() == pending {
+			return answer, inDoubtRefusal("Check this delivery in the web queue.")
+		}
+		if !entries[i].TextOnly() {
+			return answer, queueRefusal("queue_attachment_identity_required", "Check the attachment in the web queue before removing it.", nil)
+		}
+		label := codexqueue.DisplayText(entries[i].Text())
+		matches := 0
+		for _, text := range texts {
+			if text == label {
+				matches++
 			}
+		}
+		if matches != 1 {
+			return answer, queueRefusal("queue_text_ambiguous", "Check these identical messages in the web queue.", nil)
 		}
 	}
 	if len(drop)+len(again) == 0 {
 		return answer, nil
 	}
-	failed := func() (proto.QueueEdit, error) {
-		d.RefreshQueue(thread)
-		return answer, queueRefusal("queue_edit_in_doubt", "The queue edit may be incomplete. Check the conversation and remove any extra copy before sending again.", map[string]any{"delivered": "unknown"})
+	failed := func(i int, move *QueueMove) (proto.QueueEdit, error) {
+		d.FinishEdit(ctx, thread, true, move)
+		position := len(ListedCodexQueueTexts(entries[:i])) + 1
+		data := map[string]any{"delivered": "unknown", "position": strconv.Itoa(position)}
+		if move == nil {
+			data["queue"] = answer.Queue
+			data["images"] = answer.Images
+		}
+		return answer, queueRefusal("queue_edit_in_doubt", "Check the conversation and queue before retrying the edit.", data)
 	}
 	ids := make(map[string]bool, len(entries))
 	for _, e := range entries {
 		ids[e.ID()] = true
 	}
 	for _, i := range again {
-		if !moveQueueEntry(ctx, call, thread, entries[i], ids) {
-			return failed()
+		if move := moveQueueEntry(ctx, call, thread, entries[i], ids); move != nil {
+			return failed(i, move)
 		}
 	}
 	for _, i := range drop {
 		deleted, err := deleteQueueEntry(ctx, call, thread, entries[i].ID())
 		if err != nil || !deleted {
-			return failed()
+			if entries[i].ID() == pending {
+				verify, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				after, readErr := ListCodexQueue(verify, call, thread)
+				cancel()
+				if readErr == nil && !codexQueueHasID(after, pending) {
+					d.SetSendNowDoubt(thread, "", "", false)
+				}
+			}
+			return failed(i, nil)
+		}
+		if entries[i].ID() == pending {
+			d.SetSendNowDoubt(thread, "", "", false)
 		}
 	}
-	d.RememberQueue(ctx, thread)
+	d.FinishEdit(ctx, thread, false, nil)
 	return answer, nil
 }
 
@@ -87,49 +124,48 @@ func deleteQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread, id s
 	return *result.Deleted, nil
 }
 
-// Only one copy can be outstanding. Never roll back a replacement after a
-// delete timeout: the original delete may still commit after our next read.
-func moveQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread string, e CodexQueueEntry, ids map[string]bool) bool {
-	client := uuid.NewString()
-	params, err := json.Marshal(map[string]any{"threadId": thread, "clientUserMessageId": client, "input": e.Inputs()})
+// A failed append may appear after the first cleanup read. Keep just the
+// identities needed to recognize it on later queue refreshes.
+type QueueMove struct {
+	thread, original, client, copyID string
+	finishOriginal, withdrawCopy     bool
+}
+
+func moveQueueEntry(ctx context.Context, call CodexQueueCallFunc, thread string, e CodexQueueEntry, ids map[string]bool) *QueueMove {
+	m := &QueueMove{thread: thread, original: e.ID(), client: uuid.NewString()}
+	params, err := json.Marshal(map[string]any{"threadId": thread, "clientUserMessageId": m.client, "input": e.Inputs()})
 	if err != nil {
-		return false
+		return m
 	}
 	var result struct{ QueuedSubmission struct{ ID string } }
 	err = call(ctx, "thread/queue/add", params, &result)
 	id := result.QueuedSubmission.ID
-	if err != nil || id == "" || ids[id] {
-		// The original is untouched. Only undo our own uniquely identified copy.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		items, readErr := ListCodexQueue(cleanup, call, thread)
-		if readErr != nil {
-			return false
+	if err == nil && id != "" && !ids[id] {
+		ids[id] = true
+		m.copyID = id
+		deleted, deleteErr := deleteQueueEntry(ctx, call, thread, e.ID())
+		if deleted {
+			return nil
 		}
-		var copyID string
-		for _, item := range items {
-			if item.ClientUserMessageID() == client {
-				if copyID != "" || item.ID() == "" || ids[item.ID()] {
-					return false
-				}
-				copyID = item.ID()
-			}
+		var denied *nodekit.CodexError
+		if deleteErr != nil && !errors.As(deleteErr, &denied) {
+			// The delete might still commit. Never undo the replacement in this state.
+			m.finishOriginal = true
+			return m
 		}
-		if copyID != "" {
-			_, _ = deleteQueueEntry(cleanup, call, thread, copyID)
+		if deleteErr == nil {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			defer cancel()
+			m.withdrawCopy = true
+			// Explicitly taken. Never leave a second copy behind if we can withdraw it.
+			_, _ = deleteQueueEntry(cleanup, call, thread, id)
+			return m
 		}
-		return false
 	}
-	ids[id] = true
-	deleted, err := deleteQueueEntry(ctx, call, thread, e.ID())
-	if err != nil {
-		return false
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if items, err := ListCodexQueue(cleanup, call, thread); err == nil {
+		m.reconcile(cleanup, call, items)
 	}
-	if !deleted {
-		// Already taken. Withdraw the confirmed copy even if the caller left.
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		defer cancel()
-		_, _ = deleteQueueEntry(cleanup, call, thread, id)
-	}
-	return deleted
+	return m
 }

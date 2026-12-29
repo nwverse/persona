@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -35,16 +36,17 @@ const codexToolTimeout = 86400
 const codexStartTimeout = 90 * time.Second
 
 type codexConn struct {
-	n            *Node
-	p            *assistantProc
-	visitorID    string // prebound tool identity until this process exits
-	key          string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
-	memDir       string // the assistant's memory, shared with Claude (codexMemoryPrompt)
-	resumeSource codexSource
-	nextID       int64
-	writeMessage func([]byte) error
-	ended        <-chan struct{}
-	onMessage    func(codexMessage)
+	queueRecovery nodeassistant.QueueRecovery
+	n             *Node
+	p             *assistantProc
+	visitorID     string // prebound tool identity until this process exits
+	key           string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
+	memDir        string // the assistant's memory, shared with Claude (codexMemoryPrompt)
+	resumeSource  codexSource
+	nextID        int64
+	writeMessage  func([]byte) error
+	ended         <-chan struct{}
+	onMessage     func(codexMessage)
 	// nameGates tells the gate proxy the thread's id once there is one: the process's addresses were opened before it
 	// (assistantLarkEnvNamed). nil when the id was known at the start.
 	nameGates func(id string)

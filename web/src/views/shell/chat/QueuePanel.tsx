@@ -21,7 +21,7 @@ import { useMessageFeedback, type SendFeedback } from "../../../lib/message-send
 import { inSendOrder, outboxKey } from "../../../lib/outbox";
 import { keepAllBut, moved, movedTo, parseQueued, queuedMarks, queuedQuotes, type QueuedParts } from "../../../lib/queue";
 import { relayedFrom } from "../../../lib/queue-relayed";
-import { getState, subscribe, useStore } from "../../../lib/store";
+import { getState, subscribe, upsertSession, useStore } from "../../../lib/store";
 import type { DraftQuote } from "../../../lib/drafts";
 import type { BackgroundTask, Session } from "../../../lib/types";
 import { hasFinePointer } from "../../../lib/viewport";
@@ -462,6 +462,12 @@ function QueuePanelBody({
       }
       const before = checked?.rows ?? ownRows;
       const source = checked?.session ?? session;
+      if (!targetEdit && source.assistant && source.agent === "codex" && !source.capabilities?.queue_revision) {
+        // Never attach a newer revision to an edit chosen on an older display.
+        const latest = await readQueueSession(targetMid, targetSid, source.manager);
+        if (latest) upsertSession(latest);
+        throw new Error(t("chat-queuepanel.changed"));
+      }
       const finish = planEdit(keep, before);
       let matched = false;
       try {
@@ -516,6 +522,16 @@ function QueuePanelBody({
         try {
           edited = await editQueue(keep, ctx.isMountedRun, checked, deadline);
         } catch (error) {
+          const uncertain = error instanceof ApiError
+            ? error.code === "queue_edit_in_doubt" || error.status >= 500 || error.bodyReadFailed
+            : error instanceof TypeError;
+          if (!del && !targetEdit && targetSession.assistant && targetSession.agent === "codex" && uncertain) {
+            // Preserve the pre-delete draft even when a queue-empty push unmounts us.
+            const snapshot = (error instanceof ApiError ? error.body : {}) as QueueEditResult;
+            const raw = snapshot.queue?.[targetIndex] ?? targetRaw;
+            const images = snapshot.images?.[targetIndex] ?? targetImages ?? [];
+            await (targetRestore ?? restoreQueued)(targetDraftKey, targetSession, parseQueued(raw, images.length), images);
+          }
           // Never sent again by itself: by then the same words can be another message.
           if (error instanceof UnconfirmedWithdrawal || error instanceof ApiError && error.code === "queue_changed") {
             ctx.notifyIfSameSession(t("chat-queuepanel.withdraw_retry"), "error");

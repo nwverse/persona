@@ -277,10 +277,23 @@ func (n *Node) assistantCancelSupervision(ctx context.Context, id string) (int, 
 // assistantSendNow gives claude what waits in its queue now (#4342), with Claude Code's own send-now: an interrupt with
 // send_now, which ends nothing outside the turn and cancels nothing queued.
 func (n *Node) assistantSendNow(ctx context.Context, id string) error {
+	_, err := n.assistantSendNowResult(ctx, id)
+	return err
+}
+
+func (n *Node) assistantSendNowRPC(ctx context.Context, id string) error {
+	sent, err := n.assistantSendNowResult(ctx, id)
+	if err == nil && !sent {
+		return refusal("queue_reconciled", "Only the previous delivery was checked. No new message was sent.", nil)
+	}
+	return err
+}
+
+func (n *Node) assistantSendNowResult(ctx context.Context, id string) (bool, error) {
 	defer n.execution().Writes().Take(id)()
 	p, err := n.assistantQueueProc(id)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if p.agent == "codex" {
 		return n.assistantCodexSendNow(ctx, p)
@@ -288,21 +301,7 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 	p.mu.Lock()
 	waiting := len(p.queuedLocked())
 	p.mu.Unlock()
-	if waiting == 0 {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	raw, err := p.controlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
-	if err != nil {
-		return err
-	}
-	var a struct {
-		SendNow string `json:"send_now"`
-	}
-	_ = json.Unmarshal(raw, &a)
-	if a.SendNow == "nothing_waiting" {
-		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
-	}
-	return nil
+	return nodeassistant.SendWaitingNow(ctx, waiting, p.controlAnswer)
 }
 
 // writeUrgentInput writes an urgent message ahead of any normal queued inputs on a busy headless

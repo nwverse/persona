@@ -9,8 +9,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
-	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -21,7 +21,7 @@ type CodexSendNowDeps interface {
 	ThreadSnapshot() (thread, turnID, endedTurn string)
 	// TurnStarted records the turn Codex started and marks the conversation busy.
 	TurnStarted(id string)
-	CachedWant(thread string) ([]string, bool)
+	CachedWant(thread string) ([]string, string, bool)
 	RememberTexts(thread string, texts []string, revision string)
 	RememberQueue(ctx context.Context, thread string)
 	// A missing steer receipt never authorizes deleting the queued input.
@@ -40,6 +40,7 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 	// while removal is unconfirmed must keep delivered="unknown", not report
 	// "none" and invite another steer (#44285).
 	doubtID, doubtCID, steerUnknown := d.SendNowDoubt(thread)
+	cached, revision, fresh := d.CachedWant(thread)
 	entries, err := ListCodexQueue(ctx, call, thread)
 	if err != nil {
 		if doubtID != "" {
@@ -63,9 +64,12 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 	if len(entries) == 0 {
 		return queueRefusal("nothing_queued", "nothing is queued for the conversation any more", nil)
 	}
-	want := ""
-	if cached, fresh := d.CachedWant(thread); fresh && len(cached) > 0 {
-		want = cached[0]
+	// Send now addresses the head only. A label (especially a paperclip)
+	// must never select a later submission with matching text.
+	entry := entries[0]
+	current := CodexQueueRevision(thread, entries)
+	if current == "" || entry.Text() == "" || (fresh && (revision != "" && revision != current || !slices.Equal(cached, ListedCodexQueueTexts(entries)))) {
+		return queueRefusal("send_now_unrecognized", "The queued head cannot be identified safely.", map[string]any{"reason": "codex_head_changed"})
 	}
 	activeTurn := turnID != "" && turnID != endedTurn
 	interrupted := false
@@ -77,12 +81,8 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 			}
 		}
 	}
-	if want == "" && len(entries) > 0 {
-		want = entries[0].Text()
-	}
 	if activeTurn {
-		entry, perr := codexqueue.PlanCodexQueuedNow(want, entries)
-		if perr != nil {
+		if perr := entry.SteerInputsValid(); perr != nil {
 			return perr
 		}
 		steerFields := map[string]any{
@@ -134,10 +134,6 @@ func CodexSendNow(ctx context.Context, call CodexQueueCallFunc, d CodexSendNowDe
 	if !interrupted {
 		return queueRefusal("send_now_unsupported",
 			"the Codex turn just ended, so Send now cannot steer into it without starting a new turn", nil)
-	}
-	entry, perr := codexqueue.PlanCodexQueuedStart(want, entries)
-	if perr != nil {
-		return perr
 	}
 	var started struct {
 		Turn struct {
@@ -225,12 +221,11 @@ func codexQueueHasID(entries []CodexQueueEntry, id string) bool {
 
 func rememberCodexQueueTexts(d CodexSendNowDeps, thread string, entries []CodexQueueEntry) {
 	d.RememberTexts(thread, ListedCodexQueueTexts(entries), CodexQueueRevision(thread, entries))
-
 }
 
 // inDoubtRefusal keeps delivered="unknown": the steer may have arrived.
 func inDoubtRefusal(message string) error {
-	return queueRefusal("send_now_in_doubt", message, map[string]any{"delivered": "unknown"})
+	return queueRefusal("send_now_in_doubt", message, map[string]any{"delivered": "unknown", "reason": "codex_queue_pending"})
 }
 
 // queueRefusal matches the node refusal envelope: delivery is never "none"

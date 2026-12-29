@@ -3936,7 +3936,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow
 		if n.isAssistantSession(p.SessionID) {
-			send = n.assistantSendNow // #4342
+			send = n.assistantSendNowRPC // #4342
 		}
 		if err := send(ctx, p.SessionID); err != nil {
 			n.reconcileNothingQueued(nil, "", 0, err)

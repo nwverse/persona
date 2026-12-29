@@ -9,7 +9,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -23,10 +22,10 @@ type pendingQueue struct {
 	steers                []string
 }
 
-func (w *pendingQueue) ThreadSnapshot() (string, string, string) { return "thread", "turn", "" }
-func (w *pendingQueue) TurnStarted(string)                       { panic("unexpected start") }
-func (w *pendingQueue) CachedWant(string) ([]string, bool)       { return nil, false }
-func (w *pendingQueue) RememberTexts(string, []string, string)   {}
+func (w *pendingQueue) ThreadSnapshot() (string, string, string)   { return "thread", "turn", "" }
+func (w *pendingQueue) TurnStarted(string)                         { panic("unexpected start") }
+func (w *pendingQueue) CachedWant(string) ([]string, string, bool) { return nil, "", false }
+func (w *pendingQueue) RememberTexts(string, []string, string)     {}
 func (w *pendingQueue) SendNowDoubt(string) (string, string, bool) {
 	return w.pending, w.client, w.unknown
 }
@@ -236,8 +235,8 @@ func TestCodexQueueExtraPictureCanBeRemoved(t *testing.T) {
 }
 
 func TestCodexQueueLegacyTextBesideAttachment(t *testing.T) {
-	w := &codexWire{entries: []CodexQueueEntry{wireEntry("a", "same"), NewCodexQueueEntry("plain", "", []json.RawMessage{json.RawMessage(`{"type":"text","text":"same"}`)})}}
-	_, err := CodexEditQueue(t.Context(), w.call, w, "thread", nil, []string{"same", "same"}, "")
+	w := &codexWire{entries: []CodexQueueEntry{wireEntry("a", "photo"), NewCodexQueueEntry("plain", "", []json.RawMessage{json.RawMessage(`{"type":"text","text":"same"}`)})}}
+	_, err := CodexEditQueue(t.Context(), w.call, w, "thread", nil, []string{"photo", "same"}, "")
 	if refusalCode(err) != "queue_attachment_identity_required" || len(w.writes) != 0 {
 		t.Fatalf("mixed delete: %v %v", err, w.writes)
 	}
@@ -246,8 +245,183 @@ func TestCodexQueueLegacyTextBesideAttachment(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "附件") {
 		t.Fatalf("missing attachment guidance: %s", rec.Body.String())
 	} // i18n-ignore
-	_, err = CodexEditQueue(t.Context(), w.call, w, "thread", []int{0}, []string{"same", "same"}, "")
+	_, err = CodexEditQueue(t.Context(), w.call, w, "thread", []int{0}, []string{"photo", "same"}, "")
 	if err != nil || len(w.entries) != 1 || w.entries[0].ID() != "id-a" {
 		t.Fatalf("legacy text: %v %v", err, w.entries)
+	}
+}
+
+type pausedPending struct{ *pendingQueue }
+
+func (w pausedPending) ThreadSnapshot() (string, string, string) { return "thread", "", "turn" }
+
+func TestCodexPendingHeadAllowsOtherEditsAndExit(t *testing.T) {
+	w := &pendingQueue{lost: "turn/steer"}
+	w.entries = []CodexQueueEntry{wireEntry("a", "A"), wireEntry("b", "B"), wireEntry("c", "C")}
+	wantPendingDelivery(t, CodexSendNow(t.Context(), w.rpc, w))
+	err := CodexSendNow(t.Context(), w.rpc, pausedPending{w})
+	wantPendingDelivery(t, err)
+	rec := httptest.NewRecorder()
+	apierr.Call(zhWriter{rec}, err)
+	if !strings.Contains(rec.Body.String(), "取回编辑") {
+		t.Fatal(rec.Body.String())
+	} // i18n-ignore
+	edit := func(keep []int, revision string) error {
+		_, err := CodexEditQueue(t.Context(), w.rpc, w, "thread", keep, ListedCodexQueueTexts(w.entries), revision)
+		return err
+	}
+	rev := func() string { return CodexQueueRevision("thread", w.entries) }
+	wantPendingDelivery(t, edit([]int{1, 0, 2}, rev()))
+	wantPendingDelivery(t, edit([]int{1, 2}, ""))
+	if len(w.writes) != 0 {
+		t.Fatal(w.writes)
+	}
+	if err := edit([]int{0, 2, 1}, rev()); err != nil {
+		t.Fatal(err)
+	}
+	if err := edit([]int{0, 1}, rev()); err != nil {
+		t.Fatal(err)
+	}
+	if w.pending != "id-a" || w.entries[0].ID() != w.pending || strings.Join(wireTags(w.entries), "") != "ac" {
+		t.Fatal(w.entries)
+	}
+	if err := edit([]int{1}, rev()); err != nil || w.pending != "" || len(w.steers) != 1 {
+		t.Fatalf("exit: %v pending=%s steers=%v", err, w.pending, w.steers)
+	}
+	if err := CodexSendNow(t.Context(), w.rpc, w); err != nil || !slices.Equal(w.steers, []string{"A", "C"}) {
+		t.Fatalf("send: %v %v", err, w.steers)
+	}
+}
+
+func TestCodexSendNowNeverMatchesPaperclipCaption(t *testing.T) {
+	for _, caption := range []string{"B", "📎"} {
+		w := &pendingQueue{}
+		pic := wireEntry("p", "")
+		w.entries = []CodexQueueEntry{pic, NewCodexQueueEntry("other", "", pic.Inputs()), wireEntry("later", caption)}
+		err := CodexSendNow(t.Context(), w.rpc, w)
+		rec := httptest.NewRecorder()
+		apierr.Call(zhWriter{rec}, err)
+		if !strings.Contains(rec.Body.String(), "队首") {
+			t.Fatal(rec.Body.String())
+		} // i18n-ignore
+		if refusalCode(err) != "send_now_unrecognized" || len(w.steers)+len(w.writes) != 0 || len(w.entries) != 3 {
+			t.Fatalf("err=%v steers=%v entries=%v", err, w.steers, w.entries)
+		}
+	}
+}
+
+func TestCodexQueuePullbackLostDeleteReturnsDraft(t *testing.T) {
+	w := &pendingQueue{pending: "id-a", unknown: true}
+	w.entries = []CodexQueueEntry{wireEntry("a", "original")}
+	call := func(ctx context.Context, m string, p json.RawMessage, out any) error {
+		err := w.call(ctx, m, p, out)
+		if m == "thread/queue/delete" && err == nil {
+			return context.DeadlineExceeded
+		}
+		return err
+	}
+	_, err := CodexEditQueue(t.Context(), call, w, "thread", nil, []string{"original"}, CodexQueueRevision("thread", w.entries))
+	if refusalCode(err) != "queue_edit_in_doubt" || len(w.entries) != 0 || w.pending != "" {
+		t.Fatalf("delete: %v %+v", err, w)
+	}
+	rec := httptest.NewRecorder()
+	apierr.Call(zhWriter{rec}, err)
+	var body struct{ Queue []string }
+	if json.Unmarshal(rec.Body.Bytes(), &body) != nil || !slices.Equal(body.Queue, []string{"original"}) {
+		t.Fatal(rec.Body.String())
+	}
+}
+
+func TestCodexQueueLegacyAmbiguousText(t *testing.T) {
+	plain := func(id string) CodexQueueEntry {
+		return NewCodexQueueEntry(id, "", []json.RawMessage{json.RawMessage(`{"type":"text","text":"same"}`)})
+	}
+	w := &codexWire{entries: []CodexQueueEntry{plain("old")}}
+	stale := CodexQueueRevision("thread", w.entries)
+	w.entries = []CodexQueueEntry{plain("new")}
+	if _, err := CodexEditQueue(t.Context(), w.call, w, "thread", nil, []string{"same"}, stale); refusalCode(err) != "queue_changed" {
+		t.Fatal(err)
+	}
+	w.entries = append(w.entries, plain("next"))
+	for _, expected := range [][]string{nil, {"same", "same"}} {
+		if _, err := CodexEditQueue(t.Context(), w.call, w, "thread", []int{1}, expected, ""); refusalCode(err) != "queue_text_ambiguous" || len(w.writes) != 0 {
+			t.Fatalf("err=%v writes=%v", err, w.writes)
+		}
+	}
+	if _, err := CodexEditQueue(t.Context(), w.call, w, "thread", []int{1}, nil, CodexQueueRevision("thread", w.entries)); err != nil || len(w.entries) != 1 || w.entries[0].ID() != "next" {
+		t.Fatalf("versioned delete: %v %v", err, w.entries)
+	}
+}
+
+func TestCodexQueueMoveRecoveryOnRefresh(t *testing.T) {
+	for _, mode := range []string{"late", "late after consumption", "offline", "reject", "delete timeout", "delete committed", "undo offline"} {
+		t.Run(mode, func(t *testing.T) {
+			w := &codexWire{entries: []CodexQueueEntry{wireEntry("a", "A"), wireEntry("b", "B")}}
+			var delayed json.RawMessage
+			var offline bool
+			call := func(ctx context.Context, m string, p json.RawMessage, out any) error {
+				if offline {
+					return context.DeadlineExceeded
+				}
+				if m == "thread/queue/add" && strings.HasPrefix(mode, "late") {
+					delayed = slices.Clone(p)
+					return context.DeadlineExceeded
+				}
+				if m == "thread/queue/delete" && strings.Contains(string(p), "id-b") {
+					switch mode {
+					case "reject":
+						return &nodekit.CodexError{Message: "denied"}
+					case "delete timeout":
+						return context.DeadlineExceeded
+					case "undo offline":
+						offline = true
+						return &nodekit.CodexError{Message: "denied"}
+					case "delete committed":
+						if err := w.call(ctx, m, p, out); err != nil {
+							t.Fatal(err)
+						}
+						return context.DeadlineExceeded
+					}
+				}
+				err := w.call(ctx, m, p, out)
+				if m == "thread/queue/add" && mode == "offline" {
+					offline = true
+					return context.DeadlineExceeded
+				}
+				return err
+			}
+			_, err := CodexEditQueue(t.Context(), call, w, "thread", []int{1, 0}, []string{"A", "B"}, CodexQueueRevision("thread", w.entries))
+			if refusalCode(err) != "queue_edit_in_doubt" {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			apierr.Call(zhWriter{rec}, err)
+			var body struct{ Error string }
+			if json.Unmarshal(rec.Body.Bytes(), &body) != nil || !strings.Contains(body.Error, "2") {
+				t.Fatal(rec.Body.String())
+			}
+			if mode == "reject" && (len(w.entries) != 2 || w.entries[1].ID() != "id-b") {
+				t.Fatal(w.entries)
+			}
+			if delayed != nil {
+				if _, _, _, err := w.recovery.snapshot(t.Context(), w.call, "thread"); err != nil {
+					t.Fatal(err)
+				}
+				if mode == "late after consumption" {
+					w.entries = w.entries[:1]
+				}
+				if err := w.call(t.Context(), "thread/queue/add", delayed, new(json.RawMessage)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			shown, _, _, err := w.recovery.snapshot(t.Context(), w.call, "thread")
+			want := []string{"A", "B"}
+			if mode == "late after consumption" {
+				want = want[:1]
+			}
+			if err != nil || !slices.Equal(shown, want) || len(w.entries) != len(want) || len(w.recovery.moves) != 0 {
+				t.Fatalf("err=%v entries=%v pending=%d", err, w.entries, len(w.recovery.moves))
+			}
+		})
 	}
 }
