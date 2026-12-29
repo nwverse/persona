@@ -68,7 +68,7 @@ func WithTodoState(todoState func(context.Context, string) int) Option {
 // status in the host's time zone for semantic search filtering.
 func WithTodoStore(store any) Option {
 	return func(c *Component) {
-		loc := func(context.Context) *time.Location { return time.Local }
+		loc := func(context.Context) *time.Location { return time.UTC }
 		if c.host != nil {
 			loc = c.host.Location
 		}
