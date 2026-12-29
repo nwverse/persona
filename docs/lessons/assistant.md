@@ -2189,3 +2189,6 @@ after a restart read the stored row.
 - An operation that is done again after a crash first asks whether its result is already there, and then only finishes.
 - To reproduce it the receiver has to be busy when the second manager starts. If it is idle, the first copy leaves
   before the wake runs again and nothing looks wrong.
+- Bound the text automatic recall searches for, not only its deadline. Reranking cost grows with query length, so a
+  long paste times out while a short question on the same engine succeeds, and its extra terms also hide local facts.
+  Screen the complete message first, then focus it. Log delivered rounds too: zero-only logs cannot give a success rate.

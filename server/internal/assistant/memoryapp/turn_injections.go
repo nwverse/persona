@@ -87,10 +87,9 @@ func SanitizeTurnMemorySummary(raw string) string {
 
 // MainFactsWithInjections renders policy-selected facts for the model prompt and
 // returns the matching sanitized, user-visible TurnMemoryInjection summaries.
-// An optional logger records the closed reason when nothing survives dedup or
+// An optional callback receives the closed reason when nothing survives dedup or
 // the byte budget; it never receives entry text or source ids.
-func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string, logf ...func(string, ...any)) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection) {
-	start := time.Now()
+func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.TurnDedup, norm func(string) string, note ...func(reason string)) (string, []proto.AssistantEntry, []proto.TurnMemoryInjection) {
 	d := prompts.StandingMemory{Language: lang}
 	var sent []proto.AssistantEntry
 	var injected []proto.TurnMemoryInjection
@@ -132,7 +131,7 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 			break
 		}
 	}
-	if len(injected) == 0 && len(entries) > 0 && len(logf) > 0 && logf[0] != nil {
+	if len(injected) == 0 && len(entries) > 0 && len(note) > 0 {
 		reason := "candidates_filtered"
 		switch {
 		case skippedBudget > 0:
@@ -142,7 +141,7 @@ func MainFactsWithInjections(entries []Entry, lang string, dedup *memrecall.Turn
 		case skippedDedup > 0:
 			reason = "already_injected"
 		}
-		logf[0]("memory auto_inject entries=0 reason=%s elapsed_ms=%d candidates=%d", reason, time.Since(start).Milliseconds(), len(entries))
+		note[0](reason)
 	}
 	return section, sent, injected
 }
