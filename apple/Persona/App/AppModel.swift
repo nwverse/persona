@@ -1429,6 +1429,7 @@ final class AppModel {
     /// What the hub-level group's hub listed (hub-level pages: connectors, skills…).
     var hubFeatures: Set<String> { hub?.features ?? [] }
     var loadsHealth: Bool { hub?.loadsHealth == true }
+    var allowsPhoneHealth: Bool { hub?.allowsPhoneHealth == true }
     /// The pictures a message may carry on `group`'s hub (nil: the hub-level one) to a session of `agent`: its hello's
     /// `image_limits` (#12973), the standard ones from a hub before them.
     func imageLimits(_ group: String? = nil, agent: String? = nil) -> ImageLimits {
@@ -1749,7 +1750,7 @@ final class AppModel {
             // EventKit is asked off the main thread (#1337); a newer registration (a switch turned meanwhile) wins.
             let eventKit = await CalendarAccess.statusesOffMain()
             guard phoneRegistrations[link.group] == mine else { return }
-            sendPhoneRegistration(link, tools: PhoneToolRegistry.enabledSpecs(eventKit: eventKit, healthLoaded: link.loadsHealth))
+            sendPhoneRegistration(link, tools: PhoneToolRegistry.enabledSpecs(eventKit: eventKit, healthLoaded: link.allowsPhoneHealth))
         }
     }
 
@@ -2191,7 +2192,7 @@ final class AppModel {
             #endif
             #endif
             let previousSurfaceCapabilities = extensionSurfaceCapabilities
-            let hadHealth = link(group)?.loadsHealth
+            let hadPhoneHealth = link(group)?.allowsPhoneHealth
             link(group)?.received(hello)
             #if os(iOS)
             if isHub { refreshSavedPromptPlacements(reconnect: true) }
@@ -2213,7 +2214,7 @@ final class AppModel {
             if isHub {
                 HealthSummaryObserver.shared.sync()
                 HealthSampleWatcher.shared.start()
-                if loadsHealth, hadHealth != true {
+                if allowsPhoneHealth, hadPhoneHealth != true {
                     Task { await HealthSampleWatcher.shared.foreground() }
                 }
                 workoutReports.handleHello(model: self)
@@ -2274,7 +2275,7 @@ final class AppModel {
             if isHub, link(group)?.isDemo == false { learnedRecordingDay(hello) }
             #if os(iOS) || os(visionOS)
             // The first registration may precede hello. Revoke as well as add health tools on changes.
-            var refreshPhone = hadHealth != link(group)?.loadsHealth
+            var refreshPhone = hadPhoneHealth != link(group)?.allowsPhoneHealth
             #if DEBUG
             refreshPhone = refreshPhone || RuntimeCLI.overHub
             #endif
@@ -2302,12 +2303,35 @@ final class AppModel {
             for key in seenOutbox.unanswered(group: group, at: Date()) { deliverSeen(key) }
         case .featuresChanged(let features, let owner):
             // The socket stayed up: only what follows from the features changes, nothing a screen reads on a hello.
+            let hadPhoneHealth = link(group)?.allowsPhoneHealth
             guard link(group)?.featuresChanged(features, uiPlacementsOwner: owner) == true else { return }
             #if os(iOS)
             if isHub { refreshSavedPromptPlacements() }
             #endif
             readFeatures(Set(features), group: group, isHub: isHub)
+            #if os(iOS)
+            if let link = link(group) {
+                HealthBackgroundEligibility.shared.recordHello(
+                    group: group,
+                    hubID: link.hello.hubID,
+                    features: Set(features),
+                    isActiveHub: isHub,
+                    isDemo: link.isDemo
+                )
+            }
+            if isHub {
+                HealthSummaryObserver.shared.sync()
+                HealthSampleWatcher.shared.start()
+                if allowsPhoneHealth, hadPhoneHealth != true {
+                    Task { await HealthSampleWatcher.shared.foreground() }
+                }
+                workoutReports.handleHello(model: self)
+            }
+            #endif
             refoldSides()
+            #if os(iOS) || os(visionOS)
+            if hadPhoneHealth != link(group)?.allowsPhoneHealth, let link = link(group) { registerPhone(link) }
+            #endif
         case .counts(let message):
             if let link = link(group), let key = countsKey(for: link), navigationCounts.receive(message, from: key) {
                 countBadges()
@@ -2805,7 +2829,7 @@ final class AppModel {
         }
         #endif
         let (content, isError) = await PhoneToolRegistry.call(name: name, args: args, autonomous: autonomous,
-            healthLoaded: { self.link(group)?.loadsHealth == true }) { [weak self] summary in
+            healthLoaded: { self.link(group)?.allowsPhoneHealth == true }) { [weak self] summary in
             await self?.confirm(summary) ?? false
         }
         guard let data = try? JSON.encoder.encode(content), let arr = try? JSONSerialization.jsonObject(with: data) else { return }
@@ -2967,25 +2991,50 @@ final class AppModel {
     @ObservationIgnored var defaultAssistantReads: Set<String> = []
 
     /// Applies state loaded by `SnapshotStore` onto `AppModel`'s private backing stores during cold-start restoration.
+    /// Preserves any live hub state that arrived while the snapshot was decoding off `@MainActor`.
     func applyRestoredSnapshot(_ restored: SnapshotStore.Restored) {
-        for (group, roster) in restored.managerRosters where managerRosters[group] == nil {
+        let activeGroups = Set(groupIDs)
+        for (group, roster) in restored.managerRosters where activeGroups.contains(group) && managerRosters[group] == nil {
             managerRosters[group] = roster
         }
-        rostersKept.formUnion(restored.rostersKept)
-        for (group, state) in restored.assistantByGroup {
+        rostersKept.formUnion(restored.rostersKept.intersection(activeGroups))
+        for (group, state) in restored.assistantByGroup where activeGroups.contains(group) && assistantByGroup[group] == nil {
             assistantByGroup[group] = state
         }
-        for (key, state) in restored.assistantByManager {
+        for (key, state) in restored.assistantByManager where assistantByManager[key] == nil {
             assistantByManager[key] = state
         }
-        machines = restored.machines
-        sessionsByMachine = Dictionary(grouping: restored.sessions.filter { $0.deleted != true }, by: \.machineRef)
-        interactionStore.interactionSourceObservedAt = [:]
-        interactionStore.interactions = Dictionary(restored.interactions.map { ($0.uid, $0) }, uniquingKeysWith: { a, _ in a })
-        assistantConfig = heldAssistant(hub?.group ?? "")
-        _ = keepingUndeletedConversations(restored.sessions)
+        let liveMachineGroups = Set(machines.map(\.group))
+        let restoredMachines = restored.machines.filter { activeGroups.contains($0.group) && !liveMachineGroups.contains($0.group) }
+        if !restoredMachines.isEmpty {
+            machines += restoredMachines
+        }
+        let liveSessionGroups = Set(sessionsByMachine.keys.map(\.group))
+        let activeRestoredSessions = restored.sessions.filter { activeGroups.contains($0.group) && !liveSessionGroups.contains($0.group) }
+        let undeletedRestoredSessions = activeRestoredSessions.filter { $0.deleted != true }
+        if !undeletedRestoredSessions.isEmpty {
+            let grouped = Dictionary(grouping: undeletedRestoredSessions, by: \.machineRef)
+            for (ref, list) in grouped where sessionsByMachine[ref] == nil {
+                sessionsByMachine[ref] = list
+            }
+        }
+        let liveInteractionGroups = Set(interactionStore.interactions.values.map(\.group))
+        let restoredInteractions = restored.interactions.filter { activeGroups.contains($0.group) && !liveInteractionGroups.contains($0.group) }
+        if !restoredInteractions.isEmpty {
+            for ix in restoredInteractions where interactionStore.interactions[ix.uid] == nil {
+                interactionStore.interactions[ix.uid] = ix
+            }
+        }
+        if assistantConfig == nil {
+            assistantConfig = heldAssistant(hub?.group ?? "")
+        }
+        if !activeRestoredSessions.isEmpty {
+            _ = keepingUndeletedConversations(activeRestoredSessions)
+        }
         #if os(iOS)
-        if usesPhoneChats { phoneChats.resume(phoneChatScope, in: self) }
+        if usesPhoneChats, openChat == nil, assistantCurrent == nil {
+            phoneChats.resume(phoneChatScope, in: self)
+        }
         #endif
         followedScope = assistantScope // what was just restored was worked out for it
     }

@@ -258,6 +258,7 @@ struct HealthView: View {
         var itemsRetry: Int
     }
     @Environment(AppModel.self) private var model
+    @Environment(\.shell) private var shell
     /// A conversation is being started (the Persona page shows it coming), or Health's own first message did not start
     /// one (`failed`).
     var disabled: Bool
@@ -311,8 +312,11 @@ struct HealthView: View {
         model.healthPlaceRouteMode()
     }
 
+    /// Only `HealthPlacePage` offers the companion Health Home tab, in More or a pinned place. Sidebar, drawer and
+    /// pushed presentations show this view directly, so they must keep intake and strength even when a home slot exists.
     private var extensionHomeOwnsDashboard: Bool {
-        HealthPlaceRouteResolver.isDashboardSectionRetired(.today, mode: healthRouteMode)
+        guard shell?.moreShown == true || shell?.pinShown != nil else { return false }
+        return HealthPlaceRouteResolver.isDashboardSectionRetired(.today, mode: healthRouteMode)
     }
 
     /// Only sections the extension actually serves today are duplicated. Activity/trends await the
