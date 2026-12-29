@@ -2059,6 +2059,40 @@ test('does not advertise effort controls on a host without session-local model s
   assert.equal(ctl.sessions.size, 0)
 })
 
+test('a modern model-only pick stays session-local and preserves the effort of the same model (#49130)', async (t) => {
+  let current = { provider: 'second', model: 'shared', reasoningEffort: 'high' }
+  const selections = []
+  const resolveAgent = async () => ({ agent: { status: 'idle', model: {
+    current: () => current,
+    select: value => { current = { ...value }; selections.push(current) },
+  } } })
+  const { n, rt, ctl } = await setup(t, { assistant: true, resolveAgent, modelController: { catalog: async () => reasoningCatalog() } })
+  rt.start()
+  await n.ready
+  const { models } = await n.peer.call('launchers.models', {})
+  const { session } = await n.peer.call('session.start', { cwd: '/w/model-only', assistant: true, model: models.find(m => m.provider === 'second').id })
+  assert.deepEqual(selections, [])
+  assert.equal(current.reasoningEffort, 'high')
+  await n.peer.call('session.send', { session_id: session.session_id, assistant: true, model: models.find(m => m.provider === 'first').id, text: 'change model' })
+  assert.deepEqual(selections, [{ provider: 'first', model: 'shared' }])
+  assert.deepEqual(ctl.selectedModels, [])
+  assert.equal(ctl.prompts.length, 1)
+})
+
+test('does not change a running turn or deliver a prompt if a requested selection was not confirmed (#49130)', async (t) => {
+  const agent = { status: 'running', model: { current: () => ({ provider: 'second', model: 'shared', reasoningEffort: 'low' }), select() {} } }
+  const { n, rt, ctl } = await setup(t, { assistant: true, resolveAgent: async () => ({ agent }), modelController: { catalog: async () => reasoningCatalog() } })
+  rt.start()
+  await n.ready
+  ctl.add('live', { cwd: '/w/live' })
+  const send = () => n.peer.call('session.send', { session_id: 'live', assistant: true, effort: 'high', text: 'not delivered' })
+  await assert.rejects(send(), { code: 'busy' })
+  agent.status = 'idle'
+  await assert.rejects(send(), { code: 'unavailable' })
+  assert.deepEqual(ctl.prompts, [])
+  assert.deepEqual(ctl.selectedModels, [])
+})
+
 test('reads models from the session controller modelCatalog when nothing else provides them (#6451)', async (t) => {
   const { n, ctl, rt } = await setup(t)
   assert.equal(ctl.listModels, undefined)

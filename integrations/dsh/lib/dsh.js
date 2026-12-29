@@ -308,62 +308,85 @@ function requireSessionModel() {
   if (!resolvesSessionModel) throw new RpcError('This DSH host cannot set session reasoning effort', 'unsupported')
 }
 
-function sameSessionModel(current, selected) {
-  return current?.provider === selected.provider && current.model === selected.model && current.reasoningEffort === selected.reasoningEffort
+const localModelSelection = modernCatalog && resolvesSessionModel
+
+function hasModelOverride(params) {
+  return params.model != null && params.model !== ''
 }
 
-async function applySessionEffort(sessionId, effort, entries, explicit) {
+function explicitSessionModel(params, effort, entries) {
+  if (!hasModelOverride(params)) return undefined
+  if (typeof params.model !== 'string' || !params.model.trim()) {
+    throw new RpcError('Invalid DSH model', 'bad_request')
+  }
+  const selected = selectDshModel({ model: params.model, effort, launcher: params.launcher }, entries, defaultLauncher)
+  // The legacy parser accepts a qualified ID without a catalog; a modern selection must be advertised.
+  if (!selected || !entries.some(entry => entry.provider === selected.provider && entry.id === selected.model)) {
+    throw new RpcError(`Unknown DSH model "${params.model}"`, 'bad_request')
+  }
+  return selected
+}
+
+function matchesSessionSelection(current, selected) {
+  return current?.provider === selected.provider && current.model === selected.model &&
+    (selected.reasoningEffort === undefined || current.reasoningEffort === selected.reasoningEffort)
+}
+
+async function applySessionSelection(sessionId, effort, entries, explicit) {
   requireSessionModel()
   const result = await deps.controller.resolveAgent(sessionId)
   if (result?.error) throw result.error
   const agent = result?.agent
   const modelState = agent?.model
   if (typeof modelState?.current !== 'function' || typeof modelState.select !== 'function') {
-    throw new RpcError('This DSH session cannot set reasoning effort', 'unsupported')
+    throw new RpcError('This DSH session cannot set its model selection', 'unsupported')
   }
   const current = modelState.current()
   if (!explicit && (!current?.provider || !current.model)) {
     throw new RpcError('The current DSH session model is unknown; choose a model with reasoning effort', 'bad_request')
   }
   const selected = explicit ?? selectDshModel({ provider: current.provider, model: current.model, effort }, entries, defaultLauncher)
-  if (sameSessionModel(current, selected)) return selected
+  // A model-only request for the same route keeps the current reasoning effort.
+  if (matchesSessionSelection(current, selected)) return current
   // A selection is captured at each DSH step, not once per turn. Do not change an in-flight turn.
   if (agent.status === 'running' || (agent.status !== 'idle' && known.get(sessionId)?.running === true)) {
-    throw new RpcError('Wait for the current DSH turn to finish before changing reasoning effort', 'busy', { delivered: 'none' })
+    throw new RpcError('Wait for the current DSH turn to finish before changing the model or reasoning effort', 'busy', { delivered: 'none' })
   }
   // The controller's selectModel also saves a host-wide default. Persona's selection is session-local.
   await modelState.select(selected)
-  if (!sameSessionModel(modelState.current(), selected)) {
-    throw new RpcError('DSH did not confirm the session reasoning effort', 'unavailable', { delivered: 'none' })
+  const confirmed = modelState.current()
+  if (!matchesSessionSelection(confirmed, selected)) {
+    throw new RpcError('DSH did not confirm the session model selection', 'unavailable', { delivered: 'none' })
   }
   rt.sessionsChanged()
-  return selected
+  return confirmed
 }
 
 async function send(params){if(splitChild(params.session_id))throw new RpcError("unsupported: \u5B50 Agent \u7531\u5B83\u7684\u7236\u4F1A\u8BDD\u7BA1\u7406\uFF0C\u8BF7\u5728\u7236\u4F1A\u8BDD\u91CC\u8BF4","unsupported");const content=[],assistant=options.assistant===!0&&params.assistant===!0,reqMode=assistant?typeof params.mode=="string"&&params.mode!==""?params.mode:typeof params.permission_mode=="string"&&params.permission_mode!==""?params.permission_mode:"":"",reqMemoryDir=assistant&&typeof params.memory_dir=="string"&&params.memory_dir!==""?params.memory_dir:"";assistant&&typeof params.context=="string"&&params.context.trim()!==""&&content.push({type:"text",text:params.context}),typeof params.text=="string"&&params.text.trim()!==""&&content.push({type:"text",text:params.text});for(const img of params.images??[])img?.data&&content.push({type:"image",mediaType:img.mime||"image/jpeg",data:img.data,name:"phone"});if(content.length===0)throw new RpcError("\u6D88\u606F\u662F\u7A7A\u7684","bad_request");const effort=effortOf(params);const previous=promptQueues.get(params.session_id)??Promise.resolve(),pending=previous.catch(()=>{}).then(async()=>{
-if (effort) {
+if (effort || (localModelSelection && assistant && hasModelOverride(params))) {
   requireSessionModel()
   const entries = await readDshModels(true)
-  const explicit = params.model ? selectDshModel({ model: params.model, effort, launcher: params.launcher }, entries, defaultLauncher) : undefined
-  await applySessionEffort(params.session_id, effort, entries, explicit)
+  const explicit = explicitSessionModel(params, effort, entries)
+  await applySessionSelection(params.session_id, effort, entries, explicit)
 }
 if(assistant){const a=assistants.get(params.session_id)??{};await applyPreset(params.session_id,reqMode||a.mode,a),reqMemoryDir&&(a.memoryDir=reqMemoryDir),reqMode&&(a.mode=reqMode),assistants.set(params.session_id,a)}
 const running=known.get(params.session_id)?.running===!0;await deps.controller.prompt({requestId:params.client_msg_id||randomUUID(),sessionId:params.session_id,mode:running?"steer":"queue",content},AbortSignal.timeout(25e3))});promptQueues.set(params.session_id,pending);const cleanup=()=>{promptQueues.get(params.session_id)===pending&&promptQueues.delete(params.session_id)};return pending.then(cleanup,cleanup),pending}async function applyPreset(id,mode,a=assistants.get(id)){const name=presets[mode||"default"]??presets.default;if(!name||a?.preset===name||!deps.permissionPresets||!deps.agents)return;let agent=deps.agents.get(id);if(!agent){const found=await deps.controller.resolveAgent(id);if("error"in found)throw found.error;agent=found.agent}deps.permissionPresets.set(agent.session,name),a&&(a.preset=name)}async function start(params,onSessionId){if(!params.cwd)throw new RpcError("\u8981\u9009\u4E00\u4E2A\u76EE\u5F55","bad_request");
 const effort = effortOf(params)
-if (effort) requireSessionModel()
-const currentModels = !effort && cachedModels.length > 0 ? cachedModels : await readDshModels(Boolean(effort))
+const selectLocally = Boolean(effort || (localModelSelection && hasModelOverride(params)))
+if (selectLocally) requireSessionModel()
+const currentModels = !selectLocally && cachedModels.length > 0 ? cachedModels : await readDshModels(selectLocally)
 let chosen
-if (effort) {
-  if (params.model) chosen = selectDshModel({ model: params.model, effort, launcher: params.launcher }, currentModels, defaultLauncher)
-  else if (!currentModels.some(entry => entry.efforts?.includes(effort))) {
+if (selectLocally) {
+  chosen = explicitSessionModel(params, effort, currentModels)
+  if (!chosen && !currentModels.some(entry => entry.efforts?.includes(effort))) {
     throw new RpcError('No available DSH model supports the requested reasoning effort', 'bad_request')
   }
 } else if (params.model && !(chosen = resolveDshModel(params.model, params.launcher, currentModels, defaultLauncher))) {
   throw new RpcError(`\u672A\u77E5 DSH \u6A21\u578B "${params.model}"`, 'bad_request')
 }
 let workspace;try{workspace=await deps.workspace?.resolveByPath?.(params.cwd)}catch(err){if(err?.code!=="ENOENT")throw err}const res=await deps.controller.create(workspace?{workspaceId:workspace.id}:{cwd:params.cwd}),id=String(res.sessionId);
-if (effort) {
-  chosen = await applySessionEffort(id, effort, currentModels, chosen)
+if (selectLocally) {
+  chosen = await applySessionSelection(id, effort, currentModels, chosen)
   onSessionId?.(id)
 } else {
   onSessionId?.(id)
@@ -374,7 +397,7 @@ if (effort) {
 const isAsst=options.assistant===!0&&params.assistant===!0,startMode=typeof params.mode=="string"&&params.mode!==""?params.mode:typeof params.permission_mode=="string"&&params.permission_mode!==""?params.permission_mode:"",prevAsst=assistants.get(id);isAsst&&assistants.set(id,{...prevAsst,...(typeof(workspace?.path||params.cwd)=="string"&&(workspace?.path||params.cwd)?{cwd:workspace?.path||params.cwd}:{}),...(typeof params.memory_dir=="string"&&params.memory_dir!==""?{memoryDir:params.memory_dir}:{}),...(startMode?{mode:startMode}:{})});const hasPrompt=typeof params.prompt=="string"&&params.prompt.trim()!=="",hasImages=Array.isArray(params.images)&&params.images.some(img=>img?.data);if(hasPrompt||hasImages)try{await send({session_id:id,text:params.prompt??"",images:params.images,client_msg_id:params.client_msg_id,...(isAsst?{assistant:!0,mode:startMode||void 0,memory_dir:params.memory_dir,context:params.context}:{})})}catch(err){isAsst&&(prevAsst?assistants.set(id,prevAsst):assistants.delete(id));throw err}const session={session_id:id,cwd:params.cwd,title:basename(params.cwd),status:"idle",space_id:params.cwd,space_name:basename(params.cwd),updated_at:new Date().toISOString()};
 if (chosen) {
   session.model = currentModels.find(entry => entry.provider === chosen.provider && entry.id === chosen.model)?.wireId ?? chosen.model
-  if (effort) session.effort = chosen.reasoningEffort
+  if (chosen.reasoningEffort !== undefined) session.effort = chosen.reasoningEffort
 }
 return runtimeID!=="dsh"&&(session.agent_label=label),{session}}const rt=createRuntime({listSessions,listHistory,items,cursor:sessionId=>withTimeout(25e3,async signal=>personaSeq(await cursorOf(sessionId,signal))),image,item,send,interrupt:params=>deps.controller.cancel({sessionId:dshID(params.session_id)}),start,models:async()=>{const current=await readDshModels(),launchers=launchersOfDshModels(current,options.launcher??"dsh",runtimeID==="dsh"?"dsh":void 0,{exposeProviderLaunchers});
 if (launchers.length > 0 || modernCatalog) rt.launchersChanged(launchers.length > 0 ? launchers : options.launchers)
