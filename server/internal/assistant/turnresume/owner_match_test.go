@@ -52,7 +52,7 @@ func TestSweepOwnerTextAdmission(t *testing.T) {
 		{name: "slow clock", offset: -4 * time.Second, want: db.TurnResuming},
 		{name: "outside clock tolerance", offset: -6 * time.Second, want: db.TurnPending},
 		{name: "long queue", offset: 2 * time.Hour, queued: true, want: db.TurnResuming},
-		{name: "unknown timestamp", missing: true, want: db.TurnPending},
+		{name: "unknown timestamp", missing: true, want: db.TurnResuming},
 		{name: "ambiguous repetition", duplicate: true, want: db.TurnPending},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -122,4 +122,37 @@ func TestSweepOldTextDoesNotPreventMissingInputNotice(t *testing.T) {
 	h.pass(turnResumeInputGrace + time.Second)
 	h.sweepTwice(t, now)
 	h.expect(t, db.TurnNeedsManual, 0, 1)
+}
+
+func TestSweepUndatedOwnerWithAnotherTextMatch(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name    string
+		earlier time.Time
+		want    string
+	}{
+		{"earlier input predates admission", now.Add(-time.Hour), db.TurnResuming},
+		{"both inputs undated", time.Time{}, db.TurnPending},
+		{"both inputs plausible", now.Add(-time.Minute), db.TurnPending},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := longTurn(now, 2*time.Minute, 30*time.Second)
+			h.fh.items[0].ClientMsgID = ""
+			h.fh.items[0].TS = time.Time{}
+			earlier := h.fh.items[0]
+			earlier.ID, earlier.Seq, earlier.TS = "earlier", 9, tc.earlier
+			// Choosing this earlier entry would cancel the current request.
+			earlier.Withdrawn = true
+			h.fh.items = append([]proto.Item{earlier}, h.fh.items...)
+			h.sweepTwice(t, now)
+			if tc.want == db.TurnPending {
+				h.expect(t, db.TurnPending, 0, 0)
+				if h.row().Reason != inputMissing {
+					t.Fatalf("expected to wait for input, got %q", h.row().Reason)
+				}
+				return
+			}
+			h.expect(t, db.TurnResuming, 1, 0)
+		})
+	}
 }

@@ -360,7 +360,9 @@ func resumeInputIndex(items []proto.Item, rawID string, system bool, hash []byte
 		if system {
 			return i
 		}
-		if match >= 0 || !earliest.IsZero() && it.TS.IsZero() {
+		// Some runtimes omit both ID and time. An undated match can
+		// stand alone, but cannot disambiguate another plausible input.
+		if match >= 0 {
 			return -1
 		}
 		match = i
