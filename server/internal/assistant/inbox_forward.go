@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
@@ -270,7 +271,7 @@ func (idx *inboxForwardTodoIndex) matchChat(it inboxlink.Subject) (todoForwardMa
 	if connector != migratedConnectorID {
 		return todoForwardMatch{}, false
 	}
-	feed, _ := larkChatFeed(thread)
+	feed, _ := outboundvoice.LarkChatFeed(thread)
 	var m todoForwardMatch
 	for id, written := range idx.chats[feed] {
 		if !it.At().After(written) {
