@@ -176,6 +176,53 @@ func resolveReplayEvidence(st *store.State, id, rel string) (replayEvidence, err
 	return replayEvidence{}, fmt.Errorf("backing evidence row for %s not found", id)
 }
 
+// detachDispositionRefChain removes the undone batch from each correction's live
+// link chain. A later active operation inherits the undone batch's previous ref;
+// the entry itself stays at the later batch's current target.
+func (s *State) detachDispositionRefChain(idx int, st *store.State) {
+	if st == nil || idx < 0 || idx >= len(s.RetirementOps) {
+		return
+	}
+	op := &s.RetirementOps[idx]
+	for cid, written := range op.Disposition.LedgerRefWrites {
+		e := st.Entries[cid]
+		if e == nil || e.LedgerRef == written {
+			continue
+		}
+		nextIdx := -1
+		currentInLaterBatch := false
+		for j := idx + 1; j < len(s.RetirementOps); j++ {
+			later := &s.RetirementOps[j]
+			if later.Kind != DispositionKind || later.Disposition == nil || later.UndoneAt != "" {
+				continue
+			}
+			target, linked := later.Disposition.LedgerRefWrites[cid]
+			if !linked {
+				continue
+			}
+			if nextIdx < 0 {
+				nextIdx = j
+			}
+			if target == e.LedgerRef {
+				currentInLaterBatch = true
+			}
+		}
+		if nextIdx < 0 || !currentInLaterBatch {
+			continue
+		}
+		next := &s.RetirementOps[nextIdx]
+		previous, hadPrevious := op.Disposition.LedgerRefs[cid]
+		if hadPrevious {
+			if next.Disposition.LedgerRefs == nil {
+				next.Disposition.LedgerRefs = map[string]string{}
+			}
+			next.Disposition.LedgerRefs[cid] = previous
+		} else {
+			delete(next.Disposition.LedgerRefs, cid)
+		}
+	}
+}
+
 // UndoDisposition restores whole before-images only after every rule's decided
 // content still matches its after-image. Evidence that arrived later is then
 // replayed through the normal ledger accounting entry point.
@@ -245,6 +292,7 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 			}
 		}
 	}
+	s.detachDispositionRefChain(idx, st)
 	op.LedgerUndoneAt = at
 	op.UndoneAt = at
 	op.UndoResult = &UndoSummary{OperationID: op.ID, UndoneAt: at, RestoredRules: restored}

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/ledger"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
 func TestRouteUsesLedgerAttachmentAndDiscardRejectsRule(t *testing.T) {
@@ -66,4 +68,113 @@ func TestUndoCreatedRuleAllowsHardenAgain(t *testing.T) {
 	if got := len(a.ledgerSnapshot().Rules); got != 1 {
 		t.Fatalf("rules after re-harden=%d", got)
 	}
+}
+
+type refChainFixture struct {
+	app     *app
+	st      *store.Store
+	entryID string
+	ruleIDs []string
+	ops     []string
+}
+
+func newRefChainFixture(t *testing.T, laterRules int) refChainFixture {
+	t.Helper()
+	e := dispEntry("entry-a", "2026-12-28")
+	var rules []*ledger.LedgerRule
+	for i := 0; i < laterRules; i++ {
+		rules = append(rules, dispRule(fmt.Sprintf("rule-r%d", i+2), ledger.StatusActive))
+	}
+	a, st := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, rules...)
+	created, err := callDecide(a, dispositionDecision{Action: "harden", CorrectionIDs: []string{e.ID},
+		Text: "Synthetic first rule wording"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := created["results"].([]any)
+	firstID := results[0].(map[string]any)["rule_id"].(string)
+	f := refChainFixture{app: a, st: st, entryID: e.ID, ruleIDs: []string{firstID}, ops: []string{created["op_id"].(string)}}
+	for i, r := range rules {
+		out, err := callDecide(a, dispositionDecision{Action: "harden", RuleID: r.ID,
+			CorrectionIDs: []string{e.ID}, DropIDs: []string{f.ruleIDs[len(f.ruleIDs)-1]},
+			ExpectedRevision: dispRev(r.Revision)})
+		if err != nil {
+			t.Fatalf("link batch %d: %v", i+2, err)
+		}
+		f.ruleIDs = append(f.ruleIDs, r.ID)
+		f.ops = append(f.ops, out["op_id"].(string))
+	}
+	return f
+}
+
+func (f refChainFixture) ref() string { return f.st.S.Entries[f.entryID].LedgerRef }
+
+func (f refChainFixture) previousRef(opIndex int) string {
+	op, _ := f.app.ledgerSnapshot().DispositionOperation(f.ops[opIndex])
+	return op.Disposition.LedgerRefs[f.entryID]
+}
+
+func (f refChainFixture) assertOriginalAndCanHardenAgain(t *testing.T) {
+	t.Helper()
+	if got := f.ref(); got != "" {
+		t.Fatalf("final LedgerRef=%q, want original empty value", got)
+	}
+	if _, err := callDecide(f.app, dispositionDecision{Action: "harden", CorrectionIDs: []string{f.entryID},
+		Text: "Synthetic replacement wording"}); err != nil {
+		t.Fatalf("correction cannot be hardened again: %v", err)
+	}
+}
+
+func TestDispositionRefChainUndoAFirst(t *testing.T) {
+	f := newRefChainFixture(t, 1)
+	if err := callUndo(f.app, f.ops[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.ref(); got != f.ruleIDs[1] {
+		t.Fatalf("undo A changed current link to %q, want %q", got, f.ruleIDs[1])
+	}
+	if got := f.previousRef(1); got != "" {
+		t.Fatalf("B previous ref=%q after detaching A, want empty", got)
+	}
+	if err := callUndo(f.app, f.ops[1]); err != nil {
+		t.Fatal(err)
+	}
+	f.assertOriginalAndCanHardenAgain(t)
+}
+
+func TestDispositionRefChainUndoBFirst(t *testing.T) {
+	f := newRefChainFixture(t, 1)
+	if err := callUndo(f.app, f.ops[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.ref(); got != f.ruleIDs[0] {
+		t.Fatalf("undo B restored %q, want %q", got, f.ruleIDs[0])
+	}
+	if err := callUndo(f.app, f.ops[0]); err != nil {
+		t.Fatal(err)
+	}
+	f.assertOriginalAndCanHardenAgain(t)
+}
+
+func TestDispositionRefChainUndoMiddleOfThree(t *testing.T) {
+	f := newRefChainFixture(t, 2)
+	if err := callUndo(f.app, f.ops[1]); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.previousRef(2); got != f.ruleIDs[0] {
+		t.Fatalf("C previous ref=%q after detaching B, want %q", got, f.ruleIDs[0])
+	}
+	if got := f.ref(); got != f.ruleIDs[2] {
+		t.Fatalf("undo B changed current link to %q, want %q", got, f.ruleIDs[2])
+	}
+	if err := callUndo(f.app, f.ops[0]); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.previousRef(2); got != "" {
+		t.Fatalf("C previous ref=%q after detaching undone B and A, want empty", got)
+	}
+	if err := callUndo(f.app, f.ops[2]); err != nil {
+		t.Fatal(err)
+	}
+	f.assertOriginalAndCanHardenAgain(t)
 }

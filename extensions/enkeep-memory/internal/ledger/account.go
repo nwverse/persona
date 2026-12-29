@@ -1661,7 +1661,6 @@ func (s *State) EditRuleText(id, newText, at string, actor ...string) bool {
 }
 
 // ConfirmSupervisorRule changes status and records authority in one place.
-// levelChanged marks a user-confirmed hard rule moved down to the catalog.
 func (s *State) ConfirmSupervisorRule(id string, hard bool, at string) bool {
 	r := s.Resolve(id)
 	if r == nil || r.Status == StatusRetired {
