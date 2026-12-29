@@ -22,7 +22,7 @@ func (b *tuiBridge) run(ctx context.Context, lines <-chan []byte, stdout io.Writ
 	defer cancel()
 	b.tr = tuisubmit.NewTranslator()
 	if b.spec.InputJournal != "" {
-		journal, replay, outcomes, err := tuisubmit.PrepareBridgeInputs(ctx, b.spec.InputJournal, b.spec.InputBoundary, b.spec.Started)
+		journal, replay, outcomes, err := tuisubmit.PrepareBridgeInputs(ctx, b.spec.InputJournal, b.spec.InputLaunch, b.spec.Started)
 		switch {
 		case err == nil:
 			defer journal.Close()

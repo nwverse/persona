@@ -74,7 +74,7 @@ func (p *assistantProc) writeInput(in assistantInput) error {
 			message["hub_input_at"] = in.hubAt
 		}
 		owned, _ := json.Marshal(message)
-		if err := tuisubmit.AcceptInput(p.inputJournal, owned); err == nil {
+		if err := tuisubmit.AcceptBridgeInput(p.inputJournal, owned, p.inputLaunch); err == nil {
 			line = owned
 		} // else it goes in untracked, and its receipt stays unconfirmed
 	}

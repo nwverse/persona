@@ -61,7 +61,7 @@ type tuiSpec struct {
 	// nil means the dual-evidence confirmation default (on), false rolls back.
 	SubmitConfirm *bool     `json:"submit_confirm,omitempty"`
 	InputJournal  string    `json:"input_journal,omitempty"`
-	InputBoundary *uint64   `json:"input_boundary,omitempty"`
+	InputLaunch   string    `json:"input_launch,omitempty"`
 	Started       time.Time `json:"started,omitzero"`
 }
 
@@ -77,7 +77,7 @@ func tuiArgs(args []string) []string { return assistant.TUIArgs(args) }
 // assistantTUICommand is the bridge's command for a conversation whose interactive start is tui and whose print-mode
 // start is print (both from assistantCLICommand), and the spec line to write first on its stdin.
 func (n *Node) assistantTUICommand(spec tuiSpec, tui, print *exec.Cmd) (*exec.Cmd, []byte) {
-	spec.TUI, spec.Print, spec.Started, spec.InputBoundary = tui.Args, print.Args, time.Now(), tuisubmit.InputBoundary(spec.InputJournal)
+	spec.TUI, spec.Print, spec.Started = tui.Args, print.Args, time.Now()
 	if spec.Cwd == "" {
 		spec.Cwd = print.Dir
 	}

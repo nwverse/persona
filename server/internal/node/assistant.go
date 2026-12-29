@@ -217,12 +217,12 @@ type assistantProc struct {
 	// tui: started as interactive Claude Code through `personad assistant-tui` (assistant_tui.go). tuiNote: why it
 	// runs claude -p although interactive was asked for (the bridge fell back, or a recent fallback holds new starts
 	// off); "" when it runs as asked.
-	tui               bool
-	promptSuggestions bool   // started headless Claude with --prompt-suggestions (native_suggestion.go)
-	inputJournal      string // where its bridge tracks the owner's messages; "": it tracks none
-	tuiNote           string
-	stderrTail        []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
-	claudeVersion     string   // the Claude Code its system/init named (claude_code_version), "" before it
+	tui                       bool
+	promptSuggestions         bool   // started headless Claude with --prompt-suggestions (native_suggestion.go)
+	inputJournal, inputLaunch string // journal path and the bridge that owns stdin
+	tuiNote                   string
+	stderrTail                []string // its last assistantStderrTail stderr lines (watchAssistantStderr)
+	claudeVersion             string   // the Claude Code its system/init named (claude_code_version), "" before it
 
 	// declaredWindow: the window the launcher declares (assistantCompaction.declared), 0 for none; replyModel: the
 	// model of the conversation's last reply. compactIdleAt follows the window Claude Code reports for it (followWindow).

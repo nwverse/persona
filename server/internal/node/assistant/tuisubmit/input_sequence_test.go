@@ -17,6 +17,11 @@ import (
 
 func (f *inputFixture) timed(id string, local, hub time.Time) []byte {
 	f.t.Helper()
+	return f.timedFor("", id, local, hub)
+}
+
+func (f *inputFixture) timedFor(launch, id string, local, hub time.Time) []byte {
+	f.t.Helper()
 	raw, err := json.Marshal(map[string]any{
 		"type": "user", "message": map[string]string{"role": "user", "content": id},
 		"client_msg_id": id, "uuid": "token-" + id, "sent_at": local, "hub_input_at": hub,
@@ -24,7 +29,7 @@ func (f *inputFixture) timed(id string, local, hub time.Time) []byte {
 	if err != nil {
 		f.t.Fatal(err)
 	}
-	if err := AcceptInput(f.journal, raw); err != nil {
+	if err := AcceptBridgeInput(f.journal, raw, launch); err != nil {
 		f.t.Fatal(err)
 	}
 	return raw
@@ -86,8 +91,8 @@ func TestBridgeInputBoundary(t *testing.T) {
 				f := newInputFixture(t)
 				now := time.Now()
 				f.timed("A", now, time.Time{})
-				boundary := InputBoundary(f.journal)
-				b := f.timed("B", now.Add(step), now.Add(-time.Hour))
+				boundary := "new-bridge"
+				b := f.timedFor(boundary, "B", now.Add(step), now.Add(-time.Hour))
 				j, replay, out, err := PrepareBridgeInputs(t.Context(), f.journal, boundary, now)
 				if err != nil {
 					t.Fatal(err)

@@ -34,7 +34,8 @@ const (
 const tuiRecoveryWait = time.Second
 
 type tuiPendingInput struct {
-	Sequence  uint64          `json:"sequence,omitempty"`
+	Launch    string          `json:"launch,omitempty"`
+	Order     time.Time       `json:"order,omitzero"`
 	ID        string          `json:"id"`
 	Token     string          `json:"token"`
 	Line      json.RawMessage `json:"line,omitempty"`
@@ -60,7 +61,7 @@ const earlierKeep = 4
 // A bridge holds the session lock for its lifetime. Its child must also be
 // gone before a replacement can conclude that the transcript stopped growing.
 type InputJournal struct {
-	boundary    *uint64
+	launch      string
 	mu          sync.Mutex
 	path        string
 	lock        *os.File
@@ -93,12 +94,12 @@ func OpenInputJournalContext(ctx context.Context, path string) (*InputJournal, e
 // PrepareInputJournal leaves the bridge holding the journal only when it can
 // safely track new inputs. The bridge can start without recovery on error.
 func PrepareInputJournal(ctx context.Context, path string) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
-	return PrepareBridgeInputs(ctx, path, nil, time.Time{})
+	return PrepareBridgeInputs(ctx, path, "", time.Time{})
 }
 
-// PrepareBridgeInputs leaves inputs reserved after launch for stdin, including
+// PrepareBridgeInputs leaves inputs addressed to this launch for stdin, including
 // when the interactive launch fails and print mode takes over.
-func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64, started time.Time) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
+func PrepareBridgeInputs(ctx context.Context, path string, launch string, started time.Time) (*InputJournal, [][]byte, []devicewire.ModelInputReport, error) {
 	begun := time.Now()
 	j, err := OpenInputJournalContext(ctx, path)
 	if err != nil {
@@ -107,9 +108,9 @@ func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64, sta
 		}
 		return nil, nil, nil, err
 	}
-	j.boundary = boundary
+	j.launch = launch
 	lines, outcomes, err := j.Recover(ctx)
-	j.boundary = nil
+	j.launch = ""
 	if err != nil {
 		if ctx.Err() == nil {
 			err = errors.Join(err, PassInputs(path, begun))
@@ -117,7 +118,7 @@ func PrepareBridgeInputs(ctx context.Context, path string, boundary *uint64, sta
 		_ = j.Close()
 		return nil, nil, nil, err
 	}
-	if boundary == nil {
+	if launch == "" {
 		lines = SentBefore(lines, started)
 	}
 	return j, lines, outcomes, nil
@@ -236,9 +237,9 @@ func (j *InputJournal) stage(in tuiPendingInput, path string, pane InputPane) (b
 		return false, nil
 	}
 	if held, ok := readAccepted(j.path, in.ID); ok && held.Token == in.Token {
-		in.Sequence = held.Sequence
+		in.Order = held.Order
 	} else if i >= 0 && next[i].Token == in.Token {
-		in.Sequence = next[i].Sequence
+		in.Order = next[i].Order
 	}
 	fresh := i < 0 || j.sentAgain(next[i], in)
 	switch {
@@ -355,7 +356,7 @@ func (j *InputJournal) recover(ctx context.Context, gone func(InputPane) bool) (
 	}
 	var moved []tuiPendingInput
 	for _, in := range j.accepted() {
-		if j.boundary != nil && in.Sequence > *j.boundary {
+		if j.launch != "" && in.Launch == j.launch {
 			continue
 		}
 		i := slices.IndexFunc(next, func(prior tuiPendingInput) bool { return prior.ID == in.ID })
