@@ -81,7 +81,7 @@ func (a *app) resumeServedWorker() {
 	}
 	a.pubMu.Lock()
 	p := &a.servedPub
-	launch := !p.running && !a.pubClosed && !a.isDraining()
+	launch := !p.running && !a.pubClosed && !a.isDraining() && a.c != nil && a.c.OnPublish != nil
 	var done chan struct{}
 	if launch {
 		p.running = true

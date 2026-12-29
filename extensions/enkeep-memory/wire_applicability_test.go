@@ -74,6 +74,7 @@ func newWireApplicabilityTestApp(t *testing.T, count int, hubCaps []string, read
 			}},
 		}
 	}
+	a.c.OnPublish = func(*store.State) {}
 	a.c.Publish()
 	st.Unlock()
 	return a

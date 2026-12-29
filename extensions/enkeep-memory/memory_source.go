@@ -420,9 +420,7 @@ func (a *app) servedChanged(invalidate bool, reason string) uint64 {
 		logChannel = "local"
 	}
 	a.logMemoryInvalidation(logChannel, reason)
-	if !invalidate || a.c != nil && a.c.OnPublish != nil {
-		a.resumeServedWorker()
-	}
+	a.resumeServedWorker()
 	return version
 }
 

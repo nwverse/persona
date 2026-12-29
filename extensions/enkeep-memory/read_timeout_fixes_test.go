@@ -164,7 +164,6 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	a.scheduleWirePlacesRefresh("init", false)
 	a.waitWirePlacesIdle(t)
 	warmRead("initial warm")
-	a.waitWarmPool()
 
 	genBefore := a.memCacheGeneration()
 	idxBefore := a.wirePlaceIndexSnapshot()
@@ -182,7 +181,6 @@ func TestWirePlaceImpactInvalidationAndNewEntryReadsLatestCoords(t *testing.T) {
 	a.noteKBProjectsFetched(curProjs)
 	a.scheduleWirePlacesRefresh("unrelated-conv", false)
 	a.waitWirePlacesIdle(t)
-	a.waitWarmPool()
 
 	idxAfterUnrel := a.wirePlaceIndexSnapshot()
 	if idxAfterUnrel == idxBefore || idxAfterUnrel.Version == idxBefore.Version {
