@@ -73,6 +73,19 @@ export async function staleBuild(error: unknown): Promise<boolean> {
   }
 }
 
+/** The query parameters the app takes off the address on the same page (the chat's ?at=, a sign-in link's ?token=, the
+ *  boot guard's ?_boot_r=); the rest of the query is part of the route (lib/router.ts: /s/…?view=term). */
+const TRANSIENT_PARAMS = ["at", "token", "_boot_r"];
+
+/** The page the address shows: its path and route query, without the parameters the app removes on the same page. */
+function pageAddress(): string {
+  if (typeof location === "undefined") return "";
+  const q = new URLSearchParams(location.search);
+  for (const name of TRANSIENT_PARAMS) q.delete(name);
+  q.sort();
+  return `${location.pathname}?${q.toString()}`;
+}
+
 /** Reloads once when a hashed chunk fails to load (e.g. after a hub redeploy); returns true when a reload was started.
  *  The cached shell is dropped first only when the server says the build is gone (staleBuild). */
 export function reloadForStaleChunk(
@@ -97,13 +110,12 @@ export function reloadForStaleChunk(
     if (nav?.type === "reload") return false;
   }
   // The page the error broke; if the user has gone to another meanwhile (a page boundary resets on a new route), that
-  // page is not reloaded, and the reload this would have been is given back. Only the path: the app rewrites its query
-  // and fragment without leaving the page (?at=, ?token=).
-  const at = typeof location === "undefined" ? "" : location.pathname;
+  // page is not reloaded, and the reload this would have been is given back.
+  const at = pageAddress();
   void staleBuild(error)
     .then((stale) => (stale ? clearShellCache() : undefined))
     .finally(() => {
-      if (typeof location === "undefined" || location.pathname === at) return reload();
+      if (pageAddress() === at) return reload();
       try {
         sessionStorage.removeItem(RELOADED);
       } catch {

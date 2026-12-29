@@ -130,6 +130,23 @@ describe("startup and stale-chunk recovery", () => {
     }
   });
 
+  it("does not reload when only the route's query changed while the server was asked", async () => {
+    let answer: (r: Response) => void = () => {};
+    vi.stubGlobal("fetch", vi.fn(() => new Promise<Response>((resolve) => (answer = resolve))));
+    vi.stubGlobal("caches", { delete: async () => true });
+    history.replaceState(null, "", "/s/x?view=chat");
+    try {
+      const reload = vi.fn();
+      expect(reloadForStaleChunk(new TypeError("Failed to fetch dynamically imported module: https://hub.example.com/assets/Term-1.js"), reload)).toBe(true);
+      history.pushState(null, "", "/s/x?view=term"); // the same path, another view: another page
+      answer(new Response(null, { status: 404 }));
+      await new Promise((r) => setTimeout(r, 20));
+      expect(reload).not.toHaveBeenCalled();
+    } finally {
+      history.replaceState(null, "", "/");
+    }
+  });
+
   it("does not loop-reload when sessionStorage is blocked and the current navigation is already a reload", () => {
     vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });
     vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("Blocked", "SecurityError"); });

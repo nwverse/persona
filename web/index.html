@@ -337,7 +337,8 @@
           var target = url || (entry && entry.src) || "";
           if (!target || typeof fetch !== "function") { answer(""); return; }
           try {
-            fetch(new URL(target, document.baseURI).toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin" }).then(
+            // manual: a sign-in layer's redirect to another origin stays readable (an opaqueredirect) instead of failing
+            fetch(new URL(target, document.baseURI).toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin", redirect: "manual" }).then(
               function (r) {
                 // a sign-in layer's answers, as src/lib/sw-shell.ts mustFollow and src/lib/edge-auth.ts intercepted read
                 // them; an HTML page in place of a hashed file is one too

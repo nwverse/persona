@@ -44,7 +44,7 @@ function installBootGuard(options: {
   const deletedCaches: string[] = [];
   const beacons: { url: string; payload: Record<string, unknown> }[] = [];
   const navigated: string[] = [];
-  const asked: { url: string; method: string; cache: string }[] = [];
+  const asked: { url: string; method: string; cache: string; redirect: string }[] = [];
 
   Object.defineProperty(navigator, "serviceWorker", {
     configurable: true,
@@ -82,7 +82,7 @@ function installBootGuard(options: {
   });
 
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-    asked.push({ url: String(input), method: init?.method ?? "GET", cache: init?.cache ?? "" });
+    asked.push({ url: String(input), method: init?.method ?? "GET", cache: init?.cache ?? "", redirect: init?.redirect ?? "follow" });
     const server = options.server ?? "down";
     if (server === "down") throw new TypeError("Failed to fetch");
     return new Response(null, { status: server });
@@ -139,7 +139,7 @@ describe("index.html zero-dependency boot guard", () => {
 
     await vi.waitFor(() => expect(first.navigated).toHaveLength(1));
     await vi.waitFor(() => expect(first.beacons).toHaveLength(1));
-    expect(first.asked).toEqual([{ url: "http://localhost:3000/assets/index-old123.js?token=jd_secret123456", method: "HEAD", cache: "no-store" }]);
+    expect(first.asked).toEqual([{ url: "http://localhost:3000/assets/index-old123.js?token=jd_secret123456", method: "HEAD", cache: "no-store", redirect: "manual" }]);
     expect(first.unregistered).toEqual(["sw-1"]);
     expect(first.deletedCaches).toEqual(["persona-shell-v2", "persona-assets-v1"]);
     expect(first.navigated[0]).toContain("_boot_r=");
@@ -267,6 +267,8 @@ describe("index.html zero-dependency boot guard", () => {
     const answers: [string, () => Response][] = [
       ["407", () => new Response(null, { status: 407, headers: { "Proxy-Authenticate": "Basic" } })],
       ["511", () => new Response(null, { status: 511 })],
+      // a redirect to a sign-in page on another origin, read with redirect: "manual"
+      ["opaqueredirect", () => Object.defineProperty(new Response(null, { status: 200 }), "type", { value: "opaqueredirect" })],
       ["200 html", () => new Response("<html>sign in</html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } })],
     ];
     for (const [name, answer] of answers) {
