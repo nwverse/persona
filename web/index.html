@@ -339,7 +339,11 @@
           try {
             fetch(new URL(target, document.baseURI).toString(), { method: "HEAD", cache: "no-store", credentials: "same-origin" }).then(
               function (r) {
-                answer(r.status === 404 || r.status === 410 ? "gone" : r.redirected || r.type === "opaqueredirect" || r.status === 401 || r.status === 403 ? "signin" : "");
+                // a sign-in layer's answers, as src/lib/sw-shell.ts mustFollow and src/lib/edge-auth.ts intercepted read
+                // them; an HTML page in place of a hashed file is one too
+                var signin = r.type === "opaqueredirect" || r.redirected || r.status === 0 || (r.status >= 300 && r.status < 400) ||
+                  [401, 403, 407, 511].indexOf(r.status) !== -1 || (r.ok && /^text\/html/i.test(r.headers.get("Content-Type") || ""));
+                answer(r.status === 404 || r.status === 410 ? "gone" : signin ? "signin" : "");
               },
               function () { answer(""); }
             );
@@ -498,7 +502,11 @@
               if (timer !== null) { clearTimeout(timer); timer = null; }
               sendReport("chunk_error", message, assetPath, true);
               if (said === "signin") navigateReload();
-              else clearShellAndCaches(false, function () { if (!mounted) navigateReload(); });
+              else clearShellAndCaches(false, function () {
+                if (!mounted) { navigateReload(); return; }
+                // the page drew meanwhile: no reload happened, so a later failure may still have one
+                try { sessionStorage.removeItem(RELOAD_KEY); } catch (_) {}
+              });
             });
             return;
           }

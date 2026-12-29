@@ -263,6 +263,28 @@ describe("index.html zero-dependency boot guard", () => {
     }
   });
 
+  it("reads every form of a sign-in layer's answer as one: a challenge, a portal, an HTML page in place of the file", async () => {
+    const answers: [string, () => Response][] = [
+      ["407", () => new Response(null, { status: 407, headers: { "Proxy-Authenticate": "Basic" } })],
+      ["511", () => new Response(null, { status: 511 })],
+      ["200 html", () => new Response("<html>sign in</html>", { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } })],
+    ];
+    for (const [name, answer] of answers) {
+      sessionStorage.clear();
+      const env = installBootGuard({ lang: "en-US", entrySrc: "./assets/main-1.js", controller: true });
+      vi.stubGlobal("fetch", vi.fn(async () => answer()));
+      const script = document.createElement("script");
+      script.type = "module";
+      script.src = "http://localhost:3000/assets/main-1.js";
+      document.head.appendChild(script);
+      script.dispatchEvent(new Event("error", { bubbles: false }));
+      await vi.waitFor(() => expect(env.navigated, name).toHaveLength(1));
+      await new Promise((r) => setTimeout(r, 50));
+      expect({ name, unregistered: env.unregistered, deleted: env.deletedCaches }).toEqual({ name, unregistered: [], deleted: [] });
+      env.w.__personaBootOk?.();
+    }
+  });
+
   it("does not leave a page that mounted while the server was asked, even for a new build", async () => {
     let answer: (r: Response) => void = () => {};
     const env = installBootGuard({ lang: "en-US", entrySrc: "./assets/main-1.js", controller: true });
@@ -292,6 +314,8 @@ describe("index.html zero-dependency boot guard", () => {
     listed(["persona-shell-v2"]);
     await new Promise((r) => setTimeout(r, 1800));
     expect(env.navigated).toEqual([]);
+    // no reload happened, so the one a minute is given back for a later failure
+    expect(sessionStorage.getItem("persona.chunkReload")).toBeNull();
   });
 
   it("ignores non-critical icon link failures", async () => {
