@@ -34,6 +34,7 @@ android {
         }
         androidResources {
             noCompress += listOf(".bundle", ".glb", ".ktx", ".usdz")
+            noCompress += ".onnx"
         }
         vectorDrawables {
             useSupportLibrary = true
@@ -96,6 +97,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.zxing)
     implementation(libs.androidx.appfunctions)
+    implementation(files("libs/sherpa-onnx-1.13.8.aar"))
     ksp(libs.androidx.appfunctions.compiler)
 
     implementation(platform(libs.pico.spatial.bom))
