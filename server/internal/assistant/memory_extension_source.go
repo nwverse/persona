@@ -135,8 +135,7 @@ func (s *Service) assembleExtension(ctx context.Context, f assembleFor, b memory
 	}
 	f.ExtensionStanding = b.standingBudget(s.memoryExtensionStandingBytes(ctx))
 	if f.handoffRules {
-		entries, sensitive := memoryapp.SelectHandoff(all, memoryAssembly(f), info, memoryUsage, b.Entries)
-		return assembled{Entries: entries, Sensitive: sensitive}
+		return assembleHandoffChannels(s.logf, all, f, info, b)
 	}
 	return assembleEntries(all, f, info)
 }
