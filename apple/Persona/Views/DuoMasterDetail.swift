@@ -203,12 +203,13 @@ struct DuoColumnTopFog: View {
 }
 
 /// Compact native Liquid Glass circular icon button (38 pt drawn inside a 44 pt HIG tap target) for column headers
-/// and floating split detail actions.
+/// and floating split detail actions. Reuses `DuoGlassCircleLabel` so BeautifulUI and Liquid Glass share
+/// `.chromeSurface(in: Circle())`.
 struct DuoGlassCircleButton: View {
     let symbol: String
     let label: String
     var id: String? = nil
-    var tint: Color = .primary
+    var tint: Color? = nil
     let action: () -> Void
 
     var body: some View {
@@ -216,35 +217,19 @@ struct DuoGlassCircleButton: View {
             Haptics.tap()
             action()
         } label: {
-            ThemedIcon(symbol)
-                .font(Theme.Font.secondaryStrong)
-                .foregroundStyle(tint)
-                .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-                .scaledFrame(width: Theme.Size.wellXL, height: Theme.Size.wellXL)
-                .surface(interactive: true, in: .circle)
-                .tapTargetFrame(drawn: Theme.Size.wellXL)
-                .contentShape(.circle)
+            DuoGlassCircleLabel(symbol: symbol, tint: tint)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier(id ?? "")
+        .chromeCircleControl(label: label, id: id)
     }
 }
 
 /// Compact native Liquid Glass circular label for `Menu` controls inside floating Duo split headers.
 struct DuoGlassCircleLabel: View {
     let symbol: String
-    var tint: Color = .primary
+    var tint: Color? = nil
 
     var body: some View {
-        ThemedIcon(symbol)
-            .font(Theme.Font.secondaryStrong)
-            .foregroundStyle(tint)
-            .dynamicTypeSize(...DynamicTypeSize.xxLarge)
-            .scaledFrame(width: Theme.Size.wellXL, height: Theme.Size.wellXL)
-            .surface(interactive: true, in: .circle)
-            .tapTargetFrame(drawn: Theme.Size.wellXL)
-            .contentShape(.circle)
+        ChromeCircleLabel(symbol: symbol, tint: tint, style: .glass, metrics: .duo)
     }
 }
 
