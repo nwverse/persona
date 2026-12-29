@@ -9,6 +9,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -48,27 +49,23 @@ func (r recordingRelay) TranscriptionDial(ctx context.Context, ref string) (*web
 	return r.host().TranscriptionDial(ctx, ref)
 }
 
-// recordingInstances adapts the manager's generic running-instance facts.
+// recordingInstances is the manager as the recording runtime may use it, resolved lazily like recordingRelay.
 type recordingInstances struct {
 	host func() *extmgr.Manager
 }
 
-func (r recordingInstances) InstanceGeneration(id string) uint64 {
-	return r.host().InstanceGeneration(id)
+func (r recordingInstances) Instance(id string) host.Instance { return r.host().Instance(id) }
+
+func (r recordingInstances) StopInstance(id string, generation uint64) bool {
+	return r.host().StopInstance(id, generation)
 }
 
-func (r recordingInstances) InstanceStorageKey(id string) string {
-	return r.host().InstanceStorageKey(id)
-}
-
-func (r recordingInstances) InstanceScopeGranted(id, scope string) bool {
-	return r.host().InstanceScopeGranted(id, scope)
-}
+func (r recordingInstances) InstanceChanged() { r.host().InstanceChanged() }
 
 // newRecordingRuntime builds the single module-owned runtime registration for
 // the extension manager. It contains no per-id branch: the service decides
 // whether it serves the extension id the manager calls.
-func NewRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmgr.RuntimeSeams {
+func NewRecordingRuntime(opts extmgr.Options, manager func() *extmgr.Manager) extmgr.RuntimeSeams {
 	var owner recordinghost.OwnerActions
 	if store, ok := opts.Store.(recordinghost.OwnerActions); ok {
 		owner = store
@@ -90,21 +87,11 @@ func NewRecordingRuntime(opts extmgr.Options, host func() *extmgr.Manager) extmg
 	}
 	return recordinghost.New(recordingModuleID(), opts.Dir,
 		recordinghost.WithLogf(opts.Logf),
-		recordinghost.WithRelay(recordingRelay{host: host}),
-		recordinghost.WithInstances(recordingInstances{host: host}),
+		recordinghost.WithRelay(recordingRelay{host: manager}),
+		recordinghost.WithInstances(recordingInstances{host: manager}),
 		recordinghost.WithOwnerActions(owner),
 		recordinghost.WithProvider(provider),
-		recordinghost.WithCandidateSelected(func() bool {
-			if m := host(); m != nil {
-				return m.WriterSelectionActive()
-			}
-			return false
-		}),
-		recordinghost.WithActivateRun(func(id, runID string) {
-			if m := host(); m != nil {
-				m.ActivateWriterRun(id, runID)
-			}
-		}),
+		recordinghost.WithWriter(opts.RecordingRuntime),
 		recordinghost.WithAssistantHTTP(recordingAssistantHTTP{ask: opts.Assistant}),
 	)
 }
