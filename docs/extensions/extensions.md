@@ -1894,8 +1894,9 @@ the main space and no project or topic selectors. Include the flag in cursor val
 with `all_shared_projects: true` on every page, including empty answers. Return only explicitly shared,
 uncategorized records with complete source references. The host checks the dataset and all source grants.
 Advertise support by setting `all_shared_projects: true` on the contribution's `memory.entries` method
-in the `memory.entries.contract` initialization capability. Go providers can chain
-`WithScopedMemory(...).WithSharedProjectSearch()`. Without this declaration, the host sends the original
+in the `memory.entries.contract` initialization capability. Go providers using
+`WithScopedMemory(...)` include `all_shared_projects` in the matching embedded manifest
+`memory_sources` item’s optional `methods` list. Older hosts ignore unknown method tokens. Without this declaration, the host sends the original
 task-scoped request directly. Only an explicit `unsupported` RPC error on the first page permits a
 single task-scoped retry within the same deadline. An absent acknowledgement on an advertised read,
 a service error or a timeout fails the lookup. Ordinary reads ignore the new response field.

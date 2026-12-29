@@ -70,13 +70,7 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			generation = source.MemorySourcesGeneration()
 		}
 		scope := workerScope{project: project, all: c.crossProjectSearch(ctx)}
-		// Bind the complete batch to one local archive version, even when
-		// negotiation selects a legacy provider for this active lookup.
 		crossProject := scope.all
-		var mutation uint64
-		if crossProject {
-			mutation = e.Store.MutationVersion()
-		}
 		entries, ok := scope.read(ctx, c, e, strings.TrimSpace(query), &counts)
 		if !ok {
 			return nil, "unavailable", false
@@ -93,15 +87,29 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 		if scope.all && !c.crossProjectSearch(ctx) {
 			return nil, "", false
 		}
-		rows, status, limited := scope.deliver(ctx, c, e, entries)
-		if crossProject && (ctx.Err() != nil || c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) ||
-			versioned && source.MemorySourcesGeneration() != generation || e.Store.MutationVersion() != mutation) {
-			return nil, "", false
+		// Delivery rechecks current local grants. Ignore writes during recall,
+		// then retry only the local checks once if their snapshot changed.
+		for attempt := 0; attempt < 2; attempt++ {
+			var mutation uint64
+			if crossProject {
+				mutation = e.Store.MutationVersion()
+			}
+			rows, status, limited := scope.deliver(ctx, c, e, entries)
+			if crossProject {
+				if ctx.Err() != nil || c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) ||
+					versioned && source.MemorySourcesGeneration() != generation {
+					return nil, "", false
+				}
+				if e.Store.MutationVersion() != mutation {
+					continue
+				}
+			}
+			for _, row := range rows {
+				ids = append(ids, row.ID)
+			}
+			return rows, status, limited
 		}
-		for _, row := range rows {
-			ids = append(ids, row.ID)
-		}
-		return rows, status, limited
+		return nil, "unavailable", false
 	}
 }
 

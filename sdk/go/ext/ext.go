@@ -38,9 +38,8 @@ type Handler func(ctx context.Context, method string, params json.RawMessage) (a
 
 // Program is an extension program.
 type Program struct {
-	memoryEntriesV2     []string
-	sharedProjectSearch bool
-	ID, Version         string
+	memoryEntriesV2 []string
+	ID, Version     string
 	// Manifest is its persona-extension.json, answered to manifest (an extension running elsewhere must have it; one
 	// the hub starts from its package may leave it out).
 	Manifest json.RawMessage

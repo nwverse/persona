@@ -11,7 +11,7 @@ import (
 )
 
 func TestReviewDelivery(t *testing.T) {
-	for _, mode := range []string{"local", "sensitive", "merged", "retired", "switch", "pageSensitive", "pageMerged", "pageGeneration", "noProject", "timeout", "disabled", "legacy"} {
+	for _, mode := range []string{"engineWrite", "deliveryWrite", "busy", "local", "sensitive", "merged", "retired", "switch", "pageSensitive", "pageMerged", "pageGeneration", "noProject", "timeout", "disabled", "legacy"} {
 		t.Run(mode, func(t *testing.T) {
 			h := newHost(t)
 			h.e.Store.RecordSourceEvents = func() bool { return true }
@@ -26,9 +26,14 @@ func TestReviewDelivery(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			gammaLocal := false
 			modify := func() {
 				p := &kb.Project{Slug: "beta", Status: "active"}
 				switch mode {
+				case "engineWrite", "deliveryWrite", "busy":
+					p.Slug = "gamma"
+					p.LocalOnly = !gammaLocal
+					gammaLocal = p.LocalOnly
 				case "local":
 					p.LocalOnly = true
 				case "sensitive", "pageSensitive":
@@ -52,7 +57,7 @@ func TestReviewDelivery(t *testing.T) {
 			task := "task"
 			enabled := func(ctx context.Context) bool {
 				flags++
-				if flags == 3 {
+				if flags == 3 && mode != "engineWrite" || flags == 4 && mode == "busy" {
 					if mode == "switch" {
 						return false
 					}
@@ -60,13 +65,22 @@ func TestReviewDelivery(t *testing.T) {
 				}
 				return mode != "disabled"
 			}
+			ctx := t.Context()
+			if mode == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 100*time.Millisecond)
+				defer cancel()
+			}
 			reader.semanticReadFunc = func(p wire.MemoryEntriesParams, private bool) []wire.MemoryEntriesResult {
 				calls++
 				if private || p.AllSharedProjects == (mode == "disabled") {
 					t.Fatal(p)
 				}
 				if mode == "timeout" {
-					time.Sleep(40 * time.Millisecond)
+					<-ctx.Done()
+				}
+				if mode == "engineWrite" {
+					modify()
 				}
 				page := wire.MemoryEntriesResult{Tagged: true, AllSharedProjects: p.AllSharedProjects && mode != "legacy", Entries: []wire.MemoryEntry{hit}}
 				if mode == "pageSensitive" || mode == "pageMerged" || mode == "pageGeneration" {
@@ -87,18 +101,19 @@ func TestReviewDelivery(t *testing.T) {
 				}
 				return task, "atlas"
 			}, func(string, ...any) {})
-			ctx := t.Context()
-			if mode == "timeout" {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 25*time.Millisecond)
-				defer cancel()
-			}
 			rows, status, _ := search(ctx, "browser gate")
 			t.Logf("calls=%d flags=%d rows=%d status=%q", calls, flags, len(rows), status)
-			if calls != 1 || (mode == "noProject") != (len(rows) > 0) {
+			wantHit := mode == "noProject" || mode == "engineWrite" || mode == "deliveryWrite"
+			if calls != 1 || wantHit != (len(rows) > 0) {
 				t.Errorf("unexpected release %v", rows)
 			}
-			if mode == "timeout" && status != "unavailable" {
+			if wantHit && (len(rows) != 1 || rows[0].Text != "[project:beta] "+hit.Text || status != "ok") {
+				t.Errorf("wrong result: %v", rows)
+			}
+			if (mode == "deliveryWrite" || mode == "busy") && flags != 4 || mode == "engineWrite" && flags != 3 {
+				t.Errorf("unexpected delivery count: flags=%d", flags)
+			}
+			if (mode == "timeout" || mode == "busy") && status != "unavailable" {
 				t.Error(status)
 			}
 		})

@@ -37,3 +37,28 @@ func TestInitializeResponseAddsMemoryEntriesCapability(t *testing.T) {
 		t.Fatalf("capability methods: %+v", methods)
 	}
 }
+
+func TestSharedSearchRequiresMatchingManifestMethod(t *testing.T) {
+	for _, raw := range []string{
+		`{"contributes":{"memory_sources":[{"id":"hindsight-memory","methods":["retain"]}]}}`,
+		`{"contributes":{"memory_sources":[{"id":"other","methods":["all_shared_projects"]}]}}`,
+	} {
+		p := program(nil)
+		p.Manifest = json.RawMessage(raw)
+		data, err := json.Marshal(p.Initialization(wire.InitializeResult{}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Caps []struct {
+				Methods []map[string]json.RawMessage `json:"methods"`
+			} `json:"host_capabilities"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			t.Fatal(err)
+		}
+		if len(result.Caps) != 1 || len(result.Caps[0].Methods) != 1 || result.Caps[0].Methods[0]["all_shared_projects"] != nil {
+			t.Fatalf("unexpected capabilities: %s", data)
+		}
+	}
+}
