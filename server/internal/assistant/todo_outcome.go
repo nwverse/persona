@@ -866,7 +866,7 @@ func (s *Service) renderProjectContexts(ctx context.Context, e *kb.Engine, proje
 }
 
 func (s *Service) renderLegacyProject(e *kb.Engine, p *kb.Project, language string, extensions []prompts.ExtensionContext) string {
-	d := prompts.TodoProject{Language: language, Name: contextText(oneLine(p.Name)),
+	d := prompts.TodoProject{Language: language, ProjectSlug: p.Slug, Name: contextText(oneLine(p.Name)),
 		OneLine: contextText(oneLine(p.OneLine)), Extensions: extensions}
 	for _, o := range e.Store.TodoOutcomes(p.Slug, projectOutcomesMost) {
 		d.Outcomes = append(d.Outcomes, prompts.TodoProjectOutcome{When: o.When, Title: contextText(o.Title), Text: contextText(o.Text)})
@@ -879,7 +879,7 @@ func (s *Service) renderProjectMemory(ctx context.Context, e *kb.Engine, p *kb.P
 	if !ok {
 		return ""
 	}
-	d := prompts.TodoProjectMemory{Language: language, Name: contextText(oneLine(p.Name)), Owner: e.Owner,
+	d := prompts.TodoProjectMemory{Language: language, ProjectSlug: p.Slug, Name: contextText(oneLine(p.Name)), Owner: e.Owner,
 		Summary: e.Store.ProjectSummary(p.Slug, projectSummaryRunes(p)), Extensions: extensions}
 	if strings.TrimSpace(d.Summary) == "" {
 		d.Summary = contextText(oneLine(p.OneLine))

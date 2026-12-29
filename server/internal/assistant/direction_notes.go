@@ -155,7 +155,7 @@ func (s *Service) directionPrompt(ctx context.Context, id string) prompts.Direct
 	if project != "" {
 		if e, err := s.knowledge.Get(ctx); err == nil && e != nil {
 			if p, ok := kbProjectBySlug(e, project); ok {
-				out.ProjectName, out.ProjectGoal = oneLine(p.Name), clip(oneLine(p.Goal), 300)
+				out.ProjectSlug, out.ProjectName, out.ProjectGoal = p.Slug, oneLine(p.Name), clip(oneLine(p.Goal), 300)
 			}
 		}
 	}

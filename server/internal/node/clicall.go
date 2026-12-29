@@ -549,16 +549,9 @@ func verifiedSessionRequiredMsg(name string) string {
 	return runtimeextras.VerifiedSessionRequiredMsg(name)
 }
 
-// cliCall runs one of an Agent's own tools (callerTools) as the Agent its pane or Codex thread names, or a connector
-// call as the assistant's. The Agent's tools go to the hub as an Agent's call (assistant false), as `personad mcp`
-// sends them for the same pane (hooks.go mcpCaller): the hub decides each one for that session (a task leader's
-// task_plan, the decisions of the Agent's own to-do, …). A call that names no known Agent session gets the assistant's
-// check below, unchanged; no Agent-side exception grants connector access.
+// cliCall routes Agent tools as the caller and reserves connectors for the assistant.
 func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.ToolResult {
-	if err := n.awaitStateLoaded(ctx); err != nil {
-		return toolVisibilityDenied()
-	}
-	if n.closedRuntimeWorkerCaller(c) {
+	if err := n.awaitStateLoaded(ctx); err != nil || n.closedRuntimeWorkerCaller(c) {
 		return toolVisibilityDenied()
 	}
 	boundAsst, isAsstCaller := n.assistantCaller(c)
@@ -631,7 +624,14 @@ func (n *Node) cliCall(ctx context.Context, c net.Conn, req sockRequest) proto.T
 		return proto.ErrorResult(proto.ToolErrorUnavailable, req.Name+" is not an available 1Password tool; use onepassword_vaults, onepassword_search, onepassword_item, or personad tool secret_store --from-file -", 0)
 	}
 	if !isAsstCaller {
-		return proto.ErrorResult(proto.ToolErrorUnavailable, "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的", 0)
+		msg := "这个命令只能在助手的对话里用：这个进程不是 Persona 为助手起的"
+		switch req.Name {
+		case "kb_get", "kb_list", "kb_search", "kb_graph", "kb_relations", "kb_update":
+			if id, assistant := n.a2aCaller(ctx, c, req, ""); !assistant && n.workerReportAllowed(id) && n.reportTodo(id) != "" {
+				msg += `. Changing arguments won't help. Don't retry. Use personad tool kb_agent_search '{"query":"example"}' and personad tool kb_agent_read '{"path":"projects/example/agent-notes.md"}' for shared notes. Ask your supervisor for missing material or updates.`
+			}
+		}
+		return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0)
 	}
 	session := boundAsst
 	if err := n.awaitStateLoaded(ctx); err != nil {

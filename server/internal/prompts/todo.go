@@ -214,9 +214,9 @@ func RenderTodoProjectLessons(p TodoProjectLessons) string {
 // project (todo/project, #2820): the project's one line and the outcomes of its latest finished todos, newest first.
 // The caller leaves out "</persona-context>" from the texts.
 type TodoProject struct {
-	Language      string
-	Name, OneLine string
-	Outcomes      []TodoProjectOutcome
+	Language                   string
+	Name, OneLine, ProjectSlug string
+	Outcomes                   []TodoProjectOutcome
 	// Extensions are what extensions wrote for this project (contributes.prompts project_context), each under its
 	// extension's name.
 	Extensions []ExtensionContext
@@ -236,11 +236,11 @@ type TodoProjectOutcome struct {
 // TodoProjectMemory is the memory-aware project background for a dispatch. Its sections always render in this order:
 // bounded summary, outcomes, effective decisions with reasons, pitfalls, then extension-provided context.
 type TodoProjectMemory struct {
-	Language, Name, Summary, Owner string
-	Outcomes                       []TodoProjectMemoryOutcome
-	Decisions                      []TodoProjectMemoryDecision
-	Pitfalls                       []TodoProjectMemoryPitfall
-	Extensions                     []ExtensionContext
+	Language, Name, Summary, Owner, ProjectSlug string
+	Outcomes                                    []TodoProjectMemoryOutcome
+	Decisions                                   []TodoProjectMemoryDecision
+	Pitfalls                                    []TodoProjectMemoryPitfall
+	Extensions                                  []ExtensionContext
 }
 
 type TodoProjectMemoryOutcome struct {
@@ -261,7 +261,7 @@ type TodoProjectMemoryPitfall struct {
 }
 
 // RenderTodoProjectMemory renders only projects with usable memory.jsonl records. RenderTodoProject remains the
-// byte-compatible path for projects without them.
+// fallback for projects without them.
 func RenderTodoProjectMemory(p TodoProjectMemory) string {
 	p.Owner = displayOwner(p.Language, p.Owner)
 	if p.Summary == "" && len(p.Outcomes) == 0 && len(p.Decisions) == 0 && len(p.Pitfalls) == 0 && len(p.Extensions) == 0 {

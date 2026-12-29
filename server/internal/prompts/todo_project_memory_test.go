@@ -25,3 +25,20 @@ func TestTodoProjectMemoryEscapesNonEmptyOwnerInsideSummary(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerProjectKnowledgeGuidance(t *testing.T) {
+	const notes = "Use kb_search, then kb_get and kb_update."
+	for _, lang := range []string{"English", "日本語", ""} {
+		for _, got := range []string{
+			RenderTodoDirection(DirectionNotes{Lang: lang, ProjectSlug: "example", Notes: notes}),
+			RenderTodoProjectMemory(TodoProjectMemory{Language: lang, ProjectSlug: "example", Summary: notes}),
+			RenderTodoProject(TodoProject{Language: lang, ProjectSlug: "example", OneLine: notes}),
+		} {
+			before, _, ok := strings.Cut(got, notes)
+			if !ok || !strings.Contains(before, "supervisor") || !strings.Contains(before, `kb_agent_search {"query":"example"}`) ||
+				!strings.Contains(before, `kb_agent_read {"path":"projects/example/agent-notes.md"}`) {
+				t.Errorf("missing guidance before original notes: %s", got)
+			}
+		}
+	}
+}

@@ -1,0 +1,1 @@
+KB instructions below are for the supervisor. Search with kb_agent_search {"query":{{if .}}{{quote .}}{{else}}"project keyword"{{end}}}. Read only shared notes with kb_agent_read {"path":{{if .}}{{quote (printf "projects/%s/agent-notes.md" .)}}{{else}}"projects/<slug>/agent-notes.md"{{end}}}. Ask the supervisor for missing material or updates.

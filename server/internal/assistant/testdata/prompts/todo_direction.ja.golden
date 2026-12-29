@@ -1,6 +1,6 @@
 <persona-context kind="context" title="方向 · Weather · メモ" url="">
 この仕事は方向「Weather」に属します。オーナーがこの方向のすべてのタスク向けに書いたメモです。従ってください。タスク自体の指示と食い違うときはタスクが優先です。
-
+KB instructions below are for the supervisor. Search with kb_agent_search {"query":"project keyword"}. Read only shared notes with kb_agent_read {"path":"projects/<slug>/agent-notes.md"}. Ask the supervisor for missing material or updates.
 ナレッジベースのプロジェクト：Weather app
 目標：Ship on iOS and Android
 

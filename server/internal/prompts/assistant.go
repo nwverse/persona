@@ -1481,7 +1481,7 @@ func RenderRouteAgent() string { return render("assistant/route_agent", nil) }
 // and the goal of the knowledge-base project it is filed under. Lang is the owner's language (i18n code; "" or
 // zh-Hans: Chinese).
 type DirectionNotes struct {
-	Lang, Name, Notes, ProjectName, ProjectGoal string
+	Lang, Name, Notes, ProjectName, ProjectGoal, ProjectSlug string
 }
 
 // Empty: nothing the owner wrote and no project goal, so nothing is added to the leader's policy.
