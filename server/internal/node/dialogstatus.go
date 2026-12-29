@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"slices"
 	"sync"
 	"time"
@@ -176,10 +177,10 @@ func (n *Node) forgetDialogs(live map[string]bool) {
 // can verify (unaccepted allow, lost first prompt, resting Claude picker #4941, resting Codex hooks/rate-limit #27041,
 // or resting Codex composer draft + cxq_ question deadlock #47087).
 func (n *Node) waitsOnUser(ctx context.Context, id string) bool {
-	return n.forceCloseAllowed(ctx, id, "", nil)
+	return n.forceCloseAllowed(ctx, id, nil)
 }
 
-func (n *Node) forceCloseAllowed(ctx context.Context, id, ixID string, ixIDs []string) bool {
+func (n *Node) forceCloseAllowed(ctx context.Context, id string, params json.RawMessage) bool {
 	a, ok := n.agent(id)
 	if !ok {
 		return false
@@ -197,13 +198,17 @@ func (n *Node) forceCloseAllowed(ctx context.Context, id, ixID string, ixIDs []s
 	if a.Agent == "codex" && status == proto.StatusWorking && n.codexTurnOver(id, time.Now()) {
 		status = proto.StatusDone
 	}
-	if a.Agent == "codex" && a.PaneID != "" && host.ParsePane(a.PaneID).Kind != host.Botmux {
-		return n.codexForceCloseWait(ctx, id, a, status, codexask.HasCodexQuestionID(ixID, ixIDs))
+	if n.codexForceCloseWait(ctx, id, a, status, params) {
+		return true
 	}
 	return restingClaude(a, a.AgentStatus) && n.dialogShown(ctx, a.PaneID)
 }
 
-func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent, status string, hasCodexQID bool) bool {
+func (n *Node) codexForceCloseWait(ctx context.Context, id string, a host.Agent, status string, params json.RawMessage) bool {
+	if a.Agent != "codex" || a.PaneID == "" || host.ParsePane(a.PaneID).Kind == host.Botmux {
+		return false
+	}
+	hasCodexQID := codexask.HasCodexQuestionParams(params)
 	turnWorking, hasOpenAsync := false, false
 	if status == proto.StatusIdle || status == proto.StatusDone {
 		if tail := n.cx.tail(id, n.codexPath(id)); tail != nil {

@@ -3974,14 +3974,12 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.close":
 		n.forgetCacheWarm(p.SessionID)
 		var closeParams struct {
-			Force          bool     `json:"force"`
-			InteractionID  string   `json:"interaction_id"`
-			InteractionIDs []string `json:"interaction_ids"`
-			TerminalToken  string   `json:"terminal_token"` // confirmed close_token for close_occupant.go (#22965)
+			Force         bool   `json:"force"`
+			TerminalToken string `json:"terminal_token"` // confirmed close_token for close_occupant.go (#22965)
 		}
 		_ = json.Unmarshal(params, &closeParams)
 		if closeParams.Force {
-			if n.isAssistantSession(p.SessionID) || n.runtimeAssistant(p.SessionID) || !n.forceCloseAllowed(ctx, p.SessionID, closeParams.InteractionID, closeParams.InteractionIDs) {
+			if n.isAssistantSession(p.SessionID) || n.runtimeAssistant(p.SessionID) || !n.forceCloseAllowed(ctx, p.SessionID, params) {
 				return nil, refusal("agent_busy", "the Agent is no longer waiting for confirmation", nil)
 			}
 		}

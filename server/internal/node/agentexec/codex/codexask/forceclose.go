@@ -1,6 +1,7 @@
 package codexask
 
 import (
+	"encoding/json"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,6 +30,19 @@ func HasCodexQuestionID(single string, many []string) bool {
 		}
 	}
 	return false
+}
+
+// HasCodexQuestionParams decodes interaction_id / interaction_ids from raw session.close JSON params and reports
+// whether any captured ID names a Codex question card (cxq_).
+func HasCodexQuestionParams(params json.RawMessage) bool {
+	var p struct {
+		InteractionID  string   `json:"interaction_id"`
+		InteractionIDs []string `json:"interaction_ids"`
+	}
+	if len(params) == 0 || json.Unmarshal(params, &p) != nil {
+		return false
+	}
+	return HasCodexQuestionID(p.InteractionID, p.InteractionIDs)
 }
 
 // ForceCloseCodexInput holds the live terminal and rollout signals the node gathers when evaluating
