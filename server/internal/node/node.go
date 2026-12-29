@@ -576,8 +576,6 @@ type Node struct {
 	claudeV claudeVersionCache
 	// claudeNativeV belongs to the native Windows executable, independent of node.info's shell probe.
 	claudeNativeV claudeVersionCache
-	// cliInstall serializes per-CLI allowlisted installations (agent_cli_install.go).
-	cliInstall agentCLIInstaller
 	// engRep: the engines node.info said last, Orca's row as told since (orcaengine.go).
 	engRep engineReport
 
@@ -4196,20 +4194,9 @@ func claudeVersion(ctx context.Context) string {
 }
 
 func claudeProbe(ctx context.Context) (version string, missing bool) {
-	v, miss := nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
+	return nodekit.ClaudeProbe(ctx, func(c context.Context) ([]byte, error) {
 		return oneShot(loginShell(c, localClaudeVersionCommand())).Output()
 	}, claude.ProbeResult)
-	if v == "" && miss {
-		// Fresh installs (e.g. ~/.local/bin/claude via https://claude.ai/install.sh) may not
-		// yet be on the login shell's PATH; fall back to disk lookup matching agentSystemDirs.
-		if bin := agentExecutableOnDisk("claude"); bin != "" {
-			if dv := defaultProbeAgentCLIVersion(ctx, "claude", bin); dv != "" {
-				return dv, false
-			}
-			return "", false
-		}
-	}
-	return v, miss
 }
 
 func parseClaudeVersion(out string) string { return nodekit.ParseClaudeVersion(out) }

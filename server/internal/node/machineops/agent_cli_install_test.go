@@ -1,8 +1,7 @@
-package node
+package machineops
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,20 +11,21 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestAgentCLIInstallRejectsNonAllowlistedCLI(t *testing.T) {
-	n := &Node{home: t.TempDir()}
+	inst := NewAgentCLIInstaller(t.TempDir(), nil)
 	for _, bad := range []string{"", "bash", "claude; id", "$(whoami)", "rm -rf /", "python3", "../claude"} {
-		_, err := n.handle(context.Background(), proto.MethodAgentCLIInstall, agentCLIMarshalJSON(t, proto.AgentCLIInstallParams{CLI: bad}))
+		_, err := inst.Install(context.Background(), proto.AgentCLIInstallParams{CLI: bad})
 		var re *rpc.Error
 		if !errors.As(err, &re) || re.Code != "bad_request" {
 			t.Errorf("install(%q) err = %v, want bad_request rpc.Error", bad, err)
 		}
 		if bad != "" {
-			_, err = n.handle(context.Background(), proto.MethodAgentCLIStatus, agentCLIMarshalJSON(t, proto.AgentCLIStatusParams{CLI: bad}))
+			_, err = inst.Status(context.Background(), proto.AgentCLIStatusParams{CLI: bad})
 			if !errors.As(err, &re) || re.Code != "bad_request" {
 				t.Errorf("status(%q) err = %v, want bad_request rpc.Error", bad, err)
 			}
@@ -51,28 +51,20 @@ func TestAgentCLIInstallSingleFlightAndCacheRefresh(t *testing.T) {
 	origFind := agentCLIFindExecutable
 	origRun := agentCLIRunInstaller
 	origProbe := agentCLIProbeVersion
-	origClaudeVer := claudeVersionOf
 	t.Cleanup(func() {
 		agentCLIFindExecutable = origFind
 		agentCLIRunInstaller = origRun
 		agentCLIProbeVersion = origProbe
-		claudeVersionOf = origClaudeVer
 	})
 
-	agentCLIFindExecutable = func(bin string) string {
+	agentCLIFindExecutable = func(bin, _ string) string {
 		if bin == "claude" && installed.Load() {
 			return fakeClaude
 		}
 		return ""
 	}
-	agentCLIProbeVersion = func(_ context.Context, cli, _ string) string {
+	agentCLIProbeVersion = func(_ context.Context, cli, _, _ string) string {
 		if cli == "claude" && installed.Load() {
-			return "2.1.400"
-		}
-		return ""
-	}
-	claudeVersionOf = func(context.Context) string {
-		if installed.Load() {
 			return "2.1.400"
 		}
 		return ""
@@ -87,20 +79,23 @@ func TestAgentCLIInstallSingleFlightAndCacheRefresh(t *testing.T) {
 		return agentCLIInstallResult{Path: fakeClaude, Method: "official_script", Output: "Installed Claude Code 2.1.400"}, nil
 	}
 
-	n := &Node{home: home}
-	// Trigger two concurrent installs for claude; only one installer run must happen.
+	// Prime a VersionCache with a negative lookup; install must invalidate it immediately.
+	var vc claude.VersionCache
+	vc.Set("")
+
+	inst := NewAgentCLIInstaller(home, nil)
 	var wg sync.WaitGroup
 	results := make([]proto.AgentCLIInstallState, 2)
 	for i := range 2 {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			out, err := n.handle(context.Background(), proto.MethodAgentCLIInstall, agentCLIMarshalJSON(t, proto.AgentCLIInstallParams{CLI: "claude"}))
+			st, err := inst.Install(context.Background(), proto.AgentCLIInstallParams{CLI: "claude"})
 			if err != nil {
 				t.Errorf("install[%d]: %v", idx, err)
 				return
 			}
-			results[idx] = out.(proto.AgentCLIInstallState)
+			results[idx] = st
 		}(i)
 	}
 	<-started
@@ -115,12 +110,10 @@ func TestAgentCLIInstallSingleFlightAndCacheRefresh(t *testing.T) {
 		t.Fatalf("installer calls = %d, want 1 (single-flight)", calls.Load())
 	}
 
-	// Status while running shows installing for claude and idle for codex.
-	rawStatus, err := n.handle(context.Background(), proto.MethodAgentCLIStatus, json.RawMessage(`{}`))
+	rep, err := inst.Status(context.Background(), proto.AgentCLIStatusParams{})
 	if err != nil {
 		t.Fatalf("status while installing: %v", err)
 	}
-	rep := rawStatus.(proto.AgentCLIStatusReport)
 	if len(rep.Supported) != 2 || rep.Supported[0] != "claude" || rep.Supported[1] != "codex" {
 		t.Fatalf("supported = %v", rep.Supported)
 	}
@@ -131,20 +124,18 @@ func TestAgentCLIInstallSingleFlightAndCacheRefresh(t *testing.T) {
 		t.Fatalf("codex state = %+v", rep.CLIs[1])
 	}
 
-	// Finish install and wait for background goroutine.
 	close(release)
-	n.cliInstall.waitBackground()
+	inst.WaitBackground()
 
-	// claudeV cache must be refreshed immediately.
-	if got := n.claudeV.cached(); got != "2.1.400" {
-		t.Fatalf("claudeV.cached() = %q, want 2.1.400", got)
+	// VersionCache must re-read immediately instead of waiting for versionRetry (1m).
+	if got := vc.Fresh(context.Background(), func(context.Context) string { return "2.1.400" }); got != "2.1.400" {
+		t.Fatalf("vc.Fresh after install = %q, want 2.1.400", got)
 	}
 
-	rawDone, err := n.handle(context.Background(), proto.MethodAgentCLIStatus, agentCLIMarshalJSON(t, proto.AgentCLIStatusParams{CLI: "claude"}))
+	doneRep, err := inst.Status(context.Background(), proto.AgentCLIStatusParams{CLI: "claude"})
 	if err != nil {
 		t.Fatalf("status after install: %v", err)
 	}
-	doneRep := rawDone.(proto.AgentCLIStatusReport)
 	if len(doneRep.CLIs) != 1 || doneRep.CLIs[0].State != proto.AgentCLIStateInstalled || doneRep.CLIs[0].Version != "2.1.400" || doneRep.CLIs[0].Path != fakeClaude {
 		t.Fatalf("claude state after install = %+v", doneRep.CLIs)
 	}
@@ -160,19 +151,19 @@ func TestAgentCLIInstallTimeout(t *testing.T) {
 		agentCLIFindExecutable = origFind
 	})
 	agentCLIInstallTimeout = 40 * time.Millisecond
-	agentCLIFindExecutable = func(string) string { return "" }
+	agentCLIFindExecutable = func(string, string) string { return "" }
 	agentCLIRunInstaller = func(ctx context.Context, _, _ string, _ func(string, string)) (agentCLIInstallResult, error) {
 		<-ctx.Done()
 		return agentCLIInstallResult{}, ctx.Err()
 	}
 
-	n := &Node{home: t.TempDir()}
-	if _, err := n.agentCLIInstall(context.Background(), proto.AgentCLIInstallParams{CLI: "claude"}); err != nil {
+	inst := NewAgentCLIInstaller(t.TempDir(), nil)
+	if _, err := inst.Install(context.Background(), proto.AgentCLIInstallParams{CLI: "claude"}); err != nil {
 		t.Fatalf("install: %v", err)
 	}
-	n.cliInstall.waitBackground()
+	inst.WaitBackground()
 
-	rep, err := n.agentCLIStatus(context.Background(), proto.AgentCLIStatusParams{CLI: "claude"})
+	rep, err := inst.Status(context.Background(), proto.AgentCLIStatusParams{CLI: "claude"})
 	if err != nil {
 		t.Fatalf("status: %v", err)
 	}
@@ -189,13 +180,4 @@ func TestAgentCLIOutputRedactsSecrets(t *testing.T) {
 	if !strings.Contains(got, "[redacted]") {
 		t.Fatalf("expected redaction marker in %q", got)
 	}
-}
-
-func agentCLIMarshalJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
 }

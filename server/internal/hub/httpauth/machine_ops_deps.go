@@ -43,9 +43,9 @@ type machineOpsDeps struct {
 	// Logf writes the hub request log line after a successful process kill.
 	Logf func(format string, args ...any)
 
-	// InvalidateReadiness notifies the owning assistant manager to drop cached readiness probes
-	// for machineID (best-effort, used after an allowlisted agent CLI install completes).
-	InvalidateReadiness func(ctx context.Context, machineID string)
+	// CallBus invokes a bus RPC on a connected manager (used by machine routes for best-effort
+	// cache invalidation after local mutations such as Agent CLI installation).
+	CallBus func(ctx context.Context, managerID, method string, params, out any) error
 
 	// GET /api/v1/machines projection. MachineList builds the fleet cards; ExtensionManager reports the
 	// extension token's manager (empty for other credentials); MachineOwner is the manager carrying a machine;

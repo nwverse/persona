@@ -1,4 +1,4 @@
-package node
+package machineops
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -18,8 +19,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	machineprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -48,19 +49,20 @@ var (
 	agentCLIClaudeWinURL    = "https://claude.ai/install.ps1"
 	agentCLICodexNPMPackage = "@openai/codex"
 	agentCLIInstallOS       = func() string { return runtime.GOOS }
+	agentCLISystemDirs      = []string{"/opt/homebrew/bin", "/usr/local/bin"}
+	agentCLIDistroNodeDir   = "/usr/bin"
 	agentCLIRunInstaller    = defaultRunAgentCLIInstall
 	agentCLIProbeVersion    = defaultProbeAgentCLIVersion
-	agentCLIFindExecutable  = agentExecutableOnDisk
+	agentCLIFindExecutable  = defaultFindAgentCLIExecutable
 	agentCLIDottedVersionRe = lazyre.New(`v?(\d+\.\d+\.\d+[0-9A-Za-z.+-]*)`)
 	agentCLISecretRedactRe  = lazyre.New(`(?i)(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9_]{8,}|bearer\s+[A-Za-z0-9._~+/=-]{8,}|[a-z][a-z0-9+.-]*://[^\s:@/]+:[^\s@/]+@)`)
 )
 
-func init() {
-	nodeRPC(proto.MethodAgentCLIInstall, (*Node).agentCLIInstall)
-	nodeRPC(proto.MethodAgentCLIStatus, (*Node).agentCLIStatus)
-}
-
-type agentCLIInstaller struct {
+// AgentCLIInstaller owns per-CLI single-flight background installs for one node connection.
+// All fields are unexported so no exported record shape is added.
+type AgentCLIInstaller struct {
+	home   string
+	logger *log.Logger
 	mu     sync.Mutex
 	states map[string]*agentCLISlot
 	bg     sync.WaitGroup
@@ -71,7 +73,26 @@ type agentCLISlot struct {
 	done  chan struct{}
 }
 
-func (a *agentCLIInstaller) waitBackground() { a.bg.Wait() }
+// NewAgentCLIInstaller builds a per-node allowlisted Agent CLI installer.
+func NewAgentCLIInstaller(home string, logger *log.Logger) *AgentCLIInstaller {
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	return &AgentCLIInstaller{
+		home:   home,
+		logger: logger,
+		states: map[string]*agentCLISlot{},
+	}
+}
+
+func (a *AgentCLIInstaller) logf(format string, args ...any) {
+	if a.logger != nil {
+		a.logger.Printf(format, args...)
+	}
+}
+
+// WaitBackground waits for every in-flight background install job to complete (used by tests).
+func (a *AgentCLIInstaller) WaitBackground() { a.bg.Wait() }
 
 func isSupportedAgentCLI(cli string) bool {
 	return slices.Contains(agentCLISupportedOrder, cli)
@@ -88,15 +109,17 @@ func normalizeAgentCLIID(raw string) (string, error) {
 	return cli, nil
 }
 
-func (n *Node) agentCLIInstall(ctx context.Context, p proto.AgentCLIInstallParams) (proto.AgentCLIInstallState, error) {
+// Install handles machine.agent_cli.install.
+func (a *AgentCLIInstaller) Install(ctx context.Context, p proto.AgentCLIInstallParams) (proto.AgentCLIInstallState, error) {
 	cli, err := normalizeAgentCLIID(p.CLI)
 	if err != nil {
 		return proto.AgentCLIInstallState{}, err
 	}
-	return n.startAgentCLIInstall(ctx, cli), nil
+	return a.start(ctx, cli), nil
 }
 
-func (n *Node) agentCLIStatus(ctx context.Context, p proto.AgentCLIStatusParams) (proto.AgentCLIStatusReport, error) {
+// Status handles machine.agent_cli.status.
+func (a *AgentCLIInstaller) Status(ctx context.Context, p proto.AgentCLIStatusParams) (proto.AgentCLIStatusReport, error) {
 	if strings.TrimSpace(p.CLI) != "" {
 		cli, err := normalizeAgentCLIID(p.CLI)
 		if err != nil {
@@ -104,12 +127,12 @@ func (n *Node) agentCLIStatus(ctx context.Context, p proto.AgentCLIStatusParams)
 		}
 		return proto.AgentCLIStatusReport{
 			Supported: slices.Clone(agentCLISupportedOrder),
-			CLIs:      []proto.AgentCLIInstallState{n.inspectAgentCLIState(ctx, cli)},
+			CLIs:      []proto.AgentCLIInstallState{a.inspect(ctx, cli)},
 		}, nil
 	}
 	out := make([]proto.AgentCLIInstallState, 0, len(agentCLISupportedOrder))
 	for _, cli := range agentCLISupportedOrder {
-		out = append(out, n.inspectAgentCLIState(ctx, cli))
+		out = append(out, a.inspect(ctx, cli))
 	}
 	return proto.AgentCLIStatusReport{
 		Supported: slices.Clone(agentCLISupportedOrder),
@@ -117,27 +140,24 @@ func (n *Node) agentCLIStatus(ctx context.Context, p proto.AgentCLIStatusParams)
 	}, nil
 }
 
-func (n *Node) inspectAgentCLIState(ctx context.Context, cli string) proto.AgentCLIInstallState {
-	n.cliInstall.mu.Lock()
+func (a *AgentCLIInstaller) inspect(ctx context.Context, cli string) proto.AgentCLIInstallState {
+	a.mu.Lock()
 	var current *proto.AgentCLIInstallState
-	if slot := n.cliInstall.states[cli]; slot != nil {
+	if slot := a.states[cli]; slot != nil {
 		cp := cloneAgentCLIInstallState(slot.state)
 		current = &cp
 	}
-	n.cliInstall.mu.Unlock()
+	a.mu.Unlock()
 
 	if current != nil && current.State == proto.AgentCLIStateInstalling {
 		return *current
 	}
-	// If already present on disk, report installed with live path/version even if no
-	// install job ran in this node process (or if an earlier failed attempt was later
-	// resolved manually in a terminal).
-	if bin := agentCLIFindExecutable(cli); bin != "" {
+	if bin := agentCLIFindExecutable(cli, a.home); bin != "" {
 		ver := ""
 		if current != nil && current.State == proto.AgentCLIStateInstalled && current.Path == bin && current.Version != "" {
 			ver = current.Version
 		} else {
-			ver = agentCLIProbeVersion(ctx, cli, bin)
+			ver = agentCLIProbeVersion(ctx, cli, bin, a.home)
 		}
 		st := proto.AgentCLIInstallState{
 			CLI:     cli,
@@ -161,20 +181,19 @@ func (n *Node) inspectAgentCLIState(ctx context.Context, cli string) proto.Agent
 	}
 }
 
-func (n *Node) startAgentCLIInstall(ctx context.Context, cli string) proto.AgentCLIInstallState {
-	n.cliInstall.mu.Lock()
-	if n.cliInstall.states == nil {
-		n.cliInstall.states = map[string]*agentCLISlot{}
+func (a *AgentCLIInstaller) start(ctx context.Context, cli string) proto.AgentCLIInstallState {
+	a.mu.Lock()
+	if a.states == nil {
+		a.states = map[string]*agentCLISlot{}
 	}
-	if slot := n.cliInstall.states[cli]; slot != nil && slot.done != nil {
+	if slot := a.states[cli]; slot != nil && slot.done != nil {
 		cp := cloneAgentCLIInstallState(slot.state)
-		n.cliInstall.mu.Unlock()
+		a.mu.Unlock()
 		return cp
 	}
-	// Short-circuit if the binary is already installed on disk.
-	if bin := agentCLIFindExecutable(cli); bin != "" {
+	if bin := agentCLIFindExecutable(cli, a.home); bin != "" {
 		now := time.Now().UTC()
-		ver := agentCLIProbeVersion(ctx, cli, bin)
+		ver := agentCLIProbeVersion(ctx, cli, bin, a.home)
 		st := proto.AgentCLIInstallState{
 			CLI:        cli,
 			State:      proto.AgentCLIStateInstalled,
@@ -182,9 +201,9 @@ func (n *Node) startAgentCLIInstall(ctx context.Context, cli string) proto.Agent
 			Version:    ver,
 			FinishedAt: &now,
 		}
-		n.cliInstall.states[cli] = &agentCLISlot{state: st}
-		n.cliInstall.mu.Unlock()
-		n.refreshAfterAgentCLIInstall(ctx, cli, ver)
+		a.states[cli] = &agentCLISlot{state: st}
+		a.mu.Unlock()
+		a.refreshCaches(cli)
 		return cloneAgentCLIInstallState(st)
 	}
 
@@ -199,17 +218,17 @@ func (n *Node) startAgentCLIInstall(ctx context.Context, cli string) proto.Agent
 		},
 		done: done,
 	}
-	n.cliInstall.states[cli] = slot
-	n.cliInstall.bg.Add(1)
+	a.states[cli] = slot
+	a.bg.Add(1)
 	snapshot := cloneAgentCLIInstallState(slot.state)
-	n.cliInstall.mu.Unlock()
+	a.mu.Unlock()
 
-	go n.runAgentCLIInstallJob(cli, slot, done)
+	go a.runJob(cli, slot, done)
 	return snapshot
 }
 
-func (n *Node) runAgentCLIInstallJob(cli string, slot *agentCLISlot, done chan struct{}) {
-	defer n.cliInstall.bg.Done()
+func (a *AgentCLIInstaller) runJob(cli string, slot *agentCLISlot, done chan struct{}) {
+	defer a.bg.Done()
 	defer close(done)
 
 	timeout := agentCLIInstallTimeout
@@ -220,7 +239,7 @@ func (n *Node) runAgentCLIInstallJob(cli string, slot *agentCLISlot, done chan s
 	defer cancel()
 
 	setStep := func(step, method string) {
-		n.cliInstall.mu.Lock()
+		a.mu.Lock()
 		if slot.state.State == proto.AgentCLIStateInstalling {
 			if step != "" {
 				slot.state.Step = step
@@ -229,29 +248,29 @@ func (n *Node) runAgentCLIInstallJob(cli string, slot *agentCLISlot, done chan s
 				slot.state.Method = method
 			}
 		}
-		n.cliInstall.mu.Unlock()
+		a.mu.Unlock()
 	}
 
-	n.logf("agent-cli: installing %s", cli)
-	res, err := agentCLIRunInstaller(jobCtx, n.home, cli, setStep)
+	a.logf("agent-cli: installing %s", cli)
+	res, err := agentCLIRunInstaller(jobCtx, a.home, cli, setStep)
 
 	finished := time.Now().UTC()
 	if err == nil {
 		bin := res.Path
 		if bin == "" {
-			bin = agentCLIFindExecutable(cli)
+			bin = agentCLIFindExecutable(cli, a.home)
 		}
 		if bin == "" {
 			err = fmt.Errorf("%s installer finished, but the %s binary could not be found in PATH or ~/.local/bin", cli, cli)
 		} else {
 			res.Path = bin
 			if res.Version == "" {
-				res.Version = agentCLIProbeVersion(jobCtx, cli, bin)
+				res.Version = agentCLIProbeVersion(jobCtx, cli, bin, a.home)
 			}
 		}
 	}
 
-	n.cliInstall.mu.Lock()
+	a.mu.Lock()
 	slot.done = nil
 	slot.state.FinishedAt = &finished
 	slot.state.Output = sanitizeAgentCLIOutput(res.Output)
@@ -266,8 +285,8 @@ func (n *Node) runAgentCLIInstallJob(cli string, slot *agentCLISlot, done chan s
 		} else {
 			slot.state.Error = sanitizeAgentCLIOutput(err.Error())
 		}
-		n.cliInstall.mu.Unlock()
-		n.logf("agent-cli: install %s failed: %v", cli, err)
+		a.mu.Unlock()
+		a.logf("agent-cli: install %s failed: %v", cli, err)
 		return
 	}
 	slot.state.State = proto.AgentCLIStateInstalled
@@ -275,31 +294,23 @@ func (n *Node) runAgentCLIInstallJob(cli string, slot *agentCLISlot, done chan s
 	slot.state.Error = ""
 	slot.state.Path = res.Path
 	slot.state.Version = res.Version
-	n.cliInstall.mu.Unlock()
+	a.mu.Unlock()
 
-	n.refreshAfterAgentCLIInstall(jobCtx, cli, res.Version)
-	n.logf("agent-cli: installed %s %s at %s via %s", cli, res.Version, res.Path, res.Method)
+	a.refreshCaches(cli)
+	a.logf("agent-cli: installed %s %s at %s via %s", cli, res.Version, res.Path, res.Method)
 }
 
-func (n *Node) refreshAfterAgentCLIInstall(ctx context.Context, cli, version string) {
-	ensureLocalBinOnProcessPATH(n.home)
-	invalidateLauncherCache()
+func (a *AgentCLIInstaller) refreshCaches(cli string) {
+	ensureLocalBinOnProcessPATH(a.home)
 	machineprobe.InvalidateToolchainCaches()
 	if cli == "claude" {
-		if version == "" {
-			probeCtx, cancel := context.WithTimeout(ctx, agentCLIVersionProbeTimeout)
-			version = claudeVersionOf(probeCtx)
-			cancel()
-		}
-		if version != "" {
-			n.claudeV.set(version)
-		}
+		claude.InvalidateAllVersionCaches()
 	}
 }
 
 func ensureLocalBinOnProcessPATH(home string) {
 	if home == "" {
-		home = userHome()
+		home, _ = os.UserHomeDir()
 	}
 	if home == "" {
 		return
@@ -336,7 +347,7 @@ type agentCLIInstallResult struct {
 
 func defaultRunAgentCLIInstall(ctx context.Context, home, cli string, step func(step, method string)) (agentCLIInstallResult, error) {
 	if home == "" {
-		home = userHome()
+		home, _ = os.UserHomeDir()
 	}
 	switch cli {
 	case "claude":
@@ -351,7 +362,7 @@ func defaultRunAgentCLIInstall(ctx context.Context, home, cli string, step func(
 func installClaudeCLI(ctx context.Context, home string, step func(step, method string)) (agentCLIInstallResult, error) {
 	goos := agentCLIInstallOS()
 	if goos == "windows" {
-		return installClaudeCLIWindows(ctx, step)
+		return installClaudeCLIWindows(ctx, home, step)
 	}
 	if goos != "linux" && goos != "darwin" {
 		return agentCLIInstallResult{}, fmt.Errorf("automatic Claude Code installation is not supported on %s", goos)
@@ -391,18 +402,17 @@ func installClaudeCLI(ctx context.Context, home string, step func(step, method s
 			return agentCLIInstallResult{Method: "official_script", Output: out.String()}, ctx.Err()
 		}
 		return agentCLIInstallResult{Method: "official_script", Output: out.String()},
-			fmt.Errorf("Claude Code installer exited with error (%v): %s", err, nodekit.OneLine(out.String(), 4))
+			fmt.Errorf("Claude Code installer exited with error (%v): %s", err, tailOneLine(out.String(), 4))
 	}
 	ensureLocalBinOnProcessPATH(home)
-	bin := agentCLIFindExecutable("claude")
 	return agentCLIInstallResult{
-		Path:   bin,
+		Path:   agentCLIFindExecutable("claude", home),
 		Method: "official_script",
 		Output: out.String(),
 	}, nil
 }
 
-func installClaudeCLIWindows(ctx context.Context, step func(step, method string)) (agentCLIInstallResult, error) {
+func installClaudeCLIWindows(ctx context.Context, home string, step func(step, method string)) (agentCLIInstallResult, error) {
 	step("downloading installer", "official_script")
 	script, err := fetchInstallerScript(ctx, agentCLIClaudeWinURL)
 	if err != nil {
@@ -435,10 +445,10 @@ func installClaudeCLIWindows(ctx context.Context, step func(step, method string)
 			return agentCLIInstallResult{Method: "official_script", Output: out.String()}, ctx.Err()
 		}
 		return agentCLIInstallResult{Method: "official_script", Output: out.String()},
-			fmt.Errorf("Claude Code installer exited with error (%v): %s", err, nodekit.OneLine(out.String(), 4))
+			fmt.Errorf("Claude Code installer exited with error (%v): %s", err, tailOneLine(out.String(), 4))
 	}
 	return agentCLIInstallResult{
-		Path:   agentCLIFindExecutable("claude"),
+		Path:   agentCLIFindExecutable("claude", home),
 		Method: "official_script",
 		Output: out.String(),
 	}, nil
@@ -446,10 +456,6 @@ func installClaudeCLIWindows(ctx context.Context, step func(step, method string)
 
 func installCodexCLI(ctx context.Context, home string, step func(step, method string)) (agentCLIInstallResult, error) {
 	goos := agentCLIInstallOS()
-	// Strategy order (sudo-free):
-	// 1. npm with user-owned prefix (~/.local) so global install never touches root-owned /usr/lib/node_modules
-	// 2. pnpm global install (user-owned store)
-	// 3. Homebrew on macOS (sudo-free)
 	if npmBin := findPackageManager("npm", home); npmBin != "" {
 		return installCodexWithNPM(ctx, home, npmBin, step)
 	}
@@ -460,8 +466,6 @@ func installCodexCLI(ctx context.Context, home string, step func(step, method st
 		if brewBin := findPackageManager("brew", home); brewBin != "" {
 			return installCodexWithBrew(ctx, home, brewBin, step)
 		}
-	}
-	if goos == "darwin" {
 		return agentCLIInstallResult{}, errors.New("Node.js (npm), pnpm, or Homebrew is required to install Codex CLI. Install Node.js 22+ or Homebrew first, then retry")
 	}
 	return agentCLIInstallResult{}, errors.New("Node.js (npm) or pnpm is required to install Codex CLI. Install Node.js 22+ first, then retry")
@@ -483,7 +487,7 @@ func installCodexWithNPM(ctx context.Context, home, npmBin string, step func(ste
 			return agentCLIInstallResult{Method: "npm", Output: out.String()}, ctx.Err()
 		}
 		return agentCLIInstallResult{Method: "npm", Output: out.String()},
-			fmt.Errorf("npm install %s failed (%v): %s", agentCLICodexNPMPackage, err, nodekit.OneLine(out.String(), 4))
+			fmt.Errorf("npm install %s failed (%v): %s", agentCLICodexNPMPackage, err, tailOneLine(out.String(), 4))
 	}
 	ensureLocalBinOnProcessPATH(home)
 	bin := filepath.Join(prefix, "bin", "codex")
@@ -493,7 +497,7 @@ func installCodexWithNPM(ctx context.Context, home, npmBin string, step func(ste
 		}
 	}
 	if st, err := os.Stat(bin); err != nil || st.IsDir() {
-		bin = agentCLIFindExecutable("codex")
+		bin = agentCLIFindExecutable("codex", home)
 	}
 	return agentCLIInstallResult{
 		Path:   bin,
@@ -522,11 +526,11 @@ func installCodexWithPNPM(ctx context.Context, home, pnpmBin string, step func(s
 			return agentCLIInstallResult{Method: "pnpm", Output: out.String()}, ctx.Err()
 		}
 		return agentCLIInstallResult{Method: "pnpm", Output: out.String()},
-			fmt.Errorf("pnpm add -g %s failed (%v): %s", agentCLICodexNPMPackage, err, nodekit.OneLine(out.String(), 4))
+			fmt.Errorf("pnpm add -g %s failed (%v): %s", agentCLICodexNPMPackage, err, tailOneLine(out.String(), 4))
 	}
 	ensureLocalBinOnProcessPATH(home)
 	return agentCLIInstallResult{
-		Path:   agentCLIFindExecutable("codex"),
+		Path:   agentCLIFindExecutable("codex", home),
 		Method: "pnpm",
 		Output: out.String(),
 	}, nil
@@ -544,32 +548,72 @@ func installCodexWithBrew(ctx context.Context, home, brewBin string, step func(s
 			return agentCLIInstallResult{Method: "brew", Output: out.String()}, ctx.Err()
 		}
 		return agentCLIInstallResult{Method: "brew", Output: out.String()},
-			fmt.Errorf("brew install --cask codex failed (%v): %s", err, nodekit.OneLine(out.String(), 4))
+			fmt.Errorf("brew install --cask codex failed (%v): %s", err, tailOneLine(out.String(), 4))
 	}
 	return agentCLIInstallResult{
-		Path:   agentCLIFindExecutable("codex"),
+		Path:   agentCLIFindExecutable("codex", home),
 		Method: "brew",
 		Output: out.String(),
 	}, nil
 }
 
-func findPackageManager(name, home string) string {
-	if p := agentExecutableOnDisk(name); p != "" {
+func defaultFindAgentCLIExecutable(bin, home string) string {
+	if p, err := exec.LookPath(bin); err == nil {
 		return p
 	}
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
+	var candidates []string
+	if jsEnv := strings.TrimSpace(os.Getenv("PERSONA_NODEJS")); jsEnv != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(jsEnv), bin))
+	}
 	if home != "" {
-		for _, cand := range []string{
-			filepath.Join(home, ".local", "share", "pnpm", name),
-			filepath.Join(home, ".fnm", "current", "bin", name),
-			filepath.Join(home, ".asdf", "shims", name),
-			filepath.Join(home, ".local", "share", "mise", "shims", name),
-		} {
-			if st, err := os.Stat(cand); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
-				return cand
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", bin))
+		if runtime.GOOS == "windows" {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", bin+".exe"), filepath.Join(home, ".local", "bin", bin+".cmd"))
+		}
+		candidates = append(candidates,
+			filepath.Join(home, ".claude", "local", bin),
+			filepath.Join(home, ".volta", "bin", bin),
+			filepath.Join(home, ".local", "share", "pnpm", bin),
+			filepath.Join(home, ".fnm", "current", "bin", bin),
+			filepath.Join(home, ".asdf", "shims", bin),
+			filepath.Join(home, ".local", "share", "mise", "shims", bin),
+		)
+		nvmDir := strings.TrimSpace(os.Getenv("NVM_DIR"))
+		if nvmDir == "" {
+			nvmDir = filepath.Join(home, ".nvm")
+		}
+		if entries, err := os.ReadDir(filepath.Join(nvmDir, "versions", "node")); err == nil {
+			for i := len(entries) - 1; i >= 0; i-- {
+				if entries[i].IsDir() {
+					candidates = append(candidates, filepath.Join(nvmDir, "versions", "node", entries[i].Name(), "bin", bin))
+				}
 			}
 		}
 	}
+	for _, dir := range agentCLISystemDirs {
+		candidates = append(candidates, filepath.Join(dir, bin))
+	}
+	if agentCLIDistroNodeDir != "" {
+		candidates = append(candidates, filepath.Join(agentCLIDistroNodeDir, bin))
+	}
+	seen := map[string]bool{}
+	for _, p := range candidates {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && (st.Mode().Perm()&0111 != 0 || runtime.GOOS == "windows") {
+			return p
+		}
+	}
 	return ""
+}
+
+func findPackageManager(name, home string) string {
+	return defaultFindAgentCLIExecutable(name, home)
 }
 
 func agentCLIInstallEnv(home, extraBinDir string) []string {
@@ -662,21 +706,21 @@ func validateShellInstallerScript(data []byte) error {
 	return nil
 }
 
-func defaultProbeAgentCLIVersion(ctx context.Context, cli, binPath string) string {
+func defaultProbeAgentCLIVersion(ctx context.Context, cli, binPath, home string) string {
 	if binPath == "" {
 		return ""
 	}
 	pctx, cancel := context.WithTimeout(ctx, agentCLIVersionProbeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(pctx, binPath, "--version")
-	cmd.Env = agentCLIInstallEnv(userHome(), filepath.Dir(binPath))
+	cmd.Env = agentCLIInstallEnv(home, filepath.Dir(binPath))
 	osproc.KillGroupOnCancel(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil && len(out) == 0 {
 		return ""
 	}
 	if cli == "claude" {
-		if v := parseClaudeVersion(string(out)); v != "" {
+		if v := claude.ParseVersion(string(out)); v != "" {
 			return v
 		}
 	}
@@ -684,6 +728,19 @@ func defaultProbeAgentCLIVersion(ctx context.Context, cli, binPath string) strin
 		return m[1]
 	}
 	return ""
+}
+
+func tailOneLine(out string, n int) string {
+	var kept []string
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			kept = append(kept, line)
+		}
+	}
+	if len(kept) > n {
+		kept = kept[len(kept)-n:]
+	}
+	return strings.Join(kept, " | ")
 }
 
 func sanitizeAgentCLIOutput(raw string) string {

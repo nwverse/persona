@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -103,12 +104,21 @@ func MachineAgentCLIStatus(w http.ResponseWriter, r *http.Request, d MachineOpsD
 }
 
 func invalidateReadinessBestEffort(parent context.Context, d MachineOpsDeps, mid string) {
-	if d.InvalidateReadiness == nil || mid == "" {
+	if d.CallBus == nil || mid == "" {
 		return
+	}
+	owner := ""
+	if d.MachineOwner != nil {
+		owner = d.MachineOwner(mid)
+	}
+	if owner == "" {
+		owner = assistantwire.AssistantID
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), agentCLIInvalidateTimeout)
 	defer cancel()
-	d.InvalidateReadiness(ctx, mid)
+	if err := d.CallBus(ctx, owner, assistantwire.MethodReadinessInvalidate, assistantwire.ReadinessInvalidateParams{MachineID: assistantwire.ReadinessMachineID(mid)}, nil); err != nil && d.Logf != nil {
+		d.Logf("agent-cli: readiness invalidate for %s (%s): %v", mid, owner, err)
+	}
 }
 
 // parseToolchainRefresh reads the optional ?refresh=1 switch; only the explicit truthy spellings

@@ -18,3 +18,7 @@ type ReadinessInvalidateParams struct {
 }
 
 var ReadinessInvalidateMethod = buswire.Method[ReadinessInvalidateParams, buswire.None]{Name: MethodReadinessInvalidate}
+
+func init() {
+	addModuleMethods(MethodReadinessInvalidate) // answered by assistant/readiness through kernel/seam
+}

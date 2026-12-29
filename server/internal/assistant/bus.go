@@ -1143,12 +1143,6 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	case assistantwire.MethodAssistantLarkInvalidate:
 		return handleBusRequest(ctx, assistantwire.AssistantLarkInvalidateMethod, decode,
 			func(ctx context.Context, _ buswire.None) (buswire.None, error) { return s.invalidateAssistantLark(ctx) })
-	case assistantwire.MethodReadinessInvalidate:
-		return handleBusRequest(ctx, assistantwire.ReadinessInvalidateMethod, decode,
-			func(ctx context.Context, p assistantwire.ReadinessInvalidateParams) (buswire.None, error) {
-				s.readiness().InvalidateMachine(ctx, strings.TrimSpace(string(p.MachineID)))
-				return buswire.None{}, nil
-			})
 	case assistantwire.MethodHealthDeep:
 		return handleBusRequest(ctx, assistantwire.HealthDeepMethod, decode,
 			func(ctx context.Context, _ buswire.None) (assistantwire.HealthDeepReport, error) {

@@ -1,6 +1,6 @@
 //go:build !windows
 
-package node
+package machineops
 
 import (
 	"context"
@@ -20,7 +20,6 @@ func TestAgentCLIInstallClaudeScriptDownloadAndExec(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", "/usr/bin:/bin")
 
-	// Serve a local fake installer script that installs a fake claude binary into ~/.local/bin.
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`#!/bin/sh
@@ -38,26 +37,25 @@ echo "claude installed ok"
 
 	origURL := agentCLIClaudeScriptURL
 	origFind := agentCLIFindExecutable
-	origSystem := agentSystemDirs
-	origDistro := distroNodeDir
+	origSystem := agentCLISystemDirs
+	origDistro := agentCLIDistroNodeDir
 	t.Cleanup(func() {
 		agentCLIClaudeScriptURL = origURL
 		agentCLIFindExecutable = origFind
-		agentSystemDirs = origSystem
-		distroNodeDir = origDistro
+		agentCLISystemDirs = origSystem
+		agentCLIDistroNodeDir = origDistro
 	})
-	agentSystemDirs = []string{t.TempDir()}
-	distroNodeDir = t.TempDir()
+	agentCLISystemDirs = []string{t.TempDir()}
+	agentCLIDistroNodeDir = t.TempDir()
 	agentCLIClaudeScriptURL = srv.URL + "/install.sh"
-	agentCLIFindExecutable = func(bin string) string {
-		p := filepath.Join(home, ".local", "bin", bin)
+	agentCLIFindExecutable = func(bin, h string) string {
+		p := filepath.Join(h, ".local", "bin", bin)
 		if st, err := os.Stat(p); err == nil && !st.IsDir() {
 			return p
 		}
 		return ""
 	}
 
-	// Prime toolchain cache before install to verify invalidation works.
 	localProbe := machineprobe.NewLocal(home, filepath.Join(home, ".persona"), nil)
 	before, err := localProbe.Toolchain(context.Background(), proto.MachineToolchainParams{})
 	if err != nil {
@@ -67,26 +65,25 @@ echo "claude installed ok"
 		t.Fatal("first toolchain probe should not be cached")
 	}
 
-	n := &Node{home: home}
-	st, err := n.agentCLIInstall(context.Background(), proto.AgentCLIInstallParams{CLI: "claude"})
+	inst := NewAgentCLIInstaller(home, nil)
+	st, err := inst.Install(context.Background(), proto.AgentCLIInstallParams{CLI: "claude"})
 	if err != nil {
-		t.Fatalf("agentCLIInstall: %v", err)
+		t.Fatalf("Install: %v", err)
 	}
 	if st.State != proto.AgentCLIStateInstalling {
 		t.Fatalf("initial state = %+v", st)
 	}
-	n.cliInstall.waitBackground()
+	inst.WaitBackground()
 
-	rep, err := n.agentCLIStatus(context.Background(), proto.AgentCLIStatusParams{CLI: "claude"})
+	rep, err := inst.Status(context.Background(), proto.AgentCLIStatusParams{CLI: "claude"})
 	if err != nil {
-		t.Fatalf("agentCLIStatus: %v", err)
+		t.Fatalf("Status: %v", err)
 	}
 	got := rep.CLIs[0]
 	if got.State != proto.AgentCLIStateInstalled || got.Version != "2.1.500" || got.Method != "official_script" {
 		t.Fatalf("installed state = %+v", got)
 	}
 
-	// Next Toolchain probe without Refresh must NOT serve stale cache.
 	after, err := localProbe.Toolchain(context.Background(), proto.MachineToolchainParams{})
 	if err != nil {
 		t.Fatalf("after Toolchain: %v", err)
@@ -102,30 +99,30 @@ func TestAgentCLIInstallCodexMissingPrereqsGivesActionableError(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", empty)
 
-	origSystem := agentSystemDirs
-	origDistro := distroNodeDir
+	origSystem := agentCLISystemDirs
+	origDistro := agentCLIDistroNodeDir
 	origOS := agentCLIInstallOS
 	origFind := agentCLIFindExecutable
 	t.Cleanup(func() {
-		agentSystemDirs = origSystem
-		distroNodeDir = origDistro
+		agentCLISystemDirs = origSystem
+		agentCLIDistroNodeDir = origDistro
 		agentCLIInstallOS = origOS
 		agentCLIFindExecutable = origFind
 	})
-	agentSystemDirs = []string{empty}
-	distroNodeDir = empty
+	agentCLISystemDirs = []string{empty}
+	agentCLIDistroNodeDir = empty
 	agentCLIInstallOS = func() string { return "linux" }
-	agentCLIFindExecutable = func(string) string { return "" }
+	agentCLIFindExecutable = func(string, string) string { return "" }
 
-	n := &Node{home: home}
-	if _, err := n.agentCLIInstall(context.Background(), proto.AgentCLIInstallParams{CLI: "codex"}); err != nil {
-		t.Fatalf("agentCLIInstall codex: %v", err)
+	inst := NewAgentCLIInstaller(home, nil)
+	if _, err := inst.Install(context.Background(), proto.AgentCLIInstallParams{CLI: "codex"}); err != nil {
+		t.Fatalf("Install codex: %v", err)
 	}
-	n.cliInstall.waitBackground()
+	inst.WaitBackground()
 
-	rep, err := n.agentCLIStatus(context.Background(), proto.AgentCLIStatusParams{CLI: "codex"})
+	rep, err := inst.Status(context.Background(), proto.AgentCLIStatusParams{CLI: "codex"})
 	if err != nil {
-		t.Fatalf("agentCLIStatus codex: %v", err)
+		t.Fatalf("Status codex: %v", err)
 	}
 	got := rep.CLIs[0]
 	if got.State != proto.AgentCLIStateFailed || !strings.Contains(got.Error, "Node.js (npm)") {
