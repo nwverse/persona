@@ -1,10 +1,14 @@
 package kbtools
 
 import (
+	"cmp"
 	"context"
 	"log"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Closed reason codes for an automatic memory injection that delivered zero
@@ -30,6 +34,8 @@ const (
 	injectCandidatesFiltered = "candidates_filtered"
 	injectKBChanged          = "kb_changed_during_read"
 	injectEmpty              = "empty"
+
+	injectDelivered = "delivered"
 )
 
 // Root assembly gates before MainFacts is called.
@@ -39,23 +45,72 @@ const (
 	InjectNotEligible        = "not_main_or_leader"
 	InjectSpaceScoped        = "space_scoped"
 	InjectTopicUnclassified  = "topic_not_classified"
+	// Earlier context sections used the whole read budget.
+	injectContextTimeout = "context_timeout"
+	// Facts were found, then dropped at the final checks.
+	InjectAccessChanged     = "access_changed"
+	InjectSensitiveFiltered = "sensitive_filtered"
+	InjectAlreadyPresent    = "already_injected"
 )
 
 type injectTraceKey struct{}
 
-// injectTrace collects the single reason of one automatic-injection round.
-// The semantic branch runs in another goroutine, so writes are guarded.
+// injectTrace collects one automatic-injection round: the reason it delivered
+// nothing, and where its time went. Counts, durations and closed codes only.
 type injectTrace struct {
 	start  time.Time
-	mu     sync.Mutex
-	reason string
+	budget time.Duration // left when the round began; the rest went to earlier context
+
+	mu       sync.Mutex
+	reason   string
+	branches time.Time // zero until both reads start
+	local    injectBranch
+	semantic injectBranch
+	state    string // how the provider read ended
+	asked    int    // bytes of the user's own text
+	searched int    // bytes sent to retrieval
+}
+
+type injectBranch struct {
+	done bool
+	took time.Duration
+	rows int
+}
+
+func (tr *injectTrace) update(change func()) {
+	if tr == nil {
+		return
+	}
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	change()
+}
+
+func (tr *injectTrace) clearReason() { tr.update(func() { tr.reason = "" }) }
+
+func (tr *injectTrace) queries(asked, searched int) {
+	tr.update(func() { tr.asked, tr.searched = asked, searched })
+}
+
+func (tr *injectTrace) branchesStarted() { tr.update(func() { tr.branches = time.Now() }) }
+
+func (tr *injectTrace) localDone(rows int) {
+	tr.update(func() { tr.local = injectBranch{true, time.Since(tr.branches), rows} })
+}
+
+func (tr *injectTrace) semanticDone(state string, rows int) {
+	tr.update(func() { tr.semantic, tr.state = injectBranch{true, time.Since(tr.branches), rows}, state })
 }
 
 func withInjectTrace(ctx context.Context) context.Context {
 	if injectTraceFrom(ctx) != nil {
 		return ctx
 	}
-	return context.WithValue(ctx, injectTraceKey{}, &injectTrace{start: time.Now()})
+	tr := &injectTrace{start: time.Now()}
+	if deadline, ok := ctx.Deadline(); ok {
+		tr.budget = time.Until(deadline)
+	}
+	return context.WithValue(ctx, injectTraceKey{}, tr)
 }
 
 func injectTraceFrom(ctx context.Context) *injectTrace {
@@ -78,12 +133,15 @@ func noteInjectReason(ctx context.Context, reason string) {
 	}
 }
 
-// BeginAutoInject attaches the per-round trace and returns a finish function
-// that logs the closed reason once when no entries were injected.
+// BeginAutoInject attaches the per-round trace and returns the function that
+// logs the round once, with the number of entries that reached the prompt. A
+// nested call joins the outer round, whose owner sees the final count.
 func BeginAutoInject(ctx context.Context) (context.Context, func(func(string, ...any), int)) {
+	if injectTraceFrom(ctx) != nil {
+		return ctx, func(func(string, ...any), int) {}
+	}
 	ctx = withInjectTrace(ctx)
-	tr := injectTraceFrom(ctx)
-	return ctx, func(logf func(string, ...any), entries int) { tr.finish(logf, entries) }
+	return ctx, injectTraceFrom(ctx).finish
 }
 
 // NoteAutoInjectReason records a closed reason code on the round trace.
@@ -132,9 +190,29 @@ func AssemblyGateReason(meeting, spaceBlocked, topicKnown, main, leader, inSpace
 	}
 }
 
-// LogGateSkip logs a gate rejection at the root assembly layer.
-func LogGateSkip(logf func(string, ...any), reason string, elapsed time.Duration) {
-	emitAutoInject(logf, reason, elapsed)
+// DropAutoInject records why the round ends here and returns its empty result.
+// An earlier, more specific reason is kept.
+func DropAutoInject(ctx context.Context, reason string) (string, []proto.TurnMemoryInjection) {
+	noteInjectReason(ctx, reason)
+	return "", nil
+}
+
+// NoteEmpty returns entries and records the filter that removed the last one.
+func NoteEmpty(ctx context.Context, reason string, entries []memoryapp.Entry) []memoryapp.Entry {
+	if len(entries) == 0 {
+		noteInjectReason(ctx, reason)
+	}
+	return entries
+}
+
+// AutoInjectExhausted reports and logs a turn whose earlier context sections
+// left no time for recall. Otherwise that turn would be missing from the logs.
+func AutoInjectExhausted(ctx context.Context, logf func(string, ...any)) bool {
+	if ctx.Err() == nil {
+		return false
+	}
+	emitAutoInject(logf, injectContextTimeout, memoryapp.MainReadTimeout)
+	return true
 }
 
 func (tr *injectTrace) reasonOr(fallback string) string {
@@ -150,26 +228,41 @@ func (tr *injectTrace) reasonOr(fallback string) string {
 }
 
 func (tr *injectTrace) finish(logf func(string, ...any), entries int) {
-	if tr == nil || entries > 0 {
+	if tr == nil {
 		return
 	}
+	if logf == nil {
+		logf = log.Printf
+	}
+	elapsed := time.Since(tr.start)
 	tr.mu.Lock()
+	defer tr.mu.Unlock()
 	reason := tr.reason
-	start := tr.start
-	tr.mu.Unlock()
-	if reason == "" {
+	if entries > 0 {
+		reason = injectDelivered
+	} else if reason == "" {
 		reason = injectEmpty
 	}
-	emitAutoInject(logf, reason, time.Since(start))
+	if tr.branches.IsZero() {
+		logf("memory auto_inject entries=%d reason=%s elapsed_ms=%d", entries, reason, elapsed.Milliseconds())
+		return
+	}
+	reads := max(tr.local.took, tr.semantic.took)
+	prep := tr.branches.Sub(tr.start)
+	logf("memory auto_inject entries=%d reason=%s elapsed_ms=%d budget_ms=%d prep_ms=%d local_ms=%d semantic_ms=%d finish_ms=%d semantic=%s local_rows=%d semantic_rows=%d query_bytes=%d searched_bytes=%d",
+		entries, reason, elapsed.Milliseconds(), tr.budget.Milliseconds(), prep.Milliseconds(),
+		tr.local.ms(), tr.semantic.ms(), (elapsed - prep - reads).Milliseconds(), cmp.Or(tr.state, semanticUnavailable),
+		tr.local.rows, tr.semantic.rows, tr.asked, tr.searched)
+}
+
+// ms is -1 for a read that never finished or was not started.
+func (b injectBranch) ms() int64 {
+	if !b.done {
+		return -1
+	}
+	return b.took.Milliseconds()
 }
 
 func emitAutoInject(logf func(string, ...any), reason string, elapsed time.Duration) {
-	if reason == "" {
-		reason = injectEmpty
-	}
-	if logf != nil {
-		logf("memory auto_inject entries=0 reason=%s elapsed_ms=%d", reason, elapsed.Milliseconds())
-		return
-	}
-	log.Printf("memory auto_inject entries=0 reason=%s elapsed_ms=%d", reason, elapsed.Milliseconds())
+	(&injectTrace{start: time.Now().Add(-elapsed), reason: reason}).finish(logf, 0)
 }

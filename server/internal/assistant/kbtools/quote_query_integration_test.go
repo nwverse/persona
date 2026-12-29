@@ -2,10 +2,13 @@ package kbtools
 
 import (
 	"context"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 )
 
@@ -64,5 +67,53 @@ func TestPrepareHandoffStripsQuotedReply(t *testing.T) {
 	c.PrepareHandoff(t.Context(), q, "", "", func(context.Context) bool { return true })
 	if len(r.queries) != 1 || r.queries[0] != "prepare the handoff" {
 		t.Fatalf("handoff queries=%v", r.queries)
+	}
+}
+
+// A pasted report must not stretch the provider query past the foreground
+// budget or dilute the question until no local fact qualifies.
+const pastedReport = `The harbour crane passed its annual certificate review on Tuesday.
+- Library catalogue migration moved twelve shelves of music scores.
+- Bakery ovens need calibration before the winter festival opens.
+- Museum lighting contractors replaced every gallery dimmer panel.
+- Bicycle rental kiosks now accept seasonal membership cards.
+- Aquarium filtration engineers scheduled another reservoir flush.
+- Theatre costume storage was reorganised by decade and fabric.
+Where is the orchard irrigation schedule?
+Everything else in this report is background from the weekly newsletter.`
+
+func TestMainFactsFocusesLongMessage(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+		t.Fatal(err)
+	}
+	queries := make(chan string, 1)
+	slow := semanticReadFunc(func(p wire.MemoryEntriesParams, _ bool) []wire.MemoryEntriesResult {
+		queries <- p.Query
+		time.Sleep(1100 * time.Millisecond)
+		return nil
+	})
+	var screened string
+	got := NewWithSync(h, slow).MainFacts(WithMemoryPersonal(t.Context(), true), pastedReport, func(_ context.Context, q string) bool {
+		screened = q
+		return true
+	})
+	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, "Thursday") {
+		t.Errorf("local fact lost after a provider timeout: %v", got)
+	}
+	if sent := <-queries; len(sent) > recallQueryBytes || !strings.Contains(sent, "Where is the orchard irrigation schedule?") {
+		t.Errorf("provider query (%d bytes) = %q", len(sent), sent)
+	}
+	if screened != pastedReport {
+		t.Errorf("privacy screen saw only %q", screened)
+	}
+}
+
+func TestMainFactsScreensTextLeftOutOfTheSearch(t *testing.T) {
+	r := &queryRecordingReader{}
+	q := strings.Replace(pastedReport, "every gallery dimmer panel", "the access token abcdef123456", 1)
+	NewWithSync(newHost(t), r).MainFacts(WithMemoryPersonal(t.Context(), true), q, nil)
+	if len(r.queries) != 0 {
+		t.Fatalf("message with a credential reached the provider: %v", r.queries)
 	}
 }

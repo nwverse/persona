@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
+	"github.com/nwverse/persona/server/internal/kb"
 )
 
 func TestAutoInjectTraceRecordsFirstReasonAndElapsed(t *testing.T) {
@@ -24,12 +25,62 @@ func TestAutoInjectTraceRecordsFirstReasonAndElapsed(t *testing.T) {
 	}
 }
 
-func TestAutoInjectTraceSkipsLogWhenEntriesDelivered(t *testing.T) {
+func TestAutoInjectLogsOneLinePerRound(t *testing.T) {
 	var logs []string
-	_, finish := BeginAutoInject(context.Background())
-	finish(func(format string, args ...any) { logs = append(logs, format) }, 3)
-	if len(logs) != 0 {
-		t.Fatalf("successful injection logged a zero reason: %v", logs)
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	ctx, finish := BeginAutoInject(context.Background())
+	_, nested := BeginAutoInject(ctx)
+	nested(logf, 5)
+	NoteAutoInjectReason(ctx, injectTimeout)
+	finish(logf, 3)
+	if len(logs) != 1 || !strings.HasPrefix(logs[0], "memory auto_inject entries=3 reason=delivered elapsed_ms=") {
+		t.Fatalf("want one line with the final count, got %v", logs)
+	}
+}
+
+func TestAutoInjectExhaustedLogsTheTurn(t *testing.T) {
+	var logs []string
+	logf := func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }
+	ctx, cancel := context.WithCancel(t.Context())
+	if AutoInjectExhausted(ctx, logf) || len(logs) != 0 {
+		t.Fatalf("live turn reported as exhausted: %v", logs)
+	}
+	cancel()
+	if !AutoInjectExhausted(ctx, logf) || len(logs) != 1 || !strings.Contains(logs[0], "entries=0 reason=context_timeout") {
+		t.Fatalf("logs=%v", logs)
+	}
+}
+
+func TestMainFactsLogsTimings(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard irrigation schedule starts Thursday."}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, query string
+		reader      memorySearchReader
+		want        []string
+	}{
+		{"delivered after a provider timeout", "orchard irrigation schedule", delayedFacts{delay: 3 * time.Second}, []string{"entries=1 reason=delivered", "semantic=timeout", "local_rows=1", "semantic_rows=0"}},
+		{"backoff", "orchard irrigation schedule", factRead{{Err: memoryhost.ErrSourceBackoff}}, []string{"entries=1 reason=delivered", "semantic=source_backoff"}},
+		{"nothing relevant", "warehouse forklift inspection", factRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true}}}}, []string{"entries=0 reason=source_empty", "semantic=confirmed_empty", "semantic_rows=0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs []string
+			c := NewWithSync(h, tc.reader, WithLogger(func(format string, args ...any) { logs = append(logs, fmt.Sprintf(format, args...)) }))
+			c.MainFacts(WithMemoryPersonal(t.Context(), true), tc.query, nil)
+			if len(logs) != 1 {
+				t.Fatalf("want one line, got %v", logs)
+			}
+			for _, part := range append(tc.want, " budget_ms=", " prep_ms=", " local_ms=", " semantic_ms=", " finish_ms=", fmt.Sprintf(" query_bytes=%d searched_bytes=%d", len(tc.query), len(tc.query))) {
+				if !strings.Contains(logs[0], part) {
+					t.Errorf("missing %q in %q", part, logs[0])
+				}
+			}
+			if strings.Contains(logs[0], "orchard") || strings.Contains(logs[0], "Thursday") {
+				t.Errorf("log leaked content: %q", logs[0])
+			}
+		})
 	}
 }
 

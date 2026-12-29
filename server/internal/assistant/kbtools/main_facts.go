@@ -159,6 +159,10 @@ func privateFactText(text string) bool {
 func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, recent ...func(context.Context) []string) []memoryapp.Entry {
 	ctx, finish := BeginAutoInject(ctx)
 	entries := c.mainFacts(ctx, query, screen, localMainFacts, recent...)
+	if len(entries) > 0 {
+		// A caller that drops these later records its own reason.
+		injectTraceFrom(ctx).clearReason()
+	}
 	finish(c.logf, len(entries))
 	return entries
 }
@@ -199,17 +203,25 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
+	// Screening and follow-up detection read the whole message. Only the
+	// retrieval text is focused.
+	asked := html.EscapeString(query)
+	if !strings.Contains(query, "<") {
+		asked = query
+	} else if len(asked) > 2048 {
+		noteInjectReason(ctx, injectQueryFiltered)
+		return nil
+	}
+	query = focusRecallQuery(query)
 	if strings.Contains(query, "<") {
 		query = html.EscapeString(query)
-		if len(query) > 2048 {
-			noteInjectReason(ctx, injectQueryFiltered)
-			return nil
-		}
 	}
+	trace := injectTraceFrom(ctx)
+	trace.queries(len(asked), len(query))
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
 	lookup := query
-	if needsRecentSubject(query) {
+	if needsRecentSubject(asked) {
 		if !recentTurnAvailable(recent) {
 			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
@@ -222,7 +234,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 			noteInjectReason(ctx, injectTimeout)
 			return nil
 		}
-		subject := recentFactSubject(turns, query)
+		subject := recentFactSubject(turns, asked)
 		if subject == "" {
 			noteInjectReason(ctx, injectRecentUnavailable)
 			return nil
@@ -230,7 +242,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		lookup = subject + " " + query
 	}
 	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
-	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
+	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, asked) || ctx.Err() != nil) {
 		noteInjectReason(ctx, injectScreenDenied)
 		return nil
 	}
@@ -251,6 +263,10 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	deadline = deadline.Add(-200 * time.Millisecond)
 	semanticCtx, stop := context.WithDeadline(ctx, deadline)
 	defer stop()
+	// The provider branch keeps its own reason. After a timeout it may still be
+	// running and must not write to a finished round.
+	provider := &injectTrace{start: time.Now()}
+	semanticCtx = context.WithValue(semanticCtx, injectTraceKey{}, provider)
 	archiveCtx, stopArchive := context.WithTimeout(semanticCtx, 525*time.Millisecond)
 	defer stopArchive()
 	var archive <-chan []memoryapp.Entry
@@ -260,12 +276,24 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	semantic := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, e, reader, query, lookup, personal) })
 	var rows []memoryapp.Entry
 	var result semanticFacts
+	trace.branchesStarted()
 	for archive != nil || semantic != nil {
 		select {
 		case rows = <-archive:
 			archive = nil
+			trace.localDone(len(rows))
 		case result = <-semantic:
 			semantic = nil
+			reason := provider.reasonOr("")
+			if !result.completed && semanticCtx.Err() != nil {
+				reason = injectTimeout
+			}
+			state := result.state()
+			if !result.completed && reason != "" {
+				state = reason
+			}
+			trace.semanticDone(state, len(result.entries))
+			noteInjectReason(ctx, reason)
 		case <-ctx.Done():
 			noteInjectReason(ctx, injectTimeout)
 			return nil
