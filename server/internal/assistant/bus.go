@@ -255,6 +255,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			b.sourceMu.Unlock()
 			if svc := b.service(); svc != nil {
 				svc.phoneKept.Reconnected() // the phones may have changed while the hub was away (#40169)
+				svc.invalidateDevicesList()
 			}
 			return func(event string, params json.RawMessage) {
 				// Credential revocation goes to both managers and can write to their stores.
@@ -294,7 +295,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		OnWake: o.OnWake,
 	}
 	capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilitySettingsCopy, assistantwire.CapabilityAgentSessionArchives,
-		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
+		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentSessionVisibility, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 		assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 		assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve, assistantwire.CapabilityAgentStartPlan,
@@ -668,6 +669,8 @@ func (b *BusHub) mergeHello(ctx context.Context, s *Service, h Hello, reconnect 
 		keep()
 		return h, changes
 	}
+	s.phoneKept.SetEventDriven(h.CacheInvalidationEvents)
+	s.devicesList.SetEventDriven(h.CacheInvalidationEvents)
 	if reconnect && b.keptConn == 0 {
 		s.prefs.profile.Invalidate(nil)
 	} else {
@@ -781,6 +784,10 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	method := assistantwire.DeviceMethod
 	if nodeproto.SupportsRetireCancel(p.Method) {
 		method = assistantwire.DeviceRetireMethod
+	}
+	var err error
+	if p.Params, err = devicewire.ResolveNodeParams(ctx, p.Method, p.Params); err != nil {
+		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
 	out, err := buswire.Call(ctx, b.client, method, p)
 	var re *rpc.Error
@@ -1415,6 +1422,8 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			return err
 		}
 		if p.ID != "" {
+			s.phoneKept.Invalidate()
+			s.invalidateDevicesList()
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)
