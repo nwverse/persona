@@ -2170,10 +2170,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		content = append(content, map[string]any{"type": "text", "text": wireText})
 	}
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
-	in := assistantInput{deliveryID: clientMsgIDFrom(ctx), text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
+	in := assistantInput{text: text, images: images, content: content, supervision: ctx.Value(supervisionDeliveryKey{}) == true, skillOwner: skillOwner, beforeWrite: turnresume.BeforeWriteHook(ctx, n, id), turn: runtimeextras.InputOf(ctx, clientMsgIDFrom(ctx))}
 	n.dropNativeSuggestion(id)
 	noteAssistantTurnBackground(p, text, in.supervision)
 	in.recoverID = n.tuiOwnerInput(ctx, p, text)
+	in.deliveryID = clientMsgIDFrom(ctx)
 	in.hubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
 	startAttemptsAt := time.Now()
 	if fresh && !p.born.IsZero() {
