@@ -684,6 +684,65 @@ class TaskDomainMigrationHttpTest {
         }
     }
 
+    @Test fun personalWriteReceiptWithoutChangedFieldsStillAppliesLocalTransform() = runBlocking {
+        // The write transform must run on the personal route even when the receipt omits priority/done/view.
+        val (server, _) = RecordingServer { request ->
+            val body = request.body.readUtf8()
+            when {
+                request.method == "GET" && path(request) == "/api/v1/tasks/p1" ->
+                    error(404, "task_not_found", "not a task")
+                request.method == "GET" && path(request) == "/api/v1/modules/personal-todos/items/p1" ->
+                    json("""{"item":{"id":"p1","title":"Milk","priority":"low","done_at":"2026-12-01T00:00:00Z"}}""")
+                request.method == "PATCH" && path(request) == "/api/v1/modules/personal-todos/items/p1" &&
+                    body.contains("priority") ->
+                    json("""{"item":{"id":"p1","title":"Milk"}}""")
+                request.method == "PATCH" && path(request) == "/api/v1/modules/personal-todos/items/p1" ->
+                    json("""{"item":{"id":"p1","title":"Milk","view":{"phase":"done","section":"done"}}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            val priority = api.setTodoPriorityChecked("p1", "high").todo
+            assertEquals("high", priority.priority)
+            val reopened = api.patchTodo("p1", title = null, notes = null, done = false)
+            assertNull(reopened.doneAt)
+            assertEquals("todo", reopened.view?.phase?.raw)
+            assertEquals("todo", reopened.view?.section?.raw)
+        }
+    }
+
+    @Test fun legacyWriteReceiptWithoutChangedFieldsStillAppliesLocalTransform() = runBlocking {
+        // The write transform must run on the legacy /todos route even when the receipt omits priority and an
+        // old-style row leaves a stale view that a reopen has to move back to the To-do section.
+        val (server, _) = RecordingServer { request ->
+            val body = request.body.readUtf8()
+            when {
+                request.method == "GET" && path(request) == "/api/v1/tasks/old1" ->
+                    error(404, "not_found", "Not Found")
+                request.method == "GET" && path(request) == "/api/v1/todos/old1" ->
+                    json(
+                        """{"todo":{"id":"old1","title":"Old","priority":"low","done_at":"2026-12-01T00:00:00Z","view":{"phase":"done","section":"done"}}}""",
+                    )
+                request.method == "PATCH" && path(request) == "/api/v1/todos/old1" && body.contains("priority") ->
+                    json("""{"todo":{"id":"old1","title":"Old"}}""")
+                request.method == "PATCH" && path(request) == "/api/v1/todos/old1" ->
+                    json("""{"todo":{"id":"old1","title":"Old","view":{"phase":"done","section":"done"}}}""")
+                else -> error(404, "unexpected_route", request.path.orEmpty())
+            }
+        }
+        server.use {
+            val api = apiFor(it)
+            assertNotNull(api.todo("old1"))
+            val priority = api.setTodoPriorityChecked("old1", "high").todo
+            assertEquals("high", priority.priority)
+            val reopened = api.patchTodo("old1", title = null, notes = null, done = false)
+            assertNull(reopened.doneAt)
+            assertEquals("todo", reopened.view?.phase?.raw)
+            assertEquals("todo", reopened.view?.section?.raw)
+        }
+    }
+
     @Test fun createOnOldServerRetriesLegacyOnceWithoutDuplicating() = runBlocking {
         val (server, seen) = RecordingServer { request ->
             when {

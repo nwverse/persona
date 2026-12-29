@@ -1948,9 +1948,9 @@ class HttpTasksApi internal constructor(
         preserveHydratedNotes: Boolean = true,
         submittedNotes: String? = null,
         requireHydratedBaseline: Todo? = null,
-        transform: (Todo, Todo?) -> Todo = { row, _ -> row },
         coreBody: JsonElement? = null,
         coreTransform: ((Todo, Todo?) -> Todo)? = null,
+        transform: (Todo, Todo?) -> Todo = { row, _ -> row },
     ): persona.core.contracts.api.TodoWriteOutcome {
         val domain = resolveWriteDomain(id)
         val owner = taskOwnerSelector(id)
@@ -2220,11 +2220,11 @@ class HttpTasksApi internal constructor(
                 put("due_at", JsonNull)
                 put("due_date", JsonNull)
             },
-            // The task route accepts only due_at; due_date is a personal-only field. The narrow task receipt does not
-            // carry the legacy all-day date, so keep showing it rather than pretending it was cleared.
+            // The task route accepts only due_at; due_date is a personal-only request field. The server applies a
+            // due_at write (including null) to both stored fields, so an existing legacy all-day date is cleared too.
             coreBody = buildJsonObject { put("due_at", JsonNull) },
+            coreTransform = { row, _ -> row.withoutDue() },
             transform = { row, _ -> row.withoutDue() },
-            coreTransform = { row, _ -> row.copy(dueAt = null) },
         )
 
     override suspend fun setTodoPriority(id: String, priority: String): Todo =

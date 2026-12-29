@@ -99,10 +99,11 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
     }
 
     @Test
-    fun taskClearDueSendsOnlyDueAtNullAndKeepsLegacyAllDayDate() = runBlocking {
+    fun taskClearDueSendsOnlyDueAtNullAndClearsLegacyAllDayDate() = runBlocking {
         MockWebServer().use { server ->
             val api = apiFor(server)
-            // The detail read can still carry the legacy all-day date written through /todos.
+            // The detail read can still carry the legacy all-day date written through /todos. The narrow task
+            // receipt omits both due fields; the server nevertheless cleared the stored due_date with due_at=null.
             server.enqueue(
                 MockResponse().setBody(
                     """{"task":{"id":"t1","title":"Ship build","item_type":"task","due_date":"2026-12-20"}}""",
@@ -112,7 +113,7 @@ class HttpTasksApiTodoBulkAndDecisionBatchTest {
                 MockResponse().setBody("""{"task":{"id":"t1","title":"Ship build"}}"""),
             )
             val updated = api.clearTodoDueChecked("t1").todo
-            assertEquals("2026-12-20", updated.dueDate)
+            assertNull(updated.dueDate)
             assertNull(updated.dueAt)
 
             val resolve = server.takeRequest()
