@@ -351,6 +351,9 @@ func (h *Hub) dropClient(c *client) {
 	if desktop {
 		h.logf("desktop %q disconnected (device %s)", c.name, c.device)
 	}
+	if phone {
+		h.devicesChanged()
+	}
 	if phone && !h.phoneOpen(device) {
 		h.live.phoneLeft(device, c.clean)
 	}
