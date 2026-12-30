@@ -134,11 +134,16 @@ describe("AnnualReviewPage", () => {
     });
     expect(container.querySelector('[data-testid="annual-review-month-readout"]')?.textContent).toContain("60M");
 
-    // Breakdown tabs switch dimensions cleanly
+    // Breakdown tabs switch dimensions cleanly via shared ui/Tabs (click + keyboard ArrowRight)
+    const machinesTab = container.querySelector<HTMLButtonElement>('[data-testid="annual-review-tab-machines"]');
     act(() => {
-      container.querySelector<HTMLButtonElement>('[data-testid="annual-review-tab-machines"]')?.click();
+      machinesTab?.click();
     });
     expect(container.textContent).toContain("Studio Mac");
+    act(() => {
+      machinesTab?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true }));
+    });
+    expect(container.querySelector('[data-testid="annual-review-tab-models"]')?.getAttribute("aria-selected")).toBe("true");
     act(() => {
       container.querySelector<HTMLButtonElement>('[data-testid="annual-review-tab-projects"]')?.click();
     });

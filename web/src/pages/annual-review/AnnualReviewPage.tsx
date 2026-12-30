@@ -28,6 +28,7 @@ import { projectName, sharePercent } from "../../lib/usage-projects";
 import { AgentMark } from "../../ui/AgentMark";
 import { IconButton, Spinner } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
+import { TabPanel, Tabs, type TabItem } from "../../ui/Tabs";
 import { useDark } from "../../ui/use-dark";
 import "./annual-review.css";
 
@@ -101,6 +102,7 @@ export function AnnualReviewContent({
 }) {
   const dark = useDark();
   const promptFieldId = useId();
+  const tabsIdBase = useId();
   const defaultPrompt = useMemo(() => annualLetterPrompt(review.year), [review.year]);
   const [prompt, setPrompt] = useState(defaultPrompt);
   const [promptExpanded, setPromptExpanded] = useState(false);
@@ -203,6 +205,16 @@ export function AnnualReviewContent({
         }));
     }
   }, [tab, review.agents, review.machines, review.models, review.projects]);
+
+  const breakdownTabs: readonly TabItem<BreakdownTab>[] = useMemo(
+    () => [
+      { id: "agents", label: t("annual-review.tab_agents"), testId: "annual-review-tab-agents" },
+      { id: "machines", label: t("annual-review.tab_machines"), testId: "annual-review-tab-machines" },
+      { id: "models", label: t("annual-review.tab_models"), testId: "annual-review-tab-models" },
+      { id: "projects", label: t("annual-review.tab_projects"), testId: "annual-review-tab-projects" },
+    ],
+    [],
+  );
 
   const maxRowTokens = rows[0]?.tokens ?? 0;
   const totalForShare = Math.max(review.total_tokens, 1);
@@ -398,31 +410,17 @@ export function AnnualReviewContent({
       <section className="ar-section">
         <div className="ar-section-head">
           <h2 className="ar-section-title">{t("annual-review.breakdown_heading")}</h2>
-          <div className="ar-tabs" role="tablist" aria-label={t("annual-review.breakdown_heading")}>
-            {(
-              [
-                ["agents", t("annual-review.tab_agents")],
-                ["machines", t("annual-review.tab_machines")],
-                ["models", t("annual-review.tab_models")],
-                ["projects", t("annual-review.tab_projects")],
-              ] as const
-            ).map(([key, label]) => (
-              <button
-                key={key}
-                type="button"
-                role="tab"
-                className="ar-tab"
-                aria-selected={tab === key}
-                onClick={() => setTab(key)}
-                data-testid={`annual-review-tab-${key}`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
         </div>
+        <Tabs
+          items={breakdownTabs}
+          value={tab}
+          onChange={setTab}
+          label={t("annual-review.breakdown_heading")}
+          idBase={tabsIdBase}
+          className="ar-tabs-bar"
+        />
 
-        <div className="ar-rank-list" role="tabpanel">
+        <TabPanel idBase={tabsIdBase} id={tab} className="ar-rank-list">
           {rows.length === 0 ? (
             <p className="ar-empty">{t("annual-review.empty_breakdown")}</p>
           ) : (
@@ -451,7 +449,7 @@ export function AnnualReviewContent({
               );
             })
           )}
-        </div>
+        </TabPanel>
       </section>
 
       {/* ── One-Click Annual Letter Stationery Card ───────────────────── */}

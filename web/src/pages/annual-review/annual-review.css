@@ -484,44 +484,26 @@
   font-weight: 600;
 }
 
-/* ── Multi-Dimensional Breakdown Tabs ─────────────────────────────────── */
+/* ── Multi-Dimensional Breakdown Tabs (styled over shared ui/Tabs.tsx) ── */
 
-.ar-tabs {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 0.25rem;
-  padding: 0.2rem;
-  border-radius: 0.65rem;
-  background: var(--ar-card-inset);
-  border: 1px solid var(--ar-hairline);
+.ar-tabs-bar {
+  margin-top: -0.25rem;
 }
 
-.ar-tab {
-  border: 0;
-  border-radius: 0.45rem;
-  padding: 0.32rem 0.72rem;
-  background: transparent;
+.ar-tabs-bar [role="tab"] {
+  color: var(--ar-ink-3);
+}
+
+.ar-tabs-bar [role="tab"]:hover {
   color: var(--ar-ink-2);
-  font-size: var(--text-submeta);
-  font-weight: 500;
-  cursor: pointer;
-  transition: background-color 120ms ease, color 120ms ease;
 }
 
-.ar-tab:hover {
+.ar-tabs-bar [role="tab"][aria-selected="true"] {
   color: var(--ar-ink);
 }
 
-.ar-tab[aria-selected="true"] {
-  background: var(--ar-paper);
-  color: var(--ar-ink);
-  font-weight: 600;
-  box-shadow: 0 1px 2px color-mix(in srgb, #000 8%, transparent);
-}
-
-.ar-tab:focus-visible {
-  outline: 2px solid var(--ar-coral);
-  outline-offset: 2px;
+.ar-tabs-bar [role="tab"][aria-selected="true"] > span:last-child {
+  background: var(--ar-coral);
 }
 
 .ar-rank-list {
@@ -850,7 +832,6 @@
   .ar-close-btn,
   .ar-month-btn,
   .ar-month-bar,
-  .ar-tab,
   .ar-cta-btn,
   .ar-later-btn {
     transition: none;
