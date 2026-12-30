@@ -75,7 +75,7 @@ if [ "$RUN_BUILD" -eq 1 ]; then
     # Typecheck already passed above and wrote the incremental buildinfo; run build's prebuild + Vite bundles directly
     # on multi-shard hosted runs without re-running typecheck, while keeping unsharded local runs on plain `npm run build`.
     if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/1" ]; then
-      ci_run 'Web build and privacy' 600 bash -c 'cd web && npm run prebuild && node scripts/heap.mjs vite build && node scripts/build-subapps.mjs'
+      ci_run 'Web build and privacy' 600 bash -c 'cd web && npm run prebuild && PATH="$PWD/node_modules/.bin:$PATH" node scripts/heap.mjs vite build && PATH="$PWD/node_modules/.bin:$PATH" node scripts/build-subapps.mjs'
     else
       ci_run 'Web build and privacy' 600 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-2}" npm run build'
     fi
