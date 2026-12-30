@@ -94,9 +94,11 @@ echo "BUN_OK"
             # Prerequisites completed before antigravity tests.
             self.assertIn("ts:ci --no-audit --no-fund", calls)
             self.assertIn("antigravity:run check:build", calls)
-            self.assertLess(calls.index("antigravity:run check:build"), calls.index("antigravity:test"))
+            agy_test_call = "antigravity:test -- --test-concurrency=3"
+            self.assertIn(agy_test_call, calls)
+            self.assertLess(calls.index("antigravity:run check:build"), calls.index(agy_test_call))
             for pkg in ("antigravity", "alpha", "beta", "gamma"):
-                self.assertIn(f"{pkg}:test", calls)
+                self.assertIn(f"{pkg}:test -- --test-concurrency=3", calls)
             self.assertIn("bun:test", calls)
             # Replay order is sdk/ts -> sorted integrations/* -> opencode-contract.
             out = proc.stdout

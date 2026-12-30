@@ -3,11 +3,20 @@ set -euo pipefail
 source "$(dirname "$0")/common.sh"
 
 # Bounded parallel execution for independent runtime and SDK checks.
-# Defaults to 6 concurrent jobs on multi-core runners; CI_RUNTIMES_JOBS overrides it.
-max_jobs="${CI_RUNTIMES_JOBS:-6}"
+# Defaults to 3 concurrent suites, and bounds each package's inner `node --test` worker concurrency
+# (`CI_RUNTIMES_TEST_CONCURRENCY`, default 3) so concurrent suites never oversubscribe a 6-10 vCPU runner and starve
+# load-sensitive timers (such as rapid SIGTERM startup waits and ACP worker recycle windows).
+max_jobs="${CI_RUNTIMES_JOBS:-3}"
+test_concurrency="${CI_RUNTIMES_TEST_CONCURRENCY:-3}"
 case "$max_jobs" in
   ''|*[!0-9]*|0)
     printf 'runtimes: CI_RUNTIMES_JOBS must be a positive integer; got %s\n' "$max_jobs" >&2
+    exit 2
+    ;;
+esac
+case "$test_concurrency" in
+  ''|*[!0-9]*|0)
+    printf 'runtimes: CI_RUNTIMES_TEST_CONCURRENCY must be a positive integer; got %s\n' "$test_concurrency" >&2
     exit 2
     ;;
 esac
@@ -99,7 +108,7 @@ done
 
 # Schedule long-running suites first to minimize wall-clock critical path.
 if [ "${#integration_dirs[@]}" -gt 0 ] && [ "${integration_dirs[0]}" = "integrations/antigravity" ]; then
-  launch_suite "integrations/antigravity" "integrations/antigravity tests" 300 bash -c 'cd "$1" && npm test' bash "integrations/antigravity"
+  launch_suite "integrations/antigravity" "integrations/antigravity tests" 300 bash -c 'cd "$1" && npm test -- "--test-concurrency=$2"' bash "integrations/antigravity" "$test_concurrency"
 fi
 launch_suite "opencode-contract" 'Pinned OpenCode MCP isolation and policy contracts (fake model)' 600 node scripts/ci/opencode-contract.mjs
 launch_suite "sdk/ts" 'TypeScript SDK source authoring, portability, types and tests' 600 bash -c 'cd sdk/ts && npm run test:portable && npm run typecheck && bun test'
@@ -108,7 +117,7 @@ for directory in "${integration_dirs[@]}"; do
   if [ "$directory" = "integrations/antigravity" ]; then
     continue
   fi
-  launch_suite "$directory" "$directory tests" 300 bash -c 'cd "$1" && npm test' bash "$directory"
+  launch_suite "$directory" "$directory tests" 300 bash -c 'cd "$1" && npm test -- "--test-concurrency=$2"' bash "$directory" "$test_concurrency"
 done
 
 wait

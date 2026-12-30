@@ -97,7 +97,7 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertEqual(int(server_build['max-parallel']), 6)
         self.assertEqual(server_build['fail-fast'], 'false')
 
-    def test_web_sh_runs_shared_checks_on_unsharded_and_balances_across_first_two_shards(self):
+    def test_web_sh_runs_shared_checks_on_unsharded_and_balances_across_first_three_shards(self):
         with tempfile.TemporaryDirectory(prefix='persona-web-sh-') as tmp:
             root = Path(tmp)
             (root / 'scripts/ci').mkdir(parents=True)
@@ -115,14 +115,17 @@ class ConcurrencyTests(unittest.TestCase):
             base_env.pop('PERSONA_WEB_TEST_SHARD', None)
 
             cases = (
-                (None, True, True),
-                ('1/1', True, True),
-                ('1/8', True, False),
-                ('2/8', False, True),
-                ('3/8', False, False),
-                ('8/8', False, False),
+                (None, True, True, True),
+                ('1/1', True, True, True),
+                ('1/2', True, True, False),
+                ('2/2', False, False, True),
+                ('1/8', False, True, False),
+                ('2/8', False, False, True),
+                ('3/8', True, False, False),
+                ('4/8', False, False, False),
+                ('8/8', False, False, False),
             )
-            for shard, expect_primary, expect_core_build in cases:
+            for shard, expect_lint, expect_build, expect_core_build in cases:
                 with self.subTest(shard=shard):
                     log.unlink(missing_ok=True)
                     env = dict(base_env)
@@ -141,8 +144,9 @@ class ConcurrencyTests(unittest.TestCase):
                     self.assertEqual(calls[0], 'ci --no-audit --no-fund')
                     self.assertIn('test', calls)
                     self.assertIn('run test:core-only', calls)
-                    for primary_cmd in ('run lint', 'run typecheck', 'run build'):
-                        self.assertEqual(primary_cmd in calls, expect_primary, (shard, primary_cmd, calls))
+                    self.assertEqual('run lint' in calls, expect_lint, (shard, calls))
+                    for build_cmd in ('run typecheck', 'run build'):
+                        self.assertEqual(build_cmd in calls, expect_build, (shard, build_cmd, calls))
                     self.assertEqual('run build:core-only' in calls, expect_core_build, (shard, calls))
 
 
