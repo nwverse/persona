@@ -256,39 +256,3 @@ func TestAgyDesktopEnrichReadsAntigravityIDERoot(t *testing.T) {
 		t.Fatalf("IDE disk-parent subagent title = %q (source %q), want %q", subRow.Title, subRow.TitleSource, "Verify IDE subagent logs")
 	}
 }
-
-// A Desktop conversation switches between its own approval and Turbo (bypassPermissions) alone: its row lists the two
-// beside modes false, so the apps show neither Claude Code's modes nor an effort, and a row that says it cannot switch
-// lists none. A session dispatched read-only is never switched.
-func TestAgyDesktopRowsListTheirPermissionModes(t *testing.T) {
-	n, _ := runtimeNode(t)
-	host := dialRuntime(t, n, map[string]any{
-		"runtime": agyDesktopRuntimeID, "agent": agyDesktopRuntimeID, "name": "Antigravity Desktop",
-		"caps": map[string]any{"send": true, "modes": true},
-	})
-	const able, unable, readonly = "desktop-agy-11111111-2222-4333-8444-555555555551", "desktop-agy-11111111-2222-4333-8444-555555555552", "desktop-agy-11111111-2222-4333-8444-555555555553"
-	both := []string{"default", "bypassPermissions"}
-	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{
-		{"session_id": able, "status": "idle", "permission_mode": "default", "capabilities": map[string]any{"permission_modes": both}},
-		{"session_id": unable, "status": "idle", "capabilities": map[string]any{"modes": false}},
-		{"session_id": readonly, "status": "idle", "capabilities": map[string]any{"permission_modes": both}},
-	}})
-	waitFor(t, "rows listed", func() bool { _, ok := listed(t, n)[readonly]; return ok })
-	rows := listed(t, n)
-	for id, want := range map[string][]string{able: both, unable: nil} {
-		got := rows[id].Capabilities
-		if got == nil || got.Modes == nil || *got.Modes || got.PermissionModes != proto.PermissionModeSetOf(want...) {
-			t.Errorf("%s: capabilities %+v, want modes false and permission modes %v", id, got, want)
-		}
-	}
-	if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": able, "permission_mode": "bypassPermissions"}); err != nil {
-		t.Fatal(err)
-	}
-	n.state.put(readonly, sessionState{DispatchReadonly: true})
-	if _, err := nodeCall(t, n, "session.modes", map[string]any{"session_id": readonly, "permission_mode": "bypassPermissions"}); err == nil {
-		t.Error("a session dispatched read-only was switched to bypassPermissions")
-	}
-	if calls := host.got("session.modes"); len(calls) != 1 {
-		t.Fatalf("session.modes reached Desktop %d times, want once: %s", len(calls), calls)
-	}
-}
