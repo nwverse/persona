@@ -3,6 +3,7 @@ package inboxlink
 import (
 	"context"
 	"errors"
+	"log"
 	"maps"
 	"slices"
 	"sync"
@@ -35,14 +36,22 @@ type Receipts[T Receipt] struct {
 	mu       sync.Mutex
 	loaded   bool
 	kept     map[string]T
-	pending  map[string]T // unsure ones
-	inFlight map[string]bool
+	pending  map[string]T      // unsure ones
+	inFlight map[string]string // item and task to version
 }
 
 func (r *Receipts[T]) ready() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.loaded
+}
+
+// A terminal receipt already prevents replay. A later intent write or
+// reload retries cleanup without failing the committed delivery.
+func savePendingAfterCommit[T Receipt](ctx context.Context, st ReceiptStore, pending map[string]T) {
+	if err := st.PutSetting(ctx, ForwardIntentKey, pending); err != nil {
+		log.Printf("inbox: clean up committed forward intents: %v", err)
+	}
 }
 
 // Load reads the stored receipts once. A failed read leaves them unread: an empty set must never replace what is stored.
@@ -70,6 +79,19 @@ func (r *Receipts[T]) load(ctx context.Context, st ReceiptStore, intents bool) e
 			}
 		}
 	}
+	// Remove only preparations covered by a durable receipt for that version.
+	before := len(pending)
+	for key, intent := range pending {
+		if rec, ok := stored[key]; ok {
+			_, last, settled, _, _ := rec.Receipt()
+			if _, version, _, _, _ := intent.Receipt(); settled && version == last {
+				delete(pending, key)
+			}
+		}
+	}
+	if len(pending) != before {
+		savePendingAfterCommit(ctx, st, pending)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.kept = map[string]T{}
@@ -79,14 +101,7 @@ func (r *Receipts[T]) load(ctx context.Context, st ReceiptStore, intents bool) e
 			r.pend(key, rec)
 		}
 	}
-	// A crash may leave a preparation behind after its receipt was committed.
 	for key, intent := range pending {
-		if rec, ok := r.kept[key]; ok {
-			_, last, settled, _, _ := rec.Receipt()
-			if _, version, _, _, _ := intent.Receipt(); settled && version == last {
-				continue
-			}
-		}
 		r.pend(key, intent)
 	}
 	r.loaded = true
@@ -105,7 +120,7 @@ func (r *Receipts[T]) Claim(ctx context.Context, st ReceiptStore, key, last stri
 }
 
 func (r *Receipts[T]) claim(key, last string) (claimed bool, pending *T, err error) {
-	if r.inFlight[key] {
+	if _, active := r.inFlight[key]; active {
 		return false, nil, nil
 	}
 	same := func(of string) bool { return last == "" || of == "" || of == last }
@@ -120,10 +135,27 @@ func (r *Receipts[T]) claim(key, last string) (claimed bool, pending *T, err err
 		}
 	}
 	if r.inFlight == nil {
-		r.inFlight = map[string]bool{}
+		r.inFlight = map[string]string{}
 	}
-	r.inFlight[key] = true
+	r.inFlight[key] = last
 	return true, pending, nil
+}
+
+// Tried says whether the forward of key at the item's version last was delivered, or may have been.
+func (r *Receipts[T]) Tried(key, last string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if version, active := r.inFlight[key]; active && (version == "" || version == last) {
+		return true
+	}
+	for _, of := range []map[string]T{r.kept, r.pending} {
+		if rec, ok := of[key]; ok {
+			if _, at, settled, unsure, _ := rec.Receipt(); (settled || unsure) && (at == "" || at == last) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Release gives a claim back without a receipt.
