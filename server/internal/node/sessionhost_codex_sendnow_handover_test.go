@@ -139,9 +139,9 @@ func TestCodexRunnerHandoverCarriesSendNowDoubt(t *testing.T) {
 		}
 	})
 
-	submission, message, inDoubt := q.Codex().DoubtedSend(codexHandoverTestThread)
-	if !inDoubt || submission != "qa" || message != "client-qa" {
-		t.Fatalf("B did not receive the pending removal identity: %v %q %q", inDoubt, submission, message)
+	submission, message, steerUnknown := q.Codex().DoubtedSend(codexHandoverTestThread)
+	if steerUnknown || submission != "qa" || message != "client-qa" {
+		t.Fatalf("B did not receive the pending removal identity: %v %q %q", steerUnknown, submission, message)
 	}
 
 	// Retry on B reconciles the already-steered qa; it must not steer again.

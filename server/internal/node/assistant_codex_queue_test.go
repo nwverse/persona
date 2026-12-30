@@ -306,9 +306,9 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 		if len(steers) != 1 || len(deleted) != 0 || len(entries) != 1 || entries[0]["id"] != "qa" {
 			t.Fatalf("uncertain delete must preserve entry: entries=%#v deleted=%v steers=%v", entries, deleted, steers)
 		}
-		submission, message, inDoubt := c.DoubtedSend(testThread)
-		if !inDoubt || submission != "qa" || message != "client-qa" {
-			t.Fatalf("in-doubt identity not retained: %v %q %q", inDoubt, submission, message)
+		submission, message, steerUnknown := c.DoubtedSend(testThread)
+		if steerUnknown || submission != "qa" || message != "client-qa" {
+			t.Fatalf("in-doubt identity not retained: %v %q %q", steerUnknown, submission, message)
 		}
 
 		// A failed queue read on retry must keep delivery unknown, not report none.
@@ -339,8 +339,7 @@ func TestAssistantCodexSendNowFailuresPreserveQueue(t *testing.T) {
 		if !reflect.DeepEqual(deleted, []string{"qa"}) || len(entries) != 0 {
 			t.Fatalf("retry should delete qa once: deleted=%v entries=%#v", deleted, entries)
 		}
-		_, _, inDoubt = c.DoubtedSend(testThread)
-		if inDoubt {
+		if submission, _, _ = c.DoubtedSend(testThread); submission != "" {
 			t.Fatal("doubt not cleared after confirmed removal")
 		}
 	})
