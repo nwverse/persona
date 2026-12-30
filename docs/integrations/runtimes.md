@@ -940,9 +940,12 @@ prefix, the companion reports an unclassified failure without replaying the requ
 An answer given in Persona to a Desktop card (a permission, a question, a plan) goes to the exact trajectory and step
 that asked, after the companion has read both again. Desktop keeps the whole turn running while a step waits for the
 user, on the trajectory and on the conversation, so "running" alone does not mean that it has moved on. Desktop also
-answers without an error to a call it ignores, so the companion reads the step back. An answer that could not be sent is
-asked once more on a card that says so. After a second failure, or when Desktop accepted the answer and the step still
-waits, the card stays as one to read (`terminal_only`) that says to answer in Desktop (`integrations/antigravity/src/desktop-answers.ts`).
+answers without an error to a call it ignores, and may have taken an answer whose call failed, so the companion sends an
+answer once and then reads the step back. If the step still waits or cannot be read, the card stays as one to read
+(`terminal_only`) that says to check in Desktop. Only an answer that certainly never left (nothing listened, or the checks
+refused it) is asked once more, on a card that says so; after a second one the card is only to read too. Questions with
+the same text cannot be answered apart, so their card is only to read from the start. A permission to run a command
+shows the command itself (`integrations/antigravity/src/desktop-answers.ts`).
 
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or
