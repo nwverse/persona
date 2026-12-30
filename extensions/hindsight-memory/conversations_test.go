@@ -52,14 +52,15 @@ func TestConversationPagesAndIdentity(t *testing.T) {
 	}, messages: []wire.AssistantMessage{
 		{Role: "user", SenderKind: "human", Text: "card"},
 		{Role: "user", SenderKind: "human", Origin: "channel_human", Text: "external"},
-		{Role: "user", Text: "unknown"},
+		{Role: "user", Text: "history after receipt expiry"},
+		{Role: "user", Origin: "cron", SenderKind: "system", Text: "automatic"},
 		{Role: "user", SenderKind: "human", Origin: "human_direct", Text: "direct"},
 		{Role: "assistant", SenderKind: "agent", Truncated: true, Text: "available"},
 	}}
 	var sent []conversationRow
 	c := conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in.Rows; return nil, nil }}
 	seen, err := c.sync(t.Context(), h, nil)
-	if err != nil || len(sent) != 1 || sent[0].ID != "root" || !reflect.DeepEqual(sent[0].Messages, []wire.AssistantMessage{h.messages[0], h.messages[3], h.messages[4]}) {
+	if err != nil || len(sent) != 1 || sent[0].ID != "root" || !reflect.DeepEqual(sent[0].Messages, []wire.AssistantMessage{h.messages[0], h.messages[2], h.messages[4], h.messages[5]}) {
 		t.Fatalf("projection: %v %v", sent, err)
 	}
 	if _, err = c.sync(t.Context(), h, seen); err != nil || len(sent) != 0 {

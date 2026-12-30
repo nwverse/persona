@@ -152,7 +152,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 				return nil, err
 			}
 			for _, m := range page.Messages {
-				user := m.Role == "user" && (m.Origin == "" || m.Origin == "human_direct") && m.SenderKind == "human"
+				user := m.Role == "user" && (m.Origin == "" || m.Origin == "human_direct")
 				if user || m.Role == "assistant" && m.Origin == "" && m.SenderKind == "agent" {
 					row.Messages = append(row.Messages, m)
 				}
