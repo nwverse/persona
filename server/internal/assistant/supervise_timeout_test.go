@@ -118,9 +118,8 @@ func TestSupervisorTimeoutLeavesUnresolvedDeliveries(t *testing.T) {
 			s, f, _ := queuedSideOrphan(t)
 			ageQueuedSideDigest(t, s, 31*time.Minute)
 			s.relays.mu.Lock()
-			head := &queueIn(s.relays.st.Queue, "conv2")[0]
-			tc.mutate(head)
-			before, err := *head, s.saveRelayLocked()
+			tc.mutate(&queueIn(s.relays.st.Queue, "conv2")[0])
+			before, err := queueIn(s.relays.st.Queue, "conv2")[0], s.saveRelayLocked()
 			s.relays.mu.Unlock()
 			requireSupervisionOK(t, err)
 			f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})

@@ -52,6 +52,7 @@ func Drop[M comparable](ctx context.Context, mu sync.Locker, queues Queues[M], t
 	if !queues.Load(ctx) {
 		return
 	}
+	tries.forgetGone(queues.Lines()) // what another writer took out, also when match selects nothing
 	all := all(queues)
 	kept := slices.DeleteFunc(slices.Clone(all[to]), match)
 	if len(kept) == len(all[to]) {

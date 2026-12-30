@@ -887,7 +887,6 @@ func triesOf(f *fakeHub, ids *[]string) []string {
 	return append([]string(nil), (*ids)...)
 }
 
-// deliverRelay is the product's immediate try of a message.
 func (s *Service) deliverRelay(ctx context.Context, machine, to string, msg relayMsg) error {
 	return s.tryDirectRelay(ctx, machine, to, &msg)
 }

@@ -125,3 +125,27 @@ func TestDropNoMatchWritesNothing(t *testing.T) {
 		t.Fatalf("saves=%d later=%d", p.saves, p.later)
 	}
 }
+
+// Another writer took a stuck message out, and Drop is the first to read that and has nothing to remove. A message that waits
+// again under its ID is news: what comes of it is told.
+func TestDropForgetsStuckTakenElsewhere(t *testing.T) {
+	ctx := context.Background()
+	s, c, one := stuckOne(t)
+	s.disk.queues.put("a", s.disk.queues.of("a")[1:])
+	s.loaded = false
+	saves := s.saves
+	Drop(ctx, s, Queues[note](s), &s.tries, "a", func(n note) bool { return n.id == one.id })
+	if got := ids(s.now.queues.of("a")); got != "two" || s.saves != saves || s.later != 0 {
+		t.Fatalf("%q waits after %d saves and %d later ones, want two and none", got, s.saves-saves, s.later)
+	}
+
+	// It waits again before a Delivery or an Outbox reads the queues, which would forget it as well.
+	r, _ := s.receiver("a")
+	if saved, added := r.EnqueueOnce(ctx, one); !saved || !added {
+		t.Fatalf("saved %v, added %v", saved, added)
+	}
+	s.round(c)
+	if s.out().Stuck("a", one.id) { // what a sender asks before it tells what came of a try
+		t.Fatal("what comes of the new message is told to nobody")
+	}
+}
