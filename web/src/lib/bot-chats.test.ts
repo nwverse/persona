@@ -6,6 +6,7 @@ import { initI18n } from "../i18n";
 import { setToken } from "./api";
 import type { AgentSession } from "./agents";
 import type * as BotChats from "./bot-chats";
+import cases from "../../../spec/fixtures/agent-bots/chats.json";
 
 const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const row = (bot: Partial<NonNullable<AgentSession["bot"]>> = {}, id = "bot_orca-1:endpoint"): AgentSession => ({
@@ -44,6 +45,11 @@ describe("which bot a request is for", () => {
     expect(lib.botChatTarget(row())).toEqual({ rowId: "bot_orca-1:endpoint", machineId: "m1", botId: "b-1" });
     for (const old of [{ chatsAvailable: undefined }, { chatsAvailable: false }, { botId: undefined }, { machineId: "" }]) expect(lib.botChatTarget(row(old))).toBeUndefined();
     expect(lib.botChatTarget(undefined)).toBeUndefined();
+  });
+
+  it.each(cases)("reads what the hub answers: $name", async ({ response }) => {
+    respond = () => answer(response);
+    expect(await lib.fetchBotChats({ rowId: "r", machineId: response.machineId, botId: response.botId })).toEqual({ canCreate: false, ...response });
   });
 
   it("refuses a list for another bot or computer, and keeps the hub's order in each group", async () => {

@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { arrangeSessions, dateBucket, emptyPrefs, isDefaultView, normalizePrefs, personalOrder, providerLabel, removeSection, togglePin, totalUnread, updateAgentPrefs, viewOf, type AgentMessage, type AgentSession, type AgentSourceStatus, type Outgoing } from "./agents";
+import orders from "../../../spec/fixtures/agent-bots/order.json";
 import { pendingOutgoing } from "./agent-outgoing";
 import { agentPath } from "./agent-more";
 import { accountAvatar, accountGroup, addSection, assignSection, attachmentName, blockView, isImageAttachmentKind, pageRows, providerMarkAgent, safeAttachmentURL, mergeMessages, resetView, setupHints, setView, toggleProvider, type WorkStep } from "./agent-more";
@@ -253,6 +254,12 @@ describe("personalOrder (#50239)", () => {
     }
     await updateAgentPrefs(() => emptyPrefs());
     expect(order(rows())).toEqual(["wait", "wait-pin", "a", "b", "other", "other-pin", "old-pin"]);
+  });
+
+  // the hub's own cases (spec/fixtures/agent-bots, replayed by its tests too)
+  it.each(orders)("$name", async (c) => {
+    await updateAgentPrefs(() => ({ ...emptyPrefs(), pins: c.pins }));
+    expect(order(c.rows.map((r) => bot(r.id, r.rankTimeMs, r.status)))).toEqual(c.order);
   });
 });
 

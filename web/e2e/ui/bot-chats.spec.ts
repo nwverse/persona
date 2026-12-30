@@ -361,6 +361,32 @@ test("a message on a closed chat's page takes back where the answer goes, before
   expect(state.posts.filter((p) => p.path.includes("fix-home"))).toEqual([]);
 });
 
+test("a chat nobody has named is not called by Orca's word for it, and one somebody named so is", async ({ openApp }) => {
+  const { state, options } = hub();
+  const fix = { id: "b-fix", name: "Frontend fix", home: false };
+  const now = (sid: string, over: Record<string, unknown>) => Object.assign(state.sessions.find((s) => s.session_id === sid)!, over);
+  now("fix-library", { title: "Grok Chat", bot: { ...fix, untitled: true } });
+  now("fix-old", { title: "Home", bot: { ...fix, untitled: true } });
+  now("fix-login", { title: "Home" });
+  delete state.chats.find((c) => c.sessionId === "fix-library")!.title;
+  const page = await openApp({ ...options, viewport: DESKTOP, path: "/s/studio/fix-library" });
+  const name = page.locator("[data-chat-title]");
+  await expect(name).toHaveText("New chat");
+  await expect(page).toHaveTitle(/New chat/);
+  // the card's own copy still has the chat's earlier title: the chat's row is the newer one
+  await page.goto(new URL("/inbox", page.url()).href);
+  await expect(page.locator("main [data-bot-chat]").filter({ hasText: "Earlier chat" })).toHaveCount(1);
+  await page.goto(new URL("/s/studio/fix-old", page.url()).href);
+  await expect(name).toHaveText("Earlier chat");
+  await page.getByTestId("bot-chats-action").click();
+  await expect(page.getByTestId("bot-chat-new")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(name).toHaveText("Button styles"); // what the list calls it: the last words asked there
+  await page.goto(new URL("/s/studio/fix-login", page.url()).href);
+  await expect(name).toHaveText("Home");
+  await shot(page, "untitled");
+});
+
 async function openAll(openApp: OpenAppFn, options: Parameters<OpenAppFn>[0]) {
   const page = await openApp({ ...options, viewport: DESKTOP, path: "/inbox" });
   await expect(sidebar(page).locator("a:has([data-bot-avatar])")).toHaveCount(7);
