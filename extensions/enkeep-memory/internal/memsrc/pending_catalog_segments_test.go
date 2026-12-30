@@ -171,6 +171,7 @@ func TestRealPathCatalogActorLimitBeforeWireGate(t *testing.T) {
 
 func TestRealPathCatalogGrantAuthority(t *testing.T) {
 	supervisor := segmentLedgerRule("lr-supervisor-grant", "Synthetic supervisor grant catalog rule")
+	supervisor.Origin = "extracted"
 	supervisor.ConfirmedBy = entry.ConfirmedBySupervisor
 	supervisor.HardReason = entry.HardReasonSupervisor
 	supervisor.PermissionPolarity = entry.PermissionGrantOrRelax
@@ -194,7 +195,7 @@ func TestRealPathPendingOpsExemptionPreservesGrantReason(t *testing.T) {
 	ops := pendingStoreEntry("i-opsmention", "Synthetic correction mentioning CI 门禁 and 工作树 and 推分支")
 	ops.MemoryClassV06 = entry.ClassEnvProcedure
 	grant := pendingStoreEntry("i-granttool", "Synthetic tool correction granting temporary permission")
-	grant.Facet = string(entry.Tools)
+	grant.Facet = entry.Tools
 	grant.Flags = append(grant.Flags, entry.PermissionGrantOrRelax)
 	st := &store.State{Entries: map[string]*entry.Entry{ops.ID: ops, grant.ID: grant}}
 	if !entry.IsOpsRunbookEntry(ops) {
