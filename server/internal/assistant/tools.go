@@ -261,6 +261,9 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
+		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+			s.background.Progress(ref, "supervision_finish", "")
+		}
 	}
 	return res, err
 }

@@ -83,6 +83,59 @@ func PromotedSilentFinishReceipt(summary string) (string, error) {
 	return string(body), nil
 }
 
+// AttachFinishResult merges a primary tool's plain-text result into a
+// supervision finish receipt JSON object. When finishing itself fails (for
+// example an expired, inactive, or uncertain hold), the primary action still
+// succeeded, so it returns a fail-visible noop receipt carrying finish_error
+// and never emits visibility="silent".
+func AttachFinishResult(receipt, result string, finishErr error) (string, error) {
+	if finishErr != nil {
+		body, err := json.Marshal(map[string]any{
+			"result":       result,
+			"ok":           true,
+			"noop":         true,
+			"finish_error": finishErr.Error(),
+		})
+		if err != nil {
+			return "", err
+		}
+		return string(body), nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(receipt), &obj); err != nil || obj == nil {
+		return "", errors.New("invalid supervision finish receipt")
+	}
+	obj["result"] = result
+	body, err := json.Marshal(obj)
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+// IsSilentFinishReceipt reports whether a tool result is an active,
+// non-downgraded visibility="silent" supervision finish receipt.
+func IsSilentFinishReceipt(result string) bool {
+	var receipt map[string]any
+	if json.Unmarshal([]byte(result), &receipt) != nil || receipt["visibility"] != "silent" {
+		return false
+	}
+	if ok, present := receipt["ok"]; present && ok != true {
+		return false
+	}
+	for _, flag := range []string{"noop", "downgraded", "already_visible"} {
+		if value, present := receipt[flag]; present && value != false {
+			return false
+		}
+	}
+	for _, field := range []string{"error", "finish_error"} {
+		if value, present := receipt[field]; present && value != "" {
+			return false
+		}
+	}
+	return true
+}
+
 // IsBackgroundProgressTool limits round tracking to tools that can make supervision progress.
 func IsBackgroundProgressTool(name string) bool {
 	switch name {

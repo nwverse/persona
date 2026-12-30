@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/cardreceipt"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicecontrol"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -127,20 +129,50 @@ func kbListRank(importance string, relevance int) string {
 // and let the reviewer Allow an owner's card (#18719). Their own durable route still names the reviewer after
 // activeInternalCard flips false (the latest turn re-reads as owner-started). That call enters the routed checks. An
 // Allow of an owner-started supervisor card is refused as the owner's; a denial executes nothing.
+type interactionAnswerArgs struct {
+	Machine       string          `json:"machine"`
+	SessionID     string          `json:"session_id"`
+	InteractionID string          `json:"interaction_id"`
+	Answers       json.RawMessage `json:"answers"`
+	AnswerItems   json.RawMessage `json:"answer_items"`
+	Allow         *bool           `json:"allow"`
+	Reason        string          `json:"reason"`
+	FinishSilent  bool            `json:"finish_silent"`
+	FinishSummary string          `json:"finish_summary"`
+}
+
 func (s *Service) toolInteractionAnswer(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	var a struct {
-		Machine       string          `json:"machine"`
-		SessionID     string          `json:"session_id"`
-		InteractionID string          `json:"interaction_id"`
-		Answers       json.RawMessage `json:"answers"`
-		AnswerItems   json.RawMessage `json:"answer_items"`
-		Allow         *bool           `json:"allow"`
-		Reason        string          `json:"reason"`
-	}
+	var a interactionAnswerArgs
 	_ = json.Unmarshal(args, &a)
+	a.FinishSummary = strings.TrimSpace(a.FinishSummary)
+	if a.FinishSilent && utf8.RuneCountInString(a.FinishSummary) > 1000 {
+		return "", errors.New("finish_summary must be at most 1000 characters")
+	}
 	if err := cardpolicy.ValidateAnswerForms(a.Answers, a.AnswerItems); err != nil {
 		return "", err
 	}
+	out, err := s.answerInteraction(ctx, self, a)
+	if err != nil || !a.FinishSilent {
+		return out, err
+	}
+	summary := a.FinishSummary
+	if summary == "" {
+		summary = strings.TrimSpace(a.Reason)
+	}
+	if summary == "" {
+		summary = clip(oneLine(out), 200)
+	}
+	if summary == "" {
+		summary = "Answered routed interaction."
+	}
+	if utf8.RuneCountInString(summary) > 1000 {
+		summary = string([]rune(summary)[:1000])
+	}
+	receipt, finishErr := s.finishSupervision(ctx, self, "silent", summary)
+	return supervisepure.AttachFinishResult(receipt, out, finishErr)
+}
+
+func (s *Service) answerInteraction(ctx context.Context, self string, a interactionAnswerArgs) (string, error) {
 	if ix, ok := s.pendingIx(strings.TrimSpace(a.InteractionID)); ok {
 		if in, watch := parkWatchReviewInput(ix); watch {
 			return s.answerParkWatchCard(ctx, self, ix, in, a.Machine, a.SessionID, a.Allow, a.Reason)

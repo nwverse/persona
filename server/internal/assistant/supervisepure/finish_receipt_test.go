@@ -2,6 +2,7 @@ package supervisepure
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -161,4 +162,67 @@ func TestBackgroundToolProgressOtherTools(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAttachFinishResultAndIsSilentFinishReceipt(t *testing.T) {
+	silent, err := FinishReceipt("silent", "Approved git status.", "triage")
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := AttachFinishResult(silent, "Allowed; delivered.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var asStrings map[string]string
+	if err := json.Unmarshal([]byte(merged), &asStrings); err != nil {
+		t.Fatalf("merged silent receipt must remain string-valued JSON: %v (%s)", err, merged)
+	}
+	if asStrings["result"] != "Allowed; delivered." || asStrings["visibility"] != "silent" || asStrings["summary"] != "Approved git status." || asStrings["hint"] != SilentFinishClosingHint {
+		t.Fatalf("unexpected merged silent receipt: %+v", asStrings)
+	}
+	if !IsSilentFinishReceipt(merged) {
+		t.Fatalf("expected merged silent receipt to satisfy IsSilentFinishReceipt: %s", merged)
+	}
+
+	promoted, err := PromotedSilentFinishReceipt("Already notified owner.")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedPromoted, err := AttachFinishResult(promoted, "Allowed; delivered.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsSilentFinishReceipt(mergedPromoted) {
+		t.Fatalf("promoted receipt must not be silent: %s", mergedPromoted)
+	}
+
+	noop, err := FinishRefusal(false, false, false, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedNoop, err := AttachFinishResult(noop, "Allowed; delivered.", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if IsSilentFinishReceipt(mergedNoop) {
+		t.Fatalf("noop receipt must not be silent: %s", mergedNoop)
+	}
+
+	mergedErr, err := AttachFinishResult("", "Allowed; delivered.", errors.New("hold expired"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var errObj map[string]any
+	if err := json.Unmarshal([]byte(mergedErr), &errObj); err != nil {
+		t.Fatal(err)
+	}
+	if errObj["result"] != "Allowed; delivered." || errObj["ok"] != true || errObj["noop"] != true || errObj["finish_error"] != "hold expired" {
+		t.Fatalf("unexpected finish_error receipt: %+v", errObj)
+	}
+	if _, hasVis := errObj["visibility"]; hasVis || IsSilentFinishReceipt(mergedErr) {
+		t.Fatalf("finish_error receipt must stay fail-visible: %s", mergedErr)
+	}
+	if IsSilentFinishReceipt("Allowed; delivered.") {
+		t.Fatalf("plain-text interaction_answer must not be silent")
+	}
 }
