@@ -45,6 +45,8 @@ func (c *Component) LimitFallbackSnapshot(ctx context.Context, machine, sid stri
 
 // LimitFallbackCommitAllowed rechecks that no switch batch committed since seenRev and that
 // no limit-fallback switch is in flight for (machine, sid). It fails closed on store errors.
+// Because assistant.relay and assistant.conversation_switches are stored under separate keys,
+// this is an optimistic commit-time revalidation rather than a cross-key atomic mutex.
 func (c *Component) LimitFallbackCommitAllowed(ctx context.Context, machine, sid string, seenRev uint64) bool {
 	if c.host.Store() == nil {
 		return true

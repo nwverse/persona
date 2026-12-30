@@ -1152,8 +1152,8 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	t, ok := s.todoNow(g.Todo)
 	acceptedFeedback := g.Kind == sigInbox && g.Inbox != nil && g.Inbox.AfterAcceptance
 	stuckKind := g.Kind == sigStuck || g.Kind == sigStuckEscalated // a failed start's is stored done (#1077)
-	if !ok || t.Supervision == nil && g.Kind != sigFailed && g.Kind != sigReport ||
-		(t.DoneAt != nil || t.Cancelled()) && g.Kind != sigFailed && !acceptedFeedback && !stuckKind {
+	if !ok || t.Supervision == nil && g.Kind != sigFailed && g.Kind != sigReport && !g.Unreachable ||
+		(t.DoneAt != nil || t.Cancelled()) && g.Kind != sigFailed && !acceptedFeedback && !stuckKind && !g.Unreachable {
 		return prompts.SuperviseEntry{}, false, false
 	}
 	v := t.Supervision

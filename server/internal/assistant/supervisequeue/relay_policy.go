@@ -927,7 +927,7 @@ func SupervisorRows(ctx context.Context, primary string, machines, ids []string,
 	}
 	findOnline := func(machineKey, id string) (proto.Session, bool) {
 		for _, row := range byMachine[machineKey] {
-			if row.SessionID == id && row.Status != proto.StatusOffline {
+			if row.SessionID == id && row.Status != proto.StatusOffline && (row.MachineID == "" || canonical(row.MachineID) == machineKey) {
 				return row, true
 			}
 		}

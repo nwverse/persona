@@ -19,8 +19,9 @@ type HoldCallbacks struct {
 }
 
 type limitWaitEntry struct {
-	sourceAt   time.Time
-	observedAt time.Time
+	sourceAt    time.Time
+	observedAt  time.Time
+	recoveredAt time.Time
 }
 
 type HoldTimer struct {
