@@ -191,8 +191,11 @@ func EvaluatePreparedCard(caller TrustDecision, ix proto.Interaction, privacySpa
 	if privacySpaceOutbound() {
 		return denyGate("privacy_space_outbound_protected")
 	}
-	if len(prepared) == 1 && prepared[0].OwnerOnly {
+	if len(prepared) == 1 && prepared[0].OwnerOnly && !(prepared[0].OutwardUserConfirmable && ix.OutwardWrite && caller.userSends) {
 		return denyGate("owner_approval_required")
+	}
+	if len(prepared) == 1 && prepared[0].OutwardUserConfirmable && ix.OutwardWrite && ix.MessagePreview == nil {
+		return denyGate("outward_review_required")
 	}
 	// A setting changed by a tool of its own, whose card does not name it, and an extension's runtime settings.
 	narrows := len(prepared) == 1 && prepared[0].NarrowsStanding
