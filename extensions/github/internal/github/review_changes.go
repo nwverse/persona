@@ -15,7 +15,7 @@ var errLowCheckQuota = errors.New("GitHub rate limit low")
 // multiple requests under a single credential generation.
 func accountBoundTool(name string) bool {
 	switch name {
-	case readtools.ReviewChangesTool, readtools.WorkReportTool, readtools.PullScopeTool, readtools.CheckCompareTool:
+	case readtools.ReviewChangesTool, readtools.WorkReportTool, readtools.PullScopeTool, readtools.CheckCompareTool, readtools.ReviewThreadsTool:
 		return true
 	}
 	return false
@@ -53,7 +53,9 @@ func (c *Connector) accountRead(ctx context.Context, name string, args json.RawM
 	})
 	var result string
 	var err error
-	if catalog {
+	if name == readtools.ReviewThreadsTool {
+		result, err = c.readDiscussions(ctx, args, &session, changed)
+	} else if catalog {
 		var raw json.RawMessage
 		raw, _, err = request.CallJSON(ctx, name, args, ValidRepo)
 		result = string(raw)

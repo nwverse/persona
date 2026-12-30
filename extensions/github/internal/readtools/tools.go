@@ -16,7 +16,7 @@ const (
 	FailedLogs = 3
 )
 
-// ReadNames lists the tools available to models and subscription catalogs.
+// ReadNames lists the REST reads available to models and subscription catalogs.
 func ReadNames() []string {
 	return []string{"github_search", "github_read", "github_diff", "github_checks", ReviewChangesTool, WorkReportTool, PullScopeTool, CheckCompareTool}
 }

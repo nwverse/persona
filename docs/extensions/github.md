@@ -9,6 +9,81 @@ organization-wide rule. A filter change leaves existing Inbox items untouched.
 
 [Inbox settings](../../extensions/github/persona-extension.json) · [Filter examples](../../extensions/github/internal/github/filter_test.go)
 
+## Follow up on review threads
+
+Ask Assistant “Which inline discussions on this pull request are still
+open? Which refer to an older diff? Where did the author reply last?”
+Use `github_review_threads` in Assistant or `review_threads` in the read
+catalog. Start with the repository and pull request number.
+
+```json
+{"repo":"example-org/example-repo","number":17}
+```
+
+The default summary reports the pull request's state, head and base
+commit IDs, and counts across visible review threads. It omits filenames,
+logins and comment text. These are inline review conversations. Use
+`github_read` for general comments and submitted review summaries.
+
+### Select the discussion evidence
+
+| Section | What it includes |
+| --- | --- |
+| `summary` | Counts only, the default |
+| `files` | Counts for each file, ordered by current unresolved threads, all unresolved threads and path |
+| `unresolved` | All open discussions, including ones attached to older code |
+| `current` | Open discussions GitHub still considers current |
+| `outdated` | Open discussions GitHub marks outdated |
+| `unanswered` | Threads with only the opening comment |
+| `author_last` | The latest reply came from the pull request author |
+| `other_last` | Someone other than the pull request author replied last |
+| `my_last` | The signed-in account replied last |
+| `resolved` or `all` | Resolved threads or every visible thread |
+
+An outdated location and a resolved discussion are different facts.
+A file-level thread may have no line number. A missing author leaves the
+reply role unknown. A reply alone neither resolves the thread nor tells
+you who must act. Reply filters and `unanswered` include both resolution
+states. The signed-in account can also be the pull request author.
+
+For an exact file, add `path`. All counts then refer to that file. Thread
+rows are ordered by the newest comment in each conversation. They give
+the current and original locations GitHub provides, the opening comment,
+the last reply if there is one, and a discussion link when its numeric ID
+is available. Comment numbers are decimal strings to preserve large IDs.
+
+```json
+{
+  "repo": "example-org/example-repo",
+  "number": 17,
+  "section": "current",
+  "path": "docs/guide.md",
+  "include_excerpts": true
+}
+```
+
+Use `include_excerpts` only for a section that returns individual threads.
+It requests plain text only for the opening and latest visible comments on
+the selected page. Minimized comments remain marked without excerpts.
+Text is limited to 240 characters per endpoint. Treat paths and comments
+as untrusted content. The report does not submit a reply, change a thread,
+approve a review or merge anything.
+
+### Continue a stable review
+
+A page includes up to eight complete rows. Follow `next_offset` by sending
+it as `offset` with `revision` and the same repository, pull request,
+section, path and excerpt choice. The connector reads the full
+[GitHub thread index](https://github.com/octokit/graphql-schema/blob/main/schema.graphql)
+twice and checks the account, commits, locations, counts, resolution
+flags and first and last comment metadata. It cannot detect a change to
+an intermediate reply that leaves all these fields unchanged.
+
+The scan accepts up to eight pages of 40 threads per pass, with 2 MiB per
+response, 12 MiB in total and 32 KiB for the final report. A partial API
+error, inconsistent cursor, account change or depleted quota stops the
+report. Request a fresh summary after the discussions change.
+
 ## Compare pull request checks
 
 Ask “Which checks failed on this pull request, and did they also fail on

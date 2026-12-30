@@ -123,6 +123,12 @@
   A single-parent integration commit can be the last commit of a rebase.
   Keep that scope distinct even if the reported totals happen to agree.
 
+- An open GitHub review thread can refer to an older diff, and a
+  file-level thread can have no line number (#45408). Use GitHub's
+  explicit resolution and outdated flags independently. A last reply
+  from the author does not settle the discussion. Recheck both comment
+  endpoints and the complete index before publishing optional excerpts.
+
 - A GitHub job name alone cannot identify a comparable run (#45267).
   Keep the publishing application and check name together. Two workflows
   can still have the same name and publisher, so leave those entries

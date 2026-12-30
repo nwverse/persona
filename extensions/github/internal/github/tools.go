@@ -16,7 +16,9 @@ import (
 
 // The assistant's read tools (prompts/mcp/github): they only read, so they run without asking.
 
-var readTools = readtools.ReadNames()
+// The metadata and excerpt queries for inline discussions use GraphQL.
+// Other model and catalog reads use the shared REST-only request list.
+var readTools = append(readtools.ReadNames(), readtools.ReviewThreadsTool)
 
 func (c *Connector) Tools() []proto.Tool {
 	out := make([]proto.Tool, 0, len(readTools)+1)
