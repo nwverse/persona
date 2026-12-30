@@ -68,9 +68,9 @@ type Host interface {
 	PublicCertificate() *tls.Certificate
 
 	AllowPublicPlaintext() bool
-	// MeshPlaintextConfig is the mesh.plaintext subset the federation link
+	// PlaintextLinkConfig is the mesh.plaintext subset the federation link
 	// admission policy reads; the hub core owns the authoritative config.
-	MeshPlaintextConfig() MeshPlaintextConfig
+	PlaintextLinkConfig() PlaintextLinkConfig
 	// IsContainerGateway reports whether ip is a container gateway that must
 	// never be admitted for plaintext mesh links.
 	IsContainerGateway(ip netip.Addr) bool

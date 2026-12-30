@@ -92,7 +92,7 @@ func (h *stateOwnerHost) SendLinkEndpoints()                       {}
 func (h *stateOwnerHost) AssistantUpdated()                        {}
 func (h *stateOwnerHost) TLSPin() (int, string)                    { return 0, "" }
 func (h *stateOwnerHost) TLSPins() (int, string, string)           { return 0, "", "" }
-func (h *stateOwnerHost) MeshPlaintextConfig() MeshPlaintextConfig { return MeshPlaintextConfig{} }
+func (h *stateOwnerHost) PlaintextLinkConfig() PlaintextLinkConfig { return PlaintextLinkConfig{} }
 func (h *stateOwnerHost) IsContainerGateway(netip.Addr) bool       { return false }
 func (h *stateOwnerHost) EndpointList() []EndpointInfo             { return nil }
 
@@ -157,7 +157,7 @@ func TestStopPeerLinksStopsHandoverRetryWithoutHoldingPeerMu(t *testing.T) {
 	p.SetRecord("hub-b", &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 1}, time.Now())
 
 	linkCtx, linkCancel := context.WithCancelCause(t.Context())
-	_, dialCancel := context.WithCancel(t.Context())
+	dialCtx, dialCancel := context.WithCancel(t.Context())
 	defer dialCancel()
 	p.SetLink("hub-b", &Link{HubID: "hub-b", Ctx: linkCtx, Cancel: linkCancel})
 	p.mu.Lock()
@@ -171,6 +171,19 @@ func TestStopPeerLinksStopsHandoverRetryWithoutHoldingPeerMu(t *testing.T) {
 	p.handoverMu.Unlock()
 
 	p.StopPeerLinks()
+
+	if linkCtx.Err() == nil {
+		t.Fatal("StopPeerLinks did not cancel the configured link")
+	}
+	if dialCtx.Err() == nil {
+		t.Fatal("StopPeerLinks did not cancel the configured dialer")
+	}
+	if recStore.puts == 0 {
+		t.Fatal("StopPeerLinks did not persist mesh.records")
+	}
+	if _, ok := recStore.settings["mesh.records"]; !ok {
+		t.Fatal("mesh.records setting was not written on stop")
+	}
 
 	if retry.Stop() {
 		t.Fatal("handover retry timer was not stopped by StopPeerLinks")

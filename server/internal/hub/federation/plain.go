@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-// MeshPlaintextConfig is the mesh.plaintext subset the peer link admission
+// PlaintextLinkConfig is the mesh.plaintext subset the peer link admission
 // policy reads. The root hub owns the authoritative config; the federation
 // component sees a fresh value snapshot on every call.
 type meshPlaintextConfig struct {
@@ -20,8 +20,8 @@ type meshPlaintextConfig struct {
 	Advertise []string
 }
 
-// MeshPlaintextConfig is the exported alias over the unexported record.
-type MeshPlaintextConfig = meshPlaintextConfig
+// PlaintextLinkConfig is the exported alias over the unexported record.
+type PlaintextLinkConfig = meshPlaintextConfig
 
 // plainRules are the parsed mesh.plaintext.allow entries.
 type plainRules struct {
@@ -155,7 +155,7 @@ func (r plainRules) matchName(host string) bool {
 }
 
 func (h *peer) plainPeerRules() plainRules {
-	cfg := h.Host.MeshPlaintextConfig()
+	cfg := h.Host.PlaintextLinkConfig()
 	if len(cfg.Allow) == 0 {
 		return plainRules{}
 	}
@@ -171,7 +171,7 @@ func (h *peer) PlainPeersOn() bool { return h.plainPeerRules().on() }
 
 // LogPlaintextConfig logs, once at start, what mesh.plaintext does.
 func (h *peer) LogPlaintextConfig() {
-	cfg := h.Host.MeshPlaintextConfig()
+	cfg := h.Host.PlaintextLinkConfig()
 	if len(cfg.Allow) == 0 {
 		return
 	}
@@ -248,7 +248,7 @@ func (h *peer) PlainEndpoints() []string {
 			out = append(out, b)
 		}
 	}
-	cfg := h.Host.MeshPlaintextConfig()
+	cfg := h.Host.PlaintextLinkConfig()
 	for _, raw := range cfg.Advertise {
 		add(raw)
 	}

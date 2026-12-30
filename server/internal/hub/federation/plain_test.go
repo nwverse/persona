@@ -13,18 +13,18 @@ import (
 
 type plainTestHost struct {
 	Host
-	cfg      MeshPlaintextConfig
+	cfg      PlaintextLinkConfig
 	gateways []netip.Addr
 }
 
-func (h *plainTestHost) MeshPlaintextConfig() MeshPlaintextConfig { return h.cfg }
+func (h *plainTestHost) PlaintextLinkConfig() PlaintextLinkConfig { return h.cfg }
 func (h *plainTestHost) IsContainerGateway(ip netip.Addr) bool {
 	return slices.Contains(h.gateways, ip.Unmap().WithZone(""))
 }
 func (h *plainTestHost) EndpointList() []EndpointInfo    { return nil }
 func (h *plainTestHost) Logf(format string, args ...any) {}
 
-func newPlainPeer(cfg MeshPlaintextConfig, gateways ...netip.Addr) *peer {
+func newPlainPeer(cfg PlaintextLinkConfig, gateways ...netip.Addr) *peer {
 	return NewPeer(&plainTestHost{cfg: cfg, gateways: gateways}, &TunnelState{}, nil, nil)
 }
 
@@ -55,12 +55,12 @@ func TestPlainRules(t *testing.T) {
 		t.Fatal("* is not everything")
 	}
 	gw := netip.MustParseAddr("192.0.2.10")
-	p := newPlainPeer(MeshPlaintextConfig{Allow: []string{"*"}}, gw)
+	p := newPlainPeer(PlaintextLinkConfig{Allow: []string{"*"}}, gw)
 	if !p.PlainPeerAllowed(netip.MustParseAddr("203.0.113.5")) || p.PlainPeerAllowed(gw) {
 		t.Fatal("* should allow any address but a container's gateway")
 	}
 	// Names are for dialing only: an incoming connection never matches one.
-	p = newPlainPeer(MeshPlaintextConfig{Allow: []string{"*.example.com"}})
+	p = newPlainPeer(PlaintextLinkConfig{Allow: []string{"*.example.com"}})
 	if !p.PlainPeersOn() || p.PlainPeerAllowed(netip.MustParseAddr("203.0.113.5")) {
 		t.Fatal("a name rule allowed an address")
 	}
@@ -80,21 +80,21 @@ func TestPlainEndpointsRankAndDial(t *testing.T) {
 		{[]string{"2001:db8::/32"}, want},
 		{[]string{"203.0.113.0/24"}, []string{want[0], want[1], want[3]}},
 	} {
-		p := newPlainPeer(MeshPlaintextConfig{Allow: tc.allow})
+		p := newPlainPeer(PlaintextLinkConfig{Allow: tc.allow})
 		if dialable := p.PeerDialable(got); !slices.Equal(dialable, tc.dialable) {
 			t.Fatalf("allowed %v: dialable %q, want %q", tc.allow, dialable, tc.dialable)
 		}
 	}
 	// The loop leaves the last allow list (203.0.113.0/24) in place, so the IPv6
 	// address is rejected before the nil dialer would be used.
-	p := newPlainPeer(MeshPlaintextConfig{Allow: []string{"203.0.113.0/24"}})
+	p := newPlainPeer(PlaintextLinkConfig{Allow: []string{"203.0.113.0/24"}})
 	if _, err := p.PlainPeerDial(context.Background(), nil, "tcp", "[2001:db8::5]:18660"); !errors.Is(err, ErrPlainNotAllowed) {
 		t.Fatalf("dialed an address not allowed: %v", err)
 	}
 	meshEqual(t, "plaintext WebSocket", PeerWSURL("http://192.0.2.1:18660", PeerPath), "ws://192.0.2.1:18660/api/v1/peer")
 	meshEqual(t, "TLS WebSocket", PeerWSURL("https://192.0.2.1:18662", PeerPath), "wss://192.0.2.1:18662/api/v1/peer")
 	// The same hub still carries the loop's last Allow entry, so plaintext is on while only Advertise changed.
-	p = newPlainPeer(MeshPlaintextConfig{
+	p = newPlainPeer(PlaintextLinkConfig{
 		Allow:     []string{"203.0.113.0/24"},
 		Advertise: []string{"http://hub.example.com:18660/", "https://hub.example.com", "http://u@x:1", "http://x:1/path"},
 	})
@@ -123,11 +123,11 @@ func TestPlainPeerDialByName(t *testing.T) {
 	port := strconv.Itoa(ln.Addr().(*net.TCPAddr).Port)
 	d := &net.Dialer{Timeout: 2 * time.Second}
 	ctx := context.Background()
-	p := newPlainPeer(MeshPlaintextConfig{Allow: []string{"192.0.2.0/24"}})
+	p := newPlainPeer(PlaintextLinkConfig{Allow: []string{"192.0.2.0/24"}})
 	if _, err := p.PlainPeerDial(ctx, d, "tcp", "localhost:"+port); !errors.Is(err, ErrPlainNotAllowed) {
 		t.Fatalf("dialed a name resolving outside the list: %v", err)
 	}
-	p = newPlainPeer(MeshPlaintextConfig{Allow: []string{"localhost"}})
+	p = newPlainPeer(PlaintextLinkConfig{Allow: []string{"localhost"}})
 	c, err := p.PlainPeerDial(ctx, d, "tcp", "localhost:"+port)
 	if err != nil {
 		t.Fatalf("a listed name: %v", err)

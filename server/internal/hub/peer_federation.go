@@ -50,11 +50,11 @@ func (p federationPort) PublicCertificate() *tls.Certificate {
 func (p federationPort) AllowPublicPlaintext() bool {
 	return p.Hub.cfg != nil && p.Hub.cfg.Security.AllowPublicPlaintext
 }
-func (p federationPort) MeshPlaintextConfig() federation.MeshPlaintextConfig {
+func (p federationPort) PlaintextLinkConfig() federation.PlaintextLinkConfig {
 	if p.Hub.cfg == nil {
-		return federation.MeshPlaintextConfig{}
+		return federation.PlaintextLinkConfig{}
 	}
-	return federation.MeshPlaintextConfig{
+	return federation.PlaintextLinkConfig{
 		Allow:     p.Hub.cfg.Mesh.Plaintext.Allow,
 		Advertise: p.Hub.cfg.Mesh.Plaintext.Advertise,
 	}

@@ -159,7 +159,7 @@ func (h *electionWriteHost) CenterStore() CenterStore                           
 func (h *electionWriteHost) RecordStore() RecordStore                                       { return nil }
 func (h *electionWriteHost) TLSPin() (int, string)                                          { return 0, "" }
 func (h *electionWriteHost) TLSPins() (int, string, string)                                 { return 0, "", "" }
-func (h *electionWriteHost) MeshPlaintextConfig() MeshPlaintextConfig                       { return MeshPlaintextConfig{} }
+func (h *electionWriteHost) PlaintextLinkConfig() PlaintextLinkConfig                       { return PlaintextLinkConfig{} }
 func (h *electionWriteHost) IsContainerGateway(netip.Addr) bool                             { return false }
 func (h *electionWriteHost) EndpointList() []EndpointInfo                                   { return nil }
 func (h *electionWriteHost) DRSelfFenced() bool                                             { return false }

@@ -304,7 +304,7 @@ func (h *stubPeerHost) SealKey(s string) (string, error) { return "sealed:" + s,
 func (h *stubPeerHost) OpenKey(s string) (string, error) {
 	return strings.TrimPrefix(s, "sealed:"), nil
 }
-func (h *stubPeerHost) MeshPlaintextConfig() MeshPlaintextConfig { return MeshPlaintextConfig{} }
+func (h *stubPeerHost) PlaintextLinkConfig() PlaintextLinkConfig { return PlaintextLinkConfig{} }
 func (h *stubPeerHost) IsContainerGateway(netip.Addr) bool       { return false }
 func (h *stubPeerHost) PeerRequestForwarded(*http.Request) bool  { return false }
 func (h *stubPeerHost) EndpointList() []EndpointInfo             { return nil }
