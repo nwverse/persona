@@ -917,35 +917,6 @@ func formatTreeTodos(rows []Todo) []listedTodo {
 	return out
 }
 
-func (s *Service) copyTreeTodosLocked(selected map[string]bool) []listedTodo {
-	n := len(s.todos.todos)
-	if selected != nil {
-		n = len(selected)
-	}
-	all := make([]listedTodo, 0, n)
-	add := func(t *Todo) {
-		if t == nil {
-			return
-		}
-		raw := copyTodoLocked(t)
-		shown := formatOwnedTodo(raw)
-		shown.DoneBy = raw.DoneBy
-		all = append(all, listedTodo{Todo: shown})
-	}
-	if selected == nil {
-		for _, t := range s.todos.todos {
-			add(t)
-		}
-	} else {
-		for id := range selected {
-			add(s.todos.todos[id])
-		}
-	}
-	s.todos.mu.RUnlock()
-	slices.SortFunc(all, func(a, b listedTodo) int { return cmp.Compare(a.ID, b.ID) })
-	return all
-}
-
 func hotTodoMeta(t *Todo) todolist.Meta {
 	m := todolist.NewMeta(t.ID, !t.ClosedForGood(), t.DoneAt, t.After)
 	parent := func(id string) {

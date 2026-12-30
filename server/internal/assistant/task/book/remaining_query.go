@@ -52,12 +52,12 @@ func OpenUncancelledTodos(rows map[string]*Todo) []Todo {
 
 // ParentCandidates is the row-derived input for plan parent matching.
 type ParentCandidates struct {
-	Book        map[string]Todo
-	Parents     map[string]string
-	MatchIDs    []string
-	Recent      []Todo
-	OpenAgents  map[[2]string]bool
-	LatestDone  map[[2]string]time.Time
+	Book       map[string]Todo
+	Parents    map[string]string
+	MatchIDs   []string
+	Recent     []Todo
+	OpenAgents map[[2]string]bool
+	LatestDone map[[2]string]time.Time
 }
 
 // PlanParentCandidates projects dispatch candidates for a conversation/self.

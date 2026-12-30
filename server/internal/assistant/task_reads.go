@@ -7,8 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
