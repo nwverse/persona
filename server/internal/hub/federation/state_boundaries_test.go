@@ -37,6 +37,7 @@ type boundaryDRHost struct {
 
 	// Voice fallback Host knobs (the Host methods are generic; tests script them).
 	voiceNoLocal      bool
+	voiceAdmitCalls   atomic.Int32
 	voiceList         []json.RawMessage
 	voiceLocal        func(http.ResponseWriter, *http.Request)
 	voiceManagerKnown func(*http.Request) bool
@@ -54,6 +55,7 @@ func (h *boundaryDRHost) RequestAllowed(_ Principal, _, _ string) bool {
 }
 func (h *boundaryDRHost) DeviceAccessDenied(http.ResponseWriter) {}
 func (h *boundaryDRHost) AdmitClient(_ http.ResponseWriter, r *http.Request, _ any) *http.Request {
+	h.voiceAdmitCalls.Add(1)
 	return r
 }
 func (h *boundaryDRHost) RequestSigned(*http.Request) bool { return false }
@@ -611,17 +613,22 @@ func TestVoiceFallbackBodyHandlingAndCloserLifecycle(t *testing.T) {
 		defer srv.Close()
 
 		member := voiceMember(t, srv)
-		member.Host.(*boundaryDRHost).voiceNoLocal = true
+		host := member.Host.(*boundaryDRHost)
+		host.voiceNoLocal = true
+		member.RememberIdentity("tok-1", PeerIdentity{Role: roleFull, ID: "device-1", RegisteredDevice: true})
 
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/extensions/voice/models", nil)
 		req.Header.Set("Authorization", "Bearer tok-1")
 		rec := httptest.NewRecorder()
 		member.ServeMemberVoiceRoute(rec, req, req.Clone(req.Context()), http.NotFoundHandler(), "voice", "models")
 
-		// The truncated 503 is replayed as the center response; the local
-		// fallback handler must not answer (a 404 from NotFoundHandler).
-		if rec.Code == http.StatusNotFound {
-			t.Fatalf("truncated 503 stream fell back locally instead of replaying (status=%d body=%q)", rec.Code, rec.Body.String())
+		// The remembered device is admitted only when the truncated read marks
+		// the center unreachable. With no local voice, the failure is replayed.
+		if host.voiceAdmitCalls.Load() != 1 {
+			t.Fatalf("truncated 503 was not classified as unreachable (admitCalls=%d status=%d body=%q)", host.voiceAdmitCalls.Load(), rec.Code, rec.Body.String())
+		}
+		if rec.Code != http.StatusBadGateway || rec.Body.Len() == 0 {
+			t.Fatalf("truncated 503 did not replay a non-empty forward failure (status=%d body=%q)", rec.Code, rec.Body.String())
 		}
 	})
 
