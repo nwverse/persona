@@ -3,14 +3,7 @@
 
 export const FIRST_SCREEN_STALL_MS = 15_000;
 
-export const FIRST_SCREEN_PHASES = [
-  "lazy_route",
-  "ws_not_open",
-  "ws_open_no_hello",
-  "initial_data_pending",
-] as const;
-
-export type FirstScreenPhase = (typeof FIRST_SCREEN_PHASES)[number];
+export type FirstScreenPhase = "lazy_route" | "ws_not_open" | "ws_open_no_hello" | "initial_data_pending";
 
 export interface FirstScreenReadiness {
   routeReady: boolean;
@@ -37,13 +30,12 @@ export function subscribeFirstScreenStall(listener: () => void): () => void {
 }
 
 export function publishFirstScreenStall(stall: FirstScreenStallState): void {
-  if (currentStall?.navigationID === stall.navigationID && currentStall.phase === stall.phase) return;
   currentStall = stall;
   stallListeners.forEach((listener) => listener());
 }
 
-export function clearFirstScreenStall(navigationID?: string): void {
-  if (!currentStall || (navigationID !== undefined && currentStall.navigationID !== navigationID)) return;
+export function clearFirstScreenStall(): void {
+  if (!currentStall) return;
   currentStall = null;
   stallListeners.forEach((listener) => listener());
 }

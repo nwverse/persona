@@ -204,7 +204,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
     [publicPlacements, narrow],
   );
   const allowDetails = detailsVis !== "hidden";
-  const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
+  const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot);
   const setOpen = useCallback((next: boolean | ((value: boolean) => boolean)) => {
     // The registered pill keeps its details-toggle signature; while stalled, that same press retries the page.
     if (stall && typeof next === "function") {

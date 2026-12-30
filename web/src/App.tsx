@@ -568,7 +568,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);
   const pageHref = href(route);
-  const firstScreenStall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
+  const firstScreenStall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot);
   useEffect(() => {
     void import("./views/FirstScreenStall").then((m) => m.startFirstScreenController());
   }, []);
