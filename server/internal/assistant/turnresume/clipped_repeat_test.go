@@ -126,3 +126,29 @@ func TestSweepPastedNoteAfterHandoff(t *testing.T) {
 		})
 	}
 }
+
+// Knowledge and share attachments use the same kind as automatic context.
+// The request after one stays visible and decides whether it is a repeat.
+func TestSweepSameAttachmentDifferentRequest(t *testing.T) {
+	attachment := `<persona-context kind="context" title="Project · demo" url="">` + "\n" +
+		strings.Repeat("attachment line\n", 4000) + "</persona-context>\n\n"
+	for _, tc := range []struct {
+		name, earlier, latest string
+		resume                bool
+	}{
+		{"English", "summarise the risks", "write the release note", true},
+		{"Chinese", "总结风险", "写发布说明", true},
+		{"same", "same ask", "same ask", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := sweepUnreadEarlier(t, attachment+tc.earlier, attachment+tc.latest)
+				if tc.resume {
+					h.expect(t, db.TurnResuming, 1, 0)
+				} else {
+					h.expect(t, db.TurnPending, 0, 0)
+				}
+			})
+		})
+	}
+}

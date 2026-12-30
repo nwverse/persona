@@ -75,46 +75,59 @@ func possibleRepeat(clip proto.Item, full string) bool {
 func matchesClippedContexts(seen, full string) bool {
 	_, leadingEnd := compat.FindLeadingContextBlocks(seen)
 	blocks := compat.FindContextBlocks(full)
-	prev, pos := 0, 0
+	end := func(used int) int { // where the text after the used blocks starts
+		if used == 0 {
+			return 0
+		}
+		return blocks[used-1].End()
+	}
+	// The cut may hide the instruction that identifies an automatic block,
+	// so a leading one can be absent from full or be a user quote in it. Keep
+	// each distinct number of blocks of full matched so far, in order. That
+	// bounds the work by the two block counts, however many share a tag.
+	reached, prev := []int{0}, 0
 	for _, b := range compat.FindContextBlocks(seen) {
 		body := strings.TrimSuffix(seen[b.OpenEnd():b.CloseAt()], "\n")
 		prefix := withoutFinalNote(body)
-		tag := seen[b.Start():b.OpenEnd()]
-		sameTag := len(blocks) > 0 && tag == full[blocks[0].Start():blocks[0].OpenEnd()]
-		if prefix != body && b.End() <= leadingEnd && couldBeAutomatic(b.Attrs()) {
-			// The cut may hide the identifying instruction. Allow either
-			// interpretation when the same tag could be a user quote.
-			if sameTag {
-				return true
-			}
-			prev = b.End()
-			continue
-		}
-		if !sameTag {
-			return false
-		}
-		f := blocks[0]
-		if strings.TrimSpace(seen[prev:b.Start()]) != strings.TrimSpace(full[pos:f.Start()]) {
-			return false
-		}
-		actual := full[f.OpenEnd():f.CloseAt()]
-		if prefix == body {
-			if seen[b.OpenEnd():b.CloseAt()] != actual {
+		absent := prefix != body && b.End() <= leadingEnd && couldBeAutomatic(b.Attrs())
+		quoted := func(used int) bool {
+			if used == len(blocks) {
 				return false
 			}
-		} else if !strings.HasPrefix(actual, prefix) {
+			f := blocks[used]
+			actual := full[f.OpenEnd():f.CloseAt()]
+			return seen[b.Start():b.OpenEnd()] == full[f.Start():f.OpenEnd()] &&
+				strings.TrimSpace(seen[prev:b.Start()]) == strings.TrimSpace(full[end(used):f.Start()]) &&
+				(seen[b.OpenEnd():b.CloseAt()] == actual || prefix != body && strings.HasPrefix(actual, prefix))
+		}
+		var next []int
+		for _, used := range reached {
+			if absent && (len(next) == 0 || next[len(next)-1] != used) {
+				next = append(next, used)
+			}
+			if quoted(used) {
+				next = append(next, used+1)
+			}
+		}
+		if len(next) == 0 {
 			return false
 		}
-		prev, pos = b.End(), f.End()
-		blocks = blocks[1:]
+		reached, prev = next, b.End()
 	}
 	tail := strings.TrimSpace(seen[prev:])
 	if prev == leadingEnd {
+		// Nothing after an unclosed block is visible, so if it may be
+		// automatic no user text is left to compare.
 		if open := automaticContextOpen.FindStringSubmatch(tail); open != nil && couldBeAutomatic(open[1]) {
 			return true
 		}
 	}
-	return strings.HasPrefix(strings.TrimSpace(full[pos:]), tail)
+	for _, used := range reached {
+		if strings.HasPrefix(strings.TrimSpace(full[end(used):]), tail) {
+			return true
+		}
+	}
+	return false
 }
 
 func couldBeAutomatic(attrs string) bool {
