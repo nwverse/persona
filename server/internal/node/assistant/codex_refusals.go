@@ -13,14 +13,21 @@ import (
 )
 
 // CodexHomeMismatch refuses resuming a Codex thread when the app-server does not attest its expected CODEX_HOME.
+// It uses the existing CodeAssistantStartFailed wire code with additive reason=ReasonCodexHomeMismatch so N-1
+// managers treat it as a non-terminal pre-delivery startup refusal while newer managers pause background retries.
 // Neither expected nor reported paths are included in the refusal message or payload.
 func CodexHomeMismatch(ctx context.Context) error {
 	b, _ := json.Marshal(struct {
+		Reason    string `json:"reason"`
 		Delivered string `json:"delivered"`
 		Retryable bool   `json:"retryable"`
-	}{Delivered: sessionexec.DeliveredNone, Retryable: false})
+	}{
+		Reason:    assistantwire.ReasonCodexHomeMismatch,
+		Delivered: sessionexec.DeliveredNone,
+		Retryable: false,
+	})
 	return &rpc.Error{
-		Code:    assistantwire.CodeCodexHomeMismatch,
+		Code:    assistantwire.CodeAssistantStartFailed,
 		Message: i18n.T(i18n.From(ctx), "rpc-errors.codex_home_mismatch"),
 		Data:    b,
 	}

@@ -46,6 +46,9 @@ func Classify(o Observation) Fact {
 			f.kind, f.command = KindTerminalReview(), CommandCodex()
 			return f
 		}
+		if re.Code == assistantwire.CodeAssistantStartFailed && json.Unmarshal(re.Data, &data) == nil && data["reason"] == assistantwire.ReasonCodexHomeMismatch {
+			return codedFact(assistantwire.CodeCodexHomeMismatch, "", "")
+		}
 		return codedFact(re.Code, "", "")
 	}
 	var sessionText string
@@ -57,6 +60,9 @@ func Classify(o Observation) Fact {
 				f := codedFact(s.StartErrorCode, "", "")
 				f.kind, f.command = KindTerminalReview(), CommandCodex()
 				return f
+			}
+			if s.StartErrorCode == assistantwire.CodeAssistantStartFailed && s.StartErrorArgs["reason"] == assistantwire.ReasonCodexHomeMismatch {
+				return codedFact(assistantwire.CodeCodexHomeMismatch, "", "")
 			}
 			return codedFact(s.StartErrorCode, s.StartErrorArgs["where"], s.StartErrorArgs["kind"])
 		case s.StartError != "":

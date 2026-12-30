@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,11 +11,17 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func serveFullJSONRequest(t *testing.T, svc *assistant.Service, method, path, body string) *httptest.ResponseRecorder {
@@ -246,4 +253,113 @@ func TestCodexHomeMismatchPausesBackgroundRelayAndResumesOnFixOrRetry(t *testing
 			t.Fatalf("total attempts=%d, want 2 (1 failed + 1 delivered)", got)
 		}
 	})
+}
+
+// TestCodexHomeMismatchMixedVersionRollingUpgrade verifies bidirectional rolling-upgrade compatibility
+// between new nodes emitting CodeAssistantStartFailed+reason=codex_home_mismatch and N-1 or new managers.
+func TestCodexHomeMismatchMixedVersionRollingUpgrade(t *testing.T) {
+	wireErr := nodeassistant.CodexHomeMismatch(context.Background())
+	var re *rpc.Error
+	if !errors.As(wireErr, &re) {
+		t.Fatalf("CodexHomeMismatch returned %T, want *rpc.Error", wireErr)
+	}
+	if re.Code != assistantwire.CodeAssistantStartFailed ||
+		undeliveredbg.ErrReason(wireErr) != assistantwire.ReasonCodexHomeMismatch ||
+		callerror.Delivered(wireErr) != "none" {
+		t.Fatalf("unexpected wire refusal: code=%q reason=%q delivered=%q data=%s",
+			re.Code, undeliveredbg.ErrReason(wireErr), callerror.Delivered(wireErr), re.Data)
+	}
+
+	// Simulate an N-1 manager (origin/main before this PR): it recognizes CodeAssistantStartFailed
+	// as a retryable startup refusal (FailureNotNow) and StartupRefused==true, and does NOT know
+	// ReasonCodexHomeMismatch or CodeCodexHomeMismatch.
+	nMinus1StartupRefused := func(delivered, code, reason string) bool {
+		if delivered != "none" {
+			return false
+		}
+		switch code {
+		case assistantwire.CodeAssistantStartFailed, assistantwire.CodeCodexWriterBusy, proto.CodeClaudeMissing, proto.CodeLauncherMissing:
+			return true
+		case assistantwire.CodeConversationBusy:
+			return reason == "runner_still_running" || reason == "runner_retire_timeout"
+		default:
+			return false
+		}
+	}
+	nMinus1Classify := func(err error) int {
+		// Strip the unknown additive reason field to exercise exact N-1 manager classification
+		// (recognizes CodeAssistantStartFailed, does not recognize ReasonCodexHomeMismatch or CodeCodexHomeMismatch).
+		var raw *rpc.Error
+		if errors.As(err, &raw) && raw.Code == assistantwire.CodeCodexHomeMismatch {
+			// On N-1, an unknown top-level code falls all the way to FailureRefused.
+			return supervisequeue.ClassifyRelayFailure(&rpc.Error{Code: "unknown_future_code", Message: raw.Message, Data: raw.Data},
+				"unknown_future_code", true, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+		}
+		stripped := &rpc.Error{
+			Code:    raw.Code,
+			Message: raw.Message,
+			Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+		}
+		code, coded := supervisequeue.ErrorCode(stripped)
+		return supervisequeue.ClassifyRelayFailure(stripped, code, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+	}
+
+	// Direction 1: New node -> N-1 manager.
+	// The relay stays queued (Paced / FailureNotNow, never terminal FailureRefused), nothing is
+	// mistaken for delivered, and StartupRefused==true preserves conversation_inputs.payload.
+	n1Class := nMinus1Classify(wireErr)
+	if n1Class == supervisequeue.FailureRefused || !supervisequeue.Paced(n1Class) || n1Class != supervisequeue.FailureNotNow {
+		t.Fatalf("new node -> N-1 manager: class=%d, want paced FailureNotNow (%d), never FailureRefused (%d)",
+			n1Class, supervisequeue.FailureNotNow, supervisequeue.FailureRefused)
+	}
+	if !nMinus1StartupRefused(callerror.Delivered(wireErr), re.Code, undeliveredbg.ErrReason(wireErr)) {
+		t.Fatal("new node -> N-1 manager: StartupRefused=false, would clear conversation_inputs.payload")
+	}
+	if !supervisequeue.SendNotTaken(wireErr, n1Class, re.Code, assistantwire.CodeMachineOffline) || !logicalhistory.LogicalNotTaken(wireErr) {
+		t.Fatal("new node -> N-1 manager: refusal must prove non-delivery")
+	}
+
+	// Anti-vacuity contrast: a raw new top-level code would break N-1 managers.
+	rawNewCode := &rpc.Error{
+		Code: assistantwire.CodeCodexHomeMismatch,
+		Data: json.RawMessage(`{"delivered":"none","retryable":false}`),
+	}
+	if got := nMinus1Classify(rawNewCode); got != supervisequeue.FailureRefused {
+		t.Fatalf("anti-vacuity: N-1 classify of unknown top-level code = %d, want FailureRefused", got)
+	}
+	if nMinus1StartupRefused("none", rawNewCode.Code, "") {
+		t.Fatal("anti-vacuity: N-1 StartupRefused should not recognize unknown top-level code")
+	}
+
+	// Direction 2: New node -> New manager.
+	// Normalizes to paused setup refusal codex_home_mismatch (FailureSetup, PausedWait) and StartupRefused==true.
+	code, coded := supervisequeue.ErrorCode(wireErr)
+	newClass := supervisequeue.ClassifyRelayFailure(wireErr, code, coded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+	if newClass != supervisequeue.FailureSetup {
+		t.Fatalf("new node -> new manager: class=%d, want FailureSetup (%d)", newClass, supervisequeue.FailureSetup)
+	}
+	held := supervisequeue.HeldCode(wireErr)
+	if held != assistantwire.CodeCodexHomeMismatch || !supervisequeue.PausedSetupCode(held) {
+		t.Fatalf("new node -> new manager: HeldCode=%q PausedSetupCode=%v, want %q/true",
+			held, supervisequeue.PausedSetupCode(held), assistantwire.CodeCodexHomeMismatch)
+	}
+	if !convswitch.StartupRefused(callerror.Delivered(wireErr), code, undeliveredbg.ErrReason(wireErr)) {
+		t.Fatal("new node -> new manager: StartupRefused=false, want true")
+	}
+
+	// Direction 3: N-1 node (plain CodeAssistantStartFailed without reason) -> New manager.
+	// Stays non-paused FailureNotNow and preserves StartupRefused==true.
+	legacyNodeErr := &rpc.Error{
+		Code:    assistantwire.CodeAssistantStartFailed,
+		Message: "Codex did not attest the expected home",
+		Data:    json.RawMessage(`{"delivered":"none"}`),
+	}
+	legacyCode, legacyCoded := supervisequeue.ErrorCode(legacyNodeErr)
+	legacyClass := supervisequeue.ClassifyRelayFailure(legacyNodeErr, legacyCode, legacyCoded, "switching", assistantwire.CodeMachineOffline, assistantwire.CodeNodeClosed)
+	if legacyClass != supervisequeue.FailureNotNow || supervisequeue.PausedSetupCode(supervisequeue.HeldCode(legacyNodeErr)) {
+		t.Fatalf("N-1 node -> new manager: class=%d held=%q, want non-paused FailureNotNow", legacyClass, supervisequeue.HeldCode(legacyNodeErr))
+	}
+	if !convswitch.StartupRefused(callerror.Delivered(legacyNodeErr), legacyCode, undeliveredbg.ErrReason(legacyNodeErr)) {
+		t.Fatal("N-1 node -> new manager: StartupRefused=false, want true")
+	}
 }

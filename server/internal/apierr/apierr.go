@@ -1046,6 +1046,8 @@ var rpcFailureKeys = map[string]string{
 // The data's detail, engine (an id, named by proto.EngineNames), seconds, program and max fill the words (reasonArgs).
 var reasonKeys = map[string]map[string]string{
 	"agent_busy": {"terminal_changed": "rpc-errors.agent_busy_terminal_changed"},
+	// Codex resume CODEX_HOME mismatch sent on assistant_start_failed for N-1 rolling-upgrade compatibility.
+	assistantwire.CodeAssistantStartFailed: {assistantwire.ReasonCodexHomeMismatch: "rpc-errors.codex_home_mismatch"},
 	// an Antigravity send whose Persona tools did not load because agy could not reach Google (#31745)
 	proto.CodeAgyMCPUnavailable: {"google_unreachable": "rpc-errors.agy_google_unreachable"},
 	// a model or thinking effort change (each effort is a model variant) while Antigravity replies (#37054)
@@ -1464,6 +1466,9 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	switch code {
 	case "assistant_launcher_profile_switch", "assistant_model_unresolved", "codex_default_model_unavailable", assistantwire.CodeCodexHomeMismatch, "assistant_service_tier_start_only", "assistant_service_tier_unsupported", "assistant_service_tier_refused":
 		// The native diagnostic is not a person-facing instruction; the stable, translated refusal says what to do.
+		return
+	}
+	if code == assistantwire.CodeAssistantStartFailed && body["reason"] == assistantwire.ReasonCodexHomeMismatch {
 		return
 	}
 	if _, hasDetail := body["detail"]; !hasDetail && original != body["error"] {

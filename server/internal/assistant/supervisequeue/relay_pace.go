@@ -132,6 +132,9 @@ func HeldCode(err error) string {
 	if raw == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired {
 		return codeSwitchRequired
 	}
+	if isCodexHomeMismatchReason(err, raw) {
+		return assistantwire.CodeCodexHomeMismatch
+	}
 	return cmp.Or(SetupErrorCode(err), "internal")
 }
 

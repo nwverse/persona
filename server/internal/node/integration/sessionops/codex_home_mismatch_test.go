@@ -179,18 +179,19 @@ func TestCodexAssistantResumeHomeMismatchRefusal(t *testing.T) {
 			"origin":       "user",
 			"origin_known": true,
 		})
-		if mismatch.code != assistantwire.CodeCodexHomeMismatch {
-			t.Fatalf("mismatch code = %q (reply=%+v), want %q", mismatch.code, mismatch, assistantwire.CodeCodexHomeMismatch)
+		if mismatch.code != assistantwire.CodeAssistantStartFailed {
+			t.Fatalf("mismatch code = %q (reply=%+v), want %q", mismatch.code, mismatch, assistantwire.CodeAssistantStartFailed)
 		}
 		var data struct {
+			Reason    string `json:"reason"`
 			Delivered string `json:"delivered"`
 			Retryable *bool  `json:"retryable"`
 		}
 		if err := json.Unmarshal([]byte(mismatch.data), &data); err != nil {
 			t.Fatalf("unmarshal mismatch data %q: %v", mismatch.data, err)
 		}
-		if data.Delivered != "none" || data.Retryable == nil || *data.Retryable {
-			t.Fatalf("mismatch data = %s, want delivered=none retryable=false", mismatch.data)
+		if data.Reason != assistantwire.ReasonCodexHomeMismatch || data.Delivered != "none" || data.Retryable == nil || *data.Retryable {
+			t.Fatalf("mismatch data = %s, want reason=%s delivered=none retryable=false", mismatch.data, assistantwire.ReasonCodexHomeMismatch)
 		}
 		for _, secret := range []string{homeA, homeB, filepath.Base(homeB)} {
 			if strings.Contains(mismatch.message, secret) || strings.Contains(mismatch.data, secret) {

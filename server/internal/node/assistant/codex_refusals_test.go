@@ -20,18 +20,19 @@ func TestCodexHomeMismatchRefusal(t *testing.T) {
 			if !errors.As(err, &re) {
 				t.Fatalf("err = %T %v, want *rpc.Error", err, err)
 			}
-			if re.Code != assistantwire.CodeCodexHomeMismatch {
-				t.Fatalf("code = %q, want %q", re.Code, assistantwire.CodeCodexHomeMismatch)
+			if re.Code != assistantwire.CodeAssistantStartFailed {
+				t.Fatalf("code = %q, want %q", re.Code, assistantwire.CodeAssistantStartFailed)
 			}
 			var data struct {
+				Reason    string `json:"reason"`
 				Delivered string `json:"delivered"`
 				Retryable *bool  `json:"retryable"`
 			}
 			if err := json.Unmarshal(re.Data, &data); err != nil {
 				t.Fatalf("unmarshal data %q: %v", re.Data, err)
 			}
-			if data.Delivered != "none" || data.Retryable == nil || *data.Retryable {
-				t.Fatalf("data = %s, want delivered=none retryable=false", re.Data)
+			if data.Reason != assistantwire.ReasonCodexHomeMismatch || data.Delivered != "none" || data.Retryable == nil || *data.Retryable {
+				t.Fatalf("data = %s, want reason=%s delivered=none retryable=false", re.Data, assistantwire.ReasonCodexHomeMismatch)
 			}
 			want := i18n.T(lang, "rpc-errors.codex_home_mismatch")
 			if re.Message != want || strings.Contains(re.Message, "{") || strings.Contains(re.Message, "/") {

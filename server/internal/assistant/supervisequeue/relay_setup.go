@@ -134,10 +134,14 @@ func UnavailableSetupCode(err error) string {
 	return ""
 }
 
-// SetupErrorCode returns err's explicit RPC/bus code, falling back to UnavailableSetupCode when the
-// failure carries no code or generic "internal".
+// SetupErrorCode returns err's explicit RPC/bus code, normalizing additive setup reasons
+// (such as CodeAssistantStartFailed with ReasonCodexHomeMismatch) and falling back to
+// UnavailableSetupCode when the failure carries no code or generic "internal".
 func SetupErrorCode(err error) string {
 	code, _ := ErrorCode(err)
+	if isCodexHomeMismatchReason(err, code) {
+		return assistantwire.CodeCodexHomeMismatch
+	}
 	if code == "" || code == "internal" {
 		if derived := UnavailableSetupCode(err); derived != "" {
 			return derived
