@@ -937,6 +937,13 @@ limits concurrent probes to two and never resumes or resends a prompt. An unavai
 the existing session state unchanged. When the CLI streams only a generic execution error with its native warning
 prefix, the companion reports an unclassified failure without replaying the request.
 
+An answer given in Persona to a Desktop card (a permission, a question, a plan) goes to the exact trajectory and step
+that asked, after the companion has read both again. Desktop keeps the whole turn running while a step waits for the
+user, on the trajectory and on the conversation, so "running" alone does not mean that it has moved on. Desktop also
+answers without an error to a call it ignores, so the companion reads the step back. An answer that could not be sent is
+asked once more on a card that says so. After a second failure, or when Desktop accepted the answer and the step still
+waits, the card stays as one to read (`terminal_only`) that says to answer in Desktop (`integrations/antigravity/src/desktop-answers.ts`).
+
 The built-in supervisor yields cleanly whenever an external `antigravity-desktop` companion is already
 connected or connects later (draining pending calls before handing over, with no duplicate processes or
 sessions), and resumes automatically if the manual companion disconnects while Antigravity Desktop is still
@@ -949,8 +956,8 @@ conversations, watches exported transcript items, starts new conversations throu
 and `session.start`), forwards text replies and settled interrupts, and supports native `rename`,
 `archive`, and `unarchive` controls through `ConversationService/UpdateConversation`.
 Desktop-UI-created conversations without an initialized configuration still require an initial turn
-in the desktop app so replies can reuse their model and tool configuration, and approvals stay in
-Antigravity Desktop. The desktop and CLI companions can run together. Override the desktop data
+in the desktop app so replies can reuse their model and tool configuration. The desktop and CLI
+companions can run together. Override the desktop data
 directory with `--desktop-dir` (or `ANTIGRAVITY_APP_DATA_DIR`), the Persona runtime socket with
 `--socket`, or the runtime identity and default model with `--runtime`, `--launcher`, `--display-name`,
 `--instance`, and `--model` (pass `--parent-stdin` when supervised over stdin). The desktop RPC

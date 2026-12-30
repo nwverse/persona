@@ -1,3 +1,4 @@
+import { afterFailure, answerTaken, cardAfter, heldByTurn } from "./desktop-answers.js"
 import { desktopErrorReader, desktopInputTail } from "./desktop-errors.js"
 import{createHash,randomBytes}from"node:crypto";import{constants,existsSync,readFileSync,statSync}from"node:fs";import{open,readdir}from"node:fs/promises";import{createConnection}from"node:net";import{request}from"node:http";import{homedir}from"node:os";import{basename,join,resolve}from"node:path";import{pathToFileURL}from"node:url";import{setTimeout as delay}from"node:timers/promises";import{createRuntime,interactionId,page,RpcError,snippet,summaryOf}from"../../runtime-sdk/index.js";import{cleanUserText,completedReply,hydrateExternalSizesAsync,lookupCachedItem,mapElicitationAnswer,mapPermissionToolCall,protectBrainDir,readTranscriptAsync,stepsMaxSeq,stepsToItemsAsync,transcriptVersion,verifiedTranscriptVersion,workspacePathOf}from"./map.js";import{EFFORT_SUFFIX,mapModels}from"./models.js";import{desktopDiskMs,historyMs,scanBrainIds}from"./history.js";import{createSummaryStateStore,summaryStamp,isAgentIntroducedHead,resolveEffectiveContextWindow}from"./summary-db.js";const prefix="desktop-agy-",uuid=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i,RUNTIME_ID_RE=/^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/,LAUNCHER_RE=/^[A-Za-z_][A-Za-z0-9_-]{0,127}$/,ENUM_MODEL_RE=/^MODEL_[A-Z0-9_]+$/,EFFORTS=["low","medium","high","xhigh","max"],AUTO_ALIASES=[{id:"pro",name:"Antigravity Pro (Auto)"},{id:"flash",name:"Antigravity Flash (Auto)"},{id:"flash_lite",name:"Antigravity Flash Lite (Auto)"}],RETRY_CODES=new Set(["ECONNREFUSED","ECONNRESET","EPIPE"]),SKIP_HUB_ERR=new Set(["ENOENT","ELOOP","EISDIR","EACCES","EPERM","EOPNOTSUPP","ENXIO"]),label="Antigravity Desktop",PROBE_TAG="persona-probe",PROD_UI_VERBOSITY="CLIENT_TRAJECTORY_VERBOSITY_PROD_UI",DEBUG_UI_VERBOSITY="CLIENT_TRAJECTORY_VERBOSITY_DEBUG_UI",MAX_LISTED_TRANSCRIPTS=256,EMPTY_LISTED={toSeq:0,lastText:"",usage:{},turnError:void 0,hints:{cwd:"",parentId:"",prompt:""},lastReplyDone:!1,waitingSteps:[],firstWaitingIndex:-1,maxStepIndex:-1,stepCount:0,subHead:!1},isTooLargeError=err=>/too large|message larger than max/i.test(err?.message||""),isSideQuestionError=err=>/CORTEX_TRAJECTORY_TYPE_SIDE_QUESTION|trajectory is not a conversation/i.test(err?.message||""),trim=v=>typeof v=="string"?v.trim():"",validModelId=v=>{const id=trim(v);return!id||id[0]==="<"&&id.endsWith(">")||ENUM_MODEL_RE.test(id)?"":id},setBounded=(map,key,value,limit)=>{for(map.delete(key),map.set(key,value);map.size>limit;)map.delete(map.keys().next().value)};async function findHub(dir,signal){const def=join(homedir(),".gemini","antigravity"),dirs=dir===undefined?[def,join(homedir(),".gemini","antigravity-ide")]:[dir];let live,mtime=-1;for(const base of dirs){signal?.throwIfAborted();const folder=join(base,"daemon");let files;try{files=await readdir(folder)}catch(error){if(error.code==="ENOENT")continue;throw error}for(const file of files.filter(name=>/^hub_\d+\.json$/.test(name))){signal?.throwIfAborted();const handle=await open(join(folder,file),constants.O_RDONLY|(constants.O_NOFOLLOW||0)|(constants.O_NONBLOCK||0)).catch(error=>{if(!SKIP_HUB_ERR.has(error?.code))throw error});if(!handle)continue;let d,stat;try{stat=await handle.stat();if(!stat.isFile()||typeof process.getuid==="function"&&(stat.uid!==process.getuid()||stat.mode&63)||stat.size>16384)continue;d=JSON.parse(await handle.readFile("utf8"))}catch{continue}finally{await handle.close()}if(!d||typeof d!=="object"||Array.isArray(d)||!Number.isSafeInteger(d.pid)||d.pid<=0||!Number.isInteger(d.httpPort)||d.httpPort<1||d.httpPort>65535||file!==`hub_${d.httpPort}.json`||typeof d.csrfToken!=="string"||!d.csrfToken)continue;try{process.kill(d.pid,0)}catch(error){if(error.code==="ESRCH")continue;if(error.code!=="EPERM")throw error}const alive=await new Promise(resolve=>{const socket=createConnection({host:"127.0.0.1",port:d.httpPort,signal}),done=ok=>{socket.destroy(),resolve(ok)};socket.setTimeout(300),socket.once("connect",()=>done(!0)),socket.once("error",()=>done(!1)),socket.once("timeout",()=>done(!1))});if(alive&&(!live||stat.mtimeMs>mtime||stat.mtimeMs===mtime&&d.httpPort>live.httpPort))live={...d,dir:base},mtime=stat.mtimeMs}}return live}function imageItems(images){return Array.isArray(images)?images.map(image=>{const mimeType=trim(image.mime||image.mimeType||image.mime_type||image.media_type)||"image/png";return{media:{mimeType,...image.data?{inlineData:image.data}:{uri:pathToFileURL(resolve(image.path)).href}}}}):[]}function postJson(hub,path,headers,body,method,timeoutMs=15e3,signal=AbortSignal.timeout(timeoutMs)){return new Promise((resolve,reject)=>{let settled=!1;const done=(fn,v)=>{settled||(settled=!0,fn(v))},req=request({hostname:"127.0.0.1",port:hub.httpPort,method:"POST",agent:!1,path,headers:{"content-type":"application/json",...headers},signal},res=>{const chunks=[];let bytes=0;res.on("error",err=>done(reject,err)),res.on("data",chunk=>{if(settled)return;if(bytes+=chunk.length,bytes>16777216){const err=new Error("Desktop RPC response is too large");done(reject,err),req.destroy(err);return}chunks.push(chunk)}),res.on("end",()=>{if(settled)return;if(!res.complete)return done(reject,new Error(`Antigravity ${method} response truncated`));const text=Buffer.concat(chunks).toString("utf8");if(res.statusCode!==200){let detail="",connectCode="";try{const p=JSON.parse(text),msg=trim(p?.message);msg&&(detail=`: ${msg.slice(0,200)}`);connectCode=trim(p?.code).toLowerCase()}catch{}const err=new Error(`Antigravity ${method} returned HTTP ${res.statusCode}${detail}`);err.httpStatus=res.statusCode;if(connectCode)err.connectCode=connectCode;return done(reject,err)}try{const parsed=text.trim()?JSON.parse(text):{};if(parsed===null||typeof parsed!="object")return done(reject,new Error(`Antigravity ${method} returned non-object JSON`));done(resolve,parsed)}catch(err){done(reject,err)}}),res.on("close",()=>{settled||res.complete||done(reject,new Error(`Antigravity ${method} response truncated`))})});req.on("error",err=>done(reject,err)),req.end(JSON.stringify(body??{}))})}const rpc=(hub,method,body,timeoutMs=15e3,signal)=>postJson(hub,"/exa.language_server_pb.LanguageServerService/"+method,{"x-codeium-csrf-token":hub.csrfToken},body,method,timeoutMs,signal),conversationRpc=(hub,method,body,timeoutMs=25e3,signal)=>postJson(hub,"/product.v1.ConversationService/"+method,{"connect-protocol-version":"1","x-antigravity-csrf-token":hub.csrfToken},body,method,timeoutMs,signal);function extractModelEntries(res){const entries=[];let defaultId="";const rawModels=Array.isArray(res)?res:Array.isArray(res?.models)?res.models:[];for(const item of rawModels){const id=validModelId(item?.id??item?.modelId??item?.model);id&&(entries.push({id,name:trim(item?.displayName)||trim(item?.label)||trim(item?.name)||id}),!defaultId&&(item?.default===!0||item?.isDefault===!0)&&(defaultId=id))}if(!entries.length&&Array.isArray(res?.clientModelConfigs)){const preferred=validModelId(res?.defaultOverrideModelConfig?.modelOrAlias?.alias??res?.defaultOverrideModelConfig?.modelOrAlias?.model);for(const cfg of res.clientModelConfigs){const id=validModelId(cfg?.id??cfg?.modelId??cfg?.modelOrAlias?.alias??cfg?.modelOrAlias?.model);id&&(entries.push({id,name:trim(cfg?.label)||trim(cfg?.name)||id}),!defaultId&&(cfg?.default===!0||cfg?.isDefault===!0||preferred&&id===preferred)&&(defaultId=id))}}return defaultId||(defaultId=validModelId(res?.defaultModel)),{entries,defaultId}}function resolveModel(requestedModel,requestedEffort,catalog,fallbackDefault=""){catalog=Array.isArray(catalog)?catalog:[];const raw=trim(requestedModel),effort=trim(requestedEffort).toLowerCase(),ids=new Set(catalog.map(m=>m.id));let resolved=raw?catalog.find(m=>m.id===raw||m.name.toLowerCase()===raw.toLowerCase())?.id||raw:fallbackDefault||catalog.find(m=>m.default)?.id||"";if(resolved&&EFFORTS.includes(effort)){const[base,existing]=resolved.split(EFFORT_SUFFIX),candidate=`${existing?base:resolved}-${effort}`;(ids.has(candidate)||!ids.size&&existing)&&(resolved=candidate)}return resolved}const CONTEXT_ENV_RE=/^Content of persona-context:\/\/[^\s<>]+:\r?\n<persona-context(?:\s[^>]*)?>(?:(?!<\/persona-context>)[\s\S])*<\/persona-context>$/,CONTEXT_TAG_WRAP_RE=/^<persona-context(?:\s[^>]*)?>(?:(?!<\/persona-context>)[\s\S])*<\/persona-context>$/,wrapContext=(uri,body)=>{const t=body.trim();return CONTEXT_ENV_RE.test(t)?t:`Content of persona-context:///${uri}:
 ${CONTEXT_TAG_WRAP_RE.test(t)?t:`<persona-context>
@@ -322,12 +323,15 @@ function clearWaiting(cascadeId) {
 }
 function clearAllWaiting() {
   for (const id of new Set([...waitingPending.keys(), ...waitingAsks.keys()])) clearWaiting(id)
+  undelivered.clear()
 }
 
 const isNonIdleTerminalTraj = s => TERMINAL_TRAJ.has(s) && s !== "CASCADE_RUN_STATUS_IDLE"
 const hasWaitingSummaryOf = t => !isNonIdleTerminalTraj(t?.status) && (isWaitingTrajStatus(t?.status) || (isArr(t?.waitingSteps) && t.waitingSteps.some(r => waitingStep(unwrapStep(r)))))
+// What became of the last answer to a request that Desktop did not take, by the request.
+const undelivered = new Map()
 const evKeyOf = (low, trajId, stepIndex, fp) => `${low}\0${trajId}\0${stepIndex}\0${fp}`
-const clearAskEvidence = low => { const pfx = `${low}\0`; for (const k of [...askEvidence.keys()]) if (k.startsWith(pfx)) askEvidence.delete(k) }
+const clearAskEvidence = low => { const pfx = `${low}\0`; for (const m of [askEvidence, undelivered]) for (const k of [...m.keys()]) if (k.startsWith(pfx)) m.delete(k) }
 function obsSumEvidenceFor(traj, stepIndex, fp) {
   let indexedHit = false, unindexedHit = false, indexedConflict = false
   const rows = isArr(traj?.waitingSteps) ? traj.waitingSteps : null
@@ -649,7 +653,7 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
       if (tr && (tr.trajectoryId || te[0]) !== trajectoryId) return false
       if (!fromLocal && !tr) return false
       if (hasBadTrajMeta(tr)) return false
-      const trajDisallowed = t => !!t && ((TERMINAL_TRAJ.has(t.status) && !(wasIdle && t.status === "CASCADE_RUN_STATUS_IDLE")) || (wasWaiting && !isWaitingTrajStatus(t.status)) || (wasNonRunning && isRunningStatus(void 0, t.status)))
+      const trajDisallowed = t => !!t && ((TERMINAL_TRAJ.has(t.status) && !(wasIdle && t.status === "CASCADE_RUN_STATUS_IDLE")) || (wasWaiting && !isWaitingTrajStatus(t.status)) || (wasNonRunning && isRunningStatus(void 0, t.status)) || t.status === "CASCADE_RUN_STATUS_CANCELING")
       if (trajDisallowed(tr)) return false
       const checkSumHit = ws => {
         if (!isArr(ws)) return { ok: true, indexedMatched: false, unindexedMatched: false, nonEmpty: false }
@@ -696,7 +700,7 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
         if (askBlocked()) return { ok: false, conv: null }
         if (r2 !== null) {
           const c2 = r2?.conversation ?? r2
-          if (!convMatchesId(c2, low) || isExcludedConv(c2) || isRunningStatus(c2?.state?.runState, void 0)) return { ok: false, conv: null }
+          if (!convMatchesId(c2, low) || isExcludedConv(c2) || (isRunningStatus(c2?.state?.runState, void 0) && !heldByTurn(c2.state.runState, tr?.status, wasNonRunning))) return { ok: false, conv: null }
           return { ok: true, conv: c2 }
         }
         return { ok: true, conv: null }
@@ -741,8 +745,9 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
         const p1 = lm1 && waitingStep(lm1.step) ? desktopCard(lm1.step) : null
         if (askBlocked() || !p1 || promptFingerprint(p1) !== fp) return false
       }
+      const convMoved = c => !!(rc1.conv && c && (convMs(c) !== convMs(rc1.conv) || c.state?.runState !== rc1.conv.state?.runState))
       const rc2 = await checkConvLive(h)
-      if (!rc2.ok || (rc1.conv && rc2.conv && convMs(rc2.conv) !== convMs(rc1.conv))) return false
+      if (!rc2.ok || convMoved(rc2.conv)) return false
       const checkTrajFollowup = (prevT, prevSum, trsObj) => {
         const teN = trsObj ? findTraj(trsObj, cascadeId, low) : null, trN = teN?.[1]
         if (trN && (trN.trajectoryId || teN[0]) !== trajectoryId) return null
@@ -768,7 +773,7 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
       if (askBlocked()) return false
       if (!checkTrajFollowup(f2.tr, f2.sum, trs3)) return false
       const rc3 = await checkConvLive(h)
-      if (!rc3.ok || (rc1.conv && rc3.conv && convMs(rc3.conv) !== convMs(rc1.conv))) return false
+      if (!rc3.ok || convMoved(rc3.conv)) return false
       return !askBlocked()
     }
     if (!isClosing(low)) for (const [stepIndex, step] of observed) {
@@ -809,7 +814,16 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
       }
       const entry = { controller, trajectoryId, fromLocal: rec.fromLocal, stepOff: rec.stepOff, id, kind: prompt.card.kind, fp, retry: false, status: "pending", profileGen: startProfile, cancelGen: startCancelGen, blockedByClose: false, wasWaiting: rec.wasWaiting, wasNonRunning: rec.wasNonRunning, wasIdle: rec.wasIdle, obsIndexedHit: rec.obsIndexedHit, obsUnindexedHit: rec.obsUnindexedHit, evEpoch: rec.epoch || 0 }
       asks.set(stepIndex, entry)
-      void rt.ask({ id, session_id, ...prompt.card }, { signal }).then(reply => {
+      const failKey = `${evKey}\0${rec.epoch || 0}`, lastFailure = undelivered.get(failKey), shown = cardAfter(prompt.card, lastFailure)
+      // The answer is lost to the user unless the next card says so; that card is the last one they can answer here.
+      const failed = (why, sent = false) => {
+        if (!signal.aborted) {
+          setBounded(undelivered, failKey, afterFailure(lastFailure, sent), 512)
+          log?.(`persona: a Desktop card's answer was not delivered: ${why}`)
+        }
+        abortOrDeferAsk()
+      }
+      void rt.ask({ id, session_id, ...shown.card }, { signal }).then(reply => {
         if (signal.aborted || askBlocked()) return abortOrDeferAsk()
         const current = asks.get(stepIndex), mine = current?.controller === controller
         if (reply?.unavailable) {
@@ -820,8 +834,8 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
           if (mine) current.status = "dismissed"
           return
         }
-        if (reply.pending) return
-        const answer = prompt.answer(reply)
+        if (reply.pending || lastFailure === "there") return
+        const answer = prompt.answer(shown.restore(reply))
         if (!answer) return
         return withHub(async h => {
           if (signal.aborted || askBlocked() || !hubProfileMatches(h, startBase)) return abortOrDeferAsk()
@@ -846,23 +860,34 @@ async function refreshWaiting(hub, cascadeId, traj, listed, active, hubCascadeId
             const ev = snapOf(cur)
             if (ev.withdrawn) return abortOrDeferAsk()
             const ok = await confirmAskLive(h, stepIndex, fp, ev)
-            if (!ok || signal.aborted || askBlocked() || !hubProfileMatches(h, startBase)) return abortOrDeferAsk()
+            if (signal.aborted || askBlocked() || !hubProfileMatches(h, startBase)) return abortOrDeferAsk()
+            if (!ok) return failed("Desktop no longer shows the request as it was asked")
             const cur2 = asks.get(stepIndex)
             if (cur2?.controller !== controller) return
             const ev2 = snapOf(cur2)
             if (ev2.withdrawn) return abortOrDeferAsk()
             if (sameEv(ev, ev2)) { verified = true; break }
           }
-          if (!verified) return abortOrDeferAsk()
+          if (!verified) return failed("the request kept changing")
           if (mine) current.status = "answered"
-          return call(h, "HandleCascadeUserInteraction", {
+          await call(h, "HandleCascadeUserInteraction", {
             cascadeId: hubCascadeId, interaction: { trajectoryId, stepIndex, [prompt.key]: answer },
           })
-        }, { pinProfile: true })
-      }).catch(error => {
-        abortOrDeferAsk()
-        if (!signal.aborted) log?.(error.message)
-      })
+          return h
+        }, { pinProfile: true }).then(async h => {
+          if (!h || signal.aborted) return
+          const taken = await answerTaken(async () => {
+            const steps = (await fetchTrajSteps(h, hubCascadeId, stepIndex))?.steps
+            if (!isArr(steps)) throw new Error("no steps")
+            const row = steps.find((r, i) => stepIdxStrict(r, stepIndex + i) === stepIndex)
+            if (!row) throw new Error("no such step")
+            const step = unwrapStep(row), p = waitingStep(step) ? desktopCard(step) : null
+            return !!p && promptFingerprint(p) === fp
+          }, { ms: interruptTimeoutMs, everyMs: interruptPollMs, signal })
+          if (taken) undelivered.delete(failKey)
+          if (taken === false) failed("Desktop accepted it and the step still waits", true)
+        })
+      }).catch(error => failed(error.message))
     }
     if (asks.size) waitingAsks.set(cascadeId, asks)
     else waitingAsks.delete(cascadeId)
