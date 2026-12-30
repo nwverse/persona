@@ -831,6 +831,26 @@ func TestPrepareCallMarksLedgerFallbackCardOwnerOnly(t *testing.T) {
 		t.Fatal("non-ledger write policy must not set PreparedAction.OwnerOnly() = true")
 	}
 	notePrep.Release()
+	if !r.IsLedgerAction(exUpsert) || r.IsLedgerAction(exNote) {
+		t.Fatalf("IsLedgerAction(%s)=%v, IsLedgerAction(%s)=%v, want true/false", exUpsert, r.IsLedgerAction(exUpsert), exNote, r.IsLedgerAction(exNote))
+	}
+}
+
+func TestPrepareCallMarksLedgerCallerRoleAuditFallbackOwnerOnly(t *testing.T) {
+	c := newPolicyFake()
+	rules := []Rule{{Connector: "example", Action: exUpsert, Decision: Allow, CallerRoles: []string{"lead"}}}
+	r, _ := registryWith(t, c, rules)
+	r.SetSent(nil, func(context.Context, CallerRoleAudit) bool { return false })
+
+	ctx := WithCallContext(WithOwnerCaller(context.Background()), CallContext{ConversationID: "priv-1", CallerRoles: []string{"lead"}})
+	prep, imm := r.PrepareCall(ctx, exUpsert, json.RawMessage(`{"book":"shared","slug":"r1"}`))
+	if imm != nil || prep == nil {
+		t.Fatalf("PrepareCall(caller_roles audit failure) = (%v, %+v), want prepared card fallback", prep, imm)
+	}
+	if !prep.OwnerOnly() {
+		t.Fatal("ledger caller_roles audit fallback card must set PreparedAction.OwnerOnly() = true")
+	}
+	prep.Release()
 }
 
 func TestPreparedActionReleaseWakesBatchWaitersWithoutFalseDecline(t *testing.T) {

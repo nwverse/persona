@@ -656,6 +656,20 @@ func (p *PreparedAction) ThroughSummary() string { return p.through.Summary }
 // the calling conversation).
 func (p *PreparedAction) OwnerOnly() bool { return p != nil && p.ownerOnly }
 
+// IsLedgerAction reports whether name is currently offered by a connector whose
+// manifest declares a hub-guarded ledger write policy for it.
+func (r *Registry) IsLedgerAction(name string) bool {
+	if r == nil {
+		return false
+	}
+	c := r.Owner(name)
+	if c == nil {
+		return false
+	}
+	wp, ok := c.Manifest().WritePolicyFor(name)
+	return ok && wp.Ledger != ""
+}
+
 // Detach releases any concurrent calls waiting on an open batch card while keeping the card
 // eligible to grant the batch once the owner later approves it.
 func (p *PreparedAction) Detach() {

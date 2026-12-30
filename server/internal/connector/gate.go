@@ -552,9 +552,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		// The ledger's content stays in the hub, so the outbound privacy review is not asked for it; a batch's may
 		// leave, so a review that asks keeps each write on its own card.
 		w, hasPolicy := policyWrite{}, false
-		wp, declared := c.Manifest().WritePolicyFor(name)
-		ledgerCard := declared && wp.Ledger != ""
-		if declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
+		if _, declared := c.Manifest().WritePolicyFor(name); declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 			w, hasPolicy = policyFor(ctx, d, rule, c.Manifest(), name, args)
 		}
 		if hasPolicy {
@@ -612,7 +610,6 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, previewCheck, notice, clamped, desc)
 		if plan.needsCard {
 			plan.batch = batch
-			plan.ownerOnly = ledgerCard
 			return plan
 		}
 		if batch != nil {
@@ -714,7 +711,15 @@ confirmCard:
 	if notice != "" {
 		summary += "\n\n" + notice
 	}
-	return gatePlan{through: through, needsCard: true, summary: summary, preview: act.Preview, format: cardFormat(act.Format)}
+	wp, declared := c.Manifest().WritePolicyFor(name)
+	return gatePlan{
+		through:   through,
+		needsCard: true,
+		summary:   summary,
+		preview:   act.Preview,
+		format:    cardFormat(act.Format),
+		ownerOnly: declared && wp.Ledger != "",
+	}
 }
 
 // cardFormat is a connector's Action.Format as the card takes it: Markdown when it says so, literal text otherwise

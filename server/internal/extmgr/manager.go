@@ -757,7 +757,7 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if err := ctx.Err(); err != nil {
-		return approval.Outcome{}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
+		return approval.Outcome{CardRegistered: true}, fmt.Errorf("%w: %w", approval.ErrNotApplied, err)
 	}
 	if (!ix.ExpiresAt.IsZero() && !time.Now().Before(ix.ExpiresAt)) || r.Late || r.Cancel || r.Dismiss || (ix.Private && r.Remembered) {
 		return approval.Outcome{Text: op.Unanswered}, nil

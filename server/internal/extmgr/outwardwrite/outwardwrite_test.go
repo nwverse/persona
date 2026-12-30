@@ -204,58 +204,113 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 		unanswered = "Nobody answered the confirmation card on the phone (it was closed without a choice): samplebook_rule_import did not run."
 	)
 	for _, tc := range []struct {
-		name        string
-		outcomeText string
-		err         error
-		callerErr   error
-		offline     bool
-		wantKind    string
-		wantRelease bool
-		wantSubstr  string
-		forbidSub   string
+		name               string
+		outcomeText        string
+		err                error
+		callerErr          error
+		refusedWithoutCard bool
+		cardRegistered     bool
+		offline            bool
+		notApplied         bool
+		wantKind           string
+		wantRelease        bool
+		wantSubstr         string
+		forbidSubs         []string
 	}{
 		{
 			name:        "pre_card_error_never_reports_unanswered",
 			err:         errors.New("the operation was not applied: owner confirmation is required"),
+			notApplied:  true,
 			wantKind:    "",
 			wantRelease: true,
 			wantSubstr:  "No confirmation card was shown.",
-			forbidSub:   "Nobody answered the confirmation card",
+			forbidSubs:  []string{"Nobody answered the confirmation card"},
 		},
 		{
 			name:        "assistant_offline_reports_unavailable",
 			err:         errors.New("assistant offline"),
 			offline:     true,
+			notApplied:  true,
 			wantKind:    proto.ToolErrorUnavailable,
 			wantRelease: true,
 			wantSubstr:  "No confirmation card was shown.",
-			forbidSub:   "Nobody answered the confirmation card",
+			forbidSubs:  []string{"Nobody answered the confirmation card"},
 		},
 		{
-			name:        "caller_canceled_reports_withdrawn_unanswered",
+			name:           "post_approval_not_applied_after_card_does_not_claim_no_card_or_release",
+			err:            errors.New("the operation was not applied: payload changed"),
+			cardRegistered: true,
+			notApplied:     true,
+			wantKind:       "",
+			wantRelease:    false,
+			wantSubstr:     "did not run: the operation was not applied: payload changed.",
+			forbidSubs:     []string{"No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:           "post_approval_uncertain_preserves_outcome_text_and_never_releases",
+			outcomeText:    "Approval execution status is uncertain (executing); check destination before retrying.",
+			err:            errors.New("execution uncertain: durable approval state is executing"),
+			cardRegistered: true,
+			wantKind:       "",
+			wantRelease:    false,
+			wantSubstr:     "Approval execution status is uncertain",
+			forbidSubs:     []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:           "unwrapped_error_without_outcome_text_reports_uncertain_and_never_releases",
+			err:            errors.New("execution uncertain: durable approval state is failed"),
+			cardRegistered: true,
+			wantKind:       "",
+			wantRelease:    false,
+			wantSubstr:     "execution outcome is uncertain",
+			forbidSubs:     []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:               "refused_without_card_burst_never_reports_unanswered",
+			outcomeText:        "Card burst limit reached: confirmation request was refused.",
+			refusedWithoutCard: true,
+			wantKind:           "",
+			wantRelease:        true,
+			wantSubstr:         "Card burst limit reached",
+			forbidSubs:         []string{"Nobody answered"},
+		},
+		{
+			name:           "caller_canceled_after_registration_reports_withdrawn_unanswered",
+			err:            context.Canceled,
+			callerErr:      context.Canceled,
+			cardRegistered: true,
+			wantKind:       proto.ToolErrorUnanswered,
+			wantRelease:    false,
+			wantSubstr:     "withdrawn before anyone answered it",
+		},
+		{
+			name:        "caller_canceled_before_registration_reports_cancelled_without_card",
 			err:         context.Canceled,
 			callerErr:   context.Canceled,
-			wantKind:    proto.ToolErrorUnanswered,
-			wantRelease: false,
-			wantSubstr:  "withdrawn before anyone answered it",
+			wantKind:    "",
+			wantRelease: true,
+			wantSubstr:  "cancelled before a confirmation card was shown",
+			forbidSubs:  []string{"withdrawn", "Nobody answered"},
 		},
 		{
-			name:        "owner_declined_preserved",
-			outcomeText: denied + " Owner note: not now.",
-			wantKind:    proto.ToolErrorDeclined,
-			wantRelease: false,
-			wantSubstr:  denied,
+			name:           "owner_declined_preserved",
+			outcomeText:    denied + " Owner note: not now.",
+			cardRegistered: true,
+			wantKind:       proto.ToolErrorDeclined,
+			wantRelease:    false,
+			wantSubstr:     denied,
 		},
 		{
-			name:        "legitimate_unanswered_preserved",
-			outcomeText: unanswered,
-			wantKind:    proto.ToolErrorUnanswered,
-			wantRelease: false,
-			wantSubstr:  "Nobody answered the confirmation card",
+			name:           "legitimate_unanswered_preserved",
+			outcomeText:    unanswered,
+			cardRegistered: true,
+			wantKind:       proto.ToolErrorUnanswered,
+			wantRelease:    false,
+			wantSubstr:     "Nobody answered the confirmation card",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res, release := outwardwrite.ConnectorWaitResult(tool, tc.outcomeText, denied, unanswered, tc.err, tc.callerErr, tc.offline)
+			res, release := outwardwrite.ConnectorWaitResult(tool, tc.outcomeText, denied, unanswered, tc.err, tc.callerErr, tc.refusedWithoutCard, tc.cardRegistered, tc.offline, tc.notApplied)
 			if !res.IsError || res.ErrorKind != tc.wantKind || release != tc.wantRelease {
 				t.Fatalf("got (IsError=%v, Kind=%q, release=%v), want (true, %q, %v)", res.IsError, res.ErrorKind, release, tc.wantKind, tc.wantRelease)
 			}
@@ -263,8 +318,10 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 			if tc.wantSubstr != "" && !strings.Contains(text, tc.wantSubstr) {
 				t.Fatalf("text = %q, want substring %q", text, tc.wantSubstr)
 			}
-			if tc.forbidSub != "" && strings.Contains(text, tc.forbidSub) {
-				t.Fatalf("text = %q, must not contain %q", text, tc.forbidSub)
+			for _, forbid := range tc.forbidSubs {
+				if strings.Contains(text, forbid) {
+					t.Fatalf("text = %q, must not contain %q", text, forbid)
+				}
 			}
 		})
 	}

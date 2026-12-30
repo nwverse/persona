@@ -178,7 +178,8 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		Private:        d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
 		MessagePreview: meta.Preview,
 	}
-	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.OwnerOnly && !meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
+	ledgerOwnerOnly := h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())
+	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.OwnerOnly && !ledgerOwnerOnly && !meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {

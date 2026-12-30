@@ -64,7 +64,7 @@ func (b *Book) ReportAs(a *Prepared, status string) {
 
 // Refused ends a without a card.
 func (a *Prepared) Refused(r proto.Resolution) {
-	a.result, a.outcome = r, approvalops.Outcome{Text: r.Message}
+	a.result, a.outcome = r, approvalops.Outcome{Text: r.Message, RefusedWithoutCard: true}
 }
 
 // OneShot reports whether nobody is left to talk about a with.

@@ -204,22 +204,35 @@ func BuildAuditRow(
 
 // ConnectorWaitResult maps a connector prepared-approval wait that finished without running Apply
 // into the model-facing ToolResult and reports whether an open write-policy batch should be
-// released (no confirmation card was shown) rather than discarded as user-declined.
-func ConnectorWaitResult(name, outcomeText, denied, unanswered string, err, callerErr error, offline bool) (proto.ToolResult, bool) {
+// released (confirmed no confirmation card was shown and nothing ran) rather than discarded.
+func ConnectorWaitResult(name, outcomeText, denied, unanswered string, err, callerErr error, refusedWithoutCard, cardRegistered, offline, notApplied bool) (proto.ToolResult, bool) {
+	trimmed := strings.TrimSpace(outcomeText)
+	if err == nil && refusedWithoutCard {
+		msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: confirmation request was refused. No confirmation card was shown.", name))
+		return proto.TextResult(msg, true), true
+	}
 	if err != nil {
 		if callerErr != nil && errors.Is(err, callerErr) {
-			return proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-				Outcome: proto.OutcomeWithdrawn, Nothing: name + " did not run",
-			}), 0), false
+			if cardRegistered {
+				return proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+					Outcome: proto.OutcomeWithdrawn, Nothing: name + " did not run",
+				}), 0), false
+			}
+			return proto.TextResult(fmt.Sprintf("%s did not run: request was cancelled before a confirmation card was shown (%v).", name, err), true), true
 		}
-		msg := strings.TrimSpace(outcomeText)
-		if msg == "" {
-			msg = fmt.Sprintf("%s did not run: could not request confirmation (%v). No confirmation card was shown.", name, err)
+		if notApplied || offline {
+			if !cardRegistered {
+				msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: could not request confirmation (%v). No confirmation card was shown.", name, err))
+				if offline {
+					return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0), true
+				}
+				return proto.TextResult(msg, true), true
+			}
+			msg := cmp.Or(trimmed, fmt.Sprintf("%s did not run: %v.", name, err))
+			return proto.TextResult(msg, true), false
 		}
-		if offline {
-			return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0), true
-		}
-		return proto.TextResult(msg, true), true
+		msg := cmp.Or(trimmed, fmt.Sprintf("%s: the execution outcome is uncertain (%v). Check the current state before retrying; do not assume it applied or that nothing changed.", name, err))
+		return proto.TextResult(msg, true), false
 	}
 	if strings.HasPrefix(outcomeText, denied) {
 		return proto.ErrorResult(proto.ToolErrorDeclined, outcomeText, 0), false
