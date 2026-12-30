@@ -215,7 +215,7 @@
     },
     "reaction_triggers": {
       "title": "Reaction trigger rules",
-      "description": "Empty by default, which turns this off. Each rule names one Feishu reaction. When you put it on any message, yours or somebody else's, that message and what was said around it go privately to the assistant. Only reactions the signed-in account itself puts on after this sign-in count. Each reaction works once per message, also after you take it off and put it back on. Excluded chats never trigger. Answers are never sent to the chat the message is in, and the message gets no reaction from Persona. The first matching rule wins, up to 20. Results go to the Persona conversation chosen for the Feishu reactions channel.",
+      "description": "Empty by default, which turns this off. Each rule names one Feishu reaction. When you put it on any message, yours or somebody else's, that message and what was said around it go to the assistant on the same larkx channel and reply pipeline as /agent: Persona marks the target message in progress and replies back to that chat or topic as you (with the AI disclosure suffix, real @ mentions, and topic routing). Only reactions the signed-in account itself puts on after this sign-in count. Each reaction works once per message, also after you take it off and put it back on. Excluded chats never trigger, and reactions Persona adds itself never loop. The first matching rule wins, up to 20.",
       "properties": {
         "emoji": {
           "title": "Reaction key",
@@ -223,7 +223,7 @@
         },
         "prompt": {
           "title": "What the assistant should do",
-          "description": "What putting on this reaction says to the assistant, such as \"Turn this message into a to-do and follow up\". When empty, the assistant decides: it does what it can and creates to-dos for the rest."
+          "description": "What putting on this reaction says to the assistant, such as \"Turn this message into a to-do and follow up\". When empty, uses the default behavior (like an empty /agent, inferring what to do from the target message and context)."
         },
         "scope": {
           "title": "Where it applies",
@@ -232,14 +232,6 @@
             "all": "All chats",
             "dm": "Direct chats only",
             "group": "Groups only"
-          }
-        },
-        "reply_target": {
-          "title": "Where the answer goes",
-          "description": "Persona only when empty. Only you can see either one. There is no option to answer in the original chat.",
-          "choices": {
-            "private": "Persona only",
-            "self_chat": "Also to my own Feishu chat with myself"
           }
         },
         "context_messages": {
@@ -275,12 +267,6 @@
     "perspective_use_memory_hints": {
       "title": "Coordinate with memory and outbound style hints",
       "description": "Enabled by default when Owner Perspective guidance is on (inactive while Perspective is off). Instructs the assistant to consult available authorized memory and relationship hints (such as enkeep-memory when installed and same-chat history) strictly within authorized scope and defer final phrasing calibration to outbound-style when present, with no cross-extension code dependency."
-    }
-  },
-  "channel": {
-    "larkx_reaction": {
-      "name": "Feishu reactions",
-      "description": "Put a reaction from your reaction trigger rules on a Feishu message to hand it to the assistant privately. Answers stay in this channel's Persona conversation, or also go to your own Feishu chat with yourself. They are never posted in the original chat. Does nothing without a rule."
     }
   }
 }

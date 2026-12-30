@@ -2,7 +2,7 @@
   "manifest_version": 1,
   "id": "larkx",
   "name": "飞书（LarkAgentX）",
-  "version": "0.30.0",
+  "version": "0.31.0",
   "description": "用 LarkAgentX 以你本人的身份接飞书：扫码登录即可同步现有会话和未读消息，全部历史聊天、实时消息与云文档/Wiki 可进知识库并抓事件进收件箱（支持隐私排除会话、自动表情确认、飞书已读自动结单与实时快照），支持在 Persona 内原生打开飞书文档（docx/wiki/docs）与助手读取文档正文，经手机确认后以你的身份发送、编辑、转发或撤回；支持消息/文档搜索、上下文与完整话题回溯、已读状态查询、在任意会话里以触发前缀（默认 /agent）或 @自己交给助手、按规则授权受信任发送人触发完整助手，以及按人和群设置白名单访客的提问范围、话题和回复模式。走逆向的网页版协议，不是官方接口。",
   "publisher": "nwverse",
   "homepage": "https://github.com/cv-cat/LarkAgentX",
@@ -135,25 +135,13 @@
         "name": "飞书 /agent",
         "kind": "im",
         "connector": "larkx",
-        "description": "在任意飞书会话里以配置的触发前缀（默认 /agent，如「/agent 要做的事」）发消息，或在本人消息里 @自己，交给助手；助手以你的身份回复在那条消息下面，末尾标明 AI 代答。默认在群聊与私聊中按请求/话题各开一段助手对话（可在设置里关闭）。打开「推送也发到这里」或「同步主对话」后，这些消息只发到你和自己的飞书私聊，不进群。",
+        "description": "在任意飞书会话里以配置的触发前缀（默认 /agent，如「/agent 要做的事」）发消息、在本人消息里 @自己，或给消息贴上「表情触发规则」里的表情，交给助手；助手以你的身份回复在那条消息下面，末尾标明 AI 代答。默认在群聊与私聊中按请求/话题各开一段助手对话（可在设置里关闭）。打开「推送也发到这里」或「同步主对话」后，这些消息只发到你和自己的飞书私聊，不进群。",
         "capabilities": {
           "format": "markdown",
           "max_text": 4000,
           "asks": "none",
           "threads": true,
           "push": true
-        }
-      },
-      {
-        "id": "larkx_reaction",
-        "name": "飞书表情触发 / Feishu reactions",
-        "kind": "im",
-        "connector": "larkx",
-        "description": "你本人给飞书消息贴上「表情触发规则」里的表情，就把那条消息私下交给助手。回答留在这个频道的 Persona 对话里，规则要求时另发到你和自己的飞书私聊，不会发回原会话。没有规则时不起作用。\nPut a chosen reaction on a Feishu message to hand it to the assistant privately. Answers are never posted in the original chat.\n選んだリアクションを Feishu のメッセージに付けると、非公開でアシスタントに渡します。回答は元のチャットに投稿されません。",
-        "capabilities": {
-          "format": "markdown",
-          "max_text": 4000,
-          "asks": "none"
         }
       }
     ]
@@ -339,7 +327,7 @@
         "type": "array",
         "title": "表情触发规则",
         "section": "channel",
-        "description": "默认空列表，即关闭。每条规则指定一个飞书表情：你本人给任意一条消息（自己或别人发的）贴上它，这条消息和前后文就会私下交给助手。只认登录账号本人在本次登录之后新贴的表情，同一条消息的同一个表情只触发一次，撤回再贴也不会重来；排除的会话不触发。回答绝不发回原会话，也不在原消息上点表情。按顺序取第一条符合的规则，最多 20 条。处理结果进入「飞书表情触发」频道指定的 Persona 对话。",
+        "description": "默认空列表，即关闭。每条规则指定一个飞书表情：你本人给任意一条消息（自己或别人发的）贴上它，就会按与 /agent 相同的频道与回复管线把这条消息和前后文交给助手，触发时在目标消息上点处理中表情，回答以你的身份回到原会话或原话题（带 AI 代答末尾、支持真 @ 与话题路由）。只认登录账号本人在本次登录之后新贴的表情，同一条消息的同一个表情只触发一次，撤回再贴也不会重来；排除的会话不触发，Persona 自己点的表情不会自循环。按顺序取第一条符合的规则，最多 20 条。",
         "default": [],
         "maxItems": 20,
         "items": {
@@ -360,7 +348,7 @@
               "type": "string",
               "title": "要助手做什么",
               "maxLength": 2000,
-              "description": "贴上这个表情等于对助手说的话，如「把这条消息整理成待办并跟进」。留空时由助手判断：能做的直接做，要跟进的建待办。"
+              "description": "贴上这个表情等于对助手说的话，如「把这条消息整理成待办并跟进」。留空时走默认行为（像只发 /agent 一样，结合上下文和目标消息判断要做什么）。"
             },
             "scope": {
               "type": "string",
@@ -380,21 +368,6 @@
                 }
               ],
               "description": "留空为所有会话。无法确认会话类型时不触发。"
-            },
-            "reply_target": {
-              "type": "string",
-              "title": "回答去向",
-              "oneOf": [
-                {
-                  "const": "private",
-                  "title": "只留在 Persona"
-                },
-                {
-                  "const": "self_chat",
-                  "title": "同时发到我和自己的飞书私聊"
-                }
-              ],
-              "description": "留空为只留在 Persona。两种都只有你自己能看到，没有发回原会话的选项。"
             },
             "context_messages": {
               "type": "integer",

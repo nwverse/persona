@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS agent_delivery_modes (
   delivery_mode TEXT NOT NULL, source_text TEXT NOT NULL DEFAULT '', created_at REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS reaction_triggers (
   account TEXT NOT NULL, message TEXT NOT NULL, emoji TEXT NOT NULL, request TEXT NOT NULL UNIQUE,
-  reply_target TEXT NOT NULL, state TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
+  reply_target TEXT NOT NULL DEFAULT '', state TEXT NOT NULL, created_at REAL NOT NULL, PRIMARY KEY (account, message, emoji));
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS command_threads (
   command_group TEXT NOT NULL, chat TEXT NOT NULL, thread TEXT NOT NULL, created_at REAL NOT NULL,
@@ -728,18 +728,17 @@ class Store:
     def clear_reaction(self, account, request):
         self._do("DELETE FROM pending_reactions WHERE account = ? AND request = ?", account, request)
 
-    def claim_reaction_trigger(self, account, message, emoji, request, reply_target, now):
+    def claim_reaction_trigger(self, account, message, emoji, request, now):
         """Takes one (account, message, emoji) for a hand-over; False when it was taken before, by an earlier run too.
-        Only one whose hand-over failed can be taken again, and only with the same answer target: the hub may have the
-        first one after all, and its answer has to go where that one said."""
+        Only one whose hand-over failed can be taken again."""
         with self._lock, self._db:
             cur = self._db.execute(
                 "INSERT INTO reaction_triggers (account, message, emoji, request, reply_target, state, created_at)"
-                " VALUES (?, ?, ?, ?, ?, 'claimed', ?)"
+                " VALUES (?, ?, ?, ?, '', 'claimed', ?)"
                 " ON CONFLICT (account, message, emoji) DO UPDATE SET state = 'claimed',"
                 " created_at = excluded.created_at"
-                " WHERE reaction_triggers.state = 'failed' AND reaction_triggers.reply_target = excluded.reply_target",
-                (account, message, emoji, request, reply_target, now))
+                " WHERE reaction_triggers.state = 'failed'",
+                (account, message, emoji, request, now))
             return cur.rowcount > 0
 
     def finish_reaction_trigger(self, request, handed):

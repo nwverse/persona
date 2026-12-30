@@ -15,7 +15,7 @@ from .guest_pace import (COOLDOWN_MOST, COOLDOWN_SECONDS, DEBOUNCE_MOST, DELAY_M
 from .guest_rules import GuestRules
 from .hooks import Hooks
 from .perspective import normalize_perspective_config
-from .reaction_triggers import REACTION_CHANNEL, normalize_reaction_triggers
+from .reaction_triggers import normalize_reaction_triggers
 from .routes import load_route_config, route_file_signature, routes_path
 from .store import Store
 from .wire import Peer, RpcError
@@ -59,17 +59,14 @@ class Plugin:
             raise RpcError("initialize first", "not_initialized")
         if method == "ping":
             return {}
-        channel, methods = ID, self.connector.channel_methods
-        if params.get("contribution") == REACTION_CHANNEL:
-            channel, methods = REACTION_CHANNEL, self.connector.reaction_channel_methods
-        for namespace, own, methods in ((NAMESPACE, ID, self.connector.methods), (CHANNEL_NAMESPACE, channel, methods)):
+        for namespace, methods in ((NAMESPACE, self.connector.methods), (CHANNEL_NAMESPACE, self.connector.channel_methods)):
             if not method.startswith(namespace):
                 continue
             name = method[len(namespace):]
             fn = methods.get(name)
             if fn is None:
                 raise RpcError("unknown method " + method, "unknown_method")
-            if (params.get("contribution") or ID) != own:
+            if (params.get("contribution") or ID) != ID:
                 raise RpcError("no contribution " + str(params.get("contribution")), "no_contribution")
             return fn(params)
         raise RpcError("unknown method " + method, "unknown_method")

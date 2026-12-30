@@ -28,7 +28,7 @@ from .guest_pace import HOLD_NOTICE_REF, GuestPace
 from .guest_rules import GuestRules
 from .hooks import delivery_id
 from .perspective import PerspectiveConfig, build_perspective_section
-from .reaction_triggers import REPLY_SELF_CHAT, ChatKindConflict, ReactionTriggers, refuse_other_kind
+from .reaction_triggers import ChatKindConflict, ReactionTriggers, refuse_other_kind
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
@@ -846,7 +846,6 @@ class Connector:
             "login.step": self.login_step, "logout": self.logout,
         }
         self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "edit": self.channel_edit}
-        self.reaction_channel_methods = {"send": self.reaction_channel_send, "typing": self.channel_typing}
 
     def forward_message(self, message_id, target_chat_id, *, thread_id=None, cid=None):
         """Forward one existing message through the backend's native single-message operation."""
@@ -2768,9 +2767,9 @@ class Connector:
         return self._await_delivery(key, deadline)
 
     def channel_send(self, p):
-        """An answer for one /agent: in the chat it was written in, under it, as the user, marked as written by AI. A
-        push (kind push, no reply_to) goes only to the user's own chat with themself. A confirmed ref returns its
-        message id on retry."""
+        """An answer for one /agent or reaction trigger: in the chat it was written in, under it, as the user, marked
+        as written by AI. A push (kind push, no reply_to) goes only to the user's own chat with themself. A confirmed
+        ref returns its message id on retry."""
         ref = p.get("ref") or ""
         if not ref:
             raise RpcError("channel.send without a ref", "invalid_params")
@@ -2782,7 +2781,8 @@ class Connector:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
             text = _append_reply_suffix(raw, self.suffix)
             return self._channel_out("channel:" + ref, None, text, None, account=me)
-        guest = self.store.guest_request(p.get("reply_to") or "") if p.get("reply_to") else None
+        reply_to = p.get("reply_to") or ""
+        guest = self.store.guest_request(reply_to) if reply_to else None
         if guest is not None:
             kept = self.store.message(guest["id"])
             if (kept is None or kept["chat"] != guest["chat"] or kept["sender"] != guest["sender"]
@@ -2799,19 +2799,31 @@ class Connector:
                 done = ref == "larkxdm:" + mid and bool(result.get("message_id"))
                 self._end_guest_progress(mid, done)
             return result
-        request = self.store.message(p.get("reply_to") or "") if p.get("reply_to") else None
-        if not signed_in or request is None:
-            raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
-        saved_delivery = self.store.agent_delivery_mode(request["id"])
-        if request["sender"] == me:
-            command, route, command_route = self._reply_route(request, me, saved_delivery)
+        reaction = self.store.reaction_request(reply_to) if reply_to else None
+        if reaction is not None:
+            if not signed_in or not me or (reaction.get("account") or "") != me:
+                raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+            request = self.store.message(reaction["message"])
+            if request is None:
+                raise RpcError("没有可以回复的表情请求", CANNOT_SEND)
+            command, route, command_route = "", None, None
         else:
-            command, route, command_route = self._trusted_reply_route(request, me)
+            request = self.store.message(reply_to) if reply_to else None
+            if not signed_in or request is None:
+                raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
+            saved_delivery = self.store.agent_delivery_mode(request["id"])
+            if request["sender"] == me:
+                command, route, command_route = self._reply_route(request, me, saved_delivery)
+            else:
+                command, route, command_route = self._trusted_reply_route(request, me)
         command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
         target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
         # Later channel_reply results keep their historical anchor. The per-turn mode belongs to the single
         # automatic final answer, not to arbitrary future asynchronous replies.
-        top_level = not p.get("is_async_reply") and self._top_level_delivery_allowed(request, me)
+        top_level = (
+            reaction is None and not p.get("is_async_reply")
+            and self._top_level_delivery_allowed(request, me)
+        )
         if top_level:
             target_root, reply_in_thread = None, False
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
@@ -2898,24 +2910,6 @@ class Connector:
         except Exception as error:
             self._log("reading a chat's topic mode failed: %s" % type(error).__name__)
             return False
-
-    def reaction_channel_send(self, p):
-        """An answer to a reaction trigger. It never goes to the chat the message is in: it stays in Persona, or also
-        goes to the user's own chat with themself when that rule says so. Nothing marks the original message either."""
-        ref = p.get("ref") or ""
-        if not ref:
-            raise RpcError("channel.send without a ref", "invalid_params")
-        request = self.store.reaction_request(p.get("reply_to") or "") if p.get("reply_to") else None
-        if request is None:
-            raise RpcError("没有可以回复的表情请求", CANNOT_SEND)
-        if request["reply_target"] != REPLY_SELF_CHAT:
-            return {"suppressed": True}
-        with self._lock:
-            me = self._account_id if self._signed_in else ""
-        if not me or request["account"] != me:
-            raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
-        text = _append_reply_suffix((p.get("text") or "").rstrip(), self.suffix)
-        return self._channel_out("channel:reaction:" + ref, None, text, None, account=me)
 
     def channel_edit(self, params):
         """An issued receipt can only finish its original request's reaction."""
@@ -4646,6 +4640,20 @@ class Connector:
             preview["attachments"] = attachments
         return preview
 
+    def _resolve_action_reply_to(self, chat, reply_to):
+        """Map a hub-backfilled reaction trigger id to its verified same-chat Feishu message id."""
+        if not isinstance(reply_to, str) or not reply_to.strip():
+            return reply_to
+        reaction = self.store.reaction_request(reply_to.strip())
+        if reaction is None:
+            return reply_to
+        with self._lock:
+            me = self._account_id if self._signed_in else ""
+        if not me or reaction.get("account") != me:
+            return reply_to
+        target = self._same_chat_message(chat, reaction.get("message"))
+        return target["id"] if target is not None else reply_to
+
     def _quoted_preview(self, chat, reply_to):
         if not isinstance(reply_to, str) or not reply_to.strip():
             return "", "", False, 0
@@ -4756,8 +4764,9 @@ class Connector:
             target_name, target_id, target_kind = title, chat, "dm" if kind == "dm" else "group"
             reply_in_thread = _reply_in_thread(args)
             if args.get("reply_to"):
-                quoted = self._quoted(chat, args["reply_to"], reply_in_thread)
-                reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(chat, args["reply_to"])
+                resolved_reply_to = self._resolve_action_reply_to(chat, args["reply_to"])
+                quoted = self._quoted(chat, resolved_reply_to, reply_in_thread)
+                reply_to, reply_preview, quote_trunc, quote_runes = self._quoted_preview(chat, resolved_reply_to)
         elif name == "larkx_send_dm":
             user = _required(args, "user")
             if _at_all_arg(args):
@@ -5032,12 +5041,13 @@ class Connector:
                 self._require_group_for_at_all(chat, at_all)
                 mentions = _mentions(args, text, at_all)
                 reply_in_thread = _reply_in_thread(args)
+                resolved_reply_to = self._resolve_action_reply_to(chat, args.get("reply_to"))
                 if not specs:
-                    return _send_action_result(self._send_once(key, chat, text, args.get("reply_to"), mentions, at_all,
+                    return _send_action_result(self._send_once(key, chat, text, resolved_reply_to, mentions, at_all,
                                                                reply_in_thread=reply_in_thread))
                 self._need_signed_in()
                 media, card = self._confirmed(name, args, specs, key)
-                return _send_action_result(self._claim(key) or self._send(key, chat, text, args.get("reply_to"), mentions,
+                return _send_action_result(self._claim(key) or self._send(key, chat, text, resolved_reply_to, mentions,
                                                                         media, card, at_all, reply_in_thread=reply_in_thread))
         if name == "larkx_send_dm":
             with self._session_lock:

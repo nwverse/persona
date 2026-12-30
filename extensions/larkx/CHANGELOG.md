@@ -1,5 +1,11 @@
 # larkx changelog
 
+## 0.31.0 - 2026-12-30
+
+- Unify Feishu reaction triggers (`reaction_triggers`) with the `/agent` trigger and reply pipeline on the main `larkx` channel: putting on a configured reaction replaces typing a command prefix, sends the rule's `prompt` (or a default context-based instruction when left blank), adds the `OnIt` progress reaction on the target message, and reuses `_channel_routing`, thread routing, `chat_members`, target/parent/topic-root images, Owner Perspective guidance, and `/agent`-aligned chat context (`open_chat_id`, `topic_id`, cached group members and bots for real `@` mentions).
+- Resolve reaction trigger requests in `channel.send` (and hub-backfilled `reply_to` in `larkx_send`) back to their verified same-account target message, reusing `/agent`'s full reply placement (`_reply_target`), AI reply suffix, real `@` mentions, `work_receipt` / `DONE` progress reactions, and the `outbound_sender` extension point.
+- Remove the separate `larkx_reaction` channel and the `reply_target` rule option from the manifest and localizations (`en`, `ja`, `zh-Hans`), while still accepting and ignoring legacy `reply_target` fields in existing user configurations. All reaction-trigger safety guards (owner-only, post-sign-in freshness window, excluded chats, Feishu chat-kind confirmation, SQLite deduplication, self-reaction loop prevention, and bounded concurrency) remain unchanged.
+
 ## 0.30.0 - 2026-12-30
 
 - Open the `outbound_sender` extension point: an installed, enabled extension that registers at it can claim `/agent` answers through the extension HTTP API and deliver them externally without the AI-answer suffix. With zero or more than one registrant, no live claim, an `outbound_hook` route, or a body that would trigger `/agent`, a route, a command hook or a self-mention, larkx sends the reply itself with the existing suffix.
