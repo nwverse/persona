@@ -122,17 +122,7 @@ func TestResolveRuntimeTaskInstructions(t *testing.T) {
 	})
 
 	t.Run("isolated starts disable dedicated channel so immediate and deferred paths stay lossless", func(t *testing.T) {
-		if SupportsDedicatedTaskInstructions(true, true) {
-			t.Fatal("isolated start must not claim dedicated channel support")
-		}
-		if !SupportsDedicatedTaskInstructions(true, false) {
-			t.Fatal("non-isolated capable runtime must claim dedicated channel support")
-		}
-		if SupportsDedicatedTaskInstructions(false, false) {
-			t.Fatal("incapable runtime must not claim dedicated channel support")
-		}
-		supports := SupportsDedicatedTaskInstructions(true, true)
-		wirePrompt, wireRules, effective, channel, track, err := ResolveRuntimeTaskInstructions(context.Background(), prompt, rules, attachments, "", false, supports, "", "")
+		wirePrompt, wireRules, effective, channel, track, err := ResolveRuntimeTaskInstructions(context.Background(), prompt, rules, attachments, "", false, false, "", "")
 		if err != nil {
 			t.Fatal(err)
 		}

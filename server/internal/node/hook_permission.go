@@ -22,7 +22,7 @@ func (g permissionGate) IsInbox(in hookInput) bool {
 	return g.n.assistantOrigin(string(in.SessionID)) == originInbox
 }
 func (g permissionGate) IsVisitor(in hookInput) bool {
-	return g.n.isVisitorSession(string(in.SessionID))
+	return g.n.isVisitorSession(string(in.SessionID)) || g.n.isRouterSession(string(in.SessionID))
 }
 func (g permissionGate) IsReadOnly(in hookInput) bool {
 	return g.n.isDispatchReadonly(string(in.SessionID))
@@ -58,16 +58,6 @@ func (g permissionGate) OwnWorkspace(in hookInput) bool { return g.n.ownWorkspac
 func (g permissionGate) OutsideRead(in hookInput) bool  { return g.n.readOutsideCall(in) }
 func (g permissionGate) DocumentPreview(ctx context.Context, in hookInput) bool {
 	return larkgateport.IsReadOnlyPrepareMCPTool(in.ToolName, json.RawMessage(in.ToolInput)) && g.n.docPreparePermAllowed(ctx, string(in.SessionID), in.Cwd)
-}
-func (g permissionGate) AgentOwnFoldTool(in hookInput) bool {
-	if g.n.isRouterSession(string(in.SessionID)) {
-		return false
-	}
-	mcpServer := in.MCPServerName
-	if in.MCPServer != nil && in.MCPServer.Name != "" {
-		mcpServer = in.MCPServer.Name
-	}
-	return isAgentOwnFoldedCall(in.ToolName, mcpServer, json.RawMessage(in.ToolInput))
 }
 
 // The grants are the node's own session × name table (nodekit.FoldGrantTable).

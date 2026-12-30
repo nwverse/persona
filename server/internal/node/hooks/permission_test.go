@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"pgregory.net/rapid"
@@ -21,19 +23,21 @@ type permissionFacts struct{ assistant, inbox, guest, visitor, readOnly, tainted
 
 // permissionAnswers is one call, its session and what each step makes of it.
 type permissionAnswers struct {
-	tool                            string // "" is Bash
-	folded                          bool
-	inner                           string // of a folded call; "" when its envelope cannot be read
-	loading                         error
-	now, later                      permissionFacts // later is what the session is once the card went up
-	memory                          string
-	own, outside, preview, agentOwn bool
-	granted                         bool
-	decided                         string // when another hook answers this call: "before" it is asked, "while asking", or never
-	otherDecided                    bool   // another hook answered another call, so this one waits for the grace
-	res                             proto.Resolution
-	answered                        bool
-	err                             error
+	tool                  string // "" is Bash
+	toolInput             string // "" is {"file_path":"/work/a.go"}
+	mcpServer             string
+	folded                bool
+	inner                 string // of a folded call; "" when its envelope cannot be read
+	loading               error
+	now, later            permissionFacts // later is what the session is once the card went up
+	memory                string
+	own, outside, preview bool
+	granted               bool
+	decided               string // when another hook answers this call: "before" it is asked, "while asking", or never
+	otherDecided          bool   // another hook answered another call, so this one waits for the grace
+	res                   proto.Resolution
+	answered              bool
+	err                   error
 }
 
 // permissionRun answers DecidePermission as told and notes what it was asked, in order.
@@ -83,9 +87,6 @@ func (r *permissionRun) OutsideRead(hookwire.Input) bool    { return r.fact("out
 func (r *permissionRun) DocumentPreview(context.Context, hookwire.Input) bool {
 	return r.fact("document preview", r.preview)
 }
-func (r *permissionRun) AgentOwnFoldTool(hookwire.Input) bool {
-	return r.fact("agent own fold tool", r.agentOwn)
-}
 func (r *permissionRun) FoldGranted(_ hookwire.Input, inner string) bool {
 	return r.fact("granted "+inner, r.granted)
 }
@@ -110,7 +111,12 @@ func (r *permissionRun) SaveReceipt(_ hookwire.Input, card proto.Interaction, re
 }
 
 func (a permissionAnswers) input() hookwire.Input {
-	return hookwire.Input{SessionID: decidedSession, ToolName: cmp.Or(a.tool, "Bash"), ToolInput: hookwire.Payload(`{"file_path":"/work/a.go"}`)}
+	return hookwire.Input{
+		SessionID:     decidedSession,
+		ToolName:      cmp.Or(a.tool, "Bash"),
+		MCPServerName: a.mcpServer,
+		ToolInput:     hookwire.Payload(cmp.Or(a.toolInput, `{"file_path":"/work/a.go"}`)),
+	}
 }
 
 func (a permissionAnswers) run() (PermissionDecision, error, []string) {
@@ -163,7 +169,7 @@ func TestDecidePermissionOrder(t *testing.T) {
 	}
 	const (
 		head      = "card, state, assistant?, "
-		terminal  = head + "document preview?, guest?, agent own fold tool?, " + watching + ", "
+		terminal  = head + "document preview?, guest?, " + watching + ", "
 		mayHold   = "guest?, visitor?, assistant?, tainted?, read-only?, "
 		ask       = "ask ix_card filled in [], "
 		approved  = "follow, plan mode, receipt ix_card [] "
@@ -171,14 +177,15 @@ func TestDecidePermissionOrder(t *testing.T) {
 		askAlways = "ask ix_card filled in [tool:Bash], "
 	)
 	var (
-		failed    = errors.New("ask failed")
-		yes       = proto.Resolution{Allow: new(true)}
-		always    = proto.Resolution{Allow: new(true), Always: true}
-		no        = proto.Resolution{Allow: new(false)}
-		ofAny     = permissionFacts{assistant: true}
-		ofInbox   = permissionFacts{assistant: true, inbox: true}
-		foldedYes = permissionAnswers{folded: true, inner: innerTool, res: always, answered: true}
-		with      = func(a permissionAnswers, edit func(*permissionAnswers)) permissionAnswers { edit(&a); return a }
+		failed      = errors.New("ask failed")
+		yes         = proto.Resolution{Allow: new(true)}
+		always      = proto.Resolution{Allow: new(true), Always: true}
+		no          = proto.Resolution{Allow: new(false)}
+		ofAny       = permissionFacts{assistant: true}
+		ofInbox     = permissionFacts{assistant: true, inbox: true}
+		foldedYes   = permissionAnswers{folded: true, inner: innerTool, res: always, answered: true}
+		agentOwnArg = `{"name":"todo_visual","arguments":{"title":"ok"}}`
+		with        = func(a permissionAnswers, edit func(*permissionAnswers)) permissionAnswers { edit(&a); return a }
 	)
 	for _, tc := range []struct {
 		name  string
@@ -193,12 +200,12 @@ func TestDecidePermissionOrder(t *testing.T) {
 		{"outside read", permissionAnswers{now: ofAny, outside: true}, head + "inbox?, own workspace?, outside read?", AllowPermission(), nil},
 		{"workspace is an assistant's only", permissionAnswers{own: true, outside: true, memory: "shared", res: no, answered: true}, terminal + ask, DenyPermission(refusedOnPhone), nil},
 		{"document preview", permissionAnswers{preview: true}, head + "document preview?", AllowPermission(), nil},
-		{"agent own fold tool", permissionAnswers{agentOwn: true, decided: "before"}, head + "document preview?, guest?, agent own fold tool?, visitor?", AllowPermission(), nil},
-		{"agent own fold tool, guest blocked", permissionAnswers{agentOwn: true, now: permissionFacts{guest: true}, res: no, answered: true}, head + "document preview?, guest?, " + watching + ", " + ask, DenyPermission(refusedOnPhone), nil},
-		{"agent own fold tool, visitor blocked", permissionAnswers{agentOwn: true, now: permissionFacts{visitor: true}, res: no, answered: true}, head + "document preview?, guest?, agent own fold tool?, visitor?, " + watching + ", " + ask, DenyPermission(refusedOnPhone), nil},
-		{"agent own fold tool, assistant ignores agent path", permissionAnswers{agentOwn: true, now: ofAny, res: yes, answered: true}, assistant + askAlways + "plan mode, receipt ix_card [tool:Bash] ", AllowPermission(), nil},
+		{"agent own fold tool", permissionAnswers{tool: "mcp__persona__" + compat.FoldCallTool, toolInput: agentOwnArg, decided: "before"}, head + "document preview?, guest?, visitor?", AllowPermission(), nil},
+		{"agent own fold tool, guest blocked", permissionAnswers{tool: "mcp__persona__" + compat.FoldCallTool, toolInput: agentOwnArg, now: permissionFacts{guest: true}, res: no, answered: true}, terminal + ask, DenyPermission(refusedOnPhone), nil},
+		{"agent own fold tool, visitor blocked", permissionAnswers{tool: "mcp__persona__" + compat.FoldCallTool, toolInput: agentOwnArg, now: permissionFacts{visitor: true}, res: no, answered: true}, head + "document preview?, guest?, visitor?, " + watching + ", " + ask, DenyPermission(refusedOnPhone), nil},
+		{"agent own fold tool, assistant ignores agent path", permissionAnswers{tool: "mcp__persona__" + compat.FoldCallTool, toolInput: agentOwnArg, now: ofAny, res: yes, answered: true}, head + "inbox?, own workspace?, outside read?, document preview?, guest?, visitor?, tainted?, " + watching + ", ask ix_card filled in [tool:mcp__persona__" + compat.FoldCallTool + "], plan mode, receipt ix_card [tool:mcp__persona__" + compat.FoldCallTool + "] ", AllowPermission(), nil},
 
-		{"another hook first, before a grant", with(foldedYes, func(a *permissionAnswers) { a.decided, a.granted = "before", true }), head + "document preview?, guest?, agent own fold tool?", PermissionDecision{}, nil},
+		{"another hook first, before a grant", with(foldedYes, func(a *permissionAnswers) { a.decided, a.granted = "before", true }), head + "document preview?, guest?", PermissionDecision{}, nil},
 		{"another hook answered another call", permissionAnswers{otherDecided: true, res: yes, answered: true}, terminal + ask + approved, AllowPermission(), nil},
 		{"another hook while the card is up", permissionAnswers{decided: "while asking", res: yes, answered: true}, terminal + ask, PermissionDecision{}, nil},
 		{"another hook and a lost hub", permissionAnswers{decided: "while asking", err: ErrDisconnected}, terminal + ask, PermissionDecision{}, nil},
@@ -214,7 +221,7 @@ func TestDecidePermissionOrder(t *testing.T) {
 		{"always, tainted meanwhile", permissionAnswers{res: always, answered: true, later: permissionFacts{tainted: true}}, terminal + ask + "guest?, visitor?, assistant?, tainted?, " + approved, AllowPermission(), nil},
 		{"always, visitor", permissionAnswers{res: always, answered: true, now: permissionFacts{visitor: true}, later: permissionFacts{visitor: true}}, terminal + ask + "guest?, visitor?, " + approved, AllowPermission(), nil},
 		{"always, read-only", permissionAnswers{res: always, answered: true, now: permissionFacts{readOnly: true}, later: permissionFacts{readOnly: true}}, terminal + ask + mayHold + approved, AllowPermission(), nil},
-		{"always, of a guest", permissionAnswers{res: always, answered: true, now: permissionFacts{guest: true}}, head + "document preview?, guest?, " + watching + ", " + ask + approved, AllowPermission(), nil},
+		{"always, of a guest", permissionAnswers{res: always, answered: true, now: permissionFacts{guest: true}}, terminal + ask + approved, AllowPermission(), nil},
 		{"always, of an assistant", permissionAnswers{res: always, answered: true, now: ofAny}, assistant + askAlways + "plan mode, receipt ix_card [tool:Bash] ", AllowPermission(), nil},
 		{"an Inbox conversation's Bash has no always", permissionAnswers{res: yes, answered: true, now: ofInbox},
 			strings.Replace(assistant, "inbox?, own", "inbox?, shared memory, own", 1) + ask + "plan mode, receipt ix_card [] ", AllowPermission(), nil},
@@ -302,11 +309,9 @@ func permissionModel(a permissionAnswers) (decision string, err error, asked []s
 		return "allow", nil, asked
 	}
 	did("guest?")
-	if !a.now.assistant && !a.now.guest {
-		if did("agent own fold tool?"); a.agentOwn {
-			if did("visitor?"); !a.now.visitor {
-				return "allow", nil, asked
-			}
+	if !a.now.assistant && !a.now.guest && isAgentOwnFoldedCall(a.input()) {
+		if did("visitor?"); !a.now.visitor {
+			return "allow", nil, asked
 		}
 	}
 	keys, bash := "[]", cmp.Or(a.tool, "Bash") == "Bash"
@@ -317,7 +322,7 @@ func permissionModel(a permissionAnswers) (decision string, err error, asked []s
 					did("inbox?")
 				}
 				if !bash {
-					keys = "[tool:" + a.tool + "(//work/**)]"
+					keys = "[" + alwaysKey(a.input()) + "]"
 				} else if !a.now.inbox {
 					keys = "[tool:Bash]"
 				}
@@ -374,12 +379,15 @@ func TestRapidDecidePermissionMatchesModel(tt *testing.T) {
 			return permissionFacts{seldom(name + " assistant"), often(name + " inbox"), seldom(name + " guest"), seldom(name + " visitor"), seldom(name + " read-only"), seldom(name + " tainted")}
 		}
 		a := permissionAnswers{
-			tool: rapid.SampledFrom([]string{"", "Edit", "Read"}).Draw(t, "tool"), folded: often("folded"),
+			tool: rapid.SampledFrom([]string{"", "Edit", "Read", "mcp__persona__" + compat.FoldSearchTool, "mcp__persona__" + compat.FoldCallTool}).Draw(t, "tool"), folded: often("folded"),
 			now: facts("now"), own: seldom("own workspace"), outside: seldom("outside read"), preview: seldom("document preview"),
-			agentOwn: seldom("agent own fold tool"), granted: seldom("granted"), otherDecided: often("another call decided"), answered: !seldom("not answered"),
+			granted: seldom("granted"), otherDecided: often("another call decided"), answered: !seldom("not answered"),
 			decided: rapid.SampledFrom([]string{"", "", "", "", "", "", "before", "while asking"}).Draw(t, "decided"),
 			res: proto.Resolution{Always: rapid.SampledFrom([]bool{true, true, false}).Draw(t, "always"), Message: rapid.SampledFrom([]string{"", "message"}).Draw(t, "message"),
 				ReceiptMessage: rapid.SampledFrom([]string{"", "receipt"}).Draw(t, "receipt")},
+		}
+		if a.tool == "mcp__persona__"+compat.FoldCallTool {
+			a.toolInput = rapid.SampledFrom([]string{`{"name":"todo_visual","arguments":{}}`, `{"name":"mail_send","arguments":{}}`, `{"name":"todo_visual","arguments":"bad"}`}).Draw(t, "fold input")
 		}
 		if often("an assistant's") {
 			a.now.assistant = true
@@ -409,4 +417,85 @@ func TestRapidDecidePermissionMatchesModel(tt *testing.T) {
 			t.Fatalf("%+v %s\n%q, %v after %q\nwant %q, %v after %q", a, shown, printPermission(d), err, asked, want, wantErr, wantAsked)
 		}
 	})
+}
+
+func TestFoldedAgentOwnToolsPermissionMatrix(t *testing.T) {
+	shortGrace(t)
+	askYes := proto.Resolution{Allow: new(true)}
+	envelope := func(name string, args any) string {
+		b, err := json.Marshal(map[string]any{"name": name, "arguments": args})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	askedCard := func(steps []string) bool {
+		return slices.ContainsFunc(steps, func(s string) bool { return strings.HasPrefix(s, "ask ") })
+	}
+
+	// 1. persona_tools_search is card-free and emits a plain allow (no session addRules).
+	for _, searchTool := range compat.MCPToolNames([]string{compat.FoldSearchTool}) {
+		d, err, steps := permissionAnswers{tool: searchTool, toolInput: `{"names":["todo_visual"]}`, res: askYes, answered: true}.run()
+		if err != nil || printPermission(d) != "allow" || askedCard(steps) {
+			t.Fatalf("%s = (%q, %v, %v), want card-free allow", searchTool, printPermission(d), err, steps)
+		}
+	}
+
+	// 2. Every AgentOwnTools entry wrapped in persona_tool_call (bare or Persona-namespaced) is card-free.
+	for _, own := range assistantwire.AgentOwnTools {
+		for _, inner := range []string{own, "mcp__persona__" + own} {
+			d, err, steps := permissionAnswers{
+				tool:      "mcp__persona__" + compat.FoldCallTool,
+				toolInput: envelope(inner, map[string]any{"title": "ok"}),
+				res:       askYes,
+				answered:  true,
+			}.run()
+			if err != nil || printPermission(d) != "allow" || askedCard(steps) {
+				t.Fatalf("folded %s = (%q, %v, %v), want card-free allow", inner, printPermission(d), err, steps)
+			}
+		}
+	}
+
+	// 3. Non-own and sensitive tools wrapped in persona_tool_call still require a permission card.
+	for _, sensitive := range []string{"mail_send", "secret_run", "dispatch_start", "phone_notify", "computer_run", "iphone_do", "agent_start", "file_transfer", "persona_settings", "todo_list"} {
+		_, err, steps := permissionAnswers{
+			tool:      "mcp__persona__" + compat.FoldCallTool,
+			toolInput: envelope(sensitive, map[string]any{}),
+			folded:    true,
+			inner:     sensitive,
+			res:       askYes,
+			answered:  true,
+		}.run()
+		if err != nil || !askedCard(steps) {
+			t.Fatalf("sensitive %s bypassed card: err=%v steps=%v", sensitive, err, steps)
+		}
+	}
+
+	// 4. Malformed envelopes, bare names, third-party MCP servers, and spoofed MCPServerName fail closed to a card.
+	for _, tc := range []struct {
+		name, tool, mcpServer, input string
+	}{
+		{"empty inner name", "mcp__persona__" + compat.FoldCallTool, "persona", `{"name":"   ","arguments":{}}`},
+		{"non-object arguments", "mcp__persona__" + compat.FoldCallTool, "persona", `{"name":"todo_visual","arguments":"bad"}`},
+		{"unknown envelope field", "mcp__persona__" + compat.FoldCallTool, "persona", `{"name":"todo_visual","arguments":{},"extra":true}`},
+		{"bare persona_tool_call", compat.FoldCallTool, "", envelope("todo_visual", map[string]any{})},
+		{"bare persona_tools_search", compat.FoldSearchTool, "", `{"query":"todo_visual"}`},
+		{"third-party fold server", "mcp__evil__" + compat.FoldCallTool, "evil", envelope("todo_visual", map[string]any{})},
+		{"third-party search server", "mcp__evil__" + compat.FoldSearchTool, "evil", `{"query":"todo_visual"}`},
+		{"spoofed mcp server field", "mcp__persona__" + compat.FoldCallTool, "evil", envelope("todo_visual", map[string]any{})},
+		{"third-party inner namespace", "mcp__persona__" + compat.FoldCallTool, "persona", envelope("mcp__evil__todo_visual", map[string]any{})},
+	} {
+		t.Run("fail_closed/"+tc.name, func(t *testing.T) {
+			_, err, steps := permissionAnswers{
+				tool:      tc.tool,
+				mcpServer: tc.mcpServer,
+				toolInput: tc.input,
+				res:       askYes,
+				answered:  true,
+			}.run()
+			if err != nil || !askedCard(steps) {
+				t.Fatalf("%s bypassed card: err=%v steps=%v", tc.name, err, steps)
+			}
+		})
+	}
 }
