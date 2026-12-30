@@ -234,9 +234,11 @@ go server/internal/assistant/codexq/codexqtest core
 go server/internal/assistant/commandgate core
 go server/internal/assistant/convattention core
 go server/internal/assistant/conversation/archive core
+go server/internal/assistant/conversation/channels core
 go server/internal/assistant/conversation/direction core
 go server/internal/assistant/conversation/direction/directiontest core
 go server/internal/assistant/conversation/mainchat core
+go server/internal/assistant/conversation/origins core
 go server/internal/assistant/conversation/relay core
 go server/internal/assistant/conversation/titles core
 go server/internal/assistant/conversationhistory core
@@ -246,6 +248,7 @@ go server/internal/assistant/conversationtopics/topicprogress core
 go server/internal/assistant/convorganize core
 go server/internal/assistant/convpins core
 go server/internal/assistant/convpins/integration core
+go server/internal/assistant/convpins/pintest core
 go server/internal/assistant/convproject core
 go server/internal/assistant/convswitch core
 go server/internal/assistant/convswitch/integration core
@@ -414,7 +417,6 @@ go server/internal/assistant/mcpdiscovery/mcpdiscoverytest core
 go server/internal/assistant/mcpwaitreport core
 go server/internal/assistant/meetingbook core
 go server/internal/assistant/meetingbook/integration core
-go server/internal/assistant/meetingbook/meetingbooktest core
 go server/internal/assistant/meetingtools core
 go server/internal/assistant/memoryapp core
 go server/internal/assistant/memorycontrols core
@@ -556,16 +558,29 @@ go server/internal/assistant/sessionspatch core
 go server/internal/assistant/settingcard core
 go server/internal/assistant/settings core
 go server/internal/assistant/settings/describe core
+go server/internal/assistant/settings/standing core
+go server/internal/assistant/settings/standing/standingtest core
 go server/internal/assistant/settings/dispatchcatalog core
+go server/internal/assistant/settings/featurechoice core
+go server/internal/assistant/settings/featurechoice/choicetest core
 go server/internal/assistant/settings/cachekeepalive core
+go server/internal/assistant/settings/promptprofile core
+go server/internal/assistant/settings/mainbackground core
+go server/internal/assistant/settings/supervisionprompt core
+go server/internal/assistant/settings/taskquiet core
+go server/internal/assistant/settings/timezone core
+go server/internal/assistant/settings/toolbudget core
 go server/internal/assistant/settings/doneclose core
 go server/internal/assistant/settings/idlecompact core
 go server/internal/assistant/settings/integration core
 go server/internal/assistant/settings/migrate core
 go server/internal/assistant/settings/modelprose core
+go server/internal/assistant/settings/modulevalues core
 go server/internal/assistant/settings/processpolicy core
 go server/internal/assistant/settings/prvalidation core
+go server/internal/assistant/settings/retired core
 go server/internal/assistant/settings/rolefield core
+go server/internal/assistant/settings/savedtest core
 go server/internal/assistant/settingsmeta core
 go server/internal/assistant/setuproutes core
 go server/internal/assistant/sharedelegation core
@@ -627,11 +642,13 @@ go server/internal/assistant/task/projection core
 go server/internal/assistant/task/projection/integration core
 go server/internal/assistant/task/records core
 go server/internal/assistant/task/recovery core
+go server/internal/assistant/task/reports core
 go server/internal/assistant/task/revision core
 go server/internal/assistant/task/rounds core
 go server/internal/assistant/task/rounds/integration core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
+go server/internal/assistant/task/stages core
 go server/internal/assistant/task/supervision core
 go server/internal/assistant/task/supervisionpolicy core
 go server/internal/assistant/task/taskapp core
@@ -639,6 +656,7 @@ go server/internal/assistant/task/taskapp/integration core
 go server/internal/assistant/task/taskapp/roundbind core
 go server/internal/assistant/task/taskfiles core
 go server/internal/assistant/task/workspace core
+go server/internal/assistant/task/workspace/boardtest core
 go server/internal/assistant/threadguard core
 go server/internal/assistant/titleguard core
 go server/internal/assistant/titlelang core
@@ -1333,6 +1351,7 @@ apple apple/Persona/Views/Knowledge knowledge-ui
 apple apple/Persona/Views/Mail mail
 apple apple/Packages/BeautifulUI appearance-styles
 apple apple/Packages/PersonaAgentSwitch core
+apple apple/Packages/PersonaAppCore core
 apple apple/Packages/PersonaClientInfo core
 apple apple/Packages/PersonaCore core
 apple apple/Packages/PersonaInputKit core

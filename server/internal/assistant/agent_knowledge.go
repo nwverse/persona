@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -14,6 +15,11 @@ var agentKnowledgeToolNames = []string{assistantwire.KBAgentSearch, assistantwir
 
 // NotesEnabled reports whether dispatched Agents get the owner's working rules; unset is off.
 func (v Settings) NotesEnabled() bool { return settings.BoolOn(v.AgentNotesDispatch) }
+
+// NotesBudget is the full-text budget for those rules; unset or out of range is 8 KiB.
+func (v Settings) NotesBudget() int {
+	return settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes)
+}
 
 func isPrivateKnowledgeTool(name string) bool {
 	return knowledge.IsFolderTool(name) || slices.Contains(agentKnowledgeToolNames, name)
@@ -33,7 +39,7 @@ func (s *Service) agentKnowledgeDestination(ctx context.Context, machine string)
 
 func (s *Service) withAgentNotes(ctx context.Context, m Device, cwd, todoID string, named []string, prompt string) string {
 	if todo, _ := s.todoNow(todoID); s.agentKnowledgeDestination(ctx, m.ID) && s.visitorTodo(ctx, todoID) == "" { // its project's note counts as named; a visitor's Agent gets none
-		return s.knowledge.AppendAgentNotes(ctx, m, cwd, todo.Project, named, settings.AgentNotesDispatchBudget(s.settings(ctx).AgentNotesDispatchBytes), repoLookup, prompt)
+		return s.knowledge.AppendAgentNotes(ctx, m, cwd, todo.Project, named, s.settings(ctx).NotesBudget(), repoLookup, prompt)
 	}
 	return prompt
 }
@@ -51,13 +57,13 @@ func (s *Service) agentMemorySearch(machine, session string) knowledge.MemorySea
 			return "", ""
 		}
 		t, linked := s.taskOf(ctx, s.canonical(machine), session)
-		worker, known := s.originOf(ctx, session)
-		if !linked || !known || worker != nil && worker.Visitor ||
+		worker, known := s.origins().Of(ctx, session)
+		if !linked || !known || worker.Visitor() ||
 			t.DoneAt != nil || t.CancelledAt != nil || t.AgentAborted(s.canonical(machine), session) || t.InboxItem != "" {
 			return "", ""
 		}
-		origin, known := s.originOf(ctx, t.Origin)
-		owner := origin == nil && t.Origin == cfg.Main || origin != nil && !origin.Visitor && slices.Contains([]string{OriginUser, OriginChannel}, origin.Origin)
+		origin, known := s.origins().Of(ctx, t.Origin)
+		owner := !origin.Noted() && t.Origin == cfg.Main || origin.Noted() && !origin.Visitor() && slices.Contains([]string{conversationhistory.OriginUser, conversationhistory.OriginChannel}, origin.Kind())
 		if !known || !owner || s.visitorTodo(ctx, t.ID) != "" || s.outwardReader(ctx, machine, t.Origin) {
 			return "", ""
 		}

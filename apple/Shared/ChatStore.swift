@@ -12,7 +12,11 @@ final class ChatStore {
     @ObservationIgnored var initialContinuitySnapshot: NativeContinuitySnapshot?
     @ObservationIgnored var continuityShadowEnabled = true
     #endif
-    var items: [Item] = []
+    var items: [Item] = [] {
+        didSet { itemsRevision &+= 1 }
+    }
+    /// Monotonic revision bumped whenever `items` mutates, so cached line projections can pre-check without copying `items`.
+    var itemsRevision = 0
     var rows: [ChatRow] = []
     var blocks: [ChatBlock] = []
     /// Every image in the conversation (the viewer pages through them), rebuilt with `blocks`: a view that derived it
@@ -29,6 +33,10 @@ final class ChatStore {
     /// Resolved newest plan (`latestPlanSource` combined with synced `sessionChecklist`), derived once per change
     /// so `ChatView.body` never re-maps checklist items during streaming or scroll-driven redraws (#48751).
     var latestPlan: ChatPlan?
+    /// Authoritative foreground turn-end boundary and open-tool state derived in `blocks` pipeline so `ChatView.body`
+    /// never scans `store.items` (P4/P5).
+    var lastTurnClosed = false
+    var hasPendingForegroundTool = false
     @ObservationIgnored var sessionChecklist: SessionChecklist?
     /// Bumped when the items start over (another history, or the latest page replacing what was here): a frozen view
     /// of the old items (`ChatView.Frozen`) means nothing any more.
@@ -40,7 +48,7 @@ final class ChatStore {
     /// True while a history-switch reload is in flight and the previous visible items remain on screen.
     var isReloadingHistory = false
     /// Bumped whenever `blocks` is rebuilt: views key derived data (the chat's lines) on it instead of diffing blocks.
-    @ObservationIgnored var version = 0
+    var version = 0
     @ObservationIgnored lazy var directionClear = DirectionClearAction()
     var clearFloorSeq: Int?
     var clearGeneration = 0
@@ -108,7 +116,15 @@ final class ChatStore {
     /// Never set by disk cache, degraded fallback snapshots, or single incremental WebSocket pushes.
     var anchored = false
     /// Session-memory expansion of server background folds keyed by `fold.id` (never written to the chat cache).
-    var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:]
+    var backgroundFoldStates: [String: BackgroundFoldLoadState] = [:] {
+        didSet {
+            if backgroundFoldStates != oldValue {
+                backgroundFoldStatesVersion &+= 1
+            }
+        }
+    }
+    /// Monotonic version bumped whenever `backgroundFoldStates` changes, avoiding per-render sorting/formatting in `ChatView`.
+    var backgroundFoldStatesVersion = 0
     /// Session-memory authoritative timeline display metadata keyed by `TimelineEntryMeta.id` (never cached on disk).
     var timelineEntries: [TimelineEntryMeta] = []
     var timelineEntriesVersion = 0
@@ -485,6 +501,7 @@ final class ChatStore {
         // Old rows and streaming text must leave in this pass, ahead of the asynchronous rebuild.
         rows = []
         blocks = []
+        version += 1
         blocksWindow = BlocksWindowSnapshot()
         images = []
         tasks = TaskIndex()
@@ -906,6 +923,7 @@ final class ChatStore {
             timelineEntries = []
             timelineEntriesVersion &+= 1
         }
+        applyDerived(.empty)
         syncPromptMarkers()
         scheduleRebuild()
     }
@@ -1301,7 +1319,8 @@ final class ChatStore {
             let derived = ChatStoreDerived(
                 latestComputerCall: latestComputerCall,
                 workflowFoldIndex: WorkflowFoldIndex.build(items),
-                latestPlanSource: ChatPlan.newest(in: items)
+                latestPlanSource: ChatPlan.newest(in: items),
+                foregroundState: ChatBlock.foregroundState(in: ordered)
             )
             return RebuildOutput(rows: rows, blocks: ChatBlock.build(rows, ended: ChatBlock.inputsAfterTurnEnd(ordered)), settled: nil, derived: derived)
         }
@@ -1359,7 +1378,8 @@ final class ChatStore {
         let derived = ChatStoreDerived(
             latestComputerCall: latestComputerCall,
             workflowFoldIndex: WorkflowFoldIndex.make(folds: allFolds, presentToolUseIDs: allToolUseIDs),
-            latestPlanSource: latestPlanSource
+            latestPlanSource: latestPlanSource,
+            foregroundState: ChatBlock.foregroundState(in: tailSlice)
         )
         return RebuildOutput(
             rows: rows + tail,
@@ -1390,6 +1410,12 @@ final class ChatStore {
         if derived.latestPlanSource != latestPlanSource {
             latestPlanSource = derived.latestPlanSource
             updateLatestPlan()
+        }
+        if derived.foregroundState.lastTurnClosed != lastTurnClosed {
+            lastTurnClosed = derived.foregroundState.lastTurnClosed
+        }
+        if derived.foregroundState.hasPendingForegroundTool != hasPendingForegroundTool {
+            hasPendingForegroundTool = derived.foregroundState.hasPendingForegroundTool
         }
     }
 
@@ -1750,6 +1776,9 @@ final class ChatStore {
         var results: [String: [Item]] = [:]
         var images: [String: [ImagePayload]] = [:]
         var unpairedPlans: Set<String> = []
+        var terminalTaskToolUses: Set<String> = []
+        var terminalTaskIDs: Set<String> = []
+        var taskToToolUse: [String: String] = [:]
         var uses = Set<String>()
         var ambiguous = Set<String>()
         var open = Set<String>()
@@ -1765,6 +1794,14 @@ final class ChatStore {
             if it.kind == .toolResult, let opening, it.toolUseID.map(open.contains) != true {
                 incomplete.insert(opening)
             }
+            if it.kind == .notice, let task = it.task, task.isTerminal {
+                if let tid = task.toolUseID ?? it.toolUseID, !tid.isEmpty {
+                    terminalTaskToolUses.insert(tid)
+                }
+                if let taskID = task.taskID, !taskID.isEmpty {
+                    terminalTaskIDs.insert(taskID)
+                }
+            }
             guard let tid = it.toolUseID else { continue }
             if it.kind == .toolUse {
                 if !uses.insert(tid).inserted { ambiguous.insert(tid) }
@@ -1773,9 +1810,18 @@ final class ChatStore {
             if it.kind == .toolResult {
                 if open.remove(tid) == nil { ambiguous.insert(tid) }
                 results[tid, default: []].append(it)
+                if let task = it.task {
+                    if task.isTerminal { terminalTaskToolUses.insert(tid) }
+                    if let taskID = task.taskID, !taskID.isEmpty { taskToToolUse[taskID] = tid }
+                } else if let text = it.text, let taskID = TaskIndex.launchedTaskID(in: text) {
+                    taskToToolUse[taskID] = tid
+                }
                 if it.planSnapshot != nil { unpairedPlans.insert(tid) }
             }
             if it.kind == .image, let img = it.image { images[tid, default: []].append(img) }
+        }
+        for taskID in terminalTaskIDs {
+            if let tid = taskToToolUse[taskID] { terminalTaskToolUses.insert(tid) }
         }
         if !unpairedPlans.isEmpty {
             unpairedPlans.subtract(items.lazy.filter { $0.kind == .toolUse }.compactMap(\.toolUseID))
@@ -1800,7 +1846,8 @@ final class ChatStore {
                 let deliveries = it.toolUseID.flatMap { results[$0] } ?? []
                 let agent = it.toolName == "Agent" || it.toolName == "Task"
                 var call = ToolCall(use: it, result: deliveries.last, results: agent ? deliveries : [],
-                                    agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" })
+                                    agentStatus: deliveries.last(where: { $0.task?.kind == "agent" }).map { $0.task?.status ?? "" },
+                                    taskTerminal: it.toolUseID.map(terminalTaskToolUses.contains) ?? false)
                 if let id = it.toolUseID, ambiguous.contains(id) { call.use.ambiguousReactionPair = true }
                 call.images = it.toolUseID.flatMap { images[$0] } ?? []
                 call.toolViews = deliveries.flatMap { $0.toolViews ?? [] }

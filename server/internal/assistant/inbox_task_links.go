@@ -10,6 +10,7 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
@@ -50,7 +51,7 @@ func (s *Service) inboxTodoBacklinks(ctx context.Context, ids []string) ([]db.In
 func (s *Service) inboxTodoSummaries(ctx context.Context, ids, backlinks map[string]bool) (inboxview.TaskBatch, error) {
 	ctx = s.moduleRuntime.Capture(ctx)
 	cfg, _ := s.settingsLastGood(ctx)
-	rows, err := s.collectTodoReadRows(ctx, false, false, ids, zoneOf(cfg.Timezone))
+	rows, err := s.collectTodoReadRows(ctx, false, false, ids, cfg.Zone.Location())
 	if err != nil {
 		return inboxview.TaskBatch{}, err
 	}
@@ -275,7 +276,7 @@ func (s *Service) resolveAndPersistHandoffTask(
 	}
 	cfg, sid := s.settings(ctx), strings.TrimSpace(to.SessionID)
 	shared := sid == "" || sid == cfg.Main || sid == cfg.BackgroundSupervisor || slices.Contains(cfg.Leaders, sid) ||
-		!isAgent && sess != nil && (spaceOf(*sess) != "" || sess.Origin == OriginInbox)
+		!isAgent && sess != nil && (spaceOf(*sess) != "" || sess.Origin == conversationhistory.OriginInbox)
 	var all []taskapp.HandoffTaskRef
 	if !shared && hintedTodoID == "" && !isAgent {
 		s.todos.mu.RLock()
@@ -286,7 +287,7 @@ func (s *Service) resolveAndPersistHandoffTask(
 	if !isAgent && hintedTodoID == "" && sess == nil {
 		checkLiveShared = func() bool {
 			live, ok := s.session(ctx, to.MachineID, sid)
-			return ok && (spaceOf(live) != "" || live.Origin == OriginInbox)
+			return ok && (spaceOf(live) != "" || live.Origin == conversationhistory.OriginInbox)
 		}
 	}
 	lookupSession := func() (taskapp.HandoffTaskRef, bool) {

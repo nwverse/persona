@@ -110,17 +110,12 @@ func IsDirectUserCorrectionEvidence(ev Evidence, hint SessionQuoteHint, quote st
 	return IsDirectUserCorrectionEvidenceResolved(ev, hint, quote, false)
 }
 
-// IsDirectUserCorrectionEvidenceResolved checks verifiable direct user
-// correction evidence with explicit redaction-safe quote resolution:
-//   - per-message owner provenance: WhoSelf + Role="user", non-owner/unverified
-//     speaker excluded, not reported, not offline history replay (EraHistory),
-//     not ASR recording (including persisted Ch==ChannelASR), not S6/seed/tools/ledger;
-//   - strict direct-owner session provenance (ClassifyOwnerQuote ProfileStrict
-//     == OwnerQuoteDirect) with no untrusted/dispatched/scheduled/meta_dev class;
-//   - clean direct channel (ChannelCorrect or ChannelTyped);
-//   - verifiable non-relayed correction cue in quote (fail-closed on empty,
-//     redacted, or ordinary statement quotes even if Authority was previously C1).
-func IsDirectUserCorrectionEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote string, quoteResolved bool) bool {
+// IsVerifiedOwnerEvidenceResolved checks the shared per-message source layer:
+// WhoSelf + Role="user", non-owner/unverified speaker excluded, not reported,
+// not offline history replay, not ASR/recording or assistant/tool/ledger material,
+// no untrusted session class, strict owner classification, and a clean direct
+// or structured-confirm channel. Quote text is not used to judge the sender.
+func IsVerifiedOwnerEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote string, quoteResolved bool) bool {
 	if ev.Who != WhoSelf || !strings.EqualFold(strings.TrimSpace(ev.Role), evidenceRoleUser) {
 		return false
 	}
@@ -151,6 +146,17 @@ func IsDirectUserCorrectionEvidenceResolved(ev Evidence, hint SessionQuoteHint, 
 		return false
 	}
 	if ClassifyOwnerQuote(ev, hint, ProfileStrict) != OwnerQuoteDirect {
+		return false
+	}
+	ch := ChannelOfWithHint(ev, UnitMeta{}, hint)
+	return ch == ChannelCorrect || ch == ChannelTyped || ch == ChannelConfirm
+}
+
+// IsDirectUserCorrectionEvidenceResolved adds the action-level correction-wording
+// gate used by automatic supersession and other rule-changing decisions. Its source
+// conditions and channel restrictions stay identical to the pre-S2 predicate.
+func IsDirectUserCorrectionEvidenceResolved(ev Evidence, hint SessionQuoteHint, quote string, quoteResolved bool) bool {
+	if !IsVerifiedOwnerEvidenceResolved(ev, hint, quote, quoteResolved) {
 		return false
 	}
 	ch := ChannelOfWithHint(ev, UnitMeta{}, hint)
@@ -324,11 +330,7 @@ func ResidentLedgerItemCanExertSupersession(it ResidentLedgerItem) bool {
 	if IsAdhocIncidentShellText(txt) || IsAssistantReportingScriptText(txt) {
 		return false
 	}
-	userOrSeed := it.UserEdited ||
-		strings.EqualFold(strings.TrimSpace(it.ConfirmedBy), "user") ||
-		strings.EqualFold(strings.TrimSpace(it.ConfirmedBy), "seed") ||
-		strings.EqualFold(strings.TrimSpace(it.Origin), "user_authored") ||
-		strings.EqualFold(strings.TrimSpace(it.Origin), "seed_confirmed")
+	userOrSeed := it.UserEdited || HasNormalizedSovereignConfirmation(it.Origin, it.ConfirmedBy)
 	if !userOrSeed && NormalizePermissionPolarity(it.PermissionPolarity) == PermissionGrantOrRelax {
 		return false
 	}
@@ -395,10 +397,7 @@ func CanReopenSupersededStanding(it ResidentLedgerItem) (qualified bool, reason 
 	if isAutoHard {
 		safetyReason = ExitReasonAutoHardSafetyBlocked
 	}
-	userOrSeed := it.UserEdited ||
-		it.Origin == "user_authored" || it.Origin == "seed_confirmed" ||
-		it.ConfirmedBy == "user" || it.ConfirmedBy == "seed" ||
-		it.HardReason == "user_confirmed" || it.HardReason == "seed_hard"
+	userOrSeed := it.UserEdited || HasExplicitConfirmation(it.Origin, it.ConfirmedBy, it.HardReason)
 
 	if !userOrSeed {
 		if IsAdhocIncidentShellText(it.Text) || (strings.TrimSpace(it.CompactText) != "" && IsAdhocIncidentShellText(it.CompactText)) {

@@ -268,7 +268,7 @@ What switched off means, by seam (each port follows `Set.On`; a build without th
 | Kernel slots (`settings`, `feature`, `hub_routes`, `mcp_tools`, `background_jobs`, `record_collections`, module schedules) | every module | Not loaded: no setting, route, tool, job, schedule registration or record access, and its `module.<id>` flag is gone from the hello |
 | `server/internal/builtinext` (`RegisterStandard`, `ProvideVoice`) | `volc`, `voice` | The built-in extension is not registered or started; no meeting transcribes with it |
 | `server/internal/builtinext` (`AddProgram`) | `volc`, `voice` | The extension host starts no `personad volc` / `personad voice`, a `hub.json` entry's included (`ProgramOff`: it fails as the unknown subcommand would). The subcommand stays in the binary |
-| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present |
+| `server/internal/builtinext` (`RegisterBuiltinProgramModulePresent`) | `computer-use`, `phone-extra` | The extension manager withdraws the programs the module owns (`ego` and `cua`; `iphone`, whose stored consents can still be withdrawn): their tools and surfaces go, as in a build without the module, where the tag-free ownership finds no provider present. The module registers its programs' manifests here (`internal/modules/<id>/programs/<program>`), so switched off they stay listed with their settings, and a build without the module lists no such extension and leaves the saved row unread and unchanged |
 | `server/internal/botport` | `lark` | No bot client is made: the bot cannot be bound, registered or started |
 | `server/internal/botport` (`MeetingService.MeetingProvider`, the core's `meetingwire.Provider` seam) | `lark` | No meeting provider: the meetings routes (`/api/v1/meetings/`) answer `meetings_off`, `meetings_join` is gone from the hello, and the kept bookings stay untouched until the module returns |
 | `server/internal/cliport` | `lark` | `lark.cli` is not read (logged at start), the extension host's lark-cli integration is off and the knowledge base's Lark import (`kb.lark_minutes`) logs that and skips its runs |
@@ -719,8 +719,8 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
 - **The seam (Wave C6/C7 retired the legacy host)**: the legacy in-process recording module and recordinghost seam are retired. `server/internal/modules/all/recording.go` registers the standard extension
   under `!persona_without_recording && !persona_core_only` with `AutoHandoff: true` for the official standalone package
   under `extensions/recording/`. Core reaches the running extension through `server/internal/assistant/meetingbook` and
-  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission, activation and writer
-  switch. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
+  `server/internal/recordinghost`, which owns its private bridges, run credentials, admission and
+  activation. The extension manager calls `recordinghost` through `RuntimeSeams` at the same moments for every extension and
   does not name recording. What a recording package must declare is the `moduleslot.Contract` that
   `managerhost.AttachRecording` gives the manager as data.
 - **Who supplies recording** (#38391): the built-in program, or on a build without it (`persona_without_recording`,
@@ -730,8 +730,11 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   runtime about the package (`SetPackaged`);
   code asks when it needs the answer and never keeps it. The package counts while it is on with its `api/recording`
   contribution (`moduleProviderOn`) and passes `approvedModuleProvider` and the recording contract
-  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. The writer
-  selection, the directory check and readiness are the same for both, and there is still one writer. The official
+  (`moduleslot.Contract.Complete`), judged from the saved markets so that a start without a network works. Readiness
+  is the same for both, and there is still one writer: the one run of the program that was activated. What runs is
+  judged by the package in the slot, on a build with the built-in too: one that may not write recordings is not started
+  and gets no credentials (`recordinghost.Withheld`, `mayWrite`). The same is asked right before every start, also after a
+  crash, and that the package is still the one the start was prepared with (`bindStartCheck`). The official
   signature is what lets the package run, not whether it took a built-in over: one installed on a build without the
   built-in keeps its slot and works after a change to the full edition, and once it is uninstalled there the built-in is
   back with the next restart.
@@ -755,11 +758,8 @@ composition-root metadata and `modapi.ExtensionModules()` entry preserve `featur
   `server/extensions/recording` module (its own Go module, 60 production files) imports only the public SDK and the
   standard library — never `server/internal` — and carries `kbport`, `sessionport` and the pure `echo`, `livealgo`,
   `materialalgo`, `minutesalgo` and `recapalgo` rule packages; the module's writers call the same `kbport.Store` through
-  `core.KBDoc()`. From Wave C5e the extension is bundled and enabled by default as the `candidate` writer when
-  `assistant.recording_writer` is absent or empty. An explicit `legacy` selection keeps the recordinghost module as
-  the single writer and supports same-directory rollback; Wave C7 retires that module and its host seam after
-  candidate-mode production paths have zero legacy calls. Until then the Core read routes keep recordings readable
-  with the module off.
+  `core.KBDoc()`. The recording extension is the only writer. A saved `assistant.recording_writer` from an earlier
+  version is neither read nor changed. The Core read routes keep recordings readable with the module off.
 - **Times as configuration**: the module's times (its `timings.go`, pinned by `TestDefaultTimings`) and the
   attending feeder's clock and timer come through `Host.Timings` and `Host.FeedClock` from
   `assistant.Options.RecordingTimings`, `RecordingTimingLists`, `RecordingFeedNow` and `RecordingFeedAfter`: a test and
@@ -866,7 +866,10 @@ and explicitly claimed by the owner (X5-A).
   and Health capabilities are not announced, Health tools are absent, and no Health reminders run
   (`server/internal/assistant/health_module_test.go`). The phone's own health and workout tools are not part of the
   extension: they follow the owner's Health switch alone, which the manager reports to the hub as the `phone_health`
-  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`). Existing data stays untouched in PostgreSQL and remains
+  capability, claimed or not (`server/internal/hub/taskcaps/phone_tool_policy.go`), and the hub advertises `phone_health`
+  to clients as a manager-only feature (`server/internal/assistantwire/manager_features.go`) so phones can show the
+  Apple Health toggle and register `phone_health_*` / `phone_workout*` / `phone_medications` tools without announcing
+  `module.health`. Existing data stays untouched in PostgreSQL and remains
   permanently readable and exportable through the host-owned history routes below; owners can install
   `extensions/health/` and run the X5-A explicit claim migration at any time.
 - **Claiming turns Health on**: a committed claim switches the `health` module on and reports `module.health` and the

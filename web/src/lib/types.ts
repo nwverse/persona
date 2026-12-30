@@ -90,6 +90,16 @@ export interface Machine {
   /** Switching this ssh computer to Persona Link (#10662): set by a manager that can, for its ssh computers and for an
    *  hour after a switch ended; absent from older hubs, which then offer nothing. */
   link_switch?: MachineLinkSwitch;
+  /** File transfer switch (docs/protocol/file-transfer.md): off until the user turns it on; `inbox` is its receive
+   *  folder while on. Absent from older managers, which clients read as off. */
+  file_transfer?: MachineFileTransfer;
+}
+
+/** A computer's file transfer switch (`proto.MachineFileTransfer`): off until turned on; `inbox` is its receive
+ *  folder while enabled. */
+export interface MachineFileTransfer {
+  enabled?: boolean;
+  inbox?: string;
 }
 
 /** `Machine.orca_chat_starts` (#17650, `proto.OrcaChatStarts`): a closed set; a later value reads as absent. */
@@ -298,7 +308,7 @@ export interface Closeout {
   checked?: { merged?: string; deployed?: string };
 }
 
-/** Settings › Session triage (GET / PUT /agents/triage): all off until the user turns them on. */
+/** Settings › Session triage (GET / PUT /agents/triage): most switches are off until enabled. */
 export interface TriageSwitches {
   enabled: boolean;
   auto_continue: boolean;
@@ -315,6 +325,8 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
+  /** Continue after transient model errors (#3208): on when absent, and independent of `enabled`. */
+  transient_retry?: boolean;
 }
 
 /** A port an agent's processes listen on that answers HTTP (docs/operations/ports.md): its dev server. */

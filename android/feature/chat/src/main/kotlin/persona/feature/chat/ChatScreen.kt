@@ -526,10 +526,24 @@ private class ChatPageContext(
     fun deliveryAction(message: OutboxMessage, action: DeliveryAction) =
         interactionController.deliveryAction(message, action)
 
-    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) = runUndeliveredAction(
-        session, inputs.chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
-        pageSession.refreshDetail, inputs.sessions::refresh,
-    ) { interactionController.notice.value = it }
+    fun undeliveredAction(message: UndeliveredMessage, action: DeliveryAction) {
+        val target = session ?: return
+        runUndeliveredAction(
+            target, inputs.chrome.actions, message, action, scope, res, feedback, flags.undeliveredBusy, flags.undeliveredEdits,
+            pageSession.refreshDetail, inputs.sessions::refresh,
+            onNotice = { interactionController.notice.value = it },
+            onRestoreEdit = { restored ->
+                val restoredContexts = inputs.composer.restoreQueued(restored.text, photosBeside = restored.images)
+                if (restoredContexts.isNotEmpty()) {
+                    saveables.linkContexts.value = restoredContexts.fold(saveables.linkContexts.value, ::withQuote)
+                }
+            },
+            isCurrentSession = {
+                val active = pageSession.session
+                key == target.key && (active == null || active.key == target.key)
+            },
+        )
+    }
 
     fun readFullText(owner: SessionKey, item: Item) {
         scope.launch {
@@ -2012,7 +2026,13 @@ private fun ChatPageBottomBar(
             }
             val stoppedSession = ctx.pageCloseout.switchSession ?: session
             val stoppedOnline = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline
-            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes
+            val permissionModeShown = currentConversationShell().composer.shown(ComposerFixedSlot.PermissionMode)
+            val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
+            // A stopped Claude session always has a control when this is true: the permission/effort entry or the
+            // model/effort pill. After the permission entry is hidden, omit the whole "next start" block only when
+            // the model/effort pill cannot be shown either (#45619).
+            val canConfigureStopped = !ctx.readOnly && stoppedSession.stoppedClaudeModes &&
+                ((permissionModeShown && stoppedSession.canConfigureStoppedClaudeModes) || canModel || canEffort)
             ChatStoppedNote(
                 ctx.pageFolds.agentTerminal,
                 ctx.pageFolds.resumeInTerminal?.takeIf { terminalResume(session, machine) == TerminalResume.Available },
@@ -2025,7 +2045,6 @@ private fun ChatPageBottomBar(
                             onOverlay = actions.onModeOverlay,
                         )
                     }
-                    val (canModel, canEffort) = AgentModelPanel.switches(stoppedSession)
                     if (canModel || canEffort) {
                         AgentModelPill(
                             stoppedSession,
@@ -2427,6 +2446,16 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
     val pageListKeys = ctx.pageListKeys
     val pageFolds = ctx.pageFolds
     val readOnly = ctx.readOnly
+    val canSendQueuedNow = canSendQueuedUndeliveredNow(
+        session = ctx.session,
+        withdrawnTail = ctx.pageAwait.withdrawnTail,
+        agentChat = ctx.agentChat,
+        machineOnline = ctx.pageRequests.machine?.online != false,
+        online = (ctx.connection == null || ctx.connection == ConnectionState.Online) && !ctx.pageSession.managerOffline,
+        readOnly = readOnly || ctx.rewindEdit.branchView.viewingHistory,
+        canSend = ctx.canSend,
+        controlsBusy = ctx.controls.busy,
+    )
     ChatPageReaderContent(
         pagePaddingValues, ctx.pageCloseout.closeoutShown, ctx.pageCloseout.closeoutWork, ctx.key,
         ctx.chatList, ctx.search, ctx.lines, pageReader.list, pageListKeys.listKeys, ctx.virtualReplies,
@@ -2468,6 +2497,7 @@ private fun ChatPageReaderHost(ctx: ChatPageContext, pagePaddingValues: PaddingV
         turnLauncher = ctx.session?.launcher, hasPendingCards = ctx.pageRequests.requests.isNotEmpty(),
         supervisionActivities = ctx.pageLines.assistantPresentation.supervisionActivities,
         onJumpToRow = ctx.onQuestionReadJump,
+        canSendQueuedNow = canSendQueuedNow,
     )
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // stateFile remembers which sessions Persona started and with which launcher. It lives in the hub's Postgres:
@@ -168,6 +169,7 @@ type sessionState struct {
 	PlanThen                 string `json:"plan_then"`
 	PlanSelfEntered          bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
+	SkipLiveReplies          bool   `json:"skip_live_replies,omitempty"`
 	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
 	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox,omitempty"`
 	AppMode                  string `json:"app_mode,omitempty"`
@@ -189,7 +191,7 @@ type sessionState struct {
 	Compaction *proto.Compaction `json:"compaction,omitempty"`
 	// AutomaticCompacts binds Persona requests to exact transcript boundary IDs.
 	// Emit null when cleared; omission belongs to older nodes and preserves persisted provenance.
-	AutomaticCompacts []automaticCompact `json:"automatic_compacts"`
+	AutomaticCompacts []recordwire.AutomaticCompact `json:"automatic_compacts"`
 	// RecoveryPending survives restarts until an input carrying this checkpoint is delivered.
 	RecoveryPending     string                       `json:"recovery_pending,omitempty"`
 	RecoveryHookPending bool                         `json:"recovery_hook_pending,omitempty"`
@@ -197,14 +199,14 @@ type sessionState struct {
 	CompactProfile      compaction.CompactionProfile `json:"compact_profile,omitzero"`
 	CompactInstructions string                       `json:"compact_instructions,omitempty"`
 	// IdleCompaction is the main chat's user-idle clock and unattended compaction latch.
-	IdleCompaction *idleCompactionState `json:"idle_compaction,omitempty"`
+	IdleCompaction *recordwire.IdleCompactionState `json:"idle_compaction,omitempty"`
 	// AgyIdleUncompactable marks an Antigravity session whose idle auto-compaction hit a permanent unreadable/missing
 	// session error, so node restarts do not re-trigger fruitless compactions until the session advances or drops below
 	// its token threshold.
-	AgyIdleUncompactable *agyIdleUncompactableState `json:"agy_idle_uncompactable,omitempty"`
+	AgyIdleUncompactable *recordwire.AgyIdleMarker `json:"agy_idle_uncompactable,omitempty"`
 	// AgyIdleCompacted records the last row timestamp at which idle auto-compaction already succeeded, so node
 	// restarts do not immediately re-compact stale sessions whose reported context_tokens stay above threshold.
-	AgyIdleCompacted *agyIdleCompactedState `json:"agy_idle_compacted,omitempty"`
+	AgyIdleCompacted *recordwire.AgyIdleMarker `json:"agy_idle_compacted,omitempty"`
 	// Guest: a guest conversation's tools (assistant_guest.go): every process it runs in has no built-in tools and
 	// only these of Persona's. Nil is an ordinary conversation; non-nil empty []string{} is a revoked/fail-closed guest.
 	Guest []string `json:"guest"`
@@ -641,7 +643,7 @@ func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
 		return
 	}
 	old := p.previous
-	v.InheritedTitle, v.PersonaTab, v.DispatchReadonly = p.title, old.PersonaTab, v.DispatchReadonly || old.DispatchReadonly
+	v.InheritedTitle, v.PersonaTab, v.DispatchReadonly, v.SkipLiveReplies = p.title, old.PersonaTab, v.DispatchReadonly || old.DispatchReadonly, v.SkipLiveReplies || old.SkipLiveReplies
 	v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, old.BoundaryConstraints)
 	v.TaskID, v.WorkspaceID, v.WorkspaceHost, v.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
 	v.SideOf, v.IsSubagent = old.SideOf, old.IsSubagent
@@ -652,7 +654,7 @@ func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
 // queued is the model pick the stop ended.
 type claudeStartFacts struct {
 	effort, mode, planThen, instructionFile, instructionChannel string
-	explicitMode, readonly, visitor, resumed                    bool
+	explicitMode, readonly, visitor, resumed, skipLiveReplies   bool
 	policy                                                      *recordwire.MCPPolicy
 	queued                                                      *recordwire.QueuedModel
 	prev                                                        sessionState
@@ -660,7 +662,7 @@ type claudeStartFacts struct {
 
 func (s *stateFile) startClaude(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd string, e modelExecution, c claudeStartFacts) {
 	v := sessionState{ModelSource: e.Source, Launcher: launcher, ConfigDir: e.ConfigDir, Cwd: cwd, MCPPolicy: recordwire.CloneMCPPolicy(c.policy), StartedAt: time.Now().UTC(), Model: e.Model, ModelEffort: c.effort, ModelFingerprint: e.Fingerprint,
-		PlanThen: c.planThen, DispatchReadonly: c.readonly, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
+		PlanThen: c.planThen, DispatchReadonly: c.readonly, SkipLiveReplies: c.skipLiveReplies, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
 	if prev := c.prev; c.resumed {
 		v.ExternalResume = !s.ownsLaunch(id)
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
@@ -1091,14 +1093,14 @@ func (s *stateFile) forgetToldTasks(id string, told []string) {
 // commitAssistantTasks is the only way a process's list reaches its record: commit applies once, on the connection p is on
 // (n while none is bound). persistMu comes before every lock the commit takes and is the only one held as the record is
 // written, so lists reach the hub in the order they were committed.
-func (n *Node) commitAssistantTasks(p *assistantProc, commit taskCommit) {
+func (n *Node) commitAssistantTasks(p *nodeassistant.Process, commit taskCommit) {
 	for here := false; !here; {
-		o := p.ownerOr(n)
+		o := ownerOf(p, n)
 		o.state.persistMu.Lock()
-		_, recorded := o.state.get(p.id)
+		_, recorded := o.state.get(p.ID())
 		tasks, save, applied := o.applyTaskCommit(p, n, commit, recorded)
 		if here = applied; save {
-			o.state.setAssistantTasksPersistLocked(p.launch(p.id), tasks)
+			o.state.setAssistantTasksPersistLocked(launchOf(p, p.ID()), tasks)
 		}
 		o.state.persistMu.Unlock()
 	}
@@ -1982,4 +1984,266 @@ func (s *stateFile) delete(id string) {
 	} else if !wasGuest && onDelete != nil {
 		onDelete(id)
 	}
+}
+
+// ---- compaction, idle and context-recovery operations (#33387) ----
+
+// finishCompaction moves a running compaction record to its terminal state once. It reports
+// whether this call wrote that terminal record: a missing row, a revoked guest, a nil or
+// already-ended compaction changes nothing, so a concurrent or repeated ending cannot
+// overwrite the first terminal result.
+func (s *stateFile) finishCompaction(id, failure string) (ended bool) {
+	s.update(id, func(v *sessionState) bool {
+		ended = record.FinishRunningCompaction(&v.Compaction, time.Now().UTC(), failure)
+		return ended
+	})
+	return
+}
+
+// startCompaction records a running in-place compaction generation for an existing or new row. The cwd is only
+// filled when the row lacks one; the write always persists when a row exists or is created.
+func (s *stateFile) startCompaction(id, cwd string, at time.Time) {
+	s.updateOrCreate(id, sessionState{Cwd: cwd}, func(v *sessionState) bool {
+		v.Compaction = record.StartRunningCompaction(at)
+		v.Cwd = record.FillEmptyCwd(v.Cwd, cwd)
+		return true
+	})
+}
+
+// startIdleCompaction records the idle compaction generation on the current row (it never creates one) and stamps
+// the attempt in the same write for a current main or leader conversation that has not attempted yet.
+func (s *stateFile) startIdleCompaction(id string, at time.Time) {
+	s.update(id, func(v *sessionState) bool {
+		v.Compaction = record.StartRunningCompaction(at)
+		if next, changed := record.StartIdleAttempt(v.IdleCompaction, v.IsMain || v.IsLeader, at); changed {
+			v.IdleCompaction = &next
+		}
+		return true
+	})
+}
+
+// attestCompactOrigin records the launch origin and visitor decision a cold compaction resolved, creating the row
+// only when it is missing and filling an empty cwd.
+func (s *stateFile) attestCompactOrigin(id, launcher, cwd, origin string, known, visitor bool) {
+	s.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd, Visitor: visitor}, func(v *sessionState) bool {
+		record.ApplyOriginAttestation(&v.Origin, &v.OriginKnown, &v.Visitor, &v.Cwd, origin, known, visitor, cwd)
+		return true
+	})
+}
+
+// saveCompactPolicy stores the supervision instructions, role and style, creating the row when missing.
+func (s *stateFile) saveCompactPolicy(id, launcher, cwd, supervision string, role assistantwire.SupervisionRole, style string) {
+	s.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
+		record.ApplyCompactPolicy(&v.SupervisionInstructions, &v.SupervisionRole, &v.StyleInstructions, &v.Cwd,
+			supervision, role, style, cwd)
+		return true
+	})
+}
+
+// healOnlyOverflow settles an overflow-only compaction, touching an existing row only, and returns its cwd.
+func (s *stateFile) healOnlyOverflow(id string, now time.Time) (cwd string) {
+	s.update(id, func(v *sessionState) bool {
+		record.ApplyHealedOverflow(&v.Compaction, now)
+		cwd = v.Cwd
+		return true
+	})
+	return
+}
+
+// beginAutomaticCompact appends a pending attribution; repeated requests append rather than deduplicating.
+func (s *stateFile) beginAutomaticCompact(id string, after int, history string) {
+	s.update(id, func(v *sessionState) bool {
+		v.AutomaticCompacts = record.AppendPendingAutomaticCompact(v.AutomaticCompacts, after, history)
+		return true
+	})
+}
+
+// bindAutomaticCompact binds every matching pending row in one write; an empty boundary or no match writes nothing.
+func (s *stateFile) bindAutomaticCompact(id string, after int, history, boundary string) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.BindAutomaticCompactBoundary(v.AutomaticCompacts, after, history, boundary)
+		if !changed {
+			return false
+		}
+		v.AutomaticCompacts = next
+		return true
+	})
+}
+
+// finishAutomaticCompact drops all unresolved attributions, keeping rows that already bound a boundary.
+func (s *stateFile) finishAutomaticCompact(id string) {
+	s.update(id, func(v *sessionState) bool {
+		v.AutomaticCompacts = record.DropPendingAutomaticCompacts(v.AutomaticCompacts)
+		return true
+	})
+}
+
+// Record user activity on receipt, before typing/lifecycle locks that may be held
+// by a background send waiting for compaction. A later replay cannot move it back.
+//
+// The role is manager-authoritative and persisted (IsMain/IsLeader); a request that merely
+// carries an idle_compaction policy never opens the gate for an Inbox or ordinary side
+// conversation. Main is admitted even without a policy (legacy managers keep its record).
+func (s *stateFile) noteIdleCompactionInput(id string, at time.Time, policy *assistantwire.IdleCompaction, user bool) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.NoteIdleInput(v.IdleCompaction, at, policy, user, v.IsMain || v.IsLeader)
+		if !changed {
+			return false
+		}
+		v.IdleCompaction = &next
+		return true
+	})
+}
+
+// Tokens are the last real main-model request (input plus both cache components),
+// never result.usage/modelUsage's cumulative totals. A reduction restarts the idle interval;
+// dropping below the threshold also rearms the attempt latch. Negative or implausible counts are
+// ignored before taking the store lock.
+func (s *stateFile) RecordIdleContext(id string, tokens int) {
+	if tokens < 0 || !transcript.PlausibleContext(tokens, 0) {
+		return
+	}
+	s.update(id, func(v *sessionState) bool {
+		if v.IdleCompaction == nil {
+			return false
+		}
+		next, changed := record.RecordIdleContext(v.IdleCompaction, tokens, time.Now().UTC(), v.IsMain || v.IsLeader)
+		if !changed {
+			return false
+		}
+		v.IdleCompaction = &next
+		return true
+	})
+}
+
+// ClaimIdleAttempt atomically applies the idle attempt latch and reports whether this delivery owns the compaction start.
+func (s *stateFile) ClaimIdleAttempt(id string, c *assistantwire.IdleCompaction, now time.Time) bool {
+	start := false
+	s.update(id, func(v *sessionState) bool {
+		if v.IdleCompaction == nil {
+			return false
+		}
+		next, claimed := record.ClaimIdleAttempt(v.IdleCompaction, c, now, v.Compaction, v.IsMain || v.IsLeader)
+		if !claimed {
+			return false
+		}
+		v.IdleCompaction = &next
+		start = true
+		return true
+	})
+	return start
+}
+
+// ObserveAgyIdle applies the agy compactor marker observation to the two persisted watermarks in one
+// write. It never creates a row and ignores an empty id or a nil store.
+func (s *stateFile) ObserveAgyIdle(id string, sample record.AgyIdleObservation) {
+	if s == nil || id == "" {
+		return
+	}
+	s.update(id, func(v *sessionState) bool {
+		var unreadableAt, compactedAt *time.Time
+		if v.AgyIdleUncompactable != nil {
+			at := v.AgyIdleUncompactable.RowUpdatedAt
+			unreadableAt = &at
+		}
+		if v.AgyIdleCompacted != nil {
+			at := v.AgyIdleCompacted.RowUpdatedAt
+			compactedAt = &at
+		}
+		next, changed := record.NewAgyIdleMarkers(unreadableAt, compactedAt).Observe(sample)
+		if !changed {
+			return false
+		}
+		if sample.ClearsUnreadable() || sample.SetsUnreadable() {
+			if next.Unreadable() {
+				v.AgyIdleUncompactable = &recordwire.AgyIdleMarker{RowUpdatedAt: next.UnreadableAt()}
+			} else {
+				v.AgyIdleUncompactable = nil
+			}
+		}
+		if sample.ClearsCompacted() || sample.SetsCompacted() {
+			if next.Compacted() {
+				v.AgyIdleCompacted = &recordwire.AgyIdleMarker{RowUpdatedAt: next.CompactedAt()}
+			} else {
+				v.AgyIdleCompacted = nil
+			}
+		}
+		return true
+	})
+}
+
+// saveCompactInstructions stores the hub-attested profile and instructions when they differ.
+func (s *stateFile) saveCompactInstructions(id string, profile compaction.CompactionProfile, instructions string) {
+	s.update(id, func(v *sessionState) bool {
+		return record.SaveCompactInstructions(&v.CompactProfile, &v.CompactInstructions, profile, instructions)
+	})
+}
+
+// contextCompacted replaces the opening record after compaction and advances the recovery number
+// unless a hook-generated recovery is still pending.
+func (s *stateFile) contextCompacted(id string, newID func() string) {
+	s.update(id, func(v *sessionState) bool {
+		opening, recovery, hookPending := record.ContextCompactedNext(
+			v.Opening, v.Guest != nil || v.Visitor, v.RecoveryPending, v.RecoveryHookPending, newID)
+		v.Opening, v.RecoveryPending, v.RecoveryHookPending = opening, recovery, hookPending
+		return true
+	})
+}
+
+// beginHookRecovery generates a number only while none exists and sets the hook latch in one write.
+// Claude can run SessionStart before its compact_boundary reaches the stream reader, so the latch
+// records that this number came from the hook ahead of the boundary.
+func (s *stateFile) beginHookRecovery(id string, newID func() string) {
+	s.update(id, func(v *sessionState) bool {
+		next, hookPending, changed := record.BeginHookRecovery(v.RecoveryPending, newID)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending, v.RecoveryHookPending = next, hookPending
+		return true
+	})
+}
+
+// hookRecoveryDelivered clears the number only for the matching delivered checkpoint.
+func (s *stateFile) hookRecoveryDelivered(id, checkpoint string) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.DeliverHookRecovery(v.RecoveryPending, checkpoint)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending = next
+		return true
+	})
+}
+
+// contextDelivered consumes a matching recovery number and independently clears AwaitingFirstMessage.
+func (s *stateFile) contextDelivered(id, recovery, checkpoint string) {
+	s.update(id, func(v *sessionState) bool {
+		nextRecovery, nextAwaiting, changed := record.DeliverContext(
+			v.RecoveryPending, recovery, checkpoint, v.AwaitingFirstMessage)
+		if !changed {
+			return false
+		}
+		v.RecoveryPending, v.AwaitingFirstMessage = nextRecovery, nextAwaiting
+		return true
+	})
+}
+
+// recordDiscussion validates and stores a captured discussion ledger; identical content is accepted
+// but not written. A missing/revoked row or any mismatch returns false.
+func (s *stateFile) recordDiscussion(ctx context.Context, id, prior, next, incarnation string) (accepted bool) {
+	s.update(id, func(v *sessionState) bool {
+		ok, write := record.DiscussionCommitAllowed(ctx, s.loading != nil, v.DiscussionLedger, prior,
+			v.CompactProfile, v.Guest != nil, v.SegmentRetired, v.Incarnation, incarnation, next)
+		if !ok {
+			return false
+		}
+		accepted = true
+		if !write {
+			return false
+		}
+		v.DiscussionLedger = next
+		return true
+	})
+	return
 }
