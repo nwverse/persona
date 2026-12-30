@@ -44,7 +44,6 @@
 (*Service).collectSelfCheckStalled: mu
 (*Service).commitExpiredQuestionAnswer: mu
 (*Service).completedTodo: mu
-(*Service).copyTreeTodosLocked: mu
 (*Service).countTodosLight: mu
 (*Service).coveredBySources: mu
 (*Service).decisionsChanged: mu
