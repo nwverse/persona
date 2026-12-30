@@ -178,6 +178,9 @@ const (
 	ProfileTag   = "[画]"
 	PrincipleTag = "[原]"
 	HardTag      = hardTagPrefix
+
+	pendingCorrectionTag = "[当场纠正]"
+	sceneCatalogTag      = "[场合]"
 )
 
 // Standing profile modes:
@@ -895,6 +898,10 @@ type Candidate struct {
 	// Domain ("general" | "work" | "life" | "health") carries structured
 	// Contract 2 domain metadata for StandingProfileNucleus4K. Unused by legacy/core15.
 	Domain string
+	// Pending marks an unresolved fast-path correction with its own segment.
+	Pending bool
+	// ruleExecutors is the ledger allowlist, narrowed for catalog rows.
+	ruleExecutors []string
 }
 
 // polarityShareOf returns the anti-monopoly polarity cap within Band 2:
@@ -934,7 +941,7 @@ func StandingPrefix(bucket string, hard bool, polarity string) string {
 
 // StripStandingTag removes a leading section tag (current or pre-0.5 form) from a standing line.
 func StripStandingTag(s string) string {
-	for _, t := range []string{GuardrailTag, ProfileTag, PrincipleTag, HardTag, "[契]", "[热]", "【边界】", "【护栏】", "【画像】", "【原则】", "【硬】"} {
+	for _, t := range []string{GuardrailTag, ProfileTag, PrincipleTag, HardTag, pendingCorrectionTag, sceneCatalogTag, "[契]", "[热]", "【边界】", "【护栏】", "【画像】", "【原则】", "【硬】"} {
 		if rest, ok := strings.CutPrefix(s, t); ok {
 			return rest
 		}
@@ -3482,8 +3489,8 @@ func curatedCandidateWithModeCached(st *store.State, e *entry.Entry, tpl map[str
 	}, true
 }
 
-// HotSlotCandidate returns e as a Band 0 (Hot Slot) candidate when it is either genuinely user-owned Pinned or
-// an active Fast-Path temporary hard contract within HotSlotTTLDays, enforcing all hard bans and Band 0 safety gates.
+// HotSlotCandidate returns e as a Band 0 candidate when it is user-pinned or an
+// unresolved fast-path correction, enforcing the shared standing safety gates.
 func HotSlotCandidate(st *store.State, e *entry.Entry, tpl map[string]bool, now time.Time) (Candidate, bool) {
 	return hotSlotCandidateCached(st, e, tpl, now, nil)
 }
@@ -3493,7 +3500,8 @@ func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool
 		return Candidate{}, false
 	}
 	pinnedOwned := e.Pinned && entry.IsTrueUserOwned(e)
-	if !pinnedOwned && !entry.IsFastHot(e, now, HotSlotTTLDays) {
+	pending := entry.IsPendingDisposition(e)
+	if !pinnedOwned && !pending {
 		return Candidate{}, false
 	}
 	if standingForbidden(st, e) {
@@ -3513,6 +3521,7 @@ func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool
 			Text:               ResidentText(e),
 			Kind:               k,
 			Bucket:             BucketHot,
+			Pending:            pending,
 			Facet:              string(e.Facet),
 			UserOwned:          true,
 			UserEdited:         e.User != nil && strings.TrimSpace(e.User.Text) != "",
@@ -3530,12 +3539,12 @@ func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool
 	if permPol == entry.PermissionGrantOrRelax {
 		return Candidate{}, false
 	}
-	// Band 0 secondary gate: only direct self-correction or durable=true entries pass,
-	// excluding one_off, ephemeral, adhoc_shell, and grant_or_relax so they never consume Band 0's 4 slots.
-	if !st.EntryPassesBand0SecondaryGate(e) {
+	// Band 0 secondary gate is a hot-slot admission check. Pending corrections
+	// carry their own disposition semantics and must not be re-judged here.
+	if !pending && !st.EntryPassesBand0SecondaryGate(e) {
 		return Candidate{}, false
 	}
-	if templateOnlyFast(st, e, tpl) || (entry.CoveredBy(e) != "" && coverLive(st, e)) {
+	if templateOnlyFast(st, e, tpl) || (!pending && entry.CoveredBy(e) != "" && coverLive(st, e)) {
 		return Candidate{}, false
 	}
 	return Candidate{
@@ -3543,6 +3552,7 @@ func hotSlotCandidateCached(st *store.State, e *entry.Entry, tpl map[string]bool
 		Text:               ResidentText(e),
 		Kind:               entry.KindRules,
 		Bucket:             BucketHot,
+		Pending:            pending,
 		Facet:              string(e.Facet),
 		Hard:               true,
 		Score:              st.EntryScore(e),

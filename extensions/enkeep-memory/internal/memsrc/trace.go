@@ -947,6 +947,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			DemotedByConflict:       r.DemotedByConflict,
 			Scope:                   strings.TrimSpace(r.Scope),
 			LedgerStatus:            status,
+			ruleExecutors:           slices.Clone(r.Executors),
 		}
 		hotPermOK := effPermPol != entry.PermissionGrantOrRelax && (isUserOrSeed || isConfirmedHard || entry.IsPermissionPolarityAllowedForAutoStanding(effPermPol))
 		// Legacy StatusActive rules failing strict promotion (or proposed Band 0 hot-slot corrections)
@@ -1601,11 +1602,17 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 		if e == nil || !idRe.MatchString(e.ID) {
 			continue
 		}
+		pending := entry.IsPendingDisposition(e)
 		hc, ok := hotSlotCandidateCached(st, e, tpl, now, &classifyCache)
 		if !ok && hasMainContract && l1LatestDay != "" {
 			hc, ok = unabsorbedRuleHotCandidateCached(st, e, tpl, l1LatestDay, now, &classifyCache)
 		}
 		if ok {
+			if pending {
+				hc.Pending = true
+				hc.PersonalDetail = isPersonalDetailEntry(st, e)
+				hc.Subjects = slices.Clone(e.Subjects)
+			}
 			if effOpts.UnifiedLine {
 				it := entryToExitItemWithResolvedSource(e, hc.Bucket, "", candidateIdentity(hc), effOpts.UnifiedLineContext, effSrc)
 				unifiedItems[itemLaneKey(e.ID, hc.Bucket)] = it
@@ -1613,7 +1620,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 					hc.Text = it.Prefix + it.Body
 				}
 			}
-			if !hc.Pinned {
+			if !hc.Pinned && !hc.Pending {
 				refAbsorbed := e.LedgerRef != "" && inCands[strings.TrimSpace(e.LedgerRef)]
 				textAbsorbed := false
 				if !absorbed[baseLineageID(e.ID)] && !refAbsorbed && len(contractTxt) > 0 {
@@ -1744,7 +1751,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			}
 		}
 
-		if wantTrace && isImportantL0Entry(e) && !inCands[e.ID] {
+		if wantTrace && (pending || isImportantL0Entry(e)) && !inCands[e.ID] {
 			deferredImportant = append(deferredImportant, e)
 		}
 	}

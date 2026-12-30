@@ -48,6 +48,22 @@ type Nucleus4KStandingSummary struct {
 	OtherWarnBytes int  `json:"other_warn_bytes"`
 	OverMain       bool `json:"over_main"`
 	OverOther      bool `json:"over_other"`
+	CatalogCount int  `json:"catalog_count"`
+	CatalogBytes int  `json:"catalog_bytes"`
+	OverCatalog  bool `json:"over_catalog"`
+}
+
+const (
+	PendingCorrectionWarnCount = 10
+	SceneCatalogWarnRows       = 60
+	SceneCatalogWarnBytes      = 12 << 10
+)
+
+// PendingCorrectionSummary reconciles the correction list with the standing
+// exit trace. Total always equals Sent+Blocked; Reasons counts blocked rows.
+type PendingCorrectionSummary struct {
+	Total, Sent, Blocked int
+	Reasons              map[string]int `json:"reasons,omitempty"`
 }
 
 func newNucleus4KStandingSummary() Nucleus4KStandingSummary {
@@ -61,6 +77,10 @@ func (s *Nucleus4KStandingSummary) add(id, text string, who *settle.WireWho) {
 	}
 	s.Count++
 	s.Bytes += size
+	if strings.HasPrefix(text, sceneCatalogTag) {
+		s.CatalogCount++
+		s.CatalogBytes += size
+	}
 	if !nucleus4KMainLeaderOnly(who) {
 		s.OtherCount++
 		s.OtherBytes += size
@@ -70,6 +90,40 @@ func (s *Nucleus4KStandingSummary) add(id, text string, who *settle.WireWho) {
 func (s *Nucleus4KStandingSummary) finish() {
 	s.OverMain = s.Bytes > s.MainWarnBytes
 	s.OverOther = s.OtherBytes > s.OtherWarnBytes
+	s.OverCatalog = s.CatalogCount > SceneCatalogWarnRows || s.CatalogBytes > SceneCatalogWarnBytes
+}
+
+// SummarizePendingCorrections reconciles the correction list with the exit trace.
+func SummarizePendingCorrections(st *store.State, traces []entry.ExitTraceItem) (s PendingCorrectionSummary) {
+	s.Reasons = map[string]int{}
+	if st == nil {
+		return s
+	}
+	idx := make(map[string]entry.ExitTraceItem, len(traces))
+	for _, tr := range traces {
+		idx[tr.ID] = tr
+	}
+	for id, e := range st.Entries {
+		if !entry.IsPendingDisposition(e) {
+			continue
+		}
+		s.Total++
+		tr := idx[id]
+		if tr.Disposition == entry.ExitDispStanding {
+			s.Sent++
+			continue
+		}
+		reason := tr.ExcludeReason
+		if reason == "" {
+			reason = tr.Disposition
+		}
+		if reason == "" {
+			reason = "untraced"
+		}
+		s.Blocked++
+		s.Reasons[reason]++
+	}
+	return s
 }
 
 // SummarizeNucleus4KEntries computes both watermark estimates from wire entries.
@@ -286,11 +340,32 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		eligible = append(eligible, c)
 	}
 
-	// Qualification is decided once, before conflict arbitration. Only eligible
-	// hard rules may take part in the hard conflict set; profile candidates are
-	// limited to general overview profiles, not portrait claims or L0 identity.
-	var profilePool, hardPool []Candidate
+	// Qualification is decided once, before conflict arbitration. Pending
+	// corrections and explicit non-hard confirmations form their own additive
+	// segments; only eligible hard rules take part in conflict arbitration.
+	var profilePool, hardPool, extraPool []Candidate
 	for _, c := range eligible {
+		if c.Pending {
+			c.Text = pendingCorrectionTag + c.Text
+			extraPool = append(extraPool, c)
+			continue
+		}
+		if c.FromLedger && c.LedgerStatus == entry.LedgerStatusActive &&
+			(c.UserEdited || entry.HasExplicitConfirmation(c.Origin, c.ConfirmedBy, c.HardReason)) {
+			probe := Entry{ruleExecutors: []string{"main", "leader"}}
+			if len(c.ruleExecutors) > 0 {
+				probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: c.ruleExecutors}
+			}
+			narrowed, keep := applyRuleExecutorAllowlist(probe)
+			if !keep {
+				recordExcl(c, entry.ExitDispExcluded, entry.ExitReasonApplicabilityNoSend, "")
+				continue
+			}
+			c.ruleExecutors = narrowed.Who.Executors
+			c.Text = sceneCatalogTag + c.Text
+			extraPool = append(extraPool, c)
+			continue
+		}
 		if c.LedgerStatus == entry.LedgerStatusHard && c.Bucket != BucketHot {
 			if c.IsConfirmedHard() {
 				hardPool = append(hardPool, c)
@@ -361,6 +436,12 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	dedup := newApplicabilityGlobalDedup(32)
 	chosen := make([]Candidate, 0, len(hardPool)+1)
 	chosenIDs := make(map[string]bool, len(hardPool)+1)
+	addChosen := func(c Candidate) {
+		chosen = append(chosen, c)
+		if c.ID != "" {
+			chosenIDs[c.ID] = true
+		}
+	}
 	admit := func(c Candidate) {
 		if c.ID != "" && chosenIDs[c.ID] {
 			recordExcl(c, entry.ExitDispCoveredByStanding, "", c.ID)
@@ -371,10 +452,7 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 			recordExcl(c, entry.ExitDispCoveredByStanding, "", priorID)
 			return
 		}
-		chosen = append(chosen, c)
-		if c.ID != "" {
-			chosenIDs[c.ID] = true
-		}
+		addChosen(c)
 		dedup.add(c, &ck)
 	}
 	if len(profilePool) > 0 {
@@ -382,6 +460,9 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 	}
 	for _, c := range hardPool {
 		admit(c)
+	}
+	for _, c := range extraPool {
+		addChosen(c)
 	}
 
 	if !wantTrace {
@@ -444,19 +525,19 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 	if c.PersonalDetail {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KPersonalDetailRecallOnly, "", false
 	}
-	// Rule 1: tools / env_procedure -> dynamic recall only.
-	if strings.EqualFold(strings.TrimSpace(c.Facet), string(entry.Tools)) ||
-		c.MemoryClassV06 == string(entry.ClassEnvProcedure) {
+	// Rule 1: tools / env_procedure -> dynamic recall only (except pending corrections).
+	if !c.Pending && (strings.EqualFold(strings.TrimSpace(c.Facet), string(entry.Tools)) ||
+		c.MemoryClassV06 == string(entry.ClassEnvProcedure)) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KToolsRecallOnly, "", false
 	}
 	// Rule 2: non-universal where (limited/scoped) -> dynamic recall only.
-	if !nucleus4KWhereUniversal(c, asOfDay, opts) {
+	if !c.Pending && !nucleus4KWhereUniversal(c, asOfDay, opts) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
-	// Rule 3: non-general domain (work / life / health) or sensitive life/health/portrait
-	// subject tags -> dynamic recall only (aligned with Hub standing privacy policy).
+	// Rule 3: non-general domain or sensitive life/health subjects. Sensitive
+	// subjects and personal details still apply to pending corrections.
 	dom := deriveCandidateDomain(c)
-	if (dom != "" && dom != WireDomainGeneral) || hasNucleus4KSensitiveSubject(c.Subjects) {
+	if hasNucleus4KSensitiveSubject(c.Subjects) || (!c.Pending && dom != "" && dom != WireDomainGeneral) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KDomainRecallOnly, "", false
 	}
 	return "", "", "", true

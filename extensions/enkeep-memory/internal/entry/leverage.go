@@ -542,23 +542,11 @@ func SetFastHot(e *Entry, day string) {
 	e.Flags = append(e.Flags, FlagFastHot+day)
 }
 
-// IsFastHot reports whether e is an active (unexpired) fast-path temporary hard contract within ttlDays of now.
-func IsFastHot(e *Entry, now time.Time, ttlDays int) bool {
-	if e == nil || !e.Live() || KindOf(e) != KindRules {
-		return false
-	}
-	day := FastHotDay(e)
-	if day == "" {
-		return false
-	}
-	t, err := time.Parse("2006-01-02", day)
-	if err != nil {
-		return false
-	}
-	if ttlDays <= 0 {
-		ttlDays = 7
-	}
-	return now.Sub(t) <= time.Duration(ttlDays)*24*time.Hour
+// IsPendingDisposition reports whether e is a live fast-path correction that still
+// needs a supervisor destination. The marker has no age limit; a disposition or a
+// later recurrence changes ResolvedDisposition instead.
+func IsPendingDisposition(e *Entry) bool {
+	return e != nil && e.Live() && FastHotDay(e) != "" && e.ResolvedDisposition() == nil
 }
 
 // ColdStartEligible reports whether e qualifies for L0 cold-start fallback when its standing bucket has no L1 entries
