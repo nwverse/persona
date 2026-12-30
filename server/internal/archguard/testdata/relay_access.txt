@@ -38,7 +38,7 @@
 (*Service).drainRelays: refusals # held: lends the refusals the owner resumed to HeldQueues.Listed
 (*Service).enqueueCardRelayLive: mu # state: the card's route and its message are one save under the to-do and relay locks
 (*Service).ensureFanoutLoaded: loaded mu # records: reads the fan-out windows after a start
-(*Service).escalateStaleSupervisorRelays: tries # supervision: which supervision messages wait too long
+(*Service).escalateStaleSupervisorRelays: holdCallbacks tries # supervision: which supervision messages wait too long, and since when their receiver is at its usage limit
 (*Service).fallbackGoneCardReviewerCurrentOutcome: mu # state: the card's route and its message are one save under the to-do and relay locks
 (*Service).finishCardWake: mu # state: holds the lock for the outbox of card wakes
 (*Service).flushRelayLocked: loaded mu persisted rows st # state: the save of rows
