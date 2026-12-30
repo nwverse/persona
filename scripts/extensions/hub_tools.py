@@ -157,7 +157,26 @@ def reserved(tools):
 
 def current_tools():
     """Keep the compatibility reservations and include built-ins added since the snapshot."""
-    return sorted(set(load()).union(scan(ROOT)))
+    current = scan(ROOT) if os.path.lexists(os.path.join(ROOT, PROMPTS_MCP)) else _committed_tools()
+    return sorted(set(load()).union(current))
+
+
+def _committed_tools():
+    """The extension guards omit server/ in cone mode. Tree entries need no prompt blobs."""
+    try:
+        tree = subprocess.check_output(["git", "-C", ROOT, "ls-tree", "-rz", "HEAD", "--", PROMPTS_MCP],
+                                       stderr=subprocess.PIPE, timeout=30)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("cannot read the hub tool tree from HEAD: %s" % error) from None
+    paths = []
+    for entry in tree.split(b"\0"):
+        if entry:
+            metadata, path = entry.split(b"\t", 1)
+            if not metadata.startswith((b"100644 ", b"100755 ")):
+                raise ValueError("%s: expected a regular file" % os.fsdecode(path))
+            if path.endswith(b".md"):
+                paths.append(os.fsdecode(path))
+    return _tool_names(paths, PROMPTS_MCP)
 
 
 def check_manifest(extension_id, m, tools, host_owners=None, *, publishing=False):
@@ -219,7 +238,7 @@ def scan(persona):
         raise ValueError("%s: the mcp directory itself is a symlink" % os.path.relpath(top, persona))
     if not os.path.isdir(top):
         raise ValueError("%s is not a checkout of nwverse/persona (no %s)" % (persona, PROMPTS_MCP))
-    names = {}
+    paths = []
     for dirpath, dirnames, files in os.walk(top):
         if os.path.islink(dirpath):
             raise ValueError("%s: a tool directory is a symlink" % os.path.relpath(dirpath, persona))
@@ -233,10 +252,17 @@ def scan(persona):
             full_path = os.path.join(dirpath, f)
             if os.path.islink(full_path):
                 raise ValueError("%s: a tool file is a symlink" % os.path.relpath(full_path, persona))
-            name, rel = f[:-3], os.path.relpath(full_path, persona)
-            if name in names:
-                raise ValueError("%s: tool %s defined twice (also %s)" % (rel, name, names[name]))
-            names[name] = rel
+            paths.append(os.path.relpath(full_path, persona))
+    return _tool_names(paths, top)
+
+
+def _tool_names(paths, top):
+    names = {}
+    for rel in paths:
+        name = os.path.basename(rel)[:-3]
+        if name in names:
+            raise ValueError("%s: tool %s defined twice (also %s)" % (rel, name, names[name]))
+        names[name] = rel
     if not names:
         raise ValueError("no tool files under %s" % top)
     for name in names:

@@ -1,5 +1,9 @@
 """Protected family owners use the same version and name rules at publication and install."""
+import pathlib
+import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
 import hub_tools
 
@@ -25,3 +29,24 @@ class ProtectedOwnerTests(unittest.TestCase):
                 self.assertIn("engines.persona", " ".join(self.check("notepad_find", engines=value)))
         self.assertEqual(self.check("notepad_find", engines=">=1 <202701010000 >=202612310001"), [])
         self.assertEqual(self.check(engines=""), [])
+
+    def test_sparse_checkout_reserves_current_names_and_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hub_tools, "ROOT", tmp):
+            root = pathlib.Path(tmp)
+            directory = root / hub_tools.PROMPTS_MCP / "example"
+            directory.mkdir(parents=True)
+            (directory / "notepad_builtin.md").write_text("Example")
+            git = ["git", "-C", tmp, "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            for args in (["init", "-q"], ["add", "server"], ["commit", "-qm", "Fixture"]):
+                subprocess.run(git + args, check=True, capture_output=True)
+            full = hub_tools.current_tools()
+            subprocess.run(git + ["sparse-checkout", "set", "--cone", "scripts"], check=True, capture_output=True)
+            self.assertFalse(directory.exists())
+            self.assertEqual(hub_tools.current_tools(), full)
+            self.assertIn("notepad_builtin", full)
+            self.assertIn("ask_user", full)
+
+    def test_unreadable_prompt_tree_never_silently_uses_only_the_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(hub_tools, "ROOT", tmp):
+            with self.assertRaises(ValueError):
+                hub_tools.current_tools()
