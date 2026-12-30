@@ -20,6 +20,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import persona.core.contracts.Interaction
+import persona.core.contracts.isGenericTitle
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
@@ -35,6 +36,7 @@ import persona.core.designsystem.Tokens
 import persona.core.designsystem.agentMark
 import persona.core.designsystem.icons.PersonaIcons
 import persona.core.domain.sort.AgentBotLine
+import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.AgentQuickFilter
 import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.activeAt
@@ -43,6 +45,7 @@ import persona.core.domain.sort.answeredInMainChat
 import persona.core.domain.sort.asSession
 import persona.core.domain.sort.chatOf
 import persona.core.domain.sort.likeNamedBots
+import persona.core.domain.sort.named
 import persona.core.domain.sort.isFoldedSide
 import persona.core.domain.sort.line
 import persona.core.domain.sort.questions
@@ -132,13 +135,14 @@ internal fun questionRoute(chat: SessionKey, question: BotQuestion, row: Session
     ChatRoute(chat.machineId, chat.sessionId, kind = ConversationKind.Agent, side = question.closed || row?.isFoldedSide == true)
 
 /**
- * How many waiting bots the Needs you filter adds to the waiting sessions' [rows]: those whose chat has no row of its own
- * here stand in the section, which that filter keeps as well. None on a [page] that does not show the section.
+ * How many of the waiting bots' chats the Needs you filter adds to the waiting sessions' [rows]: those the tab's badge counts
+ * and the list leaves to the section. None on a [page] that does not show the section.
  */
 @Composable
-internal fun rememberWaitingBotsBeside(page: AgentsPageState?, rows: List<NeedsYouRow>, sessions: Map<SessionKey, Session>): Int {
+internal fun rememberWaitingBotsBeside(page: AgentsPageState?, rows: List<NeedsYouRow>, sessions: Map<SessionKey, Session>, pending: List<Interaction>): Int {
     val waiting = page?.waitingBots.orEmpty()
-    return remember(waiting, rows, sessions) { waitingBotsBeside(waiting, rows.mapTo(HashSet()) { it.key }, sessions) }
+    val mutes = page?.preferences?.mutes ?: AgentPreferences()
+    return remember(waiting, rows, sessions, pending, mutes) { waitingBotsBeside(waiting, rows.mapTo(HashSet()) { it.key }, sessions, pending, mutes) }
 }
 
 /** What a card says when its answer goes to the bot's main chat, since the chat that asked is closed; null wherever that is not certain. */
@@ -158,10 +162,13 @@ internal fun rememberAnswerNotes(model: AgentsViewModel, sessions: List<Session>
 
 /**
  * The section's heading and, while it is open, a row for each bot with the questions it waits on. Whether a question's chat is
- * closed its own [chatRow] says, and the question's mark, which follows it, only for a chat that is not listed.
+ * closed its own row in [sessions] says, and the question's mark, which follows it, only for a chat that is not listed. What the
+ * chat is called, only the bot's present row says (#50636). A waiting card of the chat in [cards] that has no title takes the
+ * name away as well, since an older hub leaves it in the row; one that has a title gives none.
  */
 internal fun LazyListScope.agentsBotsItems(
-    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?, chatRow: (SessionKey) -> Session?, onFold: () -> Unit,
+    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?,
+    sessions: List<Session>, cards: List<Interaction>, onFold: () -> Unit,
     onOpen: (AgentBot) -> Unit, onQuestion: (AgentBot, BotQuestion) -> Unit,
 ) {
     if (section == null) return
@@ -186,9 +193,11 @@ internal fun LazyListScope.agentsBotsItems(
         itemsIndexed(asked, key = { _, question -> "${bot.itemKey}/${question.id}" }, contentType = { _, _ -> "bot-question" }) { at, question ->
             val end = last && at == asked.lastIndex
             val chat = bot.chatOf(question)
-            val closed = chat?.let(chatRow)?.let { !it.isLive } ?: question.closed
+            val session = sessions.firstOrNull { it.key == chat }
+            val closed = session?.let { !it.isLive } ?: question.closed
+            val unnamed = cards.any { card -> card.sessionKey == chat && card.named(session).let { it.bot?.untitled == true || isGenericTitle(it.sessionTitle) } }
             // The main chat is lit as its bot's own row, a question's other chat as the question's.
-            BotQuestionRow(bot, question, closed, computer(bot), GroupPosition(first = false, last = end),
+            BotQuestionRow(bot, if (unnamed) question.copy(chatTitle = null) else question, closed, computer(bot), GroupPosition(first = false, last = end),
                 selected = chat != null && chat != bot.chat && isSessionSelected(detail, chat),
                 onOpen = if (chat == null) null else ({ onQuestion(bot, question) }), modifier = below(end))
         }
