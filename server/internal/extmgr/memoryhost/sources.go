@@ -103,6 +103,7 @@ type memorySourceState struct {
 	lifetime                      context.Context
 	cancel                        context.CancelFunc
 	lastGen                       uint64
+	changes                       uint64 // accepted notifications, for reads that began before one
 	dirty                         bool
 	cached                        MemorySourceRead
 	cachedAt                      time.Time
@@ -203,13 +204,26 @@ func (t *Tracker) DropExtension(ids ...string) {
 	t.dropMethods(ids...)
 }
 
-func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, current func() bool) string {
+// ordinaryWrite says a notification only adds or replaces text. The adapter
+// authorizes every answer with its newest ledger, so a read in flight stays
+// valid. Any other reason, or none, may withdraw something and ends such reads.
+func ordinaryWrite(reason string) bool {
+	return reason == "retain_pending" || reason == "retain_complete"
+}
+
+func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySourceKey, dataGen uint64, ordinary bool, current func() bool) string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !current() {
 		return memoryChangedStale
 	}
 	changed, stale := false, false
+	fence := func(st *memorySourceState) {
+		st.cancel()
+		st.lifetime, st.cancel = context.WithCancel(context.Background())
+		st.probing = false
+		t.invalidateScenes()
+	}
 	for _, key := range keys {
 		prev := t.entries[key]
 		st := t.sourceState(key, hp, procGen, epoch)
@@ -217,21 +231,26 @@ func (t *Tracker) markChanged(hp Runtime, epoch, procGen uint64, keys []memorySo
 		if dataGen > 0 {
 			if dataGen <= st.lastGen {
 				stale = stale || dataGen < st.lastGen
+				if !ordinary && dataGen < st.lastGen {
+					fence(st) // overtaken by a write, which did not end the reads
+					st.dirty, st.cachedOK = true, false
+					st.changes++
+				}
 				continue
 			}
 			st.lastGen = dataGen
 		}
 		st.dirty = true
 		st.cachedOK = false
-		st.cancel()
-		st.lifetime, st.cancel = context.WithCancel(context.Background())
-		st.probing = false
+		st.changes++
+		if !ordinary {
+			fence(st)
+		}
 		st.lastFailed = false
 		st.dirtyReason = memoryrpc.ChangedDirtyReason(restarted, dataGen)
 		changed = true
 	}
 	if changed {
-		t.invalidateScenes()
 		t.targetedPending = true
 		return memoryChangedAccepted
 	}
@@ -298,6 +317,7 @@ func (t *Tracker) sourceState(key memorySourceKey, hp Runtime, procGen, epoch ui
 }
 
 type memoryReadLease struct {
+	changes     uint64
 	state       *memorySourceState
 	ctx         context.Context
 	order       uint64
@@ -330,7 +350,7 @@ func (t *Tracker) beginRead(key memorySourceKey, hp Runtime, gen, epoch uint64, 
 	if !scene {
 		delete(t.reconfigured, key)
 	}
-	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope}
+	lease := memoryReadLease{state: st, ctx: st.lifetime, scope: scope, changes: st.changes}
 	if memoryrpc.CanReuseSourceCache(targeted, st.dirty, st.cachedOK, st.cachedAt, now, fresh) {
 		lease.cached, lease.reuse = cloneMemorySourceRead(st.cached), true
 	} else {
@@ -479,7 +499,9 @@ func (t *Tracker) finishRead(lease memoryReadLease, read MemorySourceRead, scene
 	}
 	releaseSharedProbe()
 	releaseScopeProbe()
-	if !scene && tried && lease.order > st.cachedRead {
+	// The caller keeps an answer read across an ordinary write, but it may lack
+	// that write, so the pool is read again.
+	if !scene && tried && lease.changes == st.changes && lease.order > st.cachedRead {
 		st.cachedRead = lease.order
 		st.cachedOK = read.Err == nil
 		st.lastFailed = !st.cachedOK
@@ -583,7 +605,7 @@ func (ps *Sources) Changed(hp Runtime, p *extension.Extension, params json.RawMe
 		return
 	}
 	gen := ps.tracker.procGeneration(hp)
-	result := ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, func() bool {
+	result := ps.tracker.markChanged(hp, epoch, gen, keys, ev.DataGeneration, ordinaryWrite(ev.Reason), func() bool {
 		return ps.memorySourceCurrent(id, hp, epoch, gen)
 	})
 	changed := result == memoryChangedAccepted

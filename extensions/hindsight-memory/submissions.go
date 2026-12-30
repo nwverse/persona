@@ -15,6 +15,7 @@ func (b *bank) saveSubmission(ctx context.Context, in *intent) (receipt, error) 
 		d := *cur.Document
 		d.Uncommitted = true
 		d.Operations = append(d.Operations, cur.ProviderID)
+		d = d.replacing(b.state.Documents[cur.DocumentID])
 		b.state.Documents[cur.DocumentID] = d
 		r = b.pending("retain_operation")
 		r.Status = "submitted"
@@ -82,7 +83,7 @@ func (b *bank) pollSubmission(ctx context.Context, saved savedReceipt) (receipt,
 			saved.Result = r
 			b.state.Receipts[r.OperationID] = saved
 		} else {
-			live.Uncommitted = false
+			live.Uncommitted, live.Previous = false, nil
 			r.Status = "complete"
 			r.Pending = nil
 			if pruned {

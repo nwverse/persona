@@ -23,6 +23,8 @@ func conversationStrategy(p retainRequest, raw string) bool {
 
 // Project summary, timeline and decision records historically shared an ID.
 // Match the exact current bytes, including for each parent of an observation.
+// The summary also has a segment of its own, which holds its latest delivered
+// version, so an edit does not hide it before the new text is delivered.
 func (a access) trialAllows(d documentRecord) bool {
 	id := portableSource(d.Source.ID)
 	if strings.HasPrefix(id, "conversation:") {
@@ -39,7 +41,7 @@ func (a access) trialAllows(d documentRecord) bool {
 	for _, project := range a.trial {
 		if project != "" && projectSource(d.Source) == project {
 			current := a.evidence["project:"+project]
-			return slices.Contains(current, d.ContentHash) || slices.Contains(current, ext.ExperimentalConversationInactive)
+			return slices.Contains(current, d.ContentHash) || slices.Contains(current, ext.ExperimentalSummarySegment+d.Source.Segment) || slices.Contains(current, ext.ExperimentalConversationInactive)
 		}
 	}
 	return true

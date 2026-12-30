@@ -217,6 +217,13 @@ func retainParams(grant retainGrant, event kbwire.DurableEvent, material kbwire.
 	}
 }
 
+// SummarySegments are the segments a project's summary is kept in, private and
+// shared. They stay the same across its revisions.
+func SummarySegments(stream kbwire.EventStreamID, ref kbwire.DurableSourceRef, project string) []string {
+	segment := retainSourceCoordinate(stream, ref.SourceID, ref.SourceEpoch, ref.Day, 1).Segment
+	return []string{segment, retainIdentity(segment, project, kbwire.RetainWorkerVisibility)}
+}
+
 func retainSourceCoordinate(stream kbwire.EventStreamID, source kbwire.SourceID, epoch kbwire.SourceEpoch, day string, position kbwire.EventPosition) memoryRetainSourceRef {
 	return memoryRetainSourceRef{ID: string(source), Segment: retainIdentity(string(stream), string(epoch), day), Revision: uint64(position)}
 }

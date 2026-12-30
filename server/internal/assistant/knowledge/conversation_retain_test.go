@@ -311,7 +311,7 @@ func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
 	for range 201 {
 		start := time.Now()
 		evidence, allowed := c.conversationEvidence(t.Context(), selected)
-		if !allowed(archive) || len(evidence["project:work"]) != 1 {
+		if !allowed(archive) || len(evidence["project:work"]) == 0 {
 			t.Fatal("missing raw archive or current summary")
 		}
 		firstDigest = evidence["project:work"][0]
@@ -326,7 +326,7 @@ func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence, _ := c.conversationEvidence(t.Context(), selected)
-	if len(evidence["project:work"]) != 1 || evidence["project:work"][0] == firstDigest {
+	if len(evidence["project:work"]) == 0 || evidence["project:work"][0] == firstDigest {
 		t.Fatal("stale digest")
 	}
 	first := samples[0]

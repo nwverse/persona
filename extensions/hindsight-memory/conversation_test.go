@@ -1,6 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -93,4 +98,79 @@ func TestConversationLostAcknowledgementRequiresPrivateGrant(t *testing.T) {
 	if _, err := e.operationReceipt(t.Context(), p); err == nil {
 		t.Fatal("ordinary receipts must still reject missing operations")
 	}
+}
+
+// Editing a summary leaves its last delivered version in recall until the new
+// text has been read back. Withdrawing it hides it at once.
+func TestSummaryStaysUntilItsReplacementIsDelivered(t *testing.T) {
+	f, e := newFake(t)
+	e.cfg.ConversationSources = "atlas=leader"
+	req := fixtureRetain("default", "project:atlas", "atlas", "Synthetic gate code one", 1)
+	req.Source.Segment = "summary"
+	bank := retainComplete(t, e, req).BankID
+	timeline := req
+	timeline.OperationID, timeline.Source.Segment, timeline.Content = "timeline", "timeline", "Synthetic gate code history"
+	retainComplete(t, e, timeline)
+	a := fixtureAccess("default", "atlas")
+	hash := func(text string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(text))) }
+	current := func(text string) { a.evidence = map[string][]string{"project:atlas": {hash(text), "segment:summary"}} }
+	expect := func(when string, want ...string) {
+		t.Helper()
+		var got []string
+		for _, c := range recallFixture(t, e, a).Candidates {
+			got = append(got, c.Text)
+		}
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s: %q, want %q", when, got, want)
+		}
+	}
+	// The provider keeps the old facts until it has extracted the new ones.
+	submit := func(text string, revision uint64) (deliver func()) {
+		t.Helper()
+		f.mu.Lock()
+		before := maps.Clone(f.banks[bank].units)
+		f.pauseRetain = true
+		f.mu.Unlock()
+		req.OperationID, req.Content, req.Source.Revision, req.Async = fmt.Sprint("edit-", revision), text, revision, true
+		if r, err := e.retain(t.Context(), req); err != nil || r.Status != "submitted" {
+			t.Fatal(r, err)
+		}
+		f.mu.Lock()
+		after := f.banks[bank].units
+		f.banks[bank].units = before
+		f.mu.Unlock()
+		return func() {
+			f.mu.Lock()
+			f.banks[bank].units, f.pauseRetain = after, false
+			f.mu.Unlock()
+			r, err := e.operationReceipt(t.Context(), receiptRequest{access: access{partition: req.partition, Scopes: []scope{req.Scope}, Visibility: []string{req.Visibility}}, OperationID: req.OperationID})
+			mustComplete(t, r, err)
+		}
+	}
+
+	current(req.Content)
+	expect("delivered", "Synthetic gate code one")
+	current("Synthetic gate code two")
+	expect("edited", "Synthetic gate code one")
+	deliver := submit("Synthetic gate code two", 2)
+	expect("submitted", "Synthetic gate code one")
+	deliver()
+	expect("replaced", "Synthetic gate code two")
+
+	allowed := a.evidence
+	a.evidence = map[string][]string{"project:atlas": nil}
+	expect("no longer shared")
+	a.evidence = allowed
+	current("Synthetic gate code three")
+	submit("Synthetic gate code three", 3)
+	expect("submitted again", "Synthetic gate code two")
+	raw, err := json.Marshal(ext.MemoryRetainParams{Contribution: contributionID, ContractVersion: 2, OwnerID: req.OwnerID, DatasetID: req.DatasetID, SpaceID: "main", Space: "main", Project: "atlas",
+		Scope: ext.MemoryRetainScope(req.Scope), Visibility: "shared", OperationID: "withdraw", SourceRef: ext.MemoryRetainSourceRef(req.Source)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.handleMemory(t.Context(), "experimental_supersede", raw); err != nil {
+		t.Fatal(err)
+	}
+	expect("withdrawn")
 }

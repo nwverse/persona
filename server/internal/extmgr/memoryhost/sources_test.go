@@ -707,3 +707,73 @@ func TestMemorySourceConcurrentChangedRejectsStaleFinishRead(t *testing.T) {
 		t.Fatalf("state after follow-up pull: dirty=%t cachedOK=%t text=%q", gotDirty, gotCachedOK, cachedText)
 	}
 }
+
+// A write notification arrives while a read is waiting for the provider. An
+// ordinary write leaves that read and its answer alone. Anything that may
+// withdraw text ends it at once.
+func TestMemoryChangedDuringRead(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []string
+		kept   bool
+	}{
+		{"pending", []string{`{"data_generation":2,"reason":"retain_pending"}`}, true},
+		{"complete", []string{`{"data_generation":2,"reason":"retain_pending"}`, `{"data_generation":3,"reason":"retain_complete"}`}, true},
+		{"purge", []string{`{"data_generation":2,"reason":"purge_pending"}`}, false},
+		{"superseded", []string{`{"data_generation":2,"reason":"retain_superseded"}`}, false},
+		{"unnamed", []string{`{"data_generation":2}`}, false},
+		{"purge after a write", []string{`{"data_generation":2,"reason":"retain_complete"}`, `{"data_generation":3,"reason":"purge_pending"}`}, false},
+		{"purge overtaken by a write", []string{`{"data_generation":3,"reason":"retain_complete"}`, `{"data_generation":2,"reason":"purge_pending"}`}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := testService(t)
+			p, hp := h.sources.registry.SnapshotExact("qa-memory"), h.sources.get("qa-memory")
+			h.sources.tracker.generationOf = func(Runtime) uint64 { return 1 }
+			notified := 0
+			h.onChange(func(context.Context) { notified++ })
+			started, release, ended := make(chan struct{}), make(chan struct{}), make(chan bool, 1)
+			calls := 0
+			h.sources.tracker.openCaller = func(string) Caller {
+				return hookMemoryCaller{call: func(ctx context.Context, _ string, _ any, out any) error {
+					calls++
+					text := "after"
+					if calls == 1 {
+						text = "before"
+						close(started)
+						select {
+						case <-ctx.Done():
+							ended <- true
+							return ctx.Err()
+						case <-release:
+							ended <- false
+						}
+					}
+					*(out.(*json.RawMessage)) = json.RawMessage(`{"entries":[{"id":"m1","text":"` + text + `","status":"active"}],"tagged":true,"has_more":false}`)
+					return nil
+				}}
+			}
+			done := make(chan []MemorySourceRead, 1)
+			go func() { done <- h.MemorySourceReads(t.Context(), memoryTestBounds()) }()
+			<-started
+			for _, event := range tc.events {
+				h.sources.Changed(hp, p, json.RawMessage(event))
+			}
+			if tc.kept {
+				close(release)
+			}
+			reads := <-done
+			if cancelled := <-ended; cancelled == tc.kept {
+				t.Fatalf("read cancelled = %v", cancelled)
+			}
+			if kept := len(reads) == 1 && reads[0].Err == nil && reads[0].Pages[0].Entries[0].Text == "before"; kept != tc.kept || !tc.kept && len(reads[0].Pages) != 0 {
+				t.Fatalf("reads = %+v", reads)
+			}
+			if notified == 0 {
+				t.Fatal("the cache was not told")
+			}
+			if next := h.MemorySourceReads(t.Context(), memoryTestBounds()); calls != 2 || next[0].Err != nil || next[0].Pages[0].Entries[0].Text != "after" {
+				t.Fatalf("the next read used the old text: %+v", next)
+			}
+		})
+	}
+}

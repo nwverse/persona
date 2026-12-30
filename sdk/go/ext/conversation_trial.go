@@ -33,6 +33,10 @@ func ExperimentalConversationSources(raw string) map[string]string {
 // no selected conversation is bound to it. Its ordinary records stay eligible.
 const ExperimentalConversationInactive = "inactive"
 
+// ExperimentalSummarySegment precedes the segment of a project's own summary
+// among its digests. Timeline entries and decisions have other segments.
+const ExperimentalSummarySegment = "segment:"
+
 func ExperimentalConversationSource(project, session string) string {
 	return fmt.Sprintf("conversation:%x", sha256.Sum256([]byte(project+"\x00"+session)))
 }

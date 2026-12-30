@@ -7,7 +7,7 @@ func TestMarkChangedClassifiesAcceptedDuplicateAndStaleGenerations(t *testing.T)
 	hp := &testRuntime{}
 	keys := []memorySourceKey{{extension: "qa-memory", contribution: "memory"}}
 	mark := func(gen uint64, ready bool) string {
-		return tracker.markChanged(hp, 3, 7, keys, gen, func() bool { return ready })
+		return tracker.markChanged(hp, 3, 7, keys, gen, false, func() bool { return ready })
 	}
 	if got := mark(5, true); got != memoryChangedAccepted {
 		t.Fatalf("first generation = %q, want accepted", got)

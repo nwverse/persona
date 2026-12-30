@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
+	"github.com/nwverse/persona/server/internal/extmgr/memoryhost"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
@@ -634,7 +635,7 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 	}
 	for _, project := range active {
 		if project != "" && out["project:"+project] == nil {
-			out["project:"+project] = e.Store.CurrentProjectDigests(project)
+			out["project:"+project] = projectEvidence(e, project)
 		}
 	}
 	for _, project := range selected {
@@ -661,6 +662,24 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 		checked.Store(ref, allowed)
 		return allowed
 	}
+}
+
+// projectEvidence is what recall may use of a project beside its conversation:
+// the current text, and the summary's document while a new version of it is
+// still being delivered. A project without a shareable summary has no segment.
+func projectEvidence(e *kb.Engine, project string) []string {
+	digests, summary := e.Store.CurrentProjectEvidence(project)
+	if summary.Digest == "" {
+		return digests
+	}
+	stream, _, err := e.Store.SourceEventHead()
+	if err != nil || stream == "" {
+		return digests
+	}
+	for _, segment := range memoryhost.SummarySegments(stream, summary, project) {
+		digests = append(digests, ext.ExperimentalSummarySegment+segment)
+	}
+	return digests
 }
 
 func retainBinding(ctx context.Context, reader conversationReader) func(session, project string) error {

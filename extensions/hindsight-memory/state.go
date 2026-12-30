@@ -131,6 +131,30 @@ type documentRecord struct {
 	Uncommitted  bool      `json:"uncommitted,omitempty"`
 	Superseded   bool      `json:"superseded,omitempty"`
 	Purged       bool      `json:"purged,omitempty"`
+	// Previous is the verified version a submitted replacement has not yet
+	// been read back over. It is never used once the document is retired.
+	Previous *documentRecord `json:"previous,omitempty"`
+}
+
+// readable is the version recall may use now.
+func (d documentRecord) readable() documentRecord {
+	if d.Uncommitted && !d.Purged && !d.Superseded && d.Previous != nil {
+		return *d.Previous
+	}
+	return d
+}
+
+// replacing keeps the last verified version of old while d is processed. A
+// document that moved, or belongs to an epoch snapshot, is not carried over.
+func (d documentRecord) replacing(old documentRecord) documentRecord {
+	d.Previous = nil
+	last := old.readable()
+	if last.committed() && last.Epoch == "" && d.Epoch == "" && last.Scope == d.Scope && last.projectID() == d.projectID() &&
+		canonicalVisibility(last.Visibility) == canonicalVisibility(d.Visibility) {
+		last.Previous = nil
+		d.Previous = &last
+	}
+	return d
 }
 
 func (d documentRecord) committed() bool { return !d.Uncommitted && !d.Purged && !d.Superseded }

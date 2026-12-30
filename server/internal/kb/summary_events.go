@@ -490,6 +490,7 @@ func (s *Store) hiddenSummaryLink(kind, id string) bool {
 type projectDigestSnapshot struct {
 	files   [2]os.FileInfo
 	digests []string
+	summary kbwire.DurableSourceRef
 }
 
 func (s *Store) digestFiles(slug string) (projectDigestSnapshot, bool) {
@@ -523,48 +524,63 @@ func (a projectDigestSnapshot) matches(b projectDigestSnapshot) bool {
 // CurrentProjectDigests caches only the fingerprints of the current summary
 // and unsuperseded decisions. Authorization is always read separately.
 func (s *Store) CurrentProjectDigests(slug string) []string {
+	digests, _ := s.CurrentProjectEvidence(slug)
+	return digests
+}
+
+// CurrentProjectEvidence is those fingerprints with the summary's own source.
+// The source is empty without a summary that may be recalled.
+func (s *Store) CurrentProjectEvidence(slug string) (digests []string, summary kbwire.DurableSourceRef) {
+	snap := s.projectEvidence(slug)
+	return slices.Clone(snap.digests), snap.summary
+}
+
+func (s *Store) projectEvidence(slug string) (none projectDigestSnapshot) {
 	if SafeID(slug) != slug || !s.metaMu.TryLock() {
-		return nil
+		return none
 	}
 	defer s.metaMu.Unlock()
 	p, found, err := s.ProjectStrict(slug)
 	if err != nil || !found || !conversationProjectAllowed(p, slug) {
-		return nil
+		return none
 	}
 	snap, ok := s.digestFiles(slug)
 	if !ok {
-		return nil
+		return none
 	}
 	if cached, ok := s.trialCache[slug]; ok && snap.matches(cached) {
-		return slices.Clone(cached.digests)
+		return cached
 	}
 	if !s.mu.TryLock() {
-		return nil
+		return none
 	}
 	rows, _, err := s.readProjectMemoryLocked(slug, true)
 	s.mu.Unlock()
 	if err != nil {
-		return nil
+		return none
 	}
 	m, err := s.readSummaryLocked("project:" + slug)
 	if err != nil {
-		return nil
+		return none
 	}
 	if m.Ref.Digest != "" {
 		snap.digests = append(snap.digests, m.Ref.Digest)
+		if strings.TrimSpace(m.Content) != "" {
+			snap.summary = m.Ref // a cleared summary has no last version to use
+		}
 	}
 	if err := visitCurrentDecisions(p, rows, func(_ string, m kbwire.RetainMaterial) error {
 		snap.digests = append(snap.digests, m.Ref.Digest)
 		return nil
 	}); err != nil {
-		return nil
+		return none
 	}
 	if after, ok := s.digestFiles(slug); !ok || !snap.matches(after) {
-		return nil
+		return none
 	}
 	if s.trialCache == nil {
 		s.trialCache = make(map[string]projectDigestSnapshot)
 	}
 	s.trialCache[slug] = snap
-	return slices.Clone(snap.digests)
+	return snap
 }

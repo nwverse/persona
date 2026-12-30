@@ -100,6 +100,7 @@ func (b *bank) readMemory(ctx context.Context, id string) (providerMemory, error
 
 func (b *bank) factDocument(a access, m providerMemory) (documentRecord, bool) {
 	d, ok := b.state.Documents[m.DocumentID]
+	d = d.readable()
 	// Scope, partition and visibility are the hard boundary; the topic check
 	// below only narrows an already authorized document.
 	return d, ok && a.allowsDocument(d) && (m.kind() == "world" || m.kind() == "experience") && (m.State == "" || m.State == "valid") && d.matchesMetadata(m.Metadata) && hasTags(m.Tags, d.tags())
