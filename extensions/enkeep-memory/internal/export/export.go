@@ -405,7 +405,7 @@ func (c *compiler) usable(e *entry.Entry) bool { return Usable(c.st, e) }
 
 // Usable is the exits' shared gate for an entry of st (the overview card counts with it too).
 func Usable(st *store.State, e *entry.Entry) bool {
-	if !e.Live() || !e.Resident(st.Switches) || !StableInState(st, e) {
+	if !e.Live() || !e.Resident(st.Switches) || !StableInState(st, e) || st.SecondaryObservation(e) {
 		return false
 	}
 	if e.Origin == entry.Seed && !entry.On(st.Switches, entry.K21Seeds) { // the seeds' source switched off
@@ -526,7 +526,18 @@ func (c *compiler) plan() *plan {
 	}
 	// Exit B (K5, K6): every stable ② entry by object; every stable ④ entry by kind of task.
 	if c.on(entry.K5ToolsSkill) {
-		p.tools = c.entries(entry.Tools, func(e *entry.Entry) bool { return notHandwritten(e) && c.claimsAllowsSkill(e) })
+		p.tools = c.entries(entry.Tools, func(e *entry.Entry) bool {
+			if !notHandwritten(e) || c.st.NeedsCorroboration(e, 0) || !c.claimsAllowsSkill(e) {
+				return false
+			}
+			if slices.Contains(e.Flags, entry.FlagVerifiedUnchangedRetry) {
+				return true
+			}
+			probe := *e
+			probe.Pitfall, probe.Fix = c.st.EntryPitfallFix(e)
+			probe.Impact.Action = c.st.EntryImpactAction(e)
+			return !entry.UnchangedRetryAdvice(&probe)
+		})
 		seen := map[string]bool{}
 		for _, e := range p.tools {
 			if o := objectOf(e); o != "" && !seen[strings.ToLower(o)] {
@@ -570,7 +581,8 @@ func (c *compiler) plan() *plan {
 			return e.Part == entry.PartCommitment && openCommitment(e) && c.claimsAllowsMain(e)
 		})...)
 		for _, e := range c.entries(entry.People, func(e *entry.Entry) bool {
-			return e.Part != entry.PartCommitment && e.Impact.Moment == "reply_person" && c.name(e.Person) != "" &&
+			return e.Part != entry.PartCommitment && e.Impact.Moment == "reply_person" &&
+				entry.IsRankableContact(c.st.Contacts[e.Person]) && c.name(e.Person) != "" &&
 				(e.Part != entry.PartInferred || c.on(entry.K15Inferred)) && !(e.Inferred && !c.on(entry.K15Inferred)) && c.claimsAllowsMain(e)
 		}) {
 			p.inbox["people"] = append(p.inbox["people"], e)
@@ -897,7 +909,7 @@ func (c *compiler) name(person string) string {
 func (c *compiler) contactNames(n int) []string {
 	var ks []*entry.Contact
 	for _, k := range c.st.Contacts {
-		if k.Manual != "removed" && k.Name != "" {
+		if entry.IsRankableContact(k) && k.Manual != "removed" {
 			ks = append(ks, k)
 		}
 	}
