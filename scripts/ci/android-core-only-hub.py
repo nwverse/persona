@@ -93,7 +93,7 @@ def run_gradle(android, fixture, home, timeout):
     if os.environ.get("ANDROID_CI_GRADLE_JVMARGS"):
         jvm_overrides.append(f"-Dorg.gradle.jvmargs={os.environ['ANDROID_CI_GRADLE_JVMARGS']}")
     if os.environ.get("ANDROID_CI_KOTLIN_JVMARGS"):
-        jvm_overrides.append(f"-Dkotlin.daemon.jvmargs={os.environ['ANDROID_CI_KOTLIN_JVMARGS']}")
+        jvm_overrides.append(f"-Pkotlin.daemon.jvmargs={os.environ['ANDROID_CI_KOTLIN_JVMARGS']}")
     command = [str(android / "gradlew"), "--no-daemon", "--no-watch-fs", "--console=plain", "--stacktrace",
                f"--max-workers={workers}", *jvm_overrides, "-PpersonaApplicationId=com.example.persona",
                "-PpersonaGoogleOAuthScheme=persona.oauth.unset", f"-PpersonaRepoRoot={ROOT}",

@@ -276,7 +276,7 @@ class ShellLaneTests(unittest.TestCase):
         # Local runs omit JVM overrides and inherit android/gradle.properties.
         result = self.run_lane("--lane", "lint")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertFalse(any(arg.startswith("-Dorg.gradle.jvmargs=") or arg.startswith("-Dkotlin.daemon.jvmargs=")
+        self.assertFalse(any(arg.startswith("-Dorg.gradle.jvmargs=") or arg.startswith("-Pkotlin.daemon.jvmargs=")
                              for call in self.calls() for arg in call))
         # High-memory CI runners can override both daemon heaps via environment variables.
         self.env["ANDROID_CI_GRADLE_JVMARGS"] = "-Xmx12g -Xss2m -Dfile.encoding=UTF-8"
@@ -289,7 +289,7 @@ class ShellLaneTests(unittest.TestCase):
                 self.assertTrue(calls)
                 for call in calls:
                     self.assertIn("-Dorg.gradle.jvmargs=-Xmx12g -Xss2m -Dfile.encoding=UTF-8", call)
-                    self.assertIn("-Dkotlin.daemon.jvmargs=-Xmx8g -Xss2m", call)
+                    self.assertIn("-Pkotlin.daemon.jvmargs=-Xmx8g -Xss2m", call)
 
     def test_compile_release_lane_compiles_only_the_release_kotlin(self):
         # #27133's PR check: the release APK's Kotlin compile, with no NDK, Rust, checkers, tests or hub.

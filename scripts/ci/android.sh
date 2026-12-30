@@ -33,7 +33,7 @@ usage() {
     'ANDROID_CI_TIMEOUT_SECONDS: timeout per check (default 3600; kill grace 30s).' \
     'ANDROID_CI_MAX_WORKERS: Gradle worker limit (default 2).' \
     'ANDROID_CI_GRADLE_JVMARGS: optional override for -Dorg.gradle.jvmargs (default from android/gradle.properties).' \
-    'ANDROID_CI_KOTLIN_JVMARGS: optional override for -Dkotlin.daemon.jvmargs (default from android/gradle.properties).' \
+    'ANDROID_CI_KOTLIN_JVMARGS: optional override for -Pkotlin.daemon.jvmargs (default from android/gradle.properties).' \
     'PERSONA_TERMINAL_VT_JOBS: jobs per Terminal VT native build (1 or 2, default 2).' \
     'Cache GRADLE_USER_HOME/caches and GRADLE_USER_HOME/wrapper (default ~/.gradle),' \
     'plus ~/.m2/repository for Robolectric runtime downloads; keep the SDK installed.' \
@@ -85,7 +85,8 @@ if [[ -n ${ANDROID_CI_GRADLE_JVMARGS:-} ]]; then
   GRADLE_JVM_OVERRIDES+=("-Dorg.gradle.jvmargs=${ANDROID_CI_GRADLE_JVMARGS}")
 fi
 if [[ -n ${ANDROID_CI_KOTLIN_JVMARGS:-} ]]; then
-  GRADLE_JVM_OVERRIDES+=("-Dkotlin.daemon.jvmargs=${ANDROID_CI_KOTLIN_JVMARGS}")
+  # Kotlin Gradle Plugin resolves kotlin.daemon.jvmargs via Gradle project properties (-P), not -D system properties.
+  GRADLE_JVM_OVERRIDES+=("-Pkotlin.daemon.jvmargs=${ANDROID_CI_KOTLIN_JVMARGS}")
 fi
 
 # Avoid a Python TOML dependency so the entry point works with Python 3.9 too.
