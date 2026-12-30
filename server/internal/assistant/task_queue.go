@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/admissionline"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -651,11 +652,11 @@ func (t PlanTask) sentAdmission() bool {
 }
 
 func (t PlanTask) unansweredAdmission(err error) bool {
-	return err != nil && startfailure.LaunchDispatched(t.sentAdmission(), err) && taskStartUnconfirmed(err)
+	return err != nil && startfailure.LaunchDispatched(t.sentAdmission(), err) &&
+		(taskStartUnconfirmed(err) || models.StartWaitEnded(err) && nodeDelivered(err) != "none")
 }
 
-// A cleared queue can accept a late link only for this exact operation.
-// The write also checks for an interruption or a closed to-do under lock.
+// A late link also requires a closed to-do or an interruption under lock.
 func (t PlanTask) matchesClearedLaunch(current PlanTask) bool {
 	return t.sentAdmission() && current.Queue == nil &&
 		current.StartOpID == t.StartOpID && current.run != nil && t.run != nil &&

@@ -91,6 +91,12 @@ func TestAdmissionQueueCardShowsWaiting(t *testing.T) {
 	}
 }
 
+func sweepAndSettle(t *testing.T, s *Service, ctx context.Context) {
+	t.Helper()
+	s.sweepAdmissionQueue(ctx)
+	queueSettle(t, s)
+}
+
 func queueSettle(t *testing.T, s *Service) {
 	t.Helper()
 	platformtest.WaitForStarts(t, func() bool { return s.taskStarting.Load() != 0 })
@@ -118,8 +124,7 @@ func TestAdmissionQueueRetryStartsWhenGateOpens(t *testing.T) {
 	// The machine is healthy now while NextAt is still in the future; the sweep pulls the retry forward and it passes
 	// the gate.
 	busyHealthy(d)
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 	if got := taskStartMachines(f); len(got) != 1 {
 		t.Fatalf("the opened gate must pull the retry forward: %v", got)
 	}
@@ -146,8 +151,7 @@ func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
 		pt.Queue.Attempt = admissionQueueMaxAttempts
 		pt.Queue.QueuedAt, pt.Queue.NextAt = old, time.Now().Add(-time.Second)
 	}))
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 	if q := loadedQueue(t, s, p.ID); q == nil || q.Key != "assistant-tasks.admission_load" {
 		t.Fatalf("the capacity wait must stay queued: %+v", q)
 	}
@@ -162,8 +166,7 @@ func TestAdmissionQueueCapacityWaitNotifiesAndStartsOnce(t *testing.T) {
 		t.Fatalf("the same stretch notified again: %v", f.notices())
 	}
 	busyHealthy(d)
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 	waitFor(t, "the recovered task to start once", func() bool { return len(taskStartMachines(f)) == 1 })
 	if starts := taskStartMachines(f); len(starts) != 1 || starts[0] != "busy" {
 		t.Fatalf("exactly one start on busy expected, got %v", starts)
@@ -187,8 +190,7 @@ func TestAdmissionQueueFlexibleCapacityWaitNotifiesOnce(t *testing.T) {
 		pt.Queue.Attempt = admissionQueueMaxAttempts
 		pt.Queue.QueuedAt, pt.Queue.NextAt = old, time.Now().Add(-time.Second)
 	}))
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 	s.sendDigest(context.Background())
 	notices := f.notices()
 	if len(notices) != 1 || !strings.Contains(notices[0], "queued and will start automatically") {
@@ -539,8 +541,7 @@ func TestAdmissionQueuePullsForwardWhenDirectionFrees(t *testing.T) {
 	p := directionFullQueued(t, s, d)
 
 	admissionMarkWorking(s, "busy") // the holder's turn ends: no working session remains in the fleet snapshot
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("the freed direction must pull exactly one start forward: %v", got)
@@ -590,8 +591,7 @@ func TestAdmissionQueuePullsForwardWhenMachineLineFrees(t *testing.T) {
 
 	// Room now: one process against the cap of 20.
 	d.samples["busy"] = admissionSample(1.0, 16*1024*1024*1024, 2*1024*1024*1024, 1)
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("the freed process line must pull exactly one start forward: %v", got)
@@ -616,8 +616,7 @@ func TestAdmissionQueuePullsForwardWhenGroupFrees(t *testing.T) {
 	}
 
 	admissionFleet(s, "idle", fleetRow{"sh", "work-2", false}) // the holder's turn ends: one group slot
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("the freed group must pull exactly one start forward: %v", got)
@@ -661,8 +660,7 @@ func TestAdmissionQueuePullForwardStillRefusedCountsAttempt(t *testing.T) {
 	// atomic gate refuses it again on the load line.
 	admissionMarkWorking(s, "busy")
 	busyOverloaded(d)
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 0 {
 		t.Fatalf("a retry refused at the gate must not reach a node: %v", got)
@@ -703,8 +701,7 @@ func TestAdmissionQueuePullForwardNeverStartsTwice(t *testing.T) {
 	nextAt := loadedQueue(t, s, p.ID).NextAt
 	busyHealthy(d) // the machine line passes, but the entry is claimed
 
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 0 {
 		t.Fatalf("a claimed entry must not be swept into a second start: %v", got)
@@ -814,8 +811,7 @@ func TestAdmissionQueueInFlightReRefusalUnclaimsAndPullsForwardLater(t *testing.
 
 	// Once load recovers (while NextAt is still in the future), the next sweep pulls it forward immediately.
 	busyHealthy(d)
-	s.sweepAdmissionQueue(context.Background())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, context.Background())
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("freed line after re-refusal must pull forward exactly once: %v", got)
@@ -897,10 +893,8 @@ func TestAdmissionQueueTierGroupRespectsResolvedLauncher(t *testing.T) {
 	nextAt := pt.Queue.NextAt
 
 	// Consecutive sweeps while the tier's launcher group is full must NOT churn (Attempt and NextAt unchanged, 0 starts).
-	s.sweepAdmissionQueue(ctx)
-	queueSettle(t, s)
-	s.sweepAdmissionQueue(ctx)
-	queueSettle(t, s)
+	sweepAndSettle(t, s, ctx)
+	sweepAndSettle(t, s, ctx)
 
 	if got := taskStartMachines(f); len(got) != 0 {
 		t.Fatalf("full tier launcher group must not trigger starts: %v", got)
@@ -911,8 +905,7 @@ func TestAdmissionQueueTierGroupRespectsResolvedLauncher(t *testing.T) {
 
 	// Free the group slot: a single sweep must immediately pull the tier task forward before NextAt.
 	admissionFleet(s, "idle", fleetRow{"sh", "work-2", false})
-	s.sweepAdmissionQueue(ctx)
-	queueSettle(t, s)
+	sweepAndSettle(t, s, ctx)
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("freed tier launcher group must pull forward exactly once: %v", got)
@@ -942,8 +935,7 @@ func TestAdmissionQueueEarlyReturnReleasesClaim(t *testing.T) {
 	// Arm a transient QueueTodoRun failure on the first retry, then open the gate.
 	st.FailQueueOnce.Store(true)
 	busyHealthy(d)
-	s.sweepAdmissionQueue(ctx)
-	queueSettle(t, s)
+	sweepAndSettle(t, s, ctx)
 
 	if got := taskStartMachines(f); len(got) != 0 {
 		t.Fatalf("early-returned retry must not have reached node: %v", got)
@@ -954,8 +946,7 @@ func TestAdmissionQueueEarlyReturnReleasesClaim(t *testing.T) {
 	}
 
 	// The next sweep succeeds normally once the transient store error has passed.
-	s.sweepAdmissionQueue(ctx)
-	queueSettle(t, s)
+	sweepAndSettle(t, s, ctx)
 
 	if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 		t.Fatalf("unclaimed retry must start on the next sweep: %v", got)
@@ -1029,8 +1020,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 			t.Fatalf("recovery itself must not launch before the queue sweep: %v", got)
 		}
 
-		restarted.sweepAdmissionQueue(ctx)
-		queueSettle(t, restarted)
+		sweepAndSettle(t, restarted, ctx)
 
 		if got := taskStartMachines(f2); len(got) != 1 || got[0] != "busy" {
 			t.Fatalf("recovered entry must start once on sweep: %v", got)
@@ -1074,8 +1064,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 		}
 
 		// Still overloaded and NextAt still in the future: sweep waits without churning.
-		restarted.sweepAdmissionQueue(ctx)
-		queueSettle(t, restarted)
+		sweepAndSettle(t, restarted, ctx)
 		if got := taskStartMachines(f2); len(got) != 0 {
 			t.Fatalf("shut gate before NextAt must not start: %v", got)
 		}
@@ -1085,8 +1074,7 @@ func TestAdmissionQueueRecoversStaleClaimAfterRestart(t *testing.T) {
 			pt.Queue.NextAt = time.Now().UTC().Add(-time.Second)
 		}))
 		busyHealthy(d2)
-		restarted.sweepAdmissionQueue(ctx)
-		queueSettle(t, restarted)
+		sweepAndSettle(t, restarted, ctx)
 
 		if got := taskStartMachines(f2); len(got) != 1 || got[0] != "busy" {
 			t.Fatalf("due recovered entry must start once: %v", got)
@@ -1267,8 +1255,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		// Arm a transient QueueTodoRun error before launch, then open the admission gate.
 		st.FailQueueOnce.Store(true)
 		busyHealthy(d)
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 
 		if got := taskStartMachines(f); len(got) != 0 {
 			t.Fatalf("pre-launch QueueTodoRun failure must not reach node: %v", got)
@@ -1283,8 +1270,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		}
 
 		// Next sweep succeeds once the transient store error has passed.
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 
 		if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 			t.Fatalf("unclaimed handoff retry must start once on next sweep: %v", got)
@@ -1324,8 +1310,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		s.todos.mu.Unlock()
 
 		busyHealthy(d)
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 
 		if got := taskStartMachines(f); len(got) != 0 {
 			t.Fatalf("request-gated handoff must not reach node: %v", got)
@@ -1348,8 +1333,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 		f.setFailStart(context.DeadlineExceeded)
 		busyHealthy(d)
 
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 
 		if got := taskStartMachines(f); len(got) != 1 || got[0] != "busy" {
 			t.Fatalf("expected exactly one launch attempt on node: %v", got)
@@ -1365,8 +1349,7 @@ func TestAdmissionQueueHandoffEarlyReturnReleasesClaim(t *testing.T) {
 
 		// Even after clearing the failure, subsequent sweeps must never replay the unconfirmed handoff.
 		f.setFailStart(nil)
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 
 		if got := taskStartMachines(f); len(got) != 1 {
 			t.Fatalf("unconfirmed handoff launch must never replay: %v", got)
@@ -1461,8 +1444,7 @@ func checkSiblingRecovery(t *testing.T, late bool, st Store) {
 func recoverAndSweepAdmission(t *testing.T, s *Service, d *resourceDevs) {
 	busyHealthy(d)
 	mustDo(t, s.recoverTaskStarts(t.Context(), s.tasks.recoverBefore))
-	s.sweepAdmissionQueue(t.Context())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, t.Context())
 }
 
 func TestAdmissionRestartLegacyStartOverlap(t *testing.T) {
@@ -1527,8 +1509,7 @@ func TestAdmissionRestartRecoveryWriteFaultPG(t *testing.T) {
 			mustDo(t, old.patchPlanTask(ctx, p.ID, 0, func(pt *PlanTask) { pt.Queue.NextAt = time.Now().UTC() }))
 		}
 		mustDo(t, s.recoverAdmissionQueueClaims(ctx, s.tasks.recoverBefore))
-		s.sweepAdmissionQueue(ctx)
-		queueSettle(t, s)
+		sweepAndSettle(t, s, ctx)
 		q, n := loadedQueue(t, s, p.ID), len(taskStartMachines(f))
 		if !s.tasks.admissionClaimsRecovered.Load() || replaced && (q == nil || !q.Claimed || n != 0) || !replaced && (q != nil || n != 1) {
 			t.Fatalf("replaced=%v queue=%+v starts=%d", replaced, q, n)
@@ -1549,8 +1530,7 @@ func queuedSettlement(t *testing.T) (*platformtest.SettlementFaults, *Service, *
 func TestAdmissionReplyReadFaultPG(t *testing.T) {
 	st, s, f, p, td := queuedSettlement(t)
 	f.onStart = func(*fakeHub, map[string]any) { st.Reads.Store(3) }
-	s.sweepAdmissionQueue(t.Context())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, t.Context())
 	if n := len(todoNow(s, td.ID).Agents); n != 1 || st.Reads.Load() != 0 || len(taskStartMachines(f)) != 1 || loadedQueue(t, s, p.ID) != nil {
 		t.Fatalf("links=%d remaining faults=%d starts=%v", n, st.Reads.Load(), taskStartMachines(f))
 	}
@@ -1560,8 +1540,7 @@ func TestAdmissionBusyWriteFaultPG(t *testing.T) {
 	st, s, f, p, td := queuedSettlement(t)
 	st.Writes.Store(3)
 	f.setFailStart(&rpc.Error{Code: proto.CodeAgyPoolFull, Message: "pool full", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)})
-	s.sweepAdmissionQueue(t.Context())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, t.Context())
 	pt := loadAdmissionRecoveryTask(t, s, p.ID)
 	if pt.Queue == nil || pt.Queue.Claimed || pt.Queue.Key != runtimeBusyQueueKey || pt.StartOpID != "" || st.Writes.Load() != 0 || len(taskStartMachines(f)) != 1 || failedSignalled(s, td.ID) {
 		t.Fatalf("queue=%+v remaining faults=%d op=%q", pt.Queue, st.Writes.Load(), pt.StartOpID)
@@ -1792,8 +1771,7 @@ func TestAdmissionRefusedExtraPG(t *testing.T) {
 	f.refuseUltra = &rpc.Error{Code: "ultracode_unsupported", Message: "unsupported option"}
 	enabled := true
 	mustDo(t, s.patchPlanTask(t.Context(), p.ID, 0, func(pt *PlanTask) { pt.Ultracode = &enabled }))
-	s.sweepAdmissionQueue(t.Context())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, t.Context())
 	starts := startsOf(f)
 	if len(starts) != 2 || starts[0]["ultracode"] != true || starts[1]["ultracode"] != nil || len(todoNow(s, td.ID).Agents) != 1 || loadedQueue(t, s, p.ID) != nil {
 		t.Fatalf("requests=%d links=%d queue=%+v", len(starts), len(todoNow(s, td.ID).Agents), loadedQueue(t, s, p.ID))
@@ -1813,9 +1791,31 @@ func TestAdmissionDroppedReplyPG(t *testing.T) {
 	shorten(t, &taskStartAdoptWait, 0)
 	s.startAutoRetry = []time.Duration{time.Millisecond}
 	f.setFailStart(rpc.ErrDropped)
-	s.sweepAdmissionQueue(t.Context())
-	queueSettle(t, s)
+	sweepAndSettle(t, s, t.Context())
 	if got := taskStartMachines(f); len(got) != 1 {
 		t.Fatalf("unanswered launches: %v", got)
+	}
+}
+
+func TestAdmissionRelayedReplyPG(t *testing.T) {
+	for name, cause := range map[string]error{"relayed": context.DeadlineExceeded, "cancel": context.Canceled} {
+		t.Run(name, func(t *testing.T) {
+			_, s, f, _, td := queuedSettlement(t)
+			s.startAutoRetry = []time.Duration{time.Millisecond}
+			s.taskRetry = time.Millisecond
+			var first error = &rpc.Error{Message: cause.Error()}
+			f.onStart = func(h *fakeHub, args map[string]any) {
+				if args["idempotency_key"] != nil {
+					t.Error("expected an unkeyed start")
+				}
+				h.failStart, first = first, nil
+			}
+			sweepAndSettle(t, s, t.Context())
+			calls := taskStartMachines(f)
+			t.Logf("calls=%v links=%d", calls, len(todoNow(s, td.ID).Agents))
+			if len(calls) != 1 {
+				t.Fatal("replayed an unanswered launch")
+			}
+		})
 	}
 }
