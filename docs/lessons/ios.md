@@ -2,6 +2,13 @@
 
 Pitfalls, odd behavior and the decisions made at the time (formerly "Lessons" in `CLAUDE.md`; index in `docs/lessons/README.md`). Add new lessons to the relevant section, or create one if none fits.
 
+## SSH routes belong to pairings (#49981)
+
+Two hubs behind separate SSH tunnels can advertise the same loopback URL. Use the stable local pairing ID
+and the original address together to resolve a request. Rebuild that scope from the saved pairing on read.
+A pairing probe needs its own route until adoption. When closing a tunnel, capture its local URL before
+stopping it and remove only the matching route. Test both connection orders and stale closes after reconnect.
+
 ## Run History and Main Chat selection (#49815)
 
 The Assistant tab stays selected for every run conversation. Its selection alone cannot drive the drawer’s

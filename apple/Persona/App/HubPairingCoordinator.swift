@@ -406,7 +406,10 @@ final class HubPairingCoordinator {
         }
         if let ssh, ssh.isUsable {
             let direct = ssh.always ? false : await HubRoute.healthProbe(.init(config: new))
-            if !direct { try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url) }
+            if !direct {
+                try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: new.url)
+                new = new.scoped(to: SSHTunnels.pairingID)
+            }
         }
         let client = pairingClient(for: new)
         let pairedMachines: [Machine]
@@ -539,7 +542,8 @@ final class HubPairingCoordinator {
         var tried: [HubRoute.Tried] = []
         if let ssh, ssh.isUsable, ssh.always {
             try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-            let first = candidates[0]
+            var first = candidates[0]
+            first.config = first.config.scoped(to: SSHTunnels.pairingID)
             let res = await inspectTunneled(first)
             tried = [.init(candidate: first, outcome: res.outcome, at: Date())]
             if res.outcome == .answers {
@@ -553,7 +557,8 @@ final class HubPairingCoordinator {
             tried = probe.tried
             if winner == nil, let ssh, ssh.isUsable {
                 try await tunnels.open(SSHTunnels.pairingID, route: ssh, hub: primaryConfig.url)
-                let first = candidates[0]
+                var first = candidates[0]
+                first.config = first.config.scoped(to: SSHTunnels.pairingID)
                 let res = await inspectTunneled(first)
                 tried.append(.init(candidate: first, outcome: res.outcome, at: Date()))
                 if res.outcome == .answers {
