@@ -629,7 +629,7 @@ func TestRunnerInputLaunchHandover(t *testing.T) {
 	tuisubmittest.CheckRunnerInput(t, func(s agentexec.ProcessStart) *nodeassistant.Process {
 		p := testProc(s)
 		p.WatchedOn(&nodeassistant.Runner{}, nil, false)
-		raw, err := json.Marshal(recordOf(p, 0, nil))
+		raw, err := json.Marshal(recordOf(p, 0))
 		var rec runnerRecord
 		if err != nil || json.Unmarshal(raw, &rec) != nil {
 			t.Fatalf("runner record: %s, %v", raw, err)
@@ -637,5 +637,5 @@ func TestRunnerInputLaunchHandover(t *testing.T) {
 		start := rec.start("claude", false, nil, s.Stdin, "")
 		start.TUI = rec.TUI
 		return testProc(start)
-	})
+	}, func(p *nodeassistant.Process, in agentexec.ProcessInput) error { return tellClaude(p, in) })
 }

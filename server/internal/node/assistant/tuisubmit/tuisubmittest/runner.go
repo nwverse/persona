@@ -11,7 +11,7 @@ import (
 )
 
 // CheckRunnerInput writes during startup after handing the runner to a replacement node.
-func CheckRunnerInput(t *testing.T, adopt func(agentexec.ProcessStart) *assistant.Process) {
+func CheckRunnerInput(t *testing.T, adopt func(agentexec.ProcessStart) *assistant.Process, send func(*assistant.Process, agentexec.ProcessInput) error) {
 	t.Helper()
 	for _, launch := range []string{"live", ""} {
 		t.Run(map[bool]string{true: "legacy", false: "current"}[launch == ""], func(t *testing.T) {
@@ -19,7 +19,7 @@ func CheckRunnerInput(t *testing.T, adopt func(agentexec.ProcessStart) *assistan
 			started := time.Now()
 			pipe := &written{}
 			p := adopt(agentexec.ProcessStart{Agent: "claude", TUI: true, Stdin: pipe, InputJournal: path, InputLaunch: launch})
-			if err := p.WriteInput(agentexec.ProcessInput{RecoverID: "A", Content: agentexec.MessageContent(`"A"`)}); err != nil {
+			if err := send(p, agentexec.ProcessInput{RecoverID: "A", Content: agentexec.MessageContent(`"A"`)}); err != nil {
 				t.Fatal(err)
 			}
 			for _, tc := range []struct {
