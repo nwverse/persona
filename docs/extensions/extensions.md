@@ -1890,6 +1890,21 @@ With `assistant.agent_memory_search` enabled, authenticated workers on live non-
 `kb_agent_search(scope="memory")`. Every source must still match a shared document and its content digest.
 Ordinary projects, topics, chat archives and private documents cannot grant access.
 
+For active worker searches only, a v2 primary may support `all_shared_projects: true` on `memory.entries`.
+The host sends it under `assistant.agent_memory_cross_project` with `scope: "worker"`, `visibility: "shared"`,
+the main space and no project or topic selectors. Include the flag in cursor validation and acknowledge it
+with `all_shared_projects: true` on every page, including empty answers. Return only explicitly shared,
+uncategorized records with complete source references. The host checks the dataset and all source grants.
+Advertise support by setting `all_shared_projects: true` on the contribution's `memory.entries` method
+in the `memory.entries.contract` initialization capability. Go providers using
+`WithScopedMemory(...)` include `all_shared_projects` in the matching embedded manifest
+`memory_sources` item’s optional `methods` list. Older hosts ignore unknown method tokens. Without this declaration, the host sends the original
+task-scoped request directly. Only an explicit `unsupported` RPC error on the first page permits a
+single task-scoped retry within the same deadline. An absent acknowledgement on an advertised read,
+a service error or a timeout fails the lookup. Ordinary reads ignore the new response field.
+The host allows this read 3 seconds, even when the binding's `timeout_ms` is shorter.
+Serve every page of one read from a single recall.
+
 The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
 `assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
 extension trust and all sensitive category grants before delivering a segment. The `memory.retain` request
@@ -3019,7 +3034,7 @@ In the list, the status of a signed-out extension is followed by "· Not signed 
 Besides the whole extension's toggle, **each contribution** (`<extension point>/<id>`) can be turned off on its own: for example, keep an extension's connector but not its entry in the main navigation, or keep only a few vendors from a provider extension.
 
 - A contribution that is off has no effect, and the rest of the extension works as usual: the hub registers the manifest "minus the contributions that are off" (`Extension.Manifest`; the full manifest is `Extension.Full`),
-  so UI slots, provider presets, the assistant's skills and instructions, event subscriptions, App API, quota and personal Agent sources don't see it; the program gets only the enabled ones in `initialize`'s `active`
+  so UI slots, provider presets, the assistant's skills and instructions, event subscriptions, App API, quota and personal Agent sources don't see it; the program gets only the enabled ones in `initialize`'s `active` (`{}` when none is; a hub from before `active` leaves it out, and so does the `initialize` of a program on a computer: `Init.On` then says that everything is on)
   (one entry per extension point: `{"ui": ["usage"], "providers": ["fast"], …}`), and the extension doesn't have to do anything for contributions that are off. Changing a toggle restarts the extension (like a config change).
 - Ids that are off still belong to this extension: other extensions can't take them by installing; permissions, the permission summary and upgrade comparisons all use the full manifest, so turning off contributions doesn't make the extension "ask for fewer permissions".
 - A **connector**'s toggle is the connector's own toggle (already used by **Settings › Connectors**, the Inbox and the knowledge base); this is just another entry point to the same toggle. **Channels** bound to a connector follow that connector.
@@ -4664,6 +4679,8 @@ slots strip all `open` actions.
   with `action` a button was tapped (returns `{view?, toast?, open_url?}`; if none, it draws again). If the extension is missing or not enabled, 404; for a section without `hosts` where the extension says it is not its gateway, 404 `unsupported`;
   `machine_section` without `machine` or for a nonexistent machine returns 404 `not_found`; `inbox_item` without `item`, or with an item not in the Inbox, returns 404 `not_found`; an item not collected by its connector returns 403 `forbidden`;
   if its connector does not currently belong to this extension (not registered), 404 `unsupported`; if the extension errors or the View cannot be drawn, 502 `plugin_failed`.
+  The message of an SDK error (`ext.Error`, `ExtError`) with the code `permission_denied` or `unavailable` is shown to people as it is: `error` and `user_message` are that message, so write it for them, in the reader's language and without internals.
+  For every other code (`invalid`, `internal`, your own…), and for an error without one, `error` only says that the request failed and `detail` has the text: a code alone does not make a message fit to show. To explain a refused input to people, return a View or a `toast`. A View that cannot be drawn says so.
 
 For a custom navigation silhouette, bundle `assets/nav-icon.png` as a regular file in the package's `assets` directory.
 The PNG must be square, 32–1024 pixels per side and at most 256 KiB. At least one pixel must be transparent or translucent,
