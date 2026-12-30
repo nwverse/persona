@@ -18,7 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/machineops/local/machinefile"
-	"github.com/nwverse/persona/server/internal/node/workspace"
 )
 
 // What a client may look at by a path a conversation names (fs.stat, file.read, fs.list, downloads): anything the
@@ -70,12 +69,9 @@ var sysSecretDirs = []string{"firmware", "kernel/debug", "kernel/security", "ker
 // (identity.FoldName), so no spelling those file systems open as a secret's name slips past a name check.
 func fold(p string) string { return identity.FoldName(filepath.ToSlash(p)) }
 
-// inICloud: iCloud Drive hangs on a locked Mac; never touch it.
-func inICloud(path string) bool { return strings.Contains(fold(path), "/library/mobile documents") }
-
 // offLimits says why a path (absolute, clean, links already followed up to it) is not to be looked at, or nil.
 func (n *Node) offLimits(path string) error {
-	if inICloud(path) {
+	if identity.InICloud(path) {
 		return errICloud
 	}
 	p := fold(path)
@@ -298,29 +294,12 @@ func (n *Node) inDataDirs(p string) []string {
 			rels = append(rels, strings.Join(parts[i+1:], "/"))
 		}
 	}
-	for _, dir := range n.dataDirs() {
+	for _, dir := range n.dataDirs.Get(n.home) {
 		if rel, ok := strings.CutPrefix(p, dir+"/"); ok {
 			rels = append(rels, rel)
 		}
 	}
 	return rels
-}
-
-// dataDirs are this node's data folder (folded), as written and with its links followed: looked up once, not on
-// every component of every path a client asks about. None without a home or PERSONA_HOME to find it by.
-func (n *Node) dataDirs() []string {
-	n.dataDirOnce.Do(func() {
-		dir := identity.DataDir(n.home)
-		if !filepath.IsAbs(dir) {
-			return
-		}
-		dir = filepath.Clean(dir)
-		n.dataDirList = []string{fold(dir)}
-		if real := workspace.EvalExistingPrefix(dir); real != "" && fold(real) != fold(dir) {
-			n.dataDirList = append(n.dataDirList, fold(real))
-		}
-	})
-	return n.dataDirList
 }
 
 // homeRel is the folded path p relative to home, home as written or with its links followed: realPath hands over

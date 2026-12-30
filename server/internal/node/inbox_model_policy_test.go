@@ -1078,12 +1078,12 @@ func TestInboxLarkOutboundDeniedOrdinaryBypassPreserved(t *testing.T) {
 				cfg.Gates[0].PathPrefix = "/agent/v1"
 			}
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
-			n.larkRisks = map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"}
+			knowsRisks(t, n, map[string]string{"\x00docs +fetch": "read", "\x00docs +create": "write"})
 			n.mu.Lock()
 			n.setPolicy(cfg, time.Now().Add(time.Hour))
 			n.processes.Register(sid, "", testProc(agentexec.ProcessStart{ID: sid, Agent: "claude", Origin: tc.origin}))
 			n.mu.Unlock()
-			n.persistModes(sid, proto.ModeBypass, "")
+			n.writeModes(sid, "", proto.ModeBypass, "", false, false)
 			decision, reason, err := n.larkCheck(context.Background(), sid, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: sid, Cwd: t.TempDir(), ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || decision != tc.want {

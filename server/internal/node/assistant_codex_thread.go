@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -92,6 +94,9 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		var config map[string]any
 		if c.Process().StartedWith().Visitor {
 			config = n.codexAssistantConfig(firstNonEmpty(string(link.VisitorID), id, link.Key), codexThreadOptions{})
+			// Allow only the reviewed reply through the runtime approval gate. The
+			// manager still owns the tool catalog and checks the session and request.
+			config["mcp_servers.persona.tools."+assistantwire.LarkxDMReplyTool+".approval_mode"] = "approve"
 			config["shell_environment_policy.inherit"] = "none"
 			config["shell_environment_policy.ignore_default_excludes"] = false
 			config["project_doc_max_bytes"] = 0
@@ -374,8 +379,8 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 			}
 			return nil
 		}
-		if !codexNoActiveTurn(err) {
-			return codexSendError(err)
+		if !codexdaemon.TurnEnded(err) {
+			return codexdaemon.SendError(err)
 		}
 	}
 	_, effort := n.modesOf(sessionID)

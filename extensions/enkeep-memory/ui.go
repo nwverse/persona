@@ -412,6 +412,11 @@ func (a *app) proposalPage(t tr, s page) *wire.View {
 		acts = append(acts, button("都不对", "reject", ""))
 	case p.Shadow && curate.ProposalKinds[p.Kind].KB:
 		acts = append(acts, button("对", "right", ""), button("不对", "wrong", ""))
+	case p.Kind == "not_a_person":
+		acts = append(acts, button(t.s("移出焦点名单", "Exclude from Focus Roster"), "accept", t.s(
+			"停止为这个联系人计分并移出焦点名单？可以撤销。",
+			"Exclude this contact from scoring and the Focus Roster? You can undo this.",
+		)), button("不改", "reject", ""), button("稍后", "later", ""))
 	default:
 		acts = append(acts, button("接受", "accept", "按这条改知识库？能撤销。"))
 		if ch.PinLine != "" {
@@ -1430,6 +1435,16 @@ func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
 	}
 	_, traces := a.exitTraces(st)
 	topExcl := memsrc.TopExcludedTraces(traces, 20)
+	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
+		if s, ok := a.nucleus4KStandingSummary(); ok {
+			items = append(items, secondary(fmt.Sprintf(
+				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
+				s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
+				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
+		} else {
+			items = append(items, secondary("Nucleus 常驻：读取失败，暂时无法统计。"))
+		}
+	}
 	if len(topExcl) > 0 {
 		var rows [][]string
 		for _, ti := range topExcl {

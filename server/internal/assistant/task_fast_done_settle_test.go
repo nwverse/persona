@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -87,7 +88,7 @@ func (fx *fastSettleFixture) startWorking(t *testing.T, rev int64) {
 		Status: proto.StatusWorking, State: proto.StateWorking, Rev: rev, UpdatedAt: time.Now(),
 	}
 	fx.f.setSessions("box", working)
-	fx.s.taskWorking(ctx, "box", fx.sid, startRow{Rev: rev, At: working.UpdatedAt})
+	fx.s.taskWorking(ctx, "box", fx.sid, turns.StartRow{Rev: rev, At: working.UpdatedAt})
 	synctest.Wait()
 }
 
@@ -128,7 +129,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 				Status: proto.StatusWorking, State: proto.StateWorking, Rev: 1, UpdatedAt: time.Now(),
 			}
 			fx.f.setSessions("box", working)
-			fx.s.setSessions("box", []proto.Session{working})
+			listRows(fx.s, "box", []proto.Session{working})
 			synctest.Wait()
 
 			// Exceed LongTurnMS so notifyFinished will emit a user push once DoneDelayMS elapses.
@@ -143,7 +144,7 @@ func TestFastDoneReportSettlesBeforeDoneDelay(t *testing.T) {
 
 			doneRow := fx.finishRow(2, "Fixed and PR merged")
 			fx.f.setSessions("box", doneRow)
-			fx.s.setSessions("box", []proto.Session{doneRow})
+			listRows(fx.s, "box", []proto.Session{doneRow})
 			synctest.Wait()
 
 			elapse(fastDoneSettleDelay - time.Millisecond)

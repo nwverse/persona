@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/convattention"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -76,8 +78,8 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 	t.Run("durable single-segment finds visible reply 45 turns earlier via targeted lookup", func(t *testing.T) {
 		st := newCountingOwnerResultStore()
 		s, f, todo, at := ownerDeliveryTask(t, st)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		// Put a visible reply round at seq 1..6 (with a >4KB truncated non-supervision tool_result),
@@ -105,16 +107,16 @@ func TestOwnerResultHistoryOlderThan32TurnsDurable(t *testing.T) {
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
 		// 4 tail pages + 1 targeted forward window read = 5 ConversationItems reads (not linear full-history scan).
-		if got := st.itemCalls.Load(); got <= conversationAttentionScan || got > 6 {
-			t.Fatalf("expected bounded targeted durable reads (%d<got<=6), got %d", conversationAttentionScan, got)
+		if got := st.itemCalls.Load(); got <= convattention.ScanPages || got > 6 {
+			t.Fatalf("expected bounded targeted durable reads (%d<got<=6), got %d", convattention.ScanPages, got)
 		}
 	})
 
 	t.Run("multiple historical wakes for same turn picks older visible reply when newer wake was silent", func(t *testing.T) {
 		st := newCountingOwnerResultStore()
 		s, f, todo, at := ownerDeliveryTask(t, st)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		// Older wake has a visible reply; newer wake (still >32 turns old) ended silently.
@@ -164,8 +166,8 @@ func TestOwnerResultHistoryOlderThan32TurnsLogicalRetiredSegment(t *testing.T) {
 				hist: hist.ownerResultDurableStore,
 			}
 			s, f, todo, at := ownerDeliveryTask(t, st)
-			turn, _ := s.turnOf(t.Context(), todo.ID)
-			turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+			turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+			turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 			after := at.Add(time.Second)
 
 			retiredItems, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)
@@ -227,8 +229,8 @@ func TestOwnerResultHistoryOlderThan32TurnsLogicalRetiredSegment(t *testing.T) {
 			hist: hist,
 		}
 		s, f, todo, at := ownerDeliveryTask(t, st)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		retiredItems, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)
@@ -333,8 +335,8 @@ func TestOwnerResultHistoryOlderThan32TurnsNonDurableFallbackAndEarlyStop(t *tes
 
 	t.Run("non-durable node fallback finds visible reply 40 turns earlier", func(t *testing.T) {
 		s, f, todo, at := ownerDeliveryTask(t, nil)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		items, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)
@@ -348,8 +350,8 @@ func TestOwnerResultHistoryOlderThan32TurnsNonDurableFallbackAndEarlyStop(t *tes
 			t.Fatalf("non-durable fallback must find reply 40 turns earlier: %v", err)
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
-		if calls.Load() <= conversationAttentionScan {
-			t.Fatalf("expected fallback to page past %d tail pages, got %d calls", conversationAttentionScan, calls.Load())
+		if calls.Load() <= convattention.ScanPages {
+			t.Fatalf("expected fallback to page past %d tail pages, got %d calls", convattention.ScanPages, calls.Load())
 		}
 	})
 
@@ -383,8 +385,8 @@ func TestOwnerResultHistoryOlderThan32TurnsNonDurableFallbackAndEarlyStop(t *tes
 
 	t.Run("non-durable external partial on older page still refuses", func(t *testing.T) {
 		s, f, todo, at := ownerDeliveryTask(t, nil)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		items, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)
@@ -414,8 +416,8 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 		}))
 		assertOwnerResultRefused(t, s, todo.ID, err)
 		// Only the 4 tail pages should be read via ConversationItems; durableComplete skips Phase 2B.
-		if got := st.itemCalls.Load(); got != conversationAttentionScan {
-			t.Fatalf("expected exactly %d tail ConversationItems reads on complete durable miss, got %d", conversationAttentionScan, got)
+		if got := st.itemCalls.Load(); got != convattention.ScanPages {
+			t.Fatalf("expected exactly %d tail ConversationItems reads on complete durable miss, got %d", convattention.ScanPages, got)
 		}
 	})
 
@@ -512,8 +514,8 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newOwnerResultDurableStore()
 			s, f, todo, at := ownerDeliveryTask(t, st)
-			turn, _ := s.turnOf(t.Context(), todo.ID)
-			turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+			turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+			turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 			after := at.Add(time.Second)
 
 			items, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)
@@ -545,8 +547,8 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 			hist: hist,
 		}
 		s, f, todo, at := ownerDeliveryTask(t, st)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		// Put wake at seq 5..7 inside retired segment, but seed coverage ONLY for [3, frozenEnd] (gap in [0, 3]).
@@ -584,8 +586,8 @@ func TestOwnerResultHistoryOlderThan32TurnsRefusalInvariants(t *testing.T) {
 	t.Run("offline machine refuses even when durable history holds historical visible reply", func(t *testing.T) {
 		st := newOwnerResultDurableStore()
 		s, f, todo, at := ownerDeliveryTask(t, st)
-		turn, _ := s.turnOf(t.Context(), todo.ID)
-		turnID := proto.TaskResultTurnID(receiptID(todo.ID, turn))
+		turn, _, _ := s.tasks.turns.Lookup(t.Context(), todo.ID)
+		turnID := proto.TaskResultTurnID(taskapp.TurnReceiptID(todo.ID, turn.Machine, turn.Session, turn.Key))
 		after := at.Add(time.Second)
 
 		items, seq := makeOwnerResultWakeRound(1, after, todo.Origin, turnID, investigationAnswer)

@@ -200,7 +200,7 @@ func (s *Service) rememberLegacyBackground(conversation string, list []supervise
 
 // followUpWords tells the caller who follows a newly handed-out task: the caller when it supervises the task itself
 func (s *Service) followUpWords(ctx context.Context, self, supervisor, task string) string {
-	if s.independentFollowup(s.settings(ctx), superviseSignal{Todo: task, Kind: sigReview}) {
+	if s.independentFollowup(s.settings(ctx), superviseSignal{Todo: task, Kind: supervisequeue.SigReview}) {
 		return "the background supervisor reviews this task and Main receives escalations"
 	}
 	if supervisor != "" && supervisor != self {
@@ -698,7 +698,7 @@ func (s *Service) backgroundReviewerAvailable(ctx context.Context, cfg Settings,
 // backgroundSignedOut: background supervisor c, started before this manager, ended its last turn "Not logged in". It was
 func (s *Service) backgroundSignedOut(cfg Settings, c proto.Session) bool {
 	at := cfg.BackgroundSupervisorAt
-	return signedOut(c) && c.SessionID == cfg.BackgroundSupervisor && at != nil && at.Before(s.born)
+	return models.SignedOut(c) && c.SessionID == cfg.BackgroundSupervisor && at != nil && at.Before(s.born)
 }
 
 // backgroundFresh: conversation id is the background supervisor, started within backgroundGrace.

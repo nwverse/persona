@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"strings"
 	"time"
 
@@ -58,7 +59,7 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 			b.mu.Lock()
 			quote := b.ownerExcerpt[runtimeListID(a.MachineID, a.SessionID)]
 			b.mu.Unlock()
-			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(sessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
+			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(fleetlive.SessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
 				machine: a.MachineID, sessionID: a.SessionID, kinds: strings.Join(kinds, ","), wakeAt: wakeAt}
 		}
 	}
@@ -187,54 +188,4 @@ func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string)
 // card in the main chat and a 45 s wait): it closes t's current round whatever its Agent runs; private to this request.
 func ownerPressedClose(ctx context.Context, t Todo) context.Context {
 	return context.WithValue(ctx, ownerCloseKey{}, ownerCloseConfirmation{todo: t.ID, reopened: t.ReopenedAt, pressed: true})
-}
-
-// Close declines live alongside the turn ledger so a restart cannot erase them
-// while the same Agent round still awaits review.
-func (s *Service) recordTodoCloseDecline(ctx context.Context, id string, at time.Time, clearBefore ...time.Time) error {
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if at.IsZero() && !b.loaded && s.store() == nil {
-		return nil
-	}
-	if !s.turnsReadLocked(ctx) {
-		return errors.New("task turn ledger unavailable")
-	}
-	prev := b.doc.CloseDeclines[id]
-	if at.IsZero() {
-		if prev.IsZero() || len(clearBefore) > 0 && !clearBefore[0].IsZero() && !prev.Before(clearBefore[0]) {
-			return nil
-		}
-		delete(b.doc.CloseDeclines, id)
-	} else {
-		if b.doc.CloseDeclines == nil {
-			b.doc.CloseDeclines = make(map[string]time.Time)
-		}
-		b.doc.CloseDeclines[id] = at
-	}
-	if err := s.saveTurnsLocked(ctx); err != nil {
-		// A failed write is never permission to accept a recently declined close.
-		if at.IsZero() {
-			b.doc.CloseDeclines[id] = prev
-		}
-		return err
-	}
-	return nil
-}
-
-func (s *Service) todoCloseDeclineError(ctx context.Context, t Todo) error {
-	if t.DoneAt != nil {
-		return nil
-	}
-	b := &s.tasks.turns
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !s.turnsReadLocked(ctx) {
-		return errors.New("the task turn ledger could not be read; retry before accepting the task")
-	}
-	if !b.doc.CloseDeclines[t.ID].IsZero() {
-		return errors.New("the user declined closing this task. Keep it open until its Agent takes another turn, or use needs_user to ask the owner")
-	}
-	return nil
 }

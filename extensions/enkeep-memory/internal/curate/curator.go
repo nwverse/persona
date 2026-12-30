@@ -1158,6 +1158,9 @@ func (c *Curator) unit(ctx context.Context, kind string, e wire.KBEntry, day str
 }
 
 func (c *Curator) unitWithResolutions(ctx context.Context, kind string, e wire.KBEntry, day string, resolutions *[]recordingDirtyResolution) (u Unit, ok bool, err error) {
+	if kind == srcs.KindMemory {
+		return Unit{}, false, nil
+	}
 	if kind == "recordings" {
 		return c.recordingUnitWithResolutions(ctx, e, day, true, resolutions)
 	}
@@ -1275,6 +1278,7 @@ func parseChatDayLines(meta kbsrc.Meta, msgs []wire.KBDayMessage) []norm.Line {
 		// A line under the user's name that an agent wrote is not the user's: it is relabelled here, once, so the
 		// triage, the checks and the prompts all see it as someone else's.
 		l := voice.Relabel(norm.Parse(m.N, m.Text))
+		l.AutomatedAuthor = m.AuthorType == wire.KBAuthorTypeBot || m.AuthorType == wire.KBAuthorTypeApp
 		// With sent.read, the hub marks archived messages Persona sent in the user's name: keep them as context
 		// under Ghost so AI-drafted sends are never taken for the user's own words.
 		if m.SentBy != "" && l.Speaker == norm.Me {
