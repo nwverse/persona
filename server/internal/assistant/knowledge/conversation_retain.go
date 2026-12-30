@@ -22,7 +22,8 @@ import (
 type conversationReader interface {
 	// Both say why a conversation is not eligible with a kbwire.ConversationFailure.
 	MemoryBinding(context.Context, string, string) (string, time.Time, error)
-	MemoryReadable(context.Context, string, string) error
+	// MemoryReadable answers for every selected conversation from one read.
+	MemoryReadable(context.Context, map[string]string) map[string]error
 	MemoryWindow(context.Context, string, string, string, time.Time, kbwire.ConversationCursor, func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error)
 }
 
@@ -68,22 +69,28 @@ const conversationProjection = 2
 type conversationHealth struct {
 	ready     bool
 	unsettled time.Time
+	purges    uint64 // memorypurge.Revision when it was read
 }
 
 func (h conversationHealth) replacesSummaries(now time.Time) bool {
-	return h.ready && (h.unsettled.IsZero() || now.Sub(h.unsettled) < chatRetainWindow)
+	return h.ready && h.purges == memorypurge.Revision() && (h.unsettled.IsZero() || now.Sub(h.unsettled) < chatRetainWindow)
 }
 
 func conversationKey(consumer kbwire.EventConsumer, project, session string) string {
 	return "kb.retain.dialog." + string(consumer) + "." + ext.ExperimentalConversationSource(project, session)
 }
 
-// conversationDelivers reads the lane's last state from memory, and from the
-// checkpoint after a restart. An unreadable one keeps the summaries.
-func (c *Component) conversationDelivers(ctx context.Context, key string) bool {
-	if h, ok := c.conversationHealth.Load(key); ok {
+// conversationDelivers is the lane's last state. Only the lane writes the
+// checkpoint, so its copy in memory is current. After a restart the lane reads
+// it before anything else. Until then, and after a purge, or when it cannot be
+// read, the summaries stay. cached never waits for the store.
+func (c *Component) conversationDelivers(ctx context.Context, key string, cached bool) bool {
+	if h, ok := c.conversationHealth.Load(key); ok && h.(conversationHealth).purges == memorypurge.Revision() {
 		return h.(conversationHealth).replacesSummaries(time.Now())
+	} else if cached {
+		return false
 	}
+	purges := memorypurge.Revision()
 	st := memorypurge.StoreOf(c.host.Store())
 	if st == nil {
 		return false
@@ -92,8 +99,8 @@ func (c *Component) conversationDelivers(ctx context.Context, key string) bool {
 	if _, err := st.Setting(ctx, key, &cp); err != nil {
 		return false
 	}
-	h := conversationHealth{len(cp.Done) > 0, cp.Unsettled}
-	c.conversationHealth.LoadOrStore(key, h)
+	h := conversationHealth{len(cp.Done) > 0, cp.Unsettled, purges}
+	c.conversationHealth.Store(key, h)
 	return h.replacesSummaries(time.Now())
 }
 
@@ -152,6 +159,7 @@ func (c *Component) conversationLane() *Lane {
 			return
 		}
 		pending := c.boundConversations(ctx, e, writer.ConversationSources(consumer), "retain", retainBinding(ctx, reader))
+		c.deliveringConversations(ctx, consumer, pending, false) // recall uses what this reads
 		// Give each source a turn, then drain the backlog in this lane only.
 		until := time.Now().Add(90 * time.Second)
 		for len(pending) > 0 && time.Now().Before(until) {
@@ -386,13 +394,13 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 		return memorypurge.ErrUnavailable
 	}
 	source := ext.ExperimentalConversationSource(project, session)
-	key := conversationKey(consumer, project, session)
+	key, purges := conversationKey(consumer, project, session), memorypurge.Revision()
 	var cp conversationCheckpoint
 	if _, err := st.Setting(ctx, key, &cp); err != nil {
 		return kbwire.ConversationStep("checkpoint", err)
 	}
 	note := func() {
-		c.conversationHealth.Store(key, conversationHealth{len(cp.Done) > 0, cp.Unsettled})
+		c.conversationHealth.Store(key, conversationHealth{len(cp.Done) > 0, cp.Unsettled, purges})
 	}
 	note()
 	waiting := func() {
@@ -613,6 +621,9 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	return complete()
 }
 
+// The check shares the caller's search deadline with the engine.
+const slowConversationCheck = 20 * time.Millisecond
+
 // The extension checks every parent of a synthesized observation. Only
 // digests of currently authorized documents cross the process boundary.
 func (c *Component) conversationEvidence(ctx context.Context, selected map[string]string) (map[string][]string, func(string) bool) {
@@ -621,12 +632,12 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 	if opened == nil || !ok || settings == nil || settings.Off || !sameKBSettings(opened.set, *settings) {
 		return nil, nil
 	}
-	e := opened.eng
+	e, start := opened.eng, time.Now()
 	out := make(map[string][]string)
-	bound := c.boundConversations(ctx, e, selected, "recall", func(session, project string) error {
-		return reader.MemoryReadable(ctx, session, project)
+	bound := c.boundConversations(ctx, e, selected, "recall", func(selected map[string]string) map[string]error {
+		return reader.MemoryReadable(ctx, selected)
 	})
-	active := c.deliveringConversations(ctx, c.memoryRetainer.MemoryRetainConsumer(), bound)
+	active := c.deliveringConversations(ctx, c.memoryRetainer.MemoryRetainConsumer(), bound, true)
 	if ctx.Err() != nil {
 		return nil, nil
 	}
@@ -642,6 +653,9 @@ func (c *Component) conversationEvidence(ctx context.Context, selected map[strin
 		if _, ok := out["project:"+project]; project != "" && !ok {
 			out["project:"+project] = []string{ext.ExperimentalConversationInactive}
 		}
+	}
+	if took := time.Since(start); took > slowConversationCheck {
+		c.host.Logf("kb: conversation memory check of %d conversations took %dms", len(selected), took.Milliseconds())
 	}
 	var checked sync.Map
 	return out, func(ref string) bool {
@@ -682,20 +696,32 @@ func projectEvidence(e *kb.Engine, project string) []string {
 	return digests
 }
 
-func retainBinding(ctx context.Context, reader conversationReader) func(session, project string) error {
-	return func(session, project string) error {
-		_, _, err := reader.MemoryBinding(ctx, session, project)
-		return err
+func retainBinding(ctx context.Context, reader conversationReader) func(map[string]string) map[string]error {
+	return func(selected map[string]string) map[string]error {
+		out := make(map[string]error, len(selected))
+		for session, project := range selected {
+			_, _, out[session] = reader.MemoryBinding(ctx, session, project)
+		}
+		return out
 	}
 }
 
 // boundConversations keeps the selections that may be sent and recalled now.
 // Only a change of state is logged, because reads are frequent.
-func (c *Component) boundConversations(ctx context.Context, e *kb.Engine, selected map[string]string, path string, binding func(session, project string) error) map[string]string {
+func (c *Component) boundConversations(ctx context.Context, e *kb.Engine, selected map[string]string, path string, bindings func(map[string]string) map[string]error) map[string]string {
 	bound := make(map[string]string, len(selected))
+	refused, shareable := bindings(selected), make(map[string]bool)
 	for session, project := range selected {
-		err := binding(session, project)
-		if project != "" && (!e.Store.ConversationProjectAllowed(project) || e.ArchiveHidden(kb.KindProject, project)) {
+		err, told := refused[session]
+		if !told {
+			err = kbwire.ConversationRefused("binding", "unknown")
+		}
+		allowed, read := shareable[project]
+		if !read {
+			allowed = project == "" || e.Store.ConversationProjectAllowed(project) && !e.ArchiveHidden(kb.KindProject, project)
+			shareable[project] = allowed
+		}
+		if !allowed {
 			err = kbwire.ConversationRefused("project", "not_shareable")
 		}
 		if ctx.Err() != nil {
@@ -714,10 +740,10 @@ func (c *Component) boundConversations(ctx context.Context, e *kb.Engine, select
 
 // deliveringConversations keeps the bound conversations whose text reaches the
 // engine. The other ones do not replace the project's ordinary sources.
-func (c *Component) deliveringConversations(ctx context.Context, consumer kbwire.EventConsumer, bound map[string]string) map[string]string {
+func (c *Component) deliveringConversations(ctx context.Context, consumer kbwire.EventConsumer, bound map[string]string, cached bool) map[string]string {
 	active := make(map[string]string, len(bound))
 	for session, project := range bound {
-		ok := c.conversationDelivers(ctx, conversationKey(consumer, project, session))
+		ok := c.conversationDelivers(ctx, conversationKey(consumer, project, session), cached)
 		if ok {
 			active[session] = project
 		}
@@ -742,7 +768,7 @@ func (c *Component) skipTrialSummary(ctx context.Context, e *kb.Engine, consumer
 		return false
 	}
 	reader, ok := c.host.(conversationReader)
-	return ok && trialSummary(e, c.deliveringConversations(ctx, consumer, c.boundConversations(ctx, e, selected, "retain", retainBinding(ctx, reader))), ref)
+	return ok && trialSummary(e, c.deliveringConversations(ctx, consumer, c.boundConversations(ctx, e, selected, "retain", retainBinding(ctx, reader)), false), ref)
 }
 
 func trialSummary(e *kb.Engine, selected map[string]string, ref kbwire.DurableSourceRef) bool {

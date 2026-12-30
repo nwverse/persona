@@ -112,6 +112,13 @@ type ConversationCursor struct {
 	OwnerTurn bool
 }
 
+// MemoryBinding is where a conversation's memory comes from, or why it has none.
+type MemoryBinding struct {
+	Machine string
+	Since   time.Time
+	Err     error
+}
+
 type ConversationLineID string
 
 type ConversationLine struct {

@@ -163,7 +163,7 @@ func TestConversationMemoryReadsContinuedConversations(t *testing.T) {
 
 			memory := h.svc.ConversationMemory()
 			machine, since, err := memory.MemoryBinding(ctx, tc.root, tc.project)
-			readable := memory.MemoryReadable(ctx, tc.root, tc.project)
+			readable := memory.MemoryReadable(ctx, map[string]string{tc.root: tc.project})[tc.root]
 			if tc.refused != "" {
 				if err == nil || readable == nil || !strings.Contains(err.Error(), tc.refused) || !strings.Contains(readable.Error(), tc.refused) {
 					t.Fatalf("binding = %v, recall = %v, want %s", err, readable, tc.refused)

@@ -3,7 +3,9 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"maps"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
@@ -163,39 +165,41 @@ func (s *Service) ownerNotice(ctx context.Context, source, id, title, body, rela
 // MemoryBinding is also called immediately before dispatch. Never infer a
 // destination from the text of a main conversation or from a worker's task.
 func (h knowledgeHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, error) {
-	return h.memoryBinding(ctx, session, project, false)
+	b := h.memoryBindings(ctx, map[string]string{session: project}, false)[session]
+	return b.Machine, b.Since, b.Err
 }
 
-func (h knowledgeHost) MemoryReadable(ctx context.Context, session, project string) error {
-	_, _, err := h.memoryBinding(ctx, session, project, true)
-	return err
+func (h knowledgeHost) MemoryReadable(ctx context.Context, selected map[string]string) map[string]error {
+	return kbtools.BindingErrors(h.memoryBindings(ctx, selected, true))
 }
 
 // ConversationMemory is what the knowledge base reads conversations with, for the integration tests.
 func (s *Service) ConversationMemory() knowledgeHost { return knowledgeHost{s: s} }
 
-func (h knowledgeHost) memoryBinding(ctx context.Context, session, project string, recall bool) (string, time.Time, error) {
-	s := h.s
-	machine := s.directionMachine(ctx, s.settings(ctx), session)
-	main, space := s.isMain(ctx, session), spaceTold{}
-	if recall {
-		space.space, space.known = s.notedSpaces(ctx, []string{session})[session]
-	} else {
-		space = s.conversationSpaces(ctx, []string{session})[session]
+// memoryBindings reads what the store holds once for all of selected, and nothing of it is kept for a later call.
+func (h knowledgeHost) memoryBindings(ctx context.Context, selected map[string]string, recall bool) map[string]kbwire.MemoryBinding {
+	s, cfg, ids := h.s, h.s.settings(ctx), slices.Collect(maps.Keys(selected))
+	ctx = context.WithValue(ctx, &s.prefs.profile, &cfg)
+	spaces := s.notedSpaces(ctx, ids)
+	if !recall { // a send may look further than the notes
+		kbtools.KnownSpaces(spaces, s.conversationSpaces(ctx, ids), func(t spaceTold) (string, bool) { return t.space, t.known })
 	}
-	writer, _ := s.ext.(interface{ ConversationExtension() string })
-	if err := kbtools.ConversationEligible(s.canReadPersonalMemory(ctx, machine, session), s.conversationAvailable(ctx, machine, session) == nil, space.known && space.space == "",
-		kbtools.ConversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project),
-		writer != nil && !s.memoryWriterDenied(ctx, writer.ConversationExtension(), session)); err != nil || main {
-		return machine, time.Time{}, err
+	granted := map[string]bool{}
+	if writer, ok := s.ext.(interface{ ConversationExtension() string }); ok { // judged by the trust the owner gave it
+		rules, grant := s.trackRules(ctx, ""), s.extensionGrantOf(ctx, writer.ConversationExtension())
+		infoTagOf(s).CategoryStatesIn(ctx, ids, "", true, func(id string, cats []string, _, ok bool) {
+			granted[id] = usage(infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(id), Rules: rules}, sceneExtension, grant) != usageDeny
+		})
 	}
-	return kbtools.ConversationBinding(ctx, &s.convProjects, s.store(), s.directions().Of(session), machine, session, project)
-}
-
-// memoryWriterDenied judges a conversation's categories by the trust the owner gave the memory extension.
-func (s *Service) memoryWriterDenied(ctx context.Context, ext, session string) bool {
-	cats, _, ok := s.categoryStateIn(ctx, session, "", true)
-	return usage(infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(session), Rules: s.trackRules(ctx, "")}, sceneExtension, s.extensionGrantOf(ctx, ext)) == usageDeny
+	available, roles := kbtools.ConversationsAvailable(ctx, s.store(), s.physicalAliases(cfg.MachineID), ids, s.conversationAvailable), s.supervisors(ctx)
+	return kbtools.BindConversations(selected, func(id, project string) (string, time.Time, error) {
+		machine, main := s.directionMachine(ctx, cfg, id), cfg.Main == id
+		role := kbtools.ConversationRoleAllowed(main, roles.SupervisionRoleOf(ctx, id).IsLeader(), project)
+		if err := kbtools.ConversationEligible(s.canReadPersonalMemory(ctx, machine, id), available(machine, id), kbtools.InMainSpace(spaces, id), role, granted[id]); err != nil || main {
+			return machine, time.Time{}, err
+		}
+		return kbtools.ConversationBinding(ctx, &s.convProjects, s.store(), s.directions().Of(id), machine, id, project)
+	})
 }
 
 func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, project string, since time.Time, start kbwire.ConversationCursor, full func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
@@ -210,17 +214,8 @@ func (h knowledgeHost) MemoryWindow(ctx context.Context, machine, session, proje
 		if err != nil || len(tasks) == 0 {
 			return nil, err
 		}
-		keys := make([]string, 0, len(tasks))
-		for _, task := range tasks {
-			keys = append(keys, task.ID)
-		}
+		keys, shown := kbtools.TaskTitles(tasks, func(t Todo) (string, string) { return t.ID, t.Title })
 		verdicts, err := s.todoVerdictsReadFor(ctx, keys, nil, nil, workerOutcomeBlocked)
-		titles := make(map[string]string, len(tasks))
-		for _, task := range tasks {
-			if v, known := verdicts[task.ID]; known && v == todoShown {
-				titles[task.ID] = task.Title
-			}
-		}
-		return titles, err
+		return shown(func(id string) bool { v, known := verdicts[id]; return known && v == todoShown }), err
 	})
 }

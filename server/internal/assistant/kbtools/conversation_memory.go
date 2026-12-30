@@ -3,6 +3,7 @@ package kbtools
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -32,6 +34,66 @@ func ConversationBinding(ctx context.Context, book *convproject.Book, st convpro
 		return "", time.Time{}, kbwire.ConversationRefused("project_binding", "other_project_or_ended")
 	}
 	return host, since, nil
+}
+
+func BindConversations(selected map[string]string, bind func(session, project string) (string, time.Time, error)) map[string]kbwire.MemoryBinding {
+	out := make(map[string]kbwire.MemoryBinding, len(selected))
+	for session, project := range selected {
+		machine, since, err := bind(session, project)
+		out[session] = kbwire.MemoryBinding{Machine: machine, Since: since, Err: err}
+	}
+	return out
+}
+
+func BindingErrors(bindings map[string]kbwire.MemoryBinding) map[string]error {
+	out := make(map[string]error, len(bindings))
+	for session, b := range bindings {
+		out[session] = b.Err
+	}
+	return out
+}
+
+// InMainSpace needs a known space: an unread one is not taken for the main one.
+func InMainSpace(spaces map[string]string, id string) bool {
+	space, known := spaces[id]
+	return known && space == ""
+}
+
+func KnownSpaces[T any](out map[string]string, told map[string]T, read func(T) (string, bool)) {
+	for id, t := range told {
+		if space, known := read(t); known {
+			out[id] = space
+		}
+	}
+}
+
+// ConversationsAvailable reads the deletions of sessions on machines, the ids
+// of one computer, at once. A failed read makes every one unavailable. A store
+// without such a read, or another computer, asks one for each.
+func ConversationsAvailable(ctx context.Context, store any, machines, sessions []string, one func(context.Context, string, string) error) func(machine, session string) bool {
+	single := func(machine, session string) bool { return one(ctx, machine, session) == nil }
+	st, ok := store.(interface {
+		ConversationDeletions(context.Context, string, []string) (map[string]json.RawMessage, error)
+	})
+	if !ok {
+		return single
+	}
+	deleted := map[string]bool{}
+	for _, machine := range machines {
+		rows, err := st.ConversationDeletions(ctx, machine, sessions)
+		if err != nil {
+			return func(string, string) bool { return false }
+		}
+		for session := range rows {
+			deleted[session] = true
+		}
+	}
+	return func(machine, session string) bool {
+		if !slices.Contains(machines, machine) {
+			return single(machine, session)
+		}
+		return !deleted[session] && logicalhistory.CheckReservedWebBundleSessions(session) == nil
+	}
 }
 
 // ConversationEligible names the first rule that keeps a conversation out.

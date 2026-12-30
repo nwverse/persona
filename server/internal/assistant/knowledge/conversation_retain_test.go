@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
+	memorypurge "github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -100,7 +101,13 @@ func (trialHost) MemoryBinding(context.Context, string, string) (string, time.Ti
 	return "local", time.Time{}, nil
 }
 
-func (trialHost) MemoryReadable(context.Context, string, string) error { return nil }
+func (trialHost) MemoryReadable(_ context.Context, selected map[string]string) map[string]error {
+	out := make(map[string]error)
+	for session := range selected {
+		out[session] = nil
+	}
+	return out
+}
 
 func (trialHost) Logf(string, ...any) {}
 
@@ -297,7 +304,7 @@ func TestConversationMixedProjectEvidenceLatency(t *testing.T) {
 		}
 	}
 	c := &Component{host: trialHost{}, memoryRetainer: &trialWriter{retainTestProvider: &retainTestProvider{consumer: "writer"}}}
-	c.conversationHealth.Store(conversationKey("writer", "work", "leader"), conversationHealth{ready: true})
+	c.conversationHealth.Store(conversationKey("writer", "work", "leader"), conversationHealth{ready: true, purges: memorypurge.Revision()})
 	c.kb.dir = dir
 	c.kb.cur.Store(&Opened{eng: &kb.Engine{Store: st}})
 	selected := map[string]string{"leader": "work"}
@@ -534,14 +541,17 @@ type bindingHost struct {
 }
 
 func (h *bindingHost) MemoryBinding(ctx context.Context, session, project string) (string, time.Time, error) {
-	return "local", time.Time{}, h.MemoryReadable(ctx, session, project)
+	return "local", time.Time{}, h.MemoryReadable(ctx, map[string]string{session: project})[session]
 }
 
-func (h *bindingHost) MemoryReadable(context.Context, string, string) error {
-	if !h.bound {
-		return kbwire.ConversationRefused("eligibility", "test")
+func (h *bindingHost) MemoryReadable(_ context.Context, selected map[string]string) map[string]error {
+	out := make(map[string]error)
+	for session := range selected {
+		if out[session] = nil; !h.bound {
+			out[session] = kbwire.ConversationRefused("eligibility", "test")
+		}
 	}
-	return nil
+	return out
 }
 
 func (h *bindingHost) MemoryWindow(context.Context, string, string, string, time.Time, kbwire.ConversationCursor, func([]kbwire.ConversationLine) bool) (kbwire.ConversationWindow, error) {
@@ -642,7 +652,7 @@ func TestConversationFailureIsNamedAndRestoresSummaries(t *testing.T) {
 	key := conversationKey("writer", "work", "leader")
 	delivers := func() bool {
 		c.conversationHealth.Clear() // as after a restart
-		return c.conversationDelivers(t.Context(), key)
+		return c.conversationDelivers(t.Context(), key, false)
 	}
 	if err := store.PutSetting(t.Context(), key, conversationCheckpoint{Done: map[string]bool{"a": true}, Projection: conversationProjection}); err != nil {
 		t.Fatal(err)
@@ -751,4 +761,47 @@ func TestConversationProjectionRebuildsDeliveredDocuments(t *testing.T) {
 	if err := json.Unmarshal(host.store.raw, &end); err != nil || len(end.Rebuild) != 0 || len(end.Batches) != len(docs) || len(end.Done) != len(full) {
 		t.Fatalf("checkpoint: %+v %v", end, err)
 	}
+}
+
+// Recall takes the delivery state from memory. What ends sharing is read again each time.
+func TestConversationRecallFollowsSharingAtOnce(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	host := &bindingHost{Host: c.host, bound: true}
+	c.host = host
+	c.BindExtensions(&trialWriter{selected: map[string]string{"leader": "work"}, retainTestProvider: &retainTestProvider{configured: true, consumer: "writer"}})
+	p := &kb.Project{Slug: "work", Name: "Work", Status: "active"}
+	if err := e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	key, selected := conversationKey("writer", "work", "leader"), map[string]string{"leader": "work"}
+	dialog := ext.ExperimentalConversationSource("work", "leader")
+	expect := func(when string, wantDialog, wantReplaced bool) {
+		t.Helper()
+		evidence, allowed := c.conversationEvidence(t.Context(), selected)
+		_, got := evidence[dialog]
+		if allowed == nil || got != wantDialog || slices.Contains(evidence["project:work"], "inactive") == wantReplaced {
+			t.Fatalf("%s: %v", when, evidence)
+		}
+	}
+	if err := store.PutSetting(t.Context(), key, conversationCheckpoint{Done: map[string]bool{"a": true}, Projection: conversationProjection}); err != nil {
+		t.Fatal(err)
+	}
+	expect("not read since the restart", true, false)
+	c.conversationDelivers(t.Context(), key, false)
+	expect("delivering", true, true)
+	host.bound = false
+	expect("unbound", false, false)
+	host.bound = true
+	p.LocalOnly = true
+	if err := e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	expect("project no longer shared", false, false)
+	p.LocalOnly = false
+	if err := e.Store.PutProject(p); err != nil {
+		t.Fatal(err)
+	}
+	expect("shared again", true, true)
+	c.conversationHealth.Store(key, conversationHealth{ready: true, purges: memorypurge.Revision() + 1})
+	expect("read before a purge", true, false)
 }

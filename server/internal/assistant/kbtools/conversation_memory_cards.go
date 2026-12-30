@@ -3,6 +3,7 @@ package kbtools
 import (
 	"context"
 	"fmt"
+	"maps"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
@@ -13,6 +14,20 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
+
+// TaskTitles is the ids of tasks, and the titles of those that may be shown.
+func TaskTitles[T any](tasks []T, read func(T) (id, title string)) ([]string, func(show func(id string) bool) map[string]string) {
+	ids, titles := make([]string, 0, len(tasks)), make(map[string]string, len(tasks))
+	for _, task := range tasks {
+		id, title := read(task)
+		ids = append(ids, id)
+		titles[id] = title
+	}
+	return ids, func(show func(string) bool) map[string]string {
+		maps.DeleteFunc(titles, func(id, _ string) bool { return !show(id) })
+		return titles
+	}
+}
 
 // The decision's source session is the recipient, often a worker. Route by
 // supervisor and task project. An unassigned personal task has no grant.
