@@ -652,7 +652,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 					e.DriftCheck = ""
 					clearSignalDriftCheck(&all[i])
 				}
-				all[i].Detail = supervisequeue.ReceiptDetail(g.Detail, e)
+				all[i].RenderedDetail = supervisequeue.ReceiptDetail(e)
 				key, _ := digestFingerprint(e, all[i])
 				ackKeys[[2]string{g.id(), g.Key}] = key
 				allEntries = append(allEntries, e)
@@ -1845,7 +1845,7 @@ func (s *Service) selectDigestEntries(ctx context.Context, list []superviseSigna
 	entries, kept, moot, retry := supervisequeue.SelectEntries(list, func(g superviseSignal) (prompts.SuperviseEntry, bool, bool) {
 		return s.digestEntryChecked(ctx, g, web)
 	}, func(g superviseSignal, e prompts.SuperviseEntry) (superviseSignal, bool) {
-		g.Detail = supervisequeue.ReceiptDetail(g.Detail, e)
+		g.RenderedDetail = supervisequeue.ReceiptDetail(e)
 		if leader {
 			if isStop(g) {
 				if task, ok := s.todoNow(g.Todo); ok && task.Supervision != nil {

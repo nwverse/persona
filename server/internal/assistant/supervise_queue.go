@@ -463,7 +463,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 					clearSignalDriftCheck(&g)
 				}
 			}
-			g.Detail = supervisequeue.ReceiptDetail(g.Detail, e)
+			g.RenderedDetail = supervisequeue.ReceiptDetail(e)
 			groups[target] = append(groups[target], g)
 			entries[target] = append(entries[target], e)
 		}

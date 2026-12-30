@@ -70,14 +70,13 @@ func (s *Service) parkedDueDelivered(ctx context.Context, list []superviseSignal
 				p.AgentWait.RefusalPending = false
 				return true
 			}
-			if p == nil || !p.DueDeliveredAt.IsZero() || g.Key != parkKey(p) && !strings.HasPrefix(g.Key, parkKey(p)+"#resend=") {
+			if p == nil || g.Key != parkKey(p) && !strings.HasPrefix(g.Key, parkKey(p)+"#resend=") {
 				return false
 			}
 			if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == agentWaitOutcomeTimeout && w.LastError != "" {
-				w.RefusalPending = !strings.Contains(g.Detail, agentWaitFallbackPrefix+w.LastError)
+				return parkwatch.ConfirmReminder(&p.DueDeliveredAt, time.Now().UTC(), &w.RefusalPending, g.RenderedDetail, agentWaitFallbackPrefix+w.LastError)
 			}
-			p.DueDeliveredAt = time.Now().UTC()
-			return true
+			return parkwatch.ConfirmReminder(&p.DueDeliveredAt, time.Now().UTC(), nil, nil, "")
 		})
 		if err != nil {
 			s.logf("task %s: confirm parked reminder delivery: %v", g.Todo, err)

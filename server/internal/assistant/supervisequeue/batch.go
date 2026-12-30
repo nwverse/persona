@@ -371,11 +371,12 @@ func TakeDue[S any](pending map[string]S, waits map[string]bool, prepare func(S)
 	return ready, held
 }
 
-// ReceiptDetail saves the detail rendered for this park on this attempt. A refusal can
-// arrive after rendering, and another task in the same digest can have the same error.
-func ReceiptDetail(original string, entry prompts.SuperviseEntry) string {
-	if entry.Kind == "parked_due" {
-		return entry.Detail
+// ReceiptDetail preserves the rendered park detail separately from the deduplication
+// input. A pointer to empty text is evidence of a generic reminder. Nil means unknown.
+func ReceiptDetail(entry prompts.SuperviseEntry) *string {
+	if entry.Kind != "parked_due" {
+		return nil
 	}
-	return original
+	detail := entry.Detail
+	return &detail
 }
