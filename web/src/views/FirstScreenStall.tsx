@@ -1,16 +1,48 @@
+import { t } from "../i18n";
 import { appSocketReady, getState, isOpen } from "../lib/store";
-import { FIRST_SCREEN_STALL_EVENT, type FirstScreenPhase } from "../lib/first-screen-watchdog";
-import { FirstScreenWatchdog, firstScreenPhase, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
+import {
+  FirstScreenWatchdog,
+  firstScreenPhase,
+  newAnonymousNavigationID,
+  type FirstScreenPhase,
+} from "../lib/first-screen-watchdog-engine";
 
 const POLL_MS = 250;
 let timer: ReturnType<typeof setInterval> | null = null;
 let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
+let banner: HTMLElement | null = null;
+
+/** Adds a non-destructive status row above the page; only its button reloads. Returns a remover for tests. */
+export function mountFirstScreenStallBanner(
+  phase: FirstScreenPhase,
+  onRetry: () => void = () => location.reload(),
+): () => void {
+  const row = document.createElement("div");
+  row.role = "status";
+  row.dataset.firstScreenStall = "";
+  row.dataset.phase = phase;
+  row.className = "flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2";
+
+  const text = document.createElement("span");
+  text.className = "min-w-0";
+  text.textContent = t("pageboundary.error_title");
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "shrink-0 rounded-control border border-line bg-surface px-3 py-1 text-xs font-medium text-ink";
+  button.textContent = t("pageboundary.reload");
+  button.addEventListener("click", onRetry);
+  row.append(text, button);
+  document.querySelector("main")?.prepend(row);
+  return () => row.remove();
+}
 
 function setStall(phase: FirstScreenPhase | null): void {
-  if (phase) document.documentElement.dataset.fsStall = phase;
-  else delete document.documentElement.dataset.fsStall;
-  window.dispatchEvent(new Event(FIRST_SCREEN_STALL_EVENT));
+  if (phase && !banner) banner = mountFirstScreenStallBanner(phase);
+  else if (!phase && banner) {
+    banner.remove();
+    banner = null;
+  }
 }
 
 function sync(): void {
@@ -44,11 +76,10 @@ function sync(): void {
   if (firstScreenPhase(readiness) === null) setStall(null);
 }
 
-/** Starts the post-mount controller once. Its bundle stays out of the startup chunk. */
+/** Starts the post-mount controller once. Its code and UI stay out of the startup chunk. */
 export function startFirstScreenController(): void {
   if (timer !== null) return;
-  const onVisibility = () => watchdog?.setVisible(document.visibilityState === "visible");
-  document.addEventListener("visibilitychange", onVisibility);
+  document.addEventListener("visibilitychange", () => watchdog?.setVisible(document.visibilityState === "visible"));
   timer = setInterval(sync, POLL_MS);
   sync();
 }

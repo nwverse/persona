@@ -18,6 +18,7 @@ import { settleSidebarConversationTreeMigration } from "./lib/sidebar-conversati
 void import("./lib/diagnostic-report-queue").then((m) => {
   m.startDiagnosticReportQueue(m.sharedDiagnosticReportQueue());
 });
+void import("./views/FirstScreenStall").then((m) => m.startFirstScreenController());
 
 const boot = window as Window & {
   __personaBootProgress?: (stage: string) => void;

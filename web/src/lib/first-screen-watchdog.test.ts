@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { FirstScreenPhase } from "./first-screen-watchdog";
 import {
   FIRST_SCREEN_STALL_MS,
   FirstScreenWatchdog,
   firstScreenPhase,
+  type FirstScreenPhase,
   type FirstScreenReadiness,
 } from "./first-screen-watchdog-engine";
 

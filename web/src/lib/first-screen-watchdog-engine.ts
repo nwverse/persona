@@ -1,4 +1,4 @@
-import type { FirstScreenPhase } from "./first-screen-watchdog";
+export type FirstScreenPhase = "lazy_route" | "ws_not_open" | "ws_open_no_hello" | "initial_data_pending";
 
 export const FIRST_SCREEN_STALL_MS = 15_000;
 
