@@ -20,16 +20,21 @@ func (f Forward) Item() record.InboxItem { return f.snap }
 
 // Forwards are the items pick accepts for a task: ones that may go to one, muted ones included, and that owner, the user, did
 // not write. pick knows the tasks; it runs while the items are held.
-func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward) {
+func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(Subject) bool) (out []Forward) {
 	l.book.Step(func(b *ledger.Step) {
 		var own []string
+		mentions := map[string]*record.InboxItem{}
 		b.Kept(func(it *record.InboxItem) {
+			if it.Kind == record.KindMention && (it.Source == "larkcli" || it.Source == "larkx") {
+				mentions[it.ID] = it
+			}
 			if it.Mail != nil && strings.Contains(it.AccountName, "@") && !slices.Contains(own, it.AccountName) {
 				own = append(own, it.AccountName)
 			}
 		})
+		skip := record.DuplicateForwards(mentions, attempts)
 		b.Kept(func(it *record.InboxItem) {
-			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
+			if skip[it.ID] || it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
 				return
 			}
 			out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})

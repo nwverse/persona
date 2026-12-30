@@ -333,17 +333,11 @@ func (s *Service) recordTodoForwardUncertain(ctx context.Context, rec inboxTodoF
 }
 
 func pruneTodoForwardLedgerLocked(m map[string]inboxTodoForwardRecord, keep int) {
-	type entry struct {
-		key string
-		at  time.Time
-	}
-	list := make([]entry, 0, len(m))
-	for k, v := range m {
-		list = append(list, entry{key: k, at: v.ForwardedAt})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].at.After(list[j].at) })
-	for i := keep; i < len(list); i++ {
-		delete(m, list[i].key)
+	keys := slices.SortedFunc(maps.Keys(m), func(a, b string) int {
+		return m[b].ForwardedAt.Compare(m[a].ForwardedAt)
+	})
+	for _, key := range keys[min(keep, len(keys)):] {
+		delete(m, key)
 	}
 }
 
@@ -372,10 +366,7 @@ func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key 
 
 // forwardInboxToTodos runs the opt-in forwarding pass over open Inbox items.
 func (s *Service) forwardInboxToTodos(ctx context.Context) {
-	if !s.inboxTodoForwardOn(ctx) {
-		return
-	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+	if !s.inboxTodoForwardOn(ctx) || s.ensureTodosLoaded(ctx) != nil || s.loadTodoForwardLedger(ctx) != nil {
 		return
 	}
 
@@ -434,8 +425,15 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		}
 	}
 
-	hello := s.hello(ctx)
-	owner := strings.TrimSpace(hello.Owner)
+	owner := strings.TrimSpace(s.hello(ctx).Owner)
+	attempts := map[[2]string]bool{}
+	s.inbox.forwardMu.Lock()
+	for _, records := range []map[string]inboxTodoForwardRecord{s.inbox.forwardLedger, s.inbox.forwardPending} {
+		for _, rec := range records {
+			attempts[[2]string{rec.InboxItemID, rec.Last}] = true
+		}
+	}
+	s.inbox.forwardMu.Unlock()
 
 	waitSince := func(id string) time.Time {
 		if t, ok := openByID[id]; ok {
@@ -445,7 +443,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		return time.Time{}
 	}
 	matches := map[string]todoForwardMatch{}
-	forwards := s.inboxLinks().Forwards(owner, func(it inboxlink.Subject) bool {
+	forwards := s.inboxLinks().Forwards(owner, attempts, func(it inboxlink.Subject) bool {
 		var fm inboxlink.ForwardMatch
 		var ok bool
 		if it.Open() {

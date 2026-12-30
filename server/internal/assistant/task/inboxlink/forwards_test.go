@@ -1,10 +1,13 @@
 package inboxlink
 
 import (
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -54,10 +57,53 @@ func TestForwardsSkipsWhatTheOwnerWrote(t *testing.T) {
 		b.Publish(it.ID, it)
 	}
 	got := map[string]bool{}
-	for _, f := range NewLinker(b).Forwards("Alice", func(Subject) bool { return true }) {
+	for _, f := range NewLinker(b).Forwards("Alice", nil, func(Subject) bool { return true }) {
 		got[f.Item().ID] = true
 	}
 	if len(got) != 1 || !got["ext:mr881-ci"] {
 		t.Fatalf("Forwards = %v, want only ext:mr881-ci", got)
 	}
+}
+
+func TestForwardMentionPairKeepsAttemptedRow(t *testing.T) {
+	at := time.Unix(1800000000, 0).UTC()
+	const body = "Please review the latest report before release."
+	makeItem := func(source string) *record.InboxItem {
+		return &record.InboxItem{
+			ID: source, Source: source, Kind: record.KindMention, Title: "Group", Sender: "Sender",
+			Last: source + "-cursor", Preview: body, Context: body, UpdatedAt: at,
+			Connector: &assistantwire.InboxConnector{CanReply: true, Tags: []connector.Tag{
+				{Key: connector.TagChat, Value: "chat-id", Name: "Group"},
+				{Key: connector.TagSender, Value: "sender-id", Name: "Sender"},
+			}},
+		}
+	}
+	cli, other := makeItem("larkcli"), makeItem("larkx")
+	cli.Context = inboxread.LarkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Sender（@了我）: " + body // i18n-ignore: source marker
+	b := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
+	attempts := map[[2]string]bool{}
+	check := func(want ...string) {
+		t.Helper()
+		var got []string
+		for _, f := range NewLinker(b).Forwards("", attempts, func(Subject) bool { return true }) {
+			got = append(got, f.Item().ID)
+		}
+		slices.Sort(got)
+		if !slices.Equal(got, want) {
+			t.Fatalf("picked %v, want %v", got, want)
+		}
+	}
+	b.Publish(cli.ID, cli)
+	check(cli.ID)
+	b.Publish(other.ID, other)
+	check(other.ID)
+	attempts[[2]string{cli.ID, cli.Last}] = true
+	check(cli.ID)
+	clear(attempts)
+	cli.Agent = &record.InboxAgent{}
+	cli.TodoForward = &record.InboxTodoForward{Last: cli.Last, Status: "failed"}
+	check(cli.ID)
+	cli.Agent, cli.TodoForward = nil, nil
+	other.UpdatedAt = at.Add(time.Minute)
+	check(cli.ID, other.ID)
 }

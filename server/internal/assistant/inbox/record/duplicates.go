@@ -22,6 +22,10 @@ func (d DuplicateIndex) Linked(id string) bool {
 // BuildDuplicateIndex projects the items of one list window into the deduplication index. The show predicate is the
 // same done-window test the list uses, so a row outside the window never dedupes a visible one.
 func BuildDuplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time, cut inboxview.DoneCut) DuplicateIndex {
+	return duplicateIndex(items, all, cutoff, cut, nil)
+}
+
+func duplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time, cut inboxview.DoneCut, attempted func(*InboxItem) bool) DuplicateIndex {
 	found := inboxview.FindLarkDuplicates(items, all, func(it *InboxItem) (inboxview.LarkDuplicateCandidate, bool) {
 		// FindLarkDuplicates applies the source-family filter itself; here only the kind, the window and connector shape gate.
 		if it.Kind != KindMention || it.Connector == nil ||
@@ -29,7 +33,7 @@ func BuildDuplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time
 			return inboxview.LarkDuplicateCandidate{}, false
 		}
 		keepOwn := it.Follow != nil ||
-			it.Handling != nil || it.Agent != nil || it.Suggestion != nil || it.Parent != nil ||
+			it.Handling != nil || it.Agent != nil && (attempted == nil || !attempted(it)) || it.Suggestion != nil || it.Parent != nil ||
 			len(it.Handoffs) != 0 || len(it.MergedFrom) != 0 || it.FolderBy == PathByUser || it.TitleBy == TitleByUser
 		return inboxview.NewLarkDuplicateCandidate(
 			it.ID, it.Source, it.Kind, it.Title, it.Sender, it.Last, it.Preview, it.Context,
@@ -52,4 +56,27 @@ func ApplyDuplicateLink(it *InboxItem, idx DuplicateIndex) {
 		}
 	}
 	it.Related = append(it.Related, InboxRelated{ID: ref.ID(), Title: ref.Title(), Source: ref.Source()})
+}
+
+// DuplicateForwards keeps a paired mention on its original row so a retry
+// uses the original client message ID even when the other reader is late.
+func DuplicateForwards(mentions map[string]*InboxItem, attempts map[[2]string]bool) map[string]bool {
+	// Forwarded creates an Agent link. Ignore that presentation-only reason
+	// to keep both rows visible when checking an already attempted mention.
+	attempted := func(it *InboxItem) bool {
+		return attempts[[2]string{it.ID, it.Last}] || it.TodoForward != nil && it.TodoForward.Last == it.Last
+	}
+	idx := duplicateIndex(mentions, true, time.Time{}, inboxview.DoneCut{}, attempted)
+	skip := map[string]bool{}
+	for id := range mentions {
+		if peer, ok := idx.found.Related(id); ok {
+			first := mentions[peer.ID()]
+			if attempted(first) {
+				skip[id] = true
+			} else {
+				skip[first.ID] = true
+			}
+		}
+	}
+	return skip
 }
