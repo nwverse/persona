@@ -12,8 +12,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/coalesce"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -108,11 +108,7 @@ func extractPREvents(t Todo, cur stages.TodoStage, held *TaskReview, status stag
 	var events []prRoutedEvent
 	if status.Conflicts {
 		events = append(events, prRoutedEvent{
-			TodoID:   t.ID,
-			PRURL:    status.URL,
-			HeadSHA:  status.HeadOID,
-			Kind:     prEventKindConflict,
-			EventID:  "conflict",
+			TodoID: t.ID, PRURL: status.URL, HeadSHA: status.HeadOID, Kind: prEventKindConflict, EventID: "conflict",
 			EventURL: status.URL,
 		})
 	}
@@ -130,25 +126,14 @@ func extractPREvents(t Todo, cur stages.TodoStage, held *TaskReview, status stag
 				eventID = strings.ToLower(r.State) + ":" + r.SubmittedAt.UTC().Format(time.RFC3339Nano)
 			}
 			events = append(events, prRoutedEvent{
-				TodoID:      t.ID,
-				PRURL:       status.URL,
-				HeadSHA:     status.HeadOID,
-				Kind:        prEventKindReview,
-				EventID:     eventID,
-				ReviewState: r.State,
-				Author:      r.Author,
-				Body:        r.Body,
-				EventURL:    cmp.Or(r.URL, status.URL),
+				TodoID: t.ID, PRURL: status.URL, HeadSHA: status.HeadOID, Kind: prEventKindReview, EventID: eventID,
+				ReviewState: r.State, Author: r.Author, Body: r.Body, EventURL: cmp.Or(r.URL, status.URL),
 			})
 		case status.Review == "changes_requested" && status.ChangesRequestedAt != nil:
 			events = append(events, prRoutedEvent{
-				TodoID:      t.ID,
-				PRURL:       status.URL,
-				HeadSHA:     status.HeadOID,
-				Kind:        prEventKindReview,
+				TodoID: t.ID, PRURL: status.URL, HeadSHA: status.HeadOID, Kind: prEventKindReview,
 				EventID:     "changes_requested:" + status.ChangesRequestedAt.UTC().Format(time.RFC3339Nano),
-				ReviewState: "CHANGES_REQUESTED",
-				EventURL:    status.URL,
+				ReviewState: "CHANGES_REQUESTED", EventURL: status.URL,
 			})
 		}
 	}
@@ -256,12 +241,7 @@ func (d prFeedbackDelivery) event(todoID string, status stages.TodoPRStatus) prR
 func prEventFallbackSignal(todoID string, ev prRoutedEvent, cause error) superviseSignal {
 	detail := ev.message().Fallback(cause)
 	signal := superviseSignal{
-		Todo:   todoID,
-		Kind:   sigPREvent,
-		PRURL:  ev.PRURL,
-		Report: ev.Kind,
-		Key:    ev.supervisorKey(),
-		Detail: detail,
+		Todo: todoID, Kind: sigPREvent, PRURL: ev.PRURL, Report: ev.Kind, Key: ev.supervisorKey(), Detail: detail,
 	}
 	if ev.isFeedback() {
 		signal.PREventID = ev.EventID
@@ -310,7 +290,11 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 		return g.PREventID != "" && g.Key == ev.supervisorKey() && s.prFeedbackBinding(t, g.PRURL) != nil &&
 			!needsUserWakeEligible(t)
 	case prEventKindCIFailure:
-		return p.Checks == "failure" && !prfacts.CIFailureEpisode(g.Key).Before(p.FailureEpisodeAt)
+		if stands, known := s.ciStands(ctx, p.URL, p.HeadOID, strings.TrimPrefix(g.Key, p.URL+"@"+p.HeadOID+":"+g.Report+":")); known {
+			return stands && p.Checks != "success"
+		}
+		_, at := todoruntime.CutActivityTime(g.Key)
+		return p.Checks == "failure" && !at.Before(p.FailureEpisodeAt)
 	case prEventKindReview:
 		if g.PREventID != "" || parkedPREvent(todoParking(t), *p) {
 			return t.PRURL == g.PRURL && s.stages().PR(t.ID) == g.PRURL && !needsUserWakeEligible(t)
@@ -360,9 +344,7 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRouted
 			return todoNodeReceipt{}, lookupErr
 		}
 		params := map[string]any{
-			"session_id":    c.SessionID,
-			"text":          prompt,
-			"client_msg_id": msgID,
+			"session_id": c.SessionID, "text": prompt, "client_msg_id": msgID,
 		}
 		wait := 90 * time.Second
 		if c.Status == proto.StatusOffline {
@@ -424,9 +406,7 @@ func (s *Service) deliverPREventToAgent(ctx context.Context, t Todo, ev prRouted
 		return todoNodeReceipt{}, err
 	}
 	params := map[string]any{
-		"session_id":    lastStopped.SessionID,
-		"text":          prompt,
-		"client_msg_id": msgID,
+		"session_id": lastStopped.SessionID, "text": prompt, "client_msg_id": msgID,
 	}
 	if err := beforeSend(am.ID, lastStopped.SessionID, msgID); err != nil {
 		return todoNodeReceipt{}, err
@@ -454,18 +434,11 @@ func formatPREventForAgent(t Todo, ev prRoutedEvent) string {
 }
 
 func prFailureEvent(status stages.TodoPRStatus, id string, parked bool, held *TaskReview) prRoutedEvent {
-	eventID := prfacts.CIFailureEventID(status.FailingCheck.Digest, status.FailingCheck.ID,
-		status.FailingCheck.Name, status.FailureEpisodeAt)
 	ev := prRoutedEvent{
-		TodoID:     id,
-		PRURL:      status.URL,
-		HeadSHA:    status.HeadOID,
-		Kind:       prEventKindCIFailure,
-		EventID:    eventID,
-		EventURL:   cmp.Or(status.FailingCheck.URL, status.URL),
-		CheckName:  status.FailingCheck.Name,
-		CheckCount: status.FailingCheck.Count,
-		Summary:    status.FailingCheck.Summary,
+		TodoID: id, PRURL: status.URL, HeadSHA: status.HeadOID, Kind: prEventKindCIFailure,
+		EventID: status.CIEventID(status.FailureEpisodeAt), EventURL: cmp.Or(status.FailingCheck.URL, status.URL),
+		CheckName: status.FailingCheck.Name, CheckCount: status.FailingCheck.Count,
+		Summary: status.FailingCheck.Summary,
 	}
 	ev.CheckedAt = status.CheckedAt
 	if parked {

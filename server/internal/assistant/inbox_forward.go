@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
@@ -494,16 +493,9 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	// Persist forwarding metadata on the Inbox item without dropping it.
 	w := s.inboxLinks().Forwarded(f, record.InboxTodoForward{
-		TodoID:       curTodo.ID,
-		TodoTitle:    clip(oneLine(curTodo.Title), 120),
-		CanonicalURL: m.canonicalURL,
-		MatchKind:    m.matchKind,
-		Status:       res.status,
-		MachineID:    res.machineID,
-		SessionID:    res.sessionID,
-		Reason:       res.reason,
-		ForwardedAt:  now,
-		Last:         snap.Last,
+		TodoID: curTodo.ID, TodoTitle: clip(oneLine(curTodo.Title), 120), CanonicalURL: m.canonicalURL,
+		MatchKind: m.matchKind, Status: res.status, MachineID: res.machineID, SessionID: res.sessionID,
+		Reason: res.reason, ForwardedAt: now, Last: snap.Last,
 	}, res.commitLedger, m.matchKind != todoForwardMatchJudge, res.status == TodoForwardFailed)
 	if w != nil {
 		s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its deterministic todo forward")
@@ -924,11 +916,8 @@ func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxIt
 		summary += " — " + reason
 	}
 	body := map[string]string{
-		"text":                summary,
-		"from":                routedFromAssistant,
-		"inbox_item":          it.ID,
-		"canonical_url":       canonicalURL,
-		"todo_forward_status": status,
+		"text": summary, "from": routedFromAssistant, "inbox_item": it.ID,
+		"canonical_url": canonicalURL, "todo_forward_status": status,
 	}
 	if machineID != "" {
 		body["machine_id"] = machineID
@@ -952,24 +941,22 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	if err != nil || link.Kind != "pull_request" {
 		return err
 	}
-	f := p.FailingCheck
-	key := ciActivityKey(p, link.CanonicalURL)
+	key := ciLedgerKey(p.URL, p.HeadOID)
 	s.prEventLocks.acquire(key)
 	defer s.prEventLocks.release(key)
 	box, ok := s.todoOutbox()
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	recovered, err := ciRecoveredAt(ctx, box, p, previous)
-	if err != nil {
-		return err
-	}
 	parked := parkedPREvent(held, p)
 	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
-	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
-	eligible := supervised && !waiting && !needsUserWakeEligible(t) && (forward || parked || s.prEventsRouteToAgentOn(ctx)) && (forward || parked || p.URL == t.PRURL)
-	file := func(at time.Time) (bool, error) {
-		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+at.UTC().Format(time.RFC3339Nano)), at)
+	eligible := !waiting && !needsUserWakeEligible(t) && s.ciGoesToAgent(ctx, t, p.URL, forward, parked)
+	file := func(n todoruntime.Notice) (bool, error) {
+		p, err := p.Announced(n)
+		if err != nil {
+			return false, err
+		}
+		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, p.FailingCheck.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, p.FailingCheck.Name, n.Row(), n.At())
 		it := &record.InboxItem{ID: source.ItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1, SourceTrusted: new(bool)}
 		source.FillConnector(it, thing)
 		return s.inbox.RecordActivity(ctx, it, eligible || waiting)
@@ -978,48 +965,73 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	if eligible {
 		owner = t.ID
 	}
-	ev := prFailureEvent(p, t.ID, parked, held)
-	ev.Inbox, ev.ActivityKey = forward, key
-	confirm := func() (bool, error) { return s.verifyInboxCI(ctx, box, ev, p.FailureEpisodeAt) }
-	return box.RouteActivity(ctx, key, p.CheckedAt, recovered, owner, forward, confirm, file, func(again time.Time) error {
+	failure, err := p.CIFailure(key, previous, namedClientID)
+	if err != nil {
+		return err
+	}
+	confirm := func() (bool, error) {
+		match := ciPRURL.FindStringSubmatch(link.CanonicalURL)
+		if match == nil {
+			return true, nil
+		}
+		latest, err := s.readInboxCI(ctx, match)
+		return latest.HeadOID == p.HeadOID && latest.State == "open" && latest.Checks == "failure", err
+	}
+	return box.RouteActivity(ctx, failure, owner, forward, confirm, func() (todoruntime.Takeover, error) {
+		return p.EarlierCI(ctx, box, normalizePRKey(p.URL), link.CanonicalURL, namedClientID)
+	}, file, func(n todoruntime.Notice) error {
 		if err := s.settleInboxFailure(ctx, p, ""); err != nil {
 			return err
 		}
-		if again.After(p.FailureEpisodeAt) { // this task missed the recovery: its own clock names the failure it was sent
-			p.FailureEpisodeAt = again
-			ev.EventID = prFailureEvent(p, t.ID, parked, held).EventID
+		p, err := p.Announced(n)
+		if err != nil {
+			return err
 		}
-		return s.deliverPRFeedback(ctx, t, ev)
+		ev := prFailureEvent(p, t.ID, parked, held)
+		ev.Inbox, ev.ActivityKey = forward, key
+		answer, err := s.routePREvent(ctx, t, ev, nil)
+		if err == nil && answer.dropped {
+			return todoruntime.ErrNotSent
+		} else if err != nil || answer.cause == nil {
+			return err
+		}
+		return s.queuePRFallback(ctx, t, ev, answer)
 	})
+}
+
+// ciGoesToAgent: the PR status hands t's CI failures on url to its Agent, once the task neither waits nor asks.
+func (s *Service) ciGoesToAgent(ctx context.Context, t Todo, url string, forward, parked bool) bool {
+	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
+	return supervised && (forward || parked || s.prEventsRouteToAgentOn(ctx) && url == t.PRURL)
 }
 
 func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus, current string) error {
 	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", current, p.CheckedAt)
 }
 
-// leaveInboxFailure ends what an observation after a failure shows is over. Checks that recovered on the same commit
-// are remembered for every task on the PR: another may see only the failures on both sides.
-func (s *Service) leaveInboxFailure(ctx context.Context, p stages.TodoPRStatus) error {
-	if p.State == "open" && p.Checks == "failure" {
+// leaveInboxFailure ends what an observation shows is over: every item once the checks passed or the PR closed, those of
+// earlier commits after a push. A pass is kept for every task on the PR. Checks that only run again end nothing.
+func (s *Service) leaveInboxFailure(ctx context.Context, t Todo, p stages.TodoPRStatus) error {
+	if p.State == "open" && p.Checks != "success" {
 		return s.settleInboxFailure(ctx, p, p.HeadOID)
 	}
-	if box, ok := s.todoOutbox(); ok && p.State == "open" && p.Checks != "" {
-		if err := box.RecoverActivity(ctx, ciRecoveryKey(p), p.CheckedAt); err != nil {
+	if box, ok := s.todoOutbox(); ok && p.State == "open" {
+		others, err := s.todos.read(ctx, nil, func(o *Todo) bool {
+			return o.ID != t.ID && taskOpen(*o) && slices.Contains(append([]string{o.PRURL}, o.PRs...), p.URL)
+		})
+		if err != nil {
+			return err
+		}
+		if err := box.PassActivity(ctx, ciLedgerKey(p.URL, p.HeadOID), p.CheckedAt, len(others) > 0, false); err != nil {
 			return err
 		}
 	}
 	return s.settleInboxFailure(ctx, p, "")
 }
 
-func ciRecoveredAt(ctx context.Context, box todoruntime.Outbox, p stages.TodoPRStatus, previous *stages.TodoPRStatus) (at time.Time, err error) {
-	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
-		at = previous.CheckedAt
-	}
-	return box.RecoveredActivity(ctx, ciRecoveryKey(p), at, p.CheckedAt)
-}
-
-func ciRecoveryKey(p stages.TodoPRStatus) string {
-	return "inbox.ci_recovered." + namedClientID(normalizePRKey(p.URL)+"\n"+p.HeadOID)
+// ciLedgerKey is the one record of what was announced of a commit's failing checks.
+func ciLedgerKey(url, head string) string {
+	return "inbox.ci_failed.commit." + namedClientID(normalizePRKey(url)+"\n"+head)
 }
 
 // A GitHub branch notification has no reliable check identity. For a linked
@@ -1059,11 +1071,6 @@ func (s *Service) observeInboxCI(ctx context.Context, snap record.InboxItem, m t
 	return true
 }
 
-func ciActivityKey(p stages.TodoPRStatus, url string) string {
-	f := p.FailingCheck
-	return "inbox.ci_failed." + namedClientID(url+"\n"+p.HeadOID+"\n"+prfacts.CIFailureEventID(f.Digest, f.ID, f.Name, time.Time{}))
-}
-
 // Match the *current* failure to the exact archived activity. When in doubt,
 // collect the notification normally and let forwarding retry the forge read.
 func (s *Service) matchesCIActivity(ctx context.Context, url, last string) bool {
@@ -1076,12 +1083,11 @@ func (s *Service) matchesCIActivity(ctx context.Context, url, last string) bool 
 	if err != nil || !p.Own || p.State != "open" || p.Checks != "failure" {
 		return false
 	}
-	key := ciActivityKey(p, url)
-	owner, at := box.HandedActivity(ctx, key)
-	if owner == "" || last != "pr-ci:"+namedClientID(key+at.UTC().Format(time.RFC3339Nano)) {
+	owner, row := box.HandedActivity(ctx, ciLedgerKey(url, p.HeadOID), todoruntime.ActivityChecks(p.CIEventID(time.Time{})))
+	if owner == "" || last != "pr-ci:"+row {
 		return false
 	}
 	t, ok := s.todoNow(owner)
 	facts := prFacts(t, url)
-	return ok && taskOpen(t) && facts != nil && facts.Checks == "failure" && facts.HeadOID == p.HeadOID && !facts.FailureEpisodeAt.After(at)
+	return ok && taskOpen(t) && facts != nil && facts.Checks == "failure" && facts.HeadOID == p.HeadOID
 }

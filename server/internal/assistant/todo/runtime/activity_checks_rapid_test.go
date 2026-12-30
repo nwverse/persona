@@ -1,0 +1,167 @@
+package runtime_test
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/todo/runtime"
+	"pgregory.net/rapid"
+)
+
+// SettingsPrefix lets the ledger read what earlier versions left.
+func (s *settingRows) SettingsPrefix(_ context.Context, prefix string) (map[string]json.RawMessage, error) {
+	out := map[string]json.RawMessage{}
+	for k, v := range s.rows {
+		if strings.HasPrefix(k, prefix) {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
+// The checks of one commit fail, run again and pass in any order, several tasks look at them, and any step can fail and
+// be done again later. Nothing is announced whose checks all were since the last pass, and once a task that can hear it
+// looks undisturbed, everything that fails has been.
+func TestRapidChecksAreAnnouncedOncePerPass(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		ctx, start := t.Context(), time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+		store := &settingRows{rows: map[string]json.RawMessage{}}
+		names := []string{"a", "b", "c"}
+		checks := map[string]string{"a": "runs", "b": "runs", "c": "runs"}
+		var passed time.Time
+		filed, sent := map[string]time.Time{}, map[string]time.Time{} // check: its last item, its last message
+		seen := map[string]bool{}                                     // messages, by task and notice
+		fresh := func(what string, last map[string]time.Time, n runtime.Notice) {
+			var failing []string
+			if err := json.Unmarshal(n.Detail(), &failing); err != nil {
+				t.Fatal(err)
+			}
+			if !slices.ContainsFunc(failing, func(c string) bool { return !last[c].After(passed) }) {
+				t.Fatalf("%s for %v again, with no pass since", what, failing)
+			}
+			for _, c := range failing {
+				last[c] = n.At()
+			}
+		}
+		look := func(task string, able bool, at time.Time, failing []string, faults int) error {
+			step := func() error {
+				if faults--; faults == 0 {
+					return errors.New("interrupted")
+				}
+				return nil
+			}
+			detail, _ := json.Marshal(failing)
+			owner := ""
+			if able {
+				owner = task
+			}
+			return runtime.NewOutbox(store).RouteActivity(ctx, runtime.NewFailure("commit", at, failing).Row("", detail), owner, true, nil, nil,
+				func(n runtime.Notice) (bool, error) {
+					if err := step(); err != nil {
+						return false, err
+					}
+					fresh("an item", filed, n)
+					return false, nil
+				},
+				func(n runtime.Notice) error {
+					if id := task + n.At().String(); !seen[id] { // the outbox drops a message it has
+						fresh("a message", sent, n)
+						seen[id] = true
+					}
+					return step() // it went out, and the answer was lost
+				})
+		}
+		for i := range rapid.IntRange(1, 40).Draw(t, "moves") {
+			at := start.Add(time.Duration(i+1) * time.Second)
+			if rapid.Bool().Draw(t, "a check changes") {
+				c := rapid.SampledFrom(names).Draw(t, "check")
+				checks[c] = rapid.SampledFrom([]string{"runs", "fails", "passes"}).Draw(t, "to")
+				continue
+			}
+			var failing []string
+			runs := false
+			for _, c := range names {
+				if checks[c] == "fails" {
+					failing = append(failing, c)
+				}
+				runs = runs || checks[c] == "runs"
+			}
+			switch {
+			case failing != nil:
+				task := rapid.SampledFrom([]string{"one", "two", "asks its owner"}).Draw(t, "task")
+				able := task != "asks its owner"
+				faults := rapid.IntRange(0, 2).Draw(t, "failed step")
+				store.fail = rapid.Bool().Draw(t, "lost write")
+				err := look(task, able, at, failing, faults)
+				store.fail = false
+				if err != nil && rapid.Bool().Draw(t, "left to the next look") {
+					continue
+				}
+				if err != nil && look(task, able, at, failing, 0) != nil {
+					t.Fatal("the replay failed too")
+				}
+				if slices.ContainsFunc(failing, func(c string) bool { return !filed[c].After(passed) || able && !sent[c].After(passed) }) {
+					t.Fatalf("%v fail: items %v, messages %v, last pass %v", failing, filed, sent, passed)
+				}
+			case !runs:
+				if err := runtime.NewOutbox(store).PassActivity(ctx, "commit", at, true, false); err != nil {
+					t.Fatal(err)
+				}
+				passed = at
+			}
+		}
+	})
+}
+
+// What a version with one receipt per list of checks announced stays announced. What it only threw away does not.
+func TestActivityTakesOverEarlierReceipts(t *testing.T) {
+	const url, head = "https://github.com/example/app/pull/12", "one"
+	at := time.Now().UTC()
+	receipt := func(id string) string { return "old/" + id }
+	for _, tc := range []struct {
+		name          string
+		sent          []string // identities with a message in the outbox
+		receipts      map[string]string
+		now           string
+		items, handed int
+	}{
+		{"both were sent, one is left", []string{"checks:gate,unit"}, map[string]string{"checks:gate,unit": `"Filed":true,"HandedOff":true,"Owner":"a"`}, "checks:unit", 0, 0},
+		{"sent before items were filed", []string{"checks:unit"}, nil, "checks:unit", 1, 0},
+		{"thrown away and ticked off", nil, map[string]string{"checks:unit": `"Filed":true,"HandedOff":true,"Owner":"a"`}, "checks:unit", 0, 1},
+		{"muted", nil, map[string]string{"checks:unit": `"Filed":true,"HandedOff":true,"Muted":true`}, "checks:unit", 0, 0},
+		{"another check", []string{"checks:gate"}, map[string]string{"checks:gate": `"Filed":true,"HandedOff":true,"Owner":"a"`}, "checks:gate,unit", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &settingRows{rows: map[string]json.RawMessage{}}
+			box, ctx := runtime.NewOutbox(store), t.Context()
+			for _, id := range tc.sent {
+				round, _ := json.Marshal([]string{"task", url, head, "ci_failure", id + "#" + at.Format(time.RFC3339Nano)})
+				if _, _, err := box.Enqueue(ctx, runtime.NewKey("task", string(round), runtime.PREvent()), "{}"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for id, fields := range tc.receipts {
+				store.rows[receipt(id)] = json.RawMessage(`{"First":"` + at.Format(time.RFC3339Nano) + `",` + fields + `}`)
+			}
+			items, handed := 0, 0
+			for i := range 2 {
+				f := runtime.NewFailure("commit", at.Add(time.Duration(i+1)*time.Second), runtime.ActivityChecks(tc.now))
+				if err := box.RouteActivity(ctx, f, "a", true, nil,
+					func() (runtime.Takeover, error) {
+						return box.EarlierActivity(ctx, url, head, tc.now, receipt, func(key string, _ time.Time) string { return key })
+					},
+					func(runtime.Notice) (bool, error) { items++; return false, nil }, func(runtime.Notice) error { handed++; return nil }); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if items != tc.items || handed != tc.handed {
+				t.Fatalf("%d items and %d messages, want %d and %d", items, handed, tc.items, tc.handed)
+			}
+		})
+	}
+}

@@ -3,209 +3,298 @@ package runtime
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
 	"time"
 )
 
-// activityReceipt is shared by all tasks observing the same pull request and
-// failing checks. Their local episode clocks can start on different polls.
-type activityReceipt struct {
-	First     time.Time
-	Latest    time.Time
-	Owner     string
-	Muted     bool
-	Filed     bool
-	HandedOff bool
-	Resolved  bool
-	Again     bool `json:",omitempty"` // First follows a recovery
+// Failure is what one look at a commit saw: the checks that fail on it at at.
+type Failure struct {
+	key    string
+	at     time.Time
+	passed time.Time
+	seen   time.Time
+	checks []string
+	row    string
+	detail json.RawMessage
 }
 
-func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
-	if r.First.IsZero() || recovered.After(r.Latest) || r.Resolved && at.After(r.Latest) {
-		return activityReceipt{First: at, Latest: at, Again: !r.First.IsZero()}
-	}
-	if at.After(r.Latest) {
-		r.Latest = at
-	}
-	return r
+// NewFailure is a look at at, kept under key, which names the commit and who is told.
+func NewFailure(key string, at time.Time, checks []string) Failure {
+	return Failure{key: key, at: at, checks: checks}
 }
 
-// RouteActivity pins the Inbox row before saving it and the recipient before
-// delivery. All callbacks must be idempotent. They run outside transactions.
-// The observation claim or the outbox can resume after either callback fails.
-// deliver gets when the failure came back after a recovery, zero for the first
-// one. The recipient may not have seen that recovery, so its own clock can still
-// name the failure it was already sent.
-func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, confirm func() (bool, error), file func(time.Time) (bool, error), deliver func(again time.Time) error) error {
-	var r activityReceipt
-	if _, err := o.settings.Setting(ctx, key, &r); err != nil {
+// PassedAt adds a pass the looking task saw itself. One another task saw is in the ledger.
+func (f Failure) PassedAt(at time.Time) Failure { f.passed = at; return f }
+
+// SeenAt is when the task last looked before, if it saw this commit fail then too.
+func (f Failure) SeenAt(at time.Time) Failure { f.seen = at; return f }
+
+// Row is the cursor of the Inbox item a notice of this look gets, and detail what its recipient is told of.
+func (f Failure) Row(cursor string, detail json.RawMessage) Failure {
+	f.row, f.detail = cursor, detail
+	return f
+}
+
+// Notice is the announcement of a failure. Its time names it: retries, restarts and other looks that go on with it
+// keep the time, the checks and the detail it was opened with.
+type Notice struct{ record openNotice }
+
+func (n Notice) At() time.Time           { return n.record.At }
+func (n Notice) Row() string             { return n.record.Row }
+func (n Notice) Detail() json.RawMessage { return n.record.Detail }
+
+type openNotice struct {
+	At     time.Time
+	Checks []string
+	Row    string          `json:",omitempty"`
+	Detail json.RawMessage `json:",omitempty"`
+	Owner  string          `json:",omitempty"`
+	Muted  bool            `json:",omitempty"`
+	Filed  bool            `json:",omitempty"`
+	Handed bool            `json:",omitempty"`
+}
+
+// activityLedger is all that decides whether a failure on one commit is new. A failing check is announced when it has
+// not been since the checks last passed. Neither the order of the looks nor what they saw in between matters: a check
+// that runs again is not a pass, and a list of failures that shrinks or comes back holds nothing new.
+type activityLedger struct {
+	Passed time.Time            `json:",omitzero"`
+	Unsure bool                 `json:",omitempty"` // that pass was read when a notice was about to go out, by no look
+	Told   map[string]time.Time `json:",omitempty"` // check: its last announcement
+	Rowed  map[string]time.Time `json:",omitempty"` // check: its last Inbox item
+	Open   *openNotice          `json:",omitempty"` // the last announcement, finished or not
+	Taken  time.Time            `json:",omitzero"`  // when it took over records of an earlier version
+
+	// A supervisor's record of an earlier version: told at Since of whatever failed.
+	Since time.Time `json:",omitzero"`
+	Done  bool      `json:",omitempty"`
+}
+
+// covers reports whether each of checks is in seen since the last pass. A check that failed covers its cancellation; one
+// that was only cancelled says nothing of a real failure.
+func (l *activityLedger) covers(seen map[string]time.Time, checks []string) bool {
+	return !slices.ContainsFunc(checks, func(c string) bool {
+		return !seen[c].After(l.Passed) && !seen[strings.TrimSuffix(c, ":cancelled")].After(l.Passed)
+	})
+}
+
+func (l *activityLedger) current() bool { return l.Open != nil && l.Open.At.After(l.Passed) }
+
+// observe takes in a look and reports whether the open notice still owes something to it.
+func (l *activityLedger) observe(f Failure, rows bool) bool {
+	if f.passed.After(l.Passed) {
+		l.Passed, l.Unsure = f.passed, false
+	}
+	if !f.at.After(l.Passed) {
+		return false // read before the checks passed
+	}
+	if l.covers(l.Told, f.checks) && (!rows || l.covers(l.Rowed, f.checks)) {
+		return false
+	}
+	if l.current() && !l.Open.Handed && !slices.ContainsFunc(f.checks, func(c string) bool {
+		return !slices.Contains(l.Open.Checks, c) && !l.covers(l.Told, []string{c})
+	}) {
+		return true
+	}
+	l.Open = &openNotice{At: f.at, Checks: f.checks, Row: f.row, Detail: f.detail}
+	return true
+}
+
+func (l *activityLedger) mark(seen *map[string]time.Time, checks []string, at time.Time) {
+	if *seen == nil {
+		*seen = map[string]time.Time{}
+	}
+	for _, c := range checks {
+		if (*seen)[c].Before(at) {
+			(*seen)[c] = at
+		}
+	}
+}
+
+// stands reports whether the notice of at about checks may still go out: the checks have not passed since, and no later
+// notice took them over.
+func (l *activityLedger) stands(at time.Time, checks []string) bool {
+	if l.current() && l.Open.At.Equal(at) {
+		return true
+	}
+	if l.current() && l.Open.Owner != "" && !l.Open.Handed && !slices.ContainsFunc(checks, func(c string) bool { return !slices.Contains(l.Open.Checks, c) }) {
+		return false
+	}
+	return slices.ContainsFunc(checks, func(c string) bool {
+		told := l.Told[c]
+		return told.After(l.Passed) && (told.Equal(at) || told.Equal(l.Taken))
+	})
+}
+
+// ErrNotSent is what deliver returns when the recipient can no longer take the notice: another may.
+var ErrNotSent = errors.New("the notice was not sent")
+
+// RouteActivity files f in the Inbox and hands it to owner, each once per failure. file and deliver must be idempotent
+// for one notice; they run outside transactions, and the observation claim resumes after either fails. Without an owner
+// the notice waits for the first task that can take it. filter: a muted item is not handed over. confirm asks the forge
+// again: a look that raced the pass found while sending may still show the failure from before it.
+func (o Outbox) RouteActivity(ctx context.Context, f Failure, owner string, filter bool, confirm func() (bool, error), takeover func() (Takeover, error), file func(Notice) (bool, error), deliver func(Notice) error) error {
+	l, due, err := o.openActivity(ctx, f, true, confirm, takeover)
+	if err != nil || !due {
 		return err
 	}
-	if at.Before(r.First) || r.Observe(at, recovered).HandedOff {
-		return nil
-	}
-	// A poll that raced the green verification may still report the old
-	// failure. Confirm a recurrence before allocating another Inbox row.
-	if r.Resolved && !recovered.After(r.Latest) {
-		if current, err := confirm(); err != nil || !current {
+	at, muted := l.Open.At, l.Open.Muted
+	if !l.Open.Filed && !l.covers(l.Rowed, l.Open.Checks) {
+		if muted, err = file(Notice{*l.Open}); err != nil {
 			return err
 		}
 	}
-	update := func(change func(*activityReceipt)) error {
-		return o.updateActivity(ctx, key, at, &r, change)
-	}
-	if err := update(func(v *activityReceipt) { *v = v.Observe(at, recovered) }); err != nil {
-		return err
-	}
-	if at.Before(r.First) || r.HandedOff {
-		return nil
-	}
-	first := r.First
-	muted := r.Muted
-	if !r.Filed {
-		var err error
-		muted, err = file(first)
-		if err != nil {
-			return err
-		}
-	}
-	if err := update(func(v *activityReceipt) {
-		if !first.Equal(v.First) || v.HandedOff {
+	l, err = o.updateActivity(ctx, f.key, func(l *activityLedger) {
+		if !l.current() || !l.Open.At.Equal(at) || l.Open.Handed {
 			return
 		}
-		if !v.Filed {
-			v.Filed, v.Muted = true, muted
+		l.Open.Filed, l.Open.Muted = true, muted
+		l.mark(&l.Rowed, l.Open.Checks, at)
+		if l.covers(l.Told, l.Open.Checks) { // announced by an earlier version, which left no item
+			l.Open.Handed = true
+			return
 		}
-		if v.Owner == "" {
-			v.Owner = owner
-			v.HandedOff = filter && v.Muted
+		if l.Open.Owner == "" && owner != "" || filter && muted {
+			l.Open.Owner = owner
 		}
-	}); err != nil {
-		return err
-	}
-	if r.HandedOff || !r.First.Equal(first) || owner == "" || r.Owner != owner {
-		return nil
-	}
-	var again time.Time
-	if r.Again {
-		again = first
-	}
-	if err := deliver(again); err != nil {
-		return err
-	}
-	return update(func(v *activityReceipt) {
-		if first.Equal(v.First) {
-			v.HandedOff = true
+		if filter && muted {
+			l.Open.Handed = true
+			l.mark(&l.Told, l.Open.Checks, at)
 		}
 	})
+	if err != nil || !l.current() || !l.Open.At.Equal(at) || l.Open.Handed || owner == "" || l.Open.Owner != owner {
+		return err
+	}
+	return o.finishActivity(ctx, f.key, *l.Open, deliver(Notice{*l.Open}))
 }
 
-// TellActivity tells a task's supervisor of a stretch of failures once, whatever checks join it and whichever pass or
-// restart finishes the telling. seen: the task observed the failure before there was a record of it.
-func (o Outbox) TellActivity(ctx context.Context, key string, at, recovered time.Time, seen bool, tell func(since time.Time) error) error {
-	type telling struct {
-		Since time.Time
-		Done  bool
-	}
-	over := func(v telling) bool { return v.Since.IsZero() || recovered.After(v.Since) && at.After(recovered) }
-	var v telling
-	if _, err := o.settings.Setting(ctx, key, &v); err != nil || !over(v) && (v.Done || at.Before(v.Since)) {
+// TellActivity tells the supervisor of one task of f by the same rule. passes is the ledger that keeps the passes of the
+// commit. A failure the task saw before there was a record went the usual way.
+func (o Outbox) TellActivity(ctx context.Context, f Failure, passes string, tell func(since time.Time) error) error {
+	var shared activityLedger
+	if _, err := o.settings.Setting(ctx, passes, &shared); err != nil {
 		return err
 	}
-	update := func(change func(*telling)) error {
-		raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
-			var cur telling
-			if len(raw) > 0 {
-				if err := json.Unmarshal(raw, &cur); err != nil {
-					return nil, err
-				}
-			}
-			change(&cur)
-			return json.Marshal(cur)
-		})
-		if err != nil {
-			return err
-		}
-		return json.Unmarshal(raw, &v)
+	if shared.Passed.After(f.passed) {
+		f.passed = shared.Passed
 	}
-	if err := update(func(cur *telling) {
-		if over(*cur) {
-			*cur = telling{Since: at, Done: seen && cur.Since.IsZero()}
-		}
-	}); err != nil || v.Done {
+	var before activityLedger
+	if _, err := o.settings.Setting(ctx, f.key, &before); err != nil {
 		return err
 	}
-	since := v.Since
-	if err := tell(since); err != nil {
+	known := f.seen.After(f.passed) && before.Open == nil && before.Told == nil && before.Since.IsZero()
+	l, due, err := o.openActivity(ctx, f, false, nil, nil)
+	if err != nil || !due {
 		return err
 	}
-	return update(func(cur *telling) { cur.Done = cur.Done || cur.Since.Equal(since) })
+	var told error
+	if !known {
+		told = tell(l.Open.At)
+	}
+	return o.finishActivity(ctx, f.key, *l.Open, told)
 }
 
-// ResolveActivity remembers recovery seen only during dispatch, including
-// outbox replay. A delayed verification cannot resolve a newer observation.
-func (o Outbox) ResolveActivity(ctx context.Context, key string, at time.Time) error {
-	var r activityReceipt
-	return o.updateActivity(ctx, key, at, &r, func(v *activityReceipt) {
-		if !v.First.IsZero() && !v.Latest.After(at) {
-			v.Resolved = true
+// openActivity records the look and pins the notice it goes on with, without a write when it owes nothing.
+func (o Outbox) openActivity(ctx context.Context, f Failure, rows bool, confirm func() (bool, error), takeover func() (Takeover, error)) (activityLedger, bool, error) {
+	var l activityLedger
+	found, err := o.settings.Setting(ctx, f.key, &l)
+	if err != nil {
+		return l, false, err
+	}
+	l.upgrade(f)
+	if found && !l.observe(f, rows) {
+		return l, false, nil
+	}
+	if l.Unsure && confirm != nil {
+		if fails, err := confirm(); err != nil || !fails {
+			return l, false, err
 		}
+	}
+	var old Takeover
+	if !found && takeover != nil {
+		if old, err = takeover(); err != nil {
+			return l, false, err
+		}
+	}
+	due := false
+	l, err = o.updateActivity(ctx, f.key, func(l *activityLedger) {
+		l.upgrade(f)
+		if !found {
+			old.apply(l, &f)
+		}
+		l.Unsure = false
+		due = l.observe(f, rows)
 	})
+	return l, due, err
 }
 
-// RecoverActivity records that checks were seen passing at at, for every task observing them.
-func (o Outbox) RecoverActivity(ctx context.Context, key string, at time.Time) error {
-	_, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
-		var last time.Time
-		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &last); err != nil {
-				return nil, err
+func (o Outbox) finishActivity(ctx context.Context, key string, n openNotice, sent error) error {
+	if sent != nil && !errors.Is(sent, ErrNotSent) {
+		return sent
+	}
+	_, err := o.updateActivity(ctx, key, func(l *activityLedger) {
+		mine := l.Open != nil && l.Open.At.Equal(n.At)
+		if sent != nil {
+			if mine {
+				l.Open.Owner = ""
 			}
+			return
 		}
-		if at.After(last) {
-			last = at
+		if mine {
+			l.Open.Handed = true
 		}
-		return json.Marshal(last)
+		l.mark(&l.Told, n.Checks, n.At)
 	})
 	return err
 }
 
-// RecoveredActivity is the later of own and the recorded recovery. One recorded after the observation at at says
-// nothing of what came before that observation, so it does not count.
-func (o Outbox) RecoveredActivity(ctx context.Context, key string, own, at time.Time) (time.Time, error) {
-	var last time.Time
-	if _, err := o.settings.Setting(ctx, key, &last); err != nil {
-		return own, err
+// PassActivity records that every check of the commit was seen passing at at. first: also when no failure of it is known
+// yet, because another task may still hold one it saw before. unsure: no look saw it.
+func (o Outbox) PassActivity(ctx context.Context, key string, at time.Time, first, unsure bool) error {
+	var l activityLedger
+	if found, err := o.settings.Setting(ctx, key, &l); err != nil || !found && !first || !at.After(l.Passed) {
+		return err
 	}
-	if last.After(own) && last.Before(at) {
-		return last, nil
-	}
-	return own, nil
+	_, err := o.updateActivity(ctx, key, func(l *activityLedger) {
+		if at.After(l.Passed) {
+			l.Passed, l.Unsure = at, unsure
+		}
+	})
+	return err
 }
 
-func (o Outbox) updateActivity(ctx context.Context, key string, at time.Time, r *activityReceipt, change func(*activityReceipt)) error {
+// ActivityStands reports whether the notice of at about checks may still go out. known is false for a commit with no
+// ledger, whose messages an earlier version sent.
+func (o Outbox) ActivityStands(ctx context.Context, key string, at time.Time, checks []string) (stands, known bool, err error) {
+	var l activityLedger
+	known, err = o.settings.Setting(ctx, key, &l)
+	return known && l.stands(at, checks), known, err
+}
+
+// HandedActivity is the handed over notice that covers checks, which can absorb a late mirror: its task and its row.
+func (o Outbox) HandedActivity(ctx context.Context, key string, checks []string) (owner, row string) {
+	var l activityLedger
+	if _, err := o.settings.Setting(ctx, key, &l); err != nil || !l.current() || !l.Open.Handed || !l.covers(l.Told, checks) {
+		return "", ""
+	}
+	return l.Open.Owner, l.Open.Row
+}
+
+func (o Outbox) updateActivity(ctx context.Context, key string, change func(*activityLedger)) (l activityLedger, err error) {
 	raw, err := o.settings.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
-		var current activityReceipt
+		var cur activityLedger
 		if len(raw) > 0 {
-			if err := json.Unmarshal(raw, &current); err != nil {
+			if err := json.Unmarshal(raw, &cur); err != nil {
 				return nil, err
 			}
 		}
-		if !at.Before(current.First) {
-			change(&current)
-		}
-		return json.Marshal(current)
+		change(&cur)
+		return json.Marshal(cur)
 	})
 	if err != nil {
-		return err
+		return l, err
 	}
-	return json.Unmarshal(raw, r)
-}
-
-// HandedActivity identifies a completed handoff that can absorb a late mirror.
-func (o Outbox) HandedActivity(ctx context.Context, key string) (string, time.Time) {
-	var r activityReceipt
-	if _, err := o.settings.Setting(ctx, key, &r); err != nil || !r.HandedOff || r.Resolved {
-		return "", time.Time{}
-	}
-	return r.Owner, r.First
+	return l, json.Unmarshal(raw, &l)
 }

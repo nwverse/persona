@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -228,17 +229,15 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	recovered, err := ciRecoveredAt(ctx, box, p, previous)
+	failure, err := p.CIFailure("inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(normalizePRKey(p.URL)+"\n"+p.HeadOID)), previous, namedClientID)
 	if err != nil {
 		return err
 	}
-	seen := previous != nil && previous.Checks == "failure" && previous.HeadOID == p.HeadOID && !recovered.After(previous.CheckedAt)
-	return box.TellActivity(ctx, "inbox.ci_told."+namedClientID(t.ID+"\n"+ciRecoveryKey(p)), p.CheckedAt, recovered, seen, func(since time.Time) error {
+	return box.TellActivity(ctx, failure, ciLedgerKey(p.URL, p.HeadOID), func(since time.Time) error {
 		if !needsUserWakeEligible(t) {
 			return nil
 		}
-		key := "pr:" + cmp.Or(triageNormalizePRURL(p.URL), p.URL) + ":checks:failure@" + p.HeadOID + ":" + since.UTC().Format(time.RFC3339Nano)
-		summary := fmt.Sprintf("PR %s at head %s has a CI failure: %s.", p.URL, shortSHA(p.HeadOID), cmp.Or(oneLine(p.FailingCheck.Name), "checks failed"))
+		summary, key := p.CINews(normalizePRKey(p.URL), since)
 		g := superviseSignal{Key: key, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL}
 		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, s.needsUserRoundKey(t)); ok {
 			return wake(g)
@@ -247,13 +246,14 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 	})
 }
 
-// claimedCIPRs are t's PRs whose CI notifications the PR status claim tells of, once forwarding reads the pull request.
-func (s *Service) claimedCIPRs(ctx context.Context, t Todo) []string {
-	forward := s.inboxTodoForwardOn(ctx)
-	return slices.DeleteFunc(append([]string{t.PRURL}, t.PRs...), func(url string) bool {
-		p := prFacts(t, url)
-		return !forward || p == nil || !p.Own || !inboxlink.FilesCI(url)
-	})
+// ciToldElsewhere: the PR status, not the Inbox, tells t's Agent or supervisor of a CI item, or has yet to look at the
+// pull request since a notification of it came.
+func (s *Service) ciToldElsewhere(ctx context.Context, t Todo, it *record.InboxItem) bool {
+	ci, asks := s.inboxLinks().CIOf(it), needsUserWakeEligible(t)
+	if p := prFacts(t, ci.URL()); p != nil && inboxlink.FilesCI(p.URL) {
+		return ci.ToldElsewhere(p.Own, p.CheckedAt, time.Now(), asks || s.ciGoesToAgent(ctx, t, p.URL, s.inboxTodoForwardOn(ctx), false))
+	}
+	return ci.Filed() && asks
 }
 
 // needsUserAgentTurn wakes t's supervisor when one of t's agents ended a turn while t still waits on an open owner

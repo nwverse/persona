@@ -2512,3 +2512,95 @@ func TestNeedsUserCIFailureKnownOnlyWithoutRecovery(t *testing.T) {
 		}
 	}
 }
+
+// One failure of a commit is filed once and told once, however its checks run again, whoever looks and whatever else
+// reports it. A step is what the forge shows: failing checks, "running", "passed", or "push".
+func TestCIFailureIsAnnouncedOnce(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		steps       []string
+		items, told int
+	}{
+		{"part of a rerun still shows the old result", []string{"cross:cancelled,gate", "gate", "cross:cancelled,gate"}, 1, 1}, // #50124
+		{"the same check fails again after running", []string{"unit", "running", "unit"}, 1, 1},
+		{"a list that shrinks and comes back", []string{"lint,unit", "lint", "unit", "lint,unit"}, 1, 1},
+		{"a check runs again just before the message goes out", []string{"unit/running", "unit"}, 1, 1},
+		{"two tasks read different lists", []string{"gate,unit", "other:gate", "other:gate,unit"}, 1, 1},
+		{"a check not told of before", []string{"gate", "running", "gate,unit"}, 2, 2},
+		{"a cancelled check fails for real", []string{"unit:cancelled", "running", "unit", "unit:cancelled"}, 2, 2},
+		{"after a pass", []string{"unit", "running", "passed", "running", "unit"}, 2, 2},
+		{"after a pass another task saw", []string{"unit", "other:passed", "unit"}, 2, 2},
+		{"after a push", []string{"unit", "push", "unit"}, 2, 2},
+		{"asks: a rerun", []string{"asks", "gate,unit", "gate", "running", "gate,unit"}, 1, 1},
+		{"asks: a notification follows", []string{"asks", "unit", "notice", "unit"}, 1, 1},
+		{"asks: a notification comes first", []string{"asks", "notice", "unit", "notice"}, 1, 1},
+		{"asks: again after a pass", []string{"asks", "unit", "passed", "unit", "notice"}, 2, 2},
+	} {
+		for _, forward := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/forward=%t", tc.name, forward), func(t *testing.T) {
+				ctx, st := t.Context(), &ciHandoffStore{inboxMemStore: newInboxMemStore()}
+				s, f, task := newBoundPRTask(t, st, prWorker("worker-ci"))
+				s.stopSuperviseTimers()
+				turnPREventsRouteOn(t, s)
+				turnInboxSignalsOn(t, s)
+				setSettings(t, s, func(v *Settings) { v.InboxTodoForward = &forward })
+				mustDo(t, s.inboxReady(ctx))
+				s.inbox.handing.Lock()
+				defer s.inbox.handing.Unlock()
+				s.inbox.forwarding.Lock()
+				defer s.inbox.forwarding.Unlock()
+				p := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, HeadOID: "one", CheckedAt: time.Now().UTC()}
+				other, asks := "", false
+				for _, step := range append([]string{"running"}, tc.steps...) {
+					id, checks := task.ID, step
+					if rest, ok := strings.CutPrefix(step, "other:"); ok {
+						if other == "" {
+							other = supervisedTodo(t, s, "second task").ID
+							s.setTaskStage(ctx, other, "review", task.PRURL)
+						}
+						id, checks = other, rest
+					}
+					checks, late, _ := strings.Cut(checks, "/")
+					p.CheckedAt = p.CheckedAt.Add(time.Second)
+					switch checks {
+					case "asks":
+						reviewTask(t, s, task.ID, rolloutDecision())
+						asks = true
+						continue
+					case "push":
+						p.HeadOID = "two"
+						continue
+					case "notice":
+						mustDo(t, s.InboxCollected(ctx, platformtest.CINotification("github", p.URL, p.CheckedAt)))
+					case "running", "passed":
+						p.Checks = map[string]string{"running": "pending", "passed": "success"}[checks]
+					default:
+						p.Checks, p.FailingCheck = "failure", stages.PrFailingCheck{Name: checks, Digest: checks, Branch: "feature"}
+					}
+					now := p
+					if late == "running" {
+						now.Checks = "pending"
+					}
+					s.deploy.forge = &statusForge{status: now}
+					if checks != "notice" {
+						mustDo(t, s.applyPRStatus(ctx, todoNow(s, id), p))
+					}
+					s.linkInboxTaskURLs(ctx)
+					s.forwardInboxToTodos(ctx)
+				}
+				told := len(sentToAgent(f))
+				wakes := slices.DeleteFunc(pendingKinds(s, task.ID), func(k string) bool {
+					return strings.Contains(k, ":checks:success") || !strings.HasPrefix(k, sigNeedsUserExternalInfo) && !strings.HasPrefix(k, sigInbox) && !strings.HasPrefix(k, sigPREvent)
+				})
+				if !asks && len(wakes) != 0 || asks && told != 0 {
+					t.Fatalf("both the Agent (%d) and the supervisor heard: %v", told, wakes)
+				}
+				s.inbox.Hold()
+				defer s.inbox.Release()
+				if items := len(s.inbox.look().Items()); items != tc.items || told+len(wakes) != tc.told {
+					t.Fatalf("%d items, told %d times, want %d and %d: %v", items, told+len(wakes), tc.items, tc.told, wakes)
+				}
+			})
+		}
+	}
+}

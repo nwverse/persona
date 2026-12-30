@@ -16,7 +16,11 @@ func TestActivityToldOncePerStretch(t *testing.T) {
 	var told []time.Time
 	broken := false
 	look := func(n int, recovered time.Time, seen bool) error {
-		return runtime.NewOutbox(store).TellActivity(ctx, "told", at(n), recovered, seen, func(since time.Time) error {
+		f := runtime.NewFailure("told", at(n), []string{"unit"}).PassedAt(recovered)
+		if seen {
+			f = f.SeenAt(at(n - 1))
+		}
+		return runtime.NewOutbox(store).TellActivity(ctx, f, "ledger", func(since time.Time) error {
 			if broken {
 				return errors.New("interrupted")
 			}

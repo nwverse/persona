@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,6 +28,7 @@ func prEventDeliveryKey(ev prRoutedEvent) todoruntime.Key {
 type prRouteAnswer struct {
 	fallback todoruntime.Key
 	cause    error
+	dropped  bool // the message may no longer go out, and did not
 }
 
 // routePREvent transfers a replayable forge observation to the Outbox before resolving a destination.
@@ -101,7 +101,7 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 		if err != nil {
 			return prRouteAnswer{}, err
 		} else if !valid {
-			return prRouteAnswer{}, box.Discard(ctx, e)
+			return prRouteAnswer{dropped: true}, box.Discard(ctx, e)
 		}
 		return prRouteAnswer{fallback: e.Key(), cause: errors.New(d.Failure)}, nil
 	}
@@ -123,14 +123,14 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 			}
 		}
 	}
-	if valid && d.Event.Inbox && d.Event.Kind == prEventKindCIFailure {
-		valid, err = s.verifyInboxCI(ctx, box, d.Event, prFacts(t, d.Event.PRURL).FailureEpisodeAt)
+	if valid && d.Event.ActivityKey != "" && d.Event.Kind == prEventKindCIFailure {
+		valid, err = s.verifyInboxCI(ctx, box, d.Event)
 		if err != nil {
 			return prRouteAnswer{}, err
 		}
 	}
 	if !valid {
-		return prRouteAnswer{}, box.Discard(ctx, e)
+		return prRouteAnswer{dropped: true}, box.Discard(ctx, e)
 	}
 	var dispatchErr error
 	replay := e.Transport().Kind() == todoruntime.Worker()
@@ -247,6 +247,9 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	case prEventKindConflict:
 		return t, p.Conflicts, nil
 	case prEventKindCIFailure:
+		if ev.ActivityKey != "" {
+			return t, p.Checks != "success", nil // checks that run again have not passed; the ledger knows the rest
+		}
 		return t, p.Checks == "failure" && !p.FailureEpisodeAt.After(ev.CheckedAt), nil
 	case prEventKindReview:
 		return t, p.Review == "changes_requested", nil
@@ -420,21 +423,37 @@ func (s *Service) readInboxCI(ctx context.Context, match []string) (stages.TodoP
 	return forge.PRStatus(ctx, match[1], number)
 }
 
-func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev prRoutedEvent, episode time.Time) (bool, error) {
+// verifyInboxCI reports whether a CI failure may still go out: its checks have not passed since, and no later message
+// took them over. Checks that run again leave it true. With forwarding on, the forge is asked once more.
+func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev prRoutedEvent) (bool, error) {
+	stands, known := s.ciStands(ctx, ev.PRURL, ev.HeadSHA, ev.EventID)
 	match := ciPRURL.FindStringSubmatch(ev.PRURL)
-	if match == nil {
-		return true, nil
+	if known && !stands || !ev.Inbox || match == nil {
+		return stands || !known, nil
 	}
+	at := maxTime(time.Now(), ev.CheckedAt)
 	latest, err := s.readInboxCI(ctx, match)
-	if err != nil || latest.HeadOID != ev.HeadSHA {
+	if err != nil || latest.HeadOID != ev.HeadSHA || latest.State != "open" {
 		return false, err
 	}
-	if latest.Checks == "success" && ev.ActivityKey != "" {
-		return false, box.ResolveActivity(ctx, ev.ActivityKey, ev.CheckedAt)
+	if latest.Checks == "success" {
+		return false, box.PassActivity(ctx, ciLedgerKey(ev.PRURL, ev.HeadSHA), at, true, true)
 	}
-	latest.FailureEpisodeAt = episode
-	if again := prfacts.CIFailureEpisode(ev.EventID); again.After(episode) {
-		latest.FailureEpisodeAt = again // another task saw the recovery before it
+	id, _ := todoruntime.CutActivityTime(ev.EventID)
+	return known || latest.Checks == "failure" && latest.CIEventID(time.Time{}) == id, nil // unknown: an earlier version sent it
+}
+
+// ciStands asks the ledger of a commit whether the CI event id may still go out. known is false without one.
+func (s *Service) ciStands(ctx context.Context, url, head, id string) (stands, known bool) {
+	box, ok := s.todoOutbox()
+	id, at := todoruntime.CutActivityTime(id)
+	if !ok || at.IsZero() { // without a time, an earlier version named it
+		return false, false
 	}
-	return latest.State == "open" && latest.Checks == "failure" && prFailureEvent(latest, ev.TodoID, false, nil).EventID == ev.EventID, nil
+	stands, known, err := box.ActivityStands(ctx, ciLedgerKey(url, head), at, todoruntime.ActivityChecks(id))
+	if err != nil {
+		s.logf("PR %s: CI ledger: %v", url, err)
+		return true, true // told once too often rather than not at all
+	}
+	return stands, known
 }
