@@ -2130,4 +2130,208 @@ describe("computeConversationSubtaskStatuses", () => {
       expect(preserved?.needsYou).toBe(2);
     });
   });
+
+  describe("idle direction with scheduled/not_started or background_waiting state (#50532)", () => {
+    it("stays idle when a direction only has an idle/not_started task (even with stale tree working) and a user_check task", () => {
+      const idleScheduled = makeTodo({
+        id: "t-idle-sched",
+        title: "Follow up tomorrow",
+        origin: "dir-idle",
+        direction_id: "dir-idle",
+        phase: "idle",
+        idle: { reason: "not_started" },
+      });
+      const oldUserCheck = makeTodo({
+        id: "t-user-check",
+        title: "Check 4-day-old result",
+        origin: "dir-idle",
+        direction_id: "dir-idle",
+        phase: "pending_review",
+        supervision: { supervisor: "dir-idle", state: "user_check", updated_at: "2026-12-18T10:00:00Z" },
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-idle",
+          name: "Idle direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+          tasks: [
+            { id: "t-idle-sched", title: "Follow up tomorrow", state: "working", agents: [] },
+            { id: "t-user-check", title: "Check 4-day-old result", state: "review", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [idleScheduled, oldUserCheck],
+        sessions: [],
+        knownConversationIds: new Set(["dir-idle"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-idle");
+
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 1,
+      });
+    });
+
+    it("does not turn an idle/not_started task into running when another task is missing from local todos", () => {
+      const idleScheduled = makeTodo({
+        id: "t-idle-sched",
+        title: "Follow up tomorrow",
+        origin: "dir-idle-partial",
+        direction_id: "dir-idle-partial",
+        phase: "idle",
+        idle: { reason: "not_started" },
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-idle-partial",
+          name: "Idle direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 1, user_check: 1 },
+          tasks: [
+            { id: "t-idle-sched", title: "Follow up tomorrow", state: "working", agents: [] },
+            { id: "t-user-check-unloaded", title: "Check 4-day-old result", state: "review", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [idleScheduled],
+        sessions: [],
+        knownConversationIds: new Set(["dir-idle-partial"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-idle-partial");
+
+      expect(status?.items).toEqual([]);
+      expect(status?.userCheck).toBe(1);
+    });
+
+    it("does not treat background_waiting agents or standalone sessions as running", () => {
+      const bgWaitingTask = makeTodo({
+        id: "t-bg-wait",
+        title: "Waiting on background command",
+        origin: "dir-bg",
+        direction_id: "dir-bg",
+        agents: [{ machine_id: "mac", session_id: "s-bg-wait", linked_at: AT }],
+      });
+      const bgWaitingSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-bg-wait",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      });
+      const standaloneWait = makeSession({
+        machine_id: "mac",
+        session_id: "s-standalone-wait",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-bg",
+          name: "Background wait direction",
+          running: true,
+          counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [{ id: "t-bg-wait", title: "Waiting on background command", state: "working", agents: [{ machine_id: "mac", session_id: "s-bg-wait", state: "working" }] }],
+          sessions: [{ machine_id: "mac", session_id: "s-standalone-wait", title: "Waiter", source: "owner", state: "working" }],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [bgWaitingTask],
+        sessions: [bgWaitingSession, standaloneWait],
+        knownConversationIds: new Set(["dir-bg"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-bg");
+
+      expect(status).toBeUndefined();
+    });
+
+    it("does not treat Core waiting tasks or blocked agents without active turns as running", () => {
+      const blockedTask = makeTodo({
+        id: "t-blocked",
+        title: "Blocked on external event",
+        origin: "dir-wait",
+        direction_id: "dir-wait",
+        agents: [{ machine_id: "mac", session_id: "s-blocked", linked_at: AT }],
+      });
+      const blockedSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-blocked",
+        status: "idle",
+        state: "idle",
+        work: { phase: "blocked", on: "external" },
+      });
+      const coreWaiting = makeTodo({
+        id: "t-core-wait",
+        title: "Core waiting on external event",
+        origin: "dir-wait",
+        direction_id: "dir-wait",
+        phase: "waiting",
+        wait: { kind: "external_event", label: "Waiting" } as Todo["wait"],
+      });
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-wait",
+          name: "Waiting direction",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0, waiting: 2 },
+          tasks: [
+            { id: "t-blocked", title: "Blocked on external event", state: "waiting", agents: [{ machine_id: "mac", session_id: "s-blocked", state: "idle" }] },
+            { id: "t-core-wait", title: "Core waiting on external event", state: "waiting", agents: [] },
+          ],
+        }],
+      };
+      const status = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [blockedTask, coreWaiting],
+        sessions: [blockedSession],
+        knownConversationIds: new Set(["dir-wait"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-wait");
+
+      expect(status).toBeUndefined();
+    });
+
+    it("keeps real working agents and background_working (not waiting) agents running", () => {
+      const realTask = makeTodo({
+        id: "t-real-bg",
+        title: "Active background work",
+        origin: "dir-active",
+        direction_id: "dir-active",
+        agents: [{ machine_id: "mac", session_id: "s-real-bg", linked_at: AT }],
+      });
+      const realBgSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-real-bg",
+        status: "idle",
+        state: "working",
+        background_working: true,
+        background_waiting: false,
+      });
+      const status = computeConversationSubtaskStatuses({
+        todos: [realTask],
+        sessions: [realBgSession],
+        knownConversationIds: new Set(["dir-active"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-active");
+
+      expect(status).toMatchObject({ phase: "running", running: 1, starting: 0, activeCount: 1 });
+    });
+  });
 });
