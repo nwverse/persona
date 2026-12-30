@@ -2,8 +2,9 @@
 
 ## 0.31.1 - 2026-12-30
 
-- Restore Feishu's standard `Typing` emoji key across reaction counts, owner reactions, `my_reactions`, `guest_pace` owner-reaction checks, and `reaction_triggers` instead of dropping it as a pseudo-reaction. Bot or other-user `Typing` reactions remain excluded from owner-scoped paths (`user == me`).
-- Degrade gracefully at startup when `reaction_triggers` contains invalid rule entries, exceeds 20 rules, or is not a list: skip invalid items, keep remaining valid rules active, log the reason, and surface a localized (`zh-Hans`, `en`, `ja`) connector status guide instead of failing `initialize` with `invalid_params` and triggering the hub's crash circuit breaker.
+- Restore Feishu's standard `Typing` emoji key across reaction counts, owner reactions, `my_reactions`, `guest_pace` owner-reaction checks, and `reaction_triggers` instead of dropping it as a pseudo-reaction. Bot or other-user `Typing` reactions remain excluded from owner-scoped paths (`user == me`), pull-path membership checks now reuse strict wire ID/user validation (`_wire_id` / `_wire_users`), and `guest_pace` excludes auto-react/progress markers case-insensitively while preserving original reaction keys.
+- Isolate the local SQLite `reactions` cache by `(account, id)` with an automatic migration that drops unowned legacy rows, clear cached owner reactions on logout, and fence in-flight reaction refreshes by session generation and account so account switches never leak another account's reactions.
+- Degrade gracefully at startup when `reaction_triggers` contains invalid rule entries (including falsy non-string `scope`/`reply_target` values), exceeds 20 rules, is not a list, or is explicitly `null`: skip invalid/excess items while keeping remaining valid rules active, log only rule indices and fixed error categories (never echoing raw input), and surface a localized (`zh-Hans`, `en`, `ja`) connector status guide that distinguishes invalid and excess counts instead of failing `initialize` with `invalid_params`.
 
 ## 0.31.0 - 2026-12-30
 

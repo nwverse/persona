@@ -5126,7 +5126,10 @@ class Connector:
                 current = self.backend.owner_reactions([mid]).get(mid)
                 if current is None or (kind in current) != active:
                     raise RpcError("Reaction change not confirmed.")
-                self.store.set_owner_reactions(mid, current, time.time())
+                with self._lock:
+                    account = self._account_id
+                if account:
+                    self.store.set_owner_reactions(mid, current, time.time(), account=account)
                 result = "Reaction added" if active else "Reaction removed"
                 self.store.finish_send(key, result)
                 return {"text": result}
@@ -5405,9 +5408,15 @@ class Connector:
             eligible.append(m)
         if not eligible:
             return {}
+        with self._lock:
+            account = self._account_id
+            signed_in = self._signed_in
+            gen = self._account_gen
+        if not account:
+            return {}
         ids = [str(m["id"]) for m in eligible]
         known = {i: (owner_reaction_keys(types), checked_at)
-                 for i, (types, checked_at) in self.store.owner_reactions(ids).items()}
+                 for i, (types, checked_at) in self.store.owner_reactions(ids, account=account).items()}
         sent = {str(m["id"]): m.get("at") or 0 for m in eligible}
         positions = {str(m["id"]): int(m.get("position") or 0) for m in eligible}
 
@@ -5417,13 +5426,11 @@ class Connector:
 
         stale = [i for i in ids if due(i)]
         lookup = getattr(self.backend, "owner_reactions", None)
-        if stale and self._signed_in and lookup:
+        if stale and signed_in and lookup:
             # The longest unread first (never read before anything), newer messages before older ones: a bounded
             # request per poll then reaches every candidate in turn instead of the same first ones each time.
             stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i], -positions[i]))
             stale = stale[:REACTION_LOOKUP_MOST]
-            with self._lock:
-                gen = self._account_gen
             if self._reaction_blocked(gen, now):
                 if drop_stale:
                     for i in stale:
@@ -5431,9 +5438,11 @@ class Connector:
             else:
                 try:
                     read = lookup(stale) or {}
+                    if not self._generation_active(gen, account):
+                        return {}
                     for i in stale:
                         types = owner_reaction_keys(read.get(i))
-                        self.store.set_owner_reactions(i, types, now)
+                        self.store.set_owner_reactions(i, types, now, account=account)
                         known[i] = (types, now)
                     self._reaction_recovered(gen)
                 except Exception as e:
@@ -6437,6 +6446,7 @@ class Connector:
                 self._history_chats_synced_at = 0.0
                 self._account_gen += 1
                 self._reaction_failure = None
+            self.store.clear_owner_reactions()
             self._clear_guest_progress()
             if self.guest_pace is not None:
                 self.guest_pace.forget()
@@ -6582,7 +6592,7 @@ def inbox_chat_hints(config, triage_chats, exclude_chats):
 
 def normalize_auto_react_emoji(value):
     """Feishu emoji key for opt-in auto acknowledgement reactions (defaults to OK)."""
-    s = str(value or "").strip()
+    s = value.strip() if isinstance(value, str) else ""
     return s if re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", s) else "OK"
 
 

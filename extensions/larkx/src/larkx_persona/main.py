@@ -16,6 +16,7 @@ from .guest_rules import GuestRules
 from .hooks import Hooks
 from .perspective import normalize_perspective_config
 from .reaction_triggers import (
+    ReactionTriggerLoadResult,
     invalid_reaction_trigger_hint,
     legacy_reaction_trigger_hint,
     load_reaction_triggers,
@@ -98,8 +99,10 @@ class Plugin:
                 routes, chat_filters = load_route_config(data_dir, prefix)
             except ValueError as error:
                 raise RpcError(str(error), "invalid_params") from error
-            reaction_rules, legacy_reaction_count, reaction_problems = load_reaction_triggers(
-                config.get("reaction_triggers"))
+            if "reaction_triggers" in config:
+                loaded_reactions = load_reaction_triggers(config["reaction_triggers"], allow_none=False)
+            else:
+                loaded_reactions = ReactionTriggerLoadResult()
             backend = self.make_backend(data_dir, config.get("region") or "feishu")
             hub = Hub(self.peer)
             hub_info = params.get("hub")
@@ -146,19 +149,26 @@ class Plugin:
                     bounded(config.get("guest_followup_debounce_seconds"), 0, DEBOUNCE_MOST),
                     bounded(config.get("guest_dm_conversation_idle_hours"), IDLE_HOURS, 168) or IDLE_HOURS,
                     bounded(config.get("guest_dm_question_max_chars"), QUESTION_CHARS, 4000) or QUESTION_CHARS)
-            if reaction_rules:
-                self.connector.configure_reaction_triggers(reaction_rules)
+            if loaded_reactions.rules:
+                self.connector.configure_reaction_triggers(loaded_reactions.rules)
             reaction_hints = []
-            if legacy_reaction_count:
+            if loaded_reactions.legacy_count:
                 hub.log(
                     "reaction triggers: %d legacy or unconfirmed rule(s) paused after unifying with /agent; "
-                    "set reply_target to 'source_chat' to enable replies in the original chat" % legacy_reaction_count
+                    "set reply_target to 'source_chat' to enable replies in the original chat"
+                    % loaded_reactions.legacy_count
                 )
-                reaction_hints.append(legacy_reaction_trigger_hint(legacy_reaction_count, locale=locale))
-            if reaction_problems:
-                hub.log("reaction triggers: skipped %d invalid configuration item(s): %s" % (
-                    len(reaction_problems), "; ".join(reaction_problems)))
-                reaction_hints.append(invalid_reaction_trigger_hint(reaction_problems, locale=locale))
+                reaction_hints.append(legacy_reaction_trigger_hint(loaded_reactions.legacy_count, locale=locale))
+            if loaded_reactions.has_problems:
+                hub.log(
+                    "reaction triggers: degraded startup config (list_invalid=%s invalid=%d excess=%d): %s" % (
+                        loaded_reactions.list_invalid,
+                        loaded_reactions.invalid_count,
+                        loaded_reactions.excess_count,
+                        "; ".join(loaded_reactions.problems),
+                    )
+                )
+                reaction_hints.append(invalid_reaction_trigger_hint(loaded_reactions, locale=locale))
             if reaction_hints:
                 self.connector.reaction_trigger_hints = reaction_hints
             self.connector.topics = config.get("agent_group_topics", True) is not False

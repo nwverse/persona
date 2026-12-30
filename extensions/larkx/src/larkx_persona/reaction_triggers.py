@@ -73,37 +73,56 @@ class ReactionRule:
         return bool(kind) and (self.scope == SCOPE_ALL or self.scope == kind)
 
 
-_LIST_FORMAT_ERROR = "reaction_triggers must be a list of rule objects"
+_LIST_FORMAT_ERROR = "reaction_triggers: invalid_type"
+
+
+@dataclass(frozen=True)
+class ReactionTriggerLoadResult:
+    """Tolerant startup load summary for configuration.reaction_triggers."""
+
+    rules: tuple = ()
+    legacy_count: int = 0
+    invalid_count: int = 0
+    excess_count: int = 0
+    list_invalid: bool = False
+    problems: tuple = ()
+
+    @property
+    def has_problems(self):
+        return self.list_invalid or self.invalid_count > 0 or self.excess_count > 0
 
 
 def _parse_reaction_rule(raw, index):
     where = "reaction_triggers[%d]" % index
     if not isinstance(raw, dict):
-        raise ValueError(where + " must be an object")
-    unknown = sorted(set(raw) - RULE_FIELDS)
-    if unknown:
-        raise ValueError("%s contains unknown field %r" % (where, str(unknown[0])[:64]))
+        raise ValueError(where + ": not_object")
+    if set(raw) - RULE_FIELDS:
+        raise ValueError(where + ": unknown_field")
     emoji = raw.get("emoji")
     emoji = emoji.strip() if isinstance(emoji, str) else ""
     if not EMOJI_RE.fullmatch(emoji):
-        raise ValueError(where + ".emoji must be a Feishu reaction key")
+        raise ValueError(where + ": invalid_emoji")
     prompt = raw.get("prompt")
     if prompt is not None and not isinstance(prompt, str) or len(prompt or "") > PROMPT_MOST:
-        raise ValueError("%s.prompt must be text of at most %d characters" % (where, PROMPT_MOST))
-    scope = raw.get("scope") or SCOPE_ALL
-    if scope not in SCOPES:
-        raise ValueError(where + ".scope must be one of all, dm or group")
+        raise ValueError(where + ": invalid_prompt")
+    raw_scope = raw.get("scope")
+    if raw_scope is None or raw_scope == "":
+        scope = SCOPE_ALL
+    elif isinstance(raw_scope, str) and raw_scope in SCOPES:
+        scope = raw_scope
+    else:
+        raise ValueError(where + ": invalid_scope")
     raw_target = raw.get("reply_target")
     if raw_target is None or raw_target == "":
         reply_target = ""
     elif isinstance(raw_target, str) and raw_target in REPLY_TARGETS:
         reply_target = raw_target
     else:
-        raise ValueError(where + ".reply_target must be source_chat, private or self_chat")
+        raise ValueError(where + ": invalid_reply_target")
     count = raw.get("context_messages")
     count = CONTEXT_DEFAULT if count is None else count
     if type(count) is not int or not 0 <= count <= CONTEXT_MOST:
-        raise ValueError("%s.context_messages must be a whole number from 0 to %d" % (where, CONTEXT_MOST))
+        raise ValueError(where + ": invalid_context_messages")
     if reply_target == REPLY_SOURCE_CHAT:
         return ReactionRule(emoji.casefold(), (prompt or "").strip(), scope, reply_target, count)
     return None
@@ -121,7 +140,7 @@ def parse_reaction_triggers(values):
     if not isinstance(values, (list, tuple)):
         raise ValueError(_LIST_FORMAT_ERROR)
     if len(values) > RULES_MOST:
-        raise ValueError("reaction_triggers allows at most %d rules" % RULES_MOST)
+        raise ValueError("reaction_triggers: excess_rules=%d" % (len(values) - RULES_MOST))
     out = []
     legacy = 0
     for index, raw in enumerate(values):
@@ -133,33 +152,45 @@ def parse_reaction_triggers(values):
     return tuple(out), legacy
 
 
-def load_reaction_triggers(values):
-    """Loads configuration.reaction_triggers tolerantly for startup into (active_rules, legacy_count, problems).
+def load_reaction_triggers(values, *, allow_none=True):
+    """Loads configuration.reaction_triggers tolerantly for startup into a ReactionTriggerLoadResult.
 
-    Invalid entries are skipped rather than failing extension startup, so one malformed rule cannot trip the hub's
-    crash circuit breaker and take down /agent or message sync. Invalid rules are never executed.
+    Invalid entries and excess items beyond RULES_MOST are skipped rather than failing extension startup, so one
+    malformed rule cannot trip the hub's crash circuit breaker and take down /agent or message sync. Invalid rules
+    are never executed, and problem strings only record rule indices and fixed error categories (never raw input).
     """
     if values is None:
-        return (), 0, []
+        if allow_none:
+            return ReactionTriggerLoadResult()
+        return ReactionTriggerLoadResult(list_invalid=True, problems=(_LIST_FORMAT_ERROR,))
     if not isinstance(values, (list, tuple)):
-        return (), 0, [_LIST_FORMAT_ERROR]
+        return ReactionTriggerLoadResult(list_invalid=True, problems=(_LIST_FORMAT_ERROR,))
     out = []
     legacy = 0
+    invalid = 0
     problems = []
     for index, raw in enumerate(values[:RULES_MOST]):
         try:
             rule = _parse_reaction_rule(raw, index)
         except ValueError as error:
+            invalid += 1
             problems.append(str(error))
             continue
         if rule is not None:
             out.append(rule)
         else:
             legacy += 1
-    if len(values) > RULES_MOST:
-        problems.append("reaction_triggers allows at most %d rules; skipped %d extra rule(s)" % (
-            RULES_MOST, len(values) - RULES_MOST))
-    return tuple(out), legacy, problems
+    excess = max(0, len(values) - RULES_MOST)
+    if excess:
+        problems.append("reaction_triggers: excess_rules=%d" % excess)
+    return ReactionTriggerLoadResult(
+        rules=tuple(out),
+        legacy_count=legacy,
+        invalid_count=invalid,
+        excess_count=excess,
+        list_invalid=False,
+        problems=tuple(problems),
+    )
 
 
 def normalize_reaction_triggers(values):
@@ -167,11 +198,11 @@ def normalize_reaction_triggers(values):
     return parse_reaction_triggers(values)[0]
 
 
-def invalid_reaction_trigger_hint(problems, locale="zh-Hans"):
-    """Localized connector status guidance when invalid reaction_triggers entries are skipped at startup."""
-    if not problems:
+def invalid_reaction_trigger_hint(result, locale="zh-Hans"):
+    """Localized connector status guidance when invalid or excess reaction_triggers entries are skipped at startup."""
+    if not isinstance(result, ReactionTriggerLoadResult) or not result.has_problems:
         return ""
-    if list(problems) == [_LIST_FORMAT_ERROR]:
+    if result.list_invalid:
         if locale == "en":
             return (
                 "Reaction trigger rules (reaction_triggers) have an invalid format and were skipped; "
@@ -186,20 +217,55 @@ def invalid_reaction_trigger_hint(problems, locale="zh-Hans"):
             "表情触发规则（reaction_triggers）配置格式无效，已跳过；请在插件设置中检查配置。"
             "其余功能（如 /agent 与消息同步）不受影响。"
         )
-    count = len(problems)
+    if result.invalid_count and result.excess_count:
+        if locale == "en":
+            return (
+                "Skipped %d invalid reaction trigger rule(s) within the first %d and %d extra rule(s) over the "
+                "%d-rule limit at startup; remaining valid rules and other features are unaffected. Please fix the "
+                "configuration in extension settings."
+                % (result.invalid_count, RULES_MOST, result.excess_count, RULES_MOST)
+            )
+        if locale == "ja":
+            return (
+                "起動時に先頭 %d 件のうち無効なリアクション起動ルール %d 件と、上限 %d 件を超える %d 件のルールを"
+                "スキップしました。その他の有効なルールや機能には影響ありません。拡張機能設定を修正してください。"
+                % (RULES_MOST, result.invalid_count, RULES_MOST, result.excess_count)
+            )
+        return (
+            "启动时已跳过前 %d 项中 %d 条无效表情触发规则，以及超出 %d 条上限的 %d 条规则，其余有效规则及功能不受影响；"
+            "请在插件设置中修正配置。"
+            % (RULES_MOST, result.invalid_count, RULES_MOST, result.excess_count)
+        )
+    if result.invalid_count:
+        if locale == "en":
+            return (
+                "Skipped %d invalid reaction trigger rule(s) at startup; remaining valid rules and other features "
+                "are unaffected. Please fix the invalid rule(s) in extension settings." % result.invalid_count
+            )
+        if locale == "ja":
+            return (
+                "起動時に無効なリアクション起動ルール %d 件をスキップしました。その他の有効なルールや機能には"
+                "影響ありません。拡張機能設定で無効なルールを修正してください。" % result.invalid_count
+            )
+        return (
+            "启动时检测到 %d 条表情触发规则无效，已自动跳过，其余有效规则及功能不受影响；"
+            "请在插件设置中修正无效规则。" % result.invalid_count
+        )
     if locale == "en":
         return (
-            "%d invalid reaction trigger rule(s) were skipped at startup; remaining valid rules and other features "
-            "are unaffected. Please fix the invalid rule(s) in extension settings." % count
+            "Skipped %d extra reaction trigger rule(s) over the %d-rule limit at startup; the first %d valid rules "
+            "and other features are unaffected. Please trim the list in extension settings."
+            % (result.excess_count, RULES_MOST, RULES_MOST)
         )
     if locale == "ja":
         return (
-            "起動時に無効なリアクション起動ルール %d 件をスキップしました。その他の有効なルールや機能には"
-            "影響ありません。拡張機能設定で無効なルールを修正してください。" % count
+            "起動時に上限 %d 件を超えるリアクション起動ルール %d 件をスキップしました。先頭 %d 件の有効なルールや"
+            "機能には影響ありません。拡張機能設定でルール数を減らしてください。"
+            % (RULES_MOST, result.excess_count, RULES_MOST)
         )
     return (
-        "启动时检测到 %d 项表情触发规则配置无效，已自动跳过，其余有效规则及功能不受影响；"
-        "请在插件设置中修正无效规则。" % count
+        "启动时已跳过超出 %d 条上限的 %d 条表情触发规则，前 %d 条中的有效规则及功能不受影响；"
+        "请在插件设置中精简规则列表。" % (RULES_MOST, result.excess_count, RULES_MOST)
     )
 
 

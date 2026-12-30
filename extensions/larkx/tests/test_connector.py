@@ -2171,12 +2171,12 @@ class ConnectorTest(unittest.TestCase):
         self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
-        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
-                                 ("m1", json.dumps(["Typing", "OK", "DONE"]), now))
+        self.c.store._db.execute("INSERT INTO reactions (account, id, mine, checked_at) VALUES (?, ?, ?, ?)",
+                                 (ME, "m1", json.dumps(["Typing", "OK", "DONE"]), now))
         self.c.store._db.commit()
-        self.assertEqual(self.c.store.owner_reactions(["m1"]), {"m1": (["Typing", "OK", "DONE"], now)})
-        self.c.store.set_owner_reactions("m2", ["Typing", "THUMBSUP"], now)
-        self.assertEqual(self.c.store.owner_reactions(["m2"]), {"m2": (["Typing", "THUMBSUP"], now)})
+        self.assertEqual(self.c.store.owner_reactions(["m1"], account=ME), {"m1": (["Typing", "OK", "DONE"], now)})
+        self.c.store.set_owner_reactions("m2", ["Typing", "THUMBSUP"], now, account=ME)
+        self.assertEqual(self.c.store.owner_reactions(["m2"], account=ME), {"m2": (["Typing", "THUMBSUP"], now)})
 
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             lines = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
@@ -2190,8 +2190,8 @@ class ConnectorTest(unittest.TestCase):
         self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
-        self.c.store._db.execute("INSERT INTO reactions (id, mine, checked_at) VALUES (?, ?, ?)",
-                                 ("m1", json.dumps(["Typing"]), now))
+        self.c.store._db.execute("INSERT INTO reactions (account, id, mine, checked_at) VALUES (?, ?, ?, ?)",
+                                 (ME, "m1", json.dumps(["Typing"]), now))
         self.c.store._db.commit()
 
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
@@ -2202,13 +2202,78 @@ class ConnectorTest(unittest.TestCase):
                          {"kind": "reaction", "reaction": "Typing", "on": "m1", "position": "reaction:m1:Typing"})
         self.assertEqual(self.backend.reaction_lookups, [])
 
+    def test_logout_and_account_switch_do_not_leak_cached_typing_reaction(self):
+        self.backend.account = {"id": "u_a", "name": "Account A"}
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+        self.backend.owner_reacted["m1"] = ["Typing"]
+        with mock.patch("larkx_persona.connector.time.time", return_value=now):
+            lines_a = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing_a = self.thing("c1")
+        self.assertTrue(lines_a[0].startswith("[id=m1 my_reactions=Typing] "))
+        self.assertEqual(thing_a["owner_response"],
+                         {"kind": "reaction", "reaction": "Typing", "on": "m1", "position": "reaction:m1:Typing"})
+
+        # Real logout clears owner reaction cache and account identity.
+        self.c.logout({})
+        self.backend.owner_reacted.clear()
+        self.backend.reaction_lookups.clear()
+        self.backend.account = {"id": "u_b", "name": "Account B"}
+        self.sign_in()
+        with mock.patch("larkx_persona.connector.time.time", return_value=now + 1):
+            lines_b = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
+            thing_b = self.thing("c1")
+        self.assertNotIn("my_reactions=", lines_b[0])
+        self.assertNotIn("owner_response", thing_b)
+        self.assertEqual(self.backend.reaction_lookups, [["m1"]])
+
+    def test_legacy_reactions_table_without_account_migrates_without_reusing_unowned_rows(self):
+        with tempfile.TemporaryDirectory() as d:
+            db_path = os.path.join(d, "legacy.db")
+            raw = sqlite3.connect(db_path)
+            raw.executescript("""
+                CREATE TABLE reactions (id TEXT PRIMARY KEY, mine TEXT NOT NULL DEFAULT '[]', checked_at REAL NOT NULL DEFAULT 0);
+                INSERT INTO reactions VALUES ('m1', '["Typing"]', 1800000000.0);
+            """)
+            raw.commit()
+            raw.close()
+            migrated = Store(db_path)
+            self.addCleanup(migrated.close)
+            cols = {r["name"] for r in migrated._db.execute("PRAGMA table_info(reactions)")}
+            self.assertIn("account", cols)
+            self.assertEqual(migrated.owner_reactions(["m1"], account=ME), {})
+            migrated.set_owner_reactions("m1", ["Typing"], 1800000010.0, account="u_a")
+            self.assertEqual(migrated.owner_reactions(["m1"], account="u_a"), {"m1": (["Typing"], 1800000010.0)})
+            self.assertEqual(migrated.owner_reactions(["m1"], account="u_b"), {})
+
+    def test_in_flight_reaction_refresh_does_not_write_after_account_switch(self):
+        self.backend.account = {"id": "u_a", "name": "Account A"}
+        self.sign_in()
+        now = time.time()
+        self.c.on_message(message("m1", "c1", 1, text="收到请回复", at=now - 30))
+
+        def switch_mid_lookup(ids):
+            self.c.logout({})
+            self.backend.account = {"id": "u_b", "name": "Account B"}
+            self.sign_in()
+            return {"m1": ["Typing"]}
+
+        with mock.patch.object(self.backend, "owner_reactions", side_effect=switch_mid_lookup):
+            result = self.c._read_owner_reactions([self.c.store.message("m1")], now)
+        self.assertEqual(result, {})
+        self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_a"), {})
+        self.assertEqual(self.c.store.owner_reactions(["m1"], account="u_b"), {})
+
     def test_larkx_messages_degrades_gracefully_offline_and_on_reaction_lookup_errors(self):
+        self.sign_in()
         now = time.time()
         self.c.on_message(message("m1", "c1", 1, text="先确认一下", at=now - 60))
         self.c.on_message(message("m2", "c1", 2, text="还有一条", at=now - 30))
-        self.c.store.set_owner_reactions("m1", ["OK"], now - 300)
+        self.c.store.set_owner_reactions("m1", ["OK"], now - 300, account=ME)
 
-        # Signed out: reads local SQLite cache without calling the backend.
+        # Disconnected/expired session for the same account: reads local SQLite cache without calling the backend.
+        self.c._signed_in = False
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             offline = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
         self.assertEqual(self.backend.reaction_lookups, [])
@@ -2217,7 +2282,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertNotIn("my_reactions=", offline[1])
 
         # Signed in with upstream failure: degrades to cached reactions and honors shared backoff.
-        self.sign_in()
+        self.c._signed_in = True
         self.backend.reaction_error = HTTPReactionError(status_code=503)
         with mock.patch("larkx_persona.connector.time.time", return_value=now):
             degraded = self.c.tools_call({"name": "larkx_messages", "args": {"chat": "c1"}})["text"].splitlines()
