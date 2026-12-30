@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -127,8 +128,21 @@ func (n *Node) assistantSendNow(ctx context.Context, id string) error {
 	if p.StartedWith().Agent == "codex" {
 		return n.assistantCodexSendNow(ctx, p)
 	}
-	_, err = p.SendWaitingNow(ctx)
-	return err
+	if len(p.Queued()) == 0 {
+		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
+	}
+	raw, err := p.ControlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true})
+	if err != nil {
+		return err
+	}
+	var a struct {
+		SendNow string `json:"send_now"`
+	}
+	_ = json.Unmarshal(raw, &a)
+	if a.SendNow == "nothing_waiting" {
+		return refusal("nothing_queued", "nothing is queued for the conversation any more", nil)
+	}
+	return nil
 }
 
 // writeUrgentInput writes an urgent message ahead of any normal queued inputs on a busy headless
@@ -141,16 +155,4 @@ func (n *Node) writeUrgentInput(ctx context.Context, p *nodeassistant.Process, i
 		n.scheduleTUIInputReports(p.ID()) // what the move may have lost
 	}
 	return nodeassistant.UrgentRefused(err)
-}
-
-// interruptSendNowBestEffort asks Claude Code's control channel to deliver waiting urgent input
-// immediately without marking StopUser; errors are logged because the input is already written.
-func (n *Node) interruptSendNowBestEffort(p *nodeassistant.Process) {
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if _, err := p.ControlAnswer(ctx, map[string]any{"subtype": "interrupt", "send_now": true}); err != nil {
-			n.logf("assistant %s: urgent send_now interrupt: %v", short(p.ID()), err)
-		}
-	}()
 }

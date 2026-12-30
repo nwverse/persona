@@ -2001,7 +2001,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			if background {
 				n.backgroundForeground(p)
 			} else if a2aOpt.Interrupt && wasBusy && !interject && !n.steerBlocked(id) {
-				n.interruptSendNowBestEffort(p)
+				p.SendNowSoon()
 			}
 			break
 		}

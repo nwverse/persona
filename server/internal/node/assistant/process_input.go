@@ -30,7 +30,12 @@ func (p *Process) WriteInput(in agentexec.ProcessInput) error {
 		"message": map[string]any{"role": "user", "content": in.Content}}
 	line, _ := json.Marshal(message)
 	if p.start.InputJournal != "" && in.RecoverID != "" {
-		if owned, err := tuisubmit.AcceptUserLine(p.start.InputJournal, message, string(in.RecoverID), in.At, in.HubAt); err == nil {
+		message["client_msg_id"], message["sent_at"] = string(in.RecoverID), in.At
+		if !in.HubAt.IsZero() {
+			message["hub_input_at"] = in.HubAt
+		}
+		owned, _ := json.Marshal(message)
+		if err := tuisubmit.AcceptInput(p.start.InputJournal, owned); err == nil {
 			line = owned
 		} // else it goes in untracked, and its receipt stays unconfirmed
 	}
