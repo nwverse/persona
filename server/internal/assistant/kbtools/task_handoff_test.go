@@ -40,7 +40,7 @@ func TestTaskHandoffPolicyMentionsAndRetirement(t *testing.T) {
 		}
 		var entries []wire.MemoryEntry
 		for i, r := range d.Decisions {
-			entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
+			entries = append(entries, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", UpdatedAt: r.RecordedAt, Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: entries}}
 	}))

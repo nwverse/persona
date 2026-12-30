@@ -76,6 +76,12 @@ func (e Entry) AtObservation(stamp time.Time) Entry {
 	return e
 }
 
+// SourceTime is when the source was recorded, or zero if the provider gave no time.
+func (e Entry) SourceTime() time.Time {
+	at, _ := time.Parse(time.RFC3339Nano, e.record.UpdatedAt)
+	return at
+}
+
 func (e Entry) SourceRef() string { return e.record.SourceRef }
 func (e Entry) Inferred() bool    { return e.record.Observation }
 func (e Entry) IsStanding() bool  { return e.record.Standing }

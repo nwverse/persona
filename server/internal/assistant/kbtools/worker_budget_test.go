@@ -7,7 +7,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -55,7 +54,7 @@ func TestWorkerSharedSearchBudget(t *testing.T) {
 				var bounds extmgr.MemoryReadBounds
 				reader := slowProjects{delay: tc.delay, entries: []wire.MemoryEntry{projectHit("beta"), projectHit("atlas")}, bounds: &bounds}
 				c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return tc.cross }))
-				search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
+				search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
 				start := time.Now()
 				rows, status, _ := search(t.Context(), "browser gate")
 				if elapsed := time.Since(start); status != tc.status || elapsed != tc.elapsed || bounds.EngineTimeout != tc.call {
@@ -92,8 +91,8 @@ func TestWorkerSharedSearchNamesEveryOrigin(t *testing.T) {
 		projectHit("beta"), projectHit("atlas"),
 	}}
 	c := NewWithSync(h, reader, WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
-	rows, status, _ := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)(t.Context(), "browser gate")
-	want := []string{"[project:atlas] Browser gate for atlas", "[no project] Use metric units", "[project:beta] Browser gate for beta"}
+	rows, status, _ := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)(t.Context(), "browser gate")
+	want := []string{"[no project] Use metric units", "[project:beta] Browser gate for beta", "[project:atlas] Browser gate for atlas"}
 	if status != "ok" || len(rows) != len(want) {
 		t.Fatal(status, rows)
 	}

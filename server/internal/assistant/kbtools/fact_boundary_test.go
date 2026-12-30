@@ -10,7 +10,6 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -59,7 +58,9 @@ func TestRecallResultBoundaries(t *testing.T) {
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	main := semanticMainFacts(t.Context(), h.e, c.memorySource.(memorySearchReader), "warehouse delivery", true)
-	worker, _ := c.sharedFacts(t.Context(), h.e, "warehouse delivery", "atlas")
+	scope := workerScope{project: "atlas"}
+	candidates, _ := c.readSharedFacts(t.Context(), "warehouse delivery", scope)
+	worker := memoryEntries(scope.visible(h.e, candidates, &workerRecallCounts{}))
 	for name, entries := range map[string][]memoryapp.Entry{"owner": main.entries, "worker": worker} {
 		var safe bool
 		for _, e := range entries {
@@ -73,7 +74,10 @@ func TestRecallResultBoundaries(t *testing.T) {
 			t.Error(name, "metric missing")
 		}
 	}
-	rows, _, _ := c.workerFacts(t.Context(), h.e, worker, "atlas")
+	rows, _, _ := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)(t.Context(), "warehouse delivery")
+	if len(rows) == 0 {
+		t.Error("no worker output")
+	}
 	for _, r := range rows {
 		if strings.ContainsAny(r.Text, "<\n") {
 			t.Error("unsafe worker output")
@@ -103,7 +107,7 @@ func TestRetiredDecisionDelivery(t *testing.T) {
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, r := range d.Decisions {
-			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", UpdatedAt: r.RecordedAt, Text: r.Question + " " + r.Decision + " " + r.Reason, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
@@ -117,7 +121,9 @@ func TestRetiredDecisionDelivery(t *testing.T) {
 	if check(t.Context()) {
 		t.Error("stale dispatch")
 	}
-	got, _ := c.sharedFacts(t.Context(), h.e, "Water supply", "orchard")
+	scope := workerScope{project: "orchard"}
+	candidates, _ := c.readSharedFacts(t.Context(), "Water supply", scope)
+	got := scope.visible(h.e, candidates, &workerRecallCounts{})
 	if len(got) != 1 || !strings.Contains(got[0].Assistant("").Text, d.Decisions[1].Decision) {
 		t.Errorf("after %d", len(got))
 	}
@@ -231,16 +237,25 @@ func TestWorkerPromotionRecallAndRetirement(t *testing.T) {
 	const paraphrase = "Water loss is reduced by using drip lines."
 	const independent = "Water sensors stay online."
 	texts := []string{paraphrase}
+	// The engine gives a fact its source's time, plus a few milliseconds of order.
+	recorded, err := time.Parse(time.RFC3339Nano, d.Decisions[0].RecordedAt)
+	if err != nil {
+		t.Fatal(err)
+	}
 	c := NewWithSync(h, semanticReadFunc(func(wire.MemoryEntriesParams, bool) []wire.MemoryEntriesResult {
 		var rows []wire.MemoryEntry
 		for i, text := range texts {
-			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", Text: text, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
+			at := recorded.Add(20 * time.Millisecond)
+			if i == 1 || i == 2 {
+				at = recorded.Add(time.Hour)
+			}
+			rows = append(rows, wire.MemoryEntry{ID: fmt.Sprint(i), Layer: "fact", Status: "active", UpdatedAt: at.Format(time.RFC3339Nano), Text: text, SourceRef: "project:orchard", Where: &wire.MemoryWhere{Mode: "limited", Places: []wire.MemoryPlaceRef{{Kind: "project", ID: "orchard"}}}})
 		}
 		return []wire.MemoryEntriesResult{{Tagged: true, Entries: rows}}
 	}))
 	ctx := t.Context()
 	var journal string
-	search := c.WorkerSearch(&platformtest.MemStore{}, func(context.Context) (string, string) { return "task", "orchard" }, func(format string, args ...any) {
+	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "orchard" }, func(format string, args ...any) {
 		journal = fmt.Sprintf(format, args...)
 	})
 	assertOnly := func(want string) {
