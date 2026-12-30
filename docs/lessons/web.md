@@ -2799,3 +2799,14 @@ draft was out of sight. The mock in the tests had no `folded_under`, so all of t
 starts to fold as removed, which also dropped the open chat's details. While two lists disagreed, each of the two chats
 was folded under the other and the redirects looped until React gave up (error 185). When a session may keep its own page,
 test it with the fold fields the hub sends, both orders of the two updates included.
+
+## Two sources for "closed", one of them late (#50239)
+
+A bot's `waiting[].closed` said that a question's chat was closed, and an answer to it went to the bot's Home Chat. After
+one message in that chat Orca had it open again and the next answer stayed there, but the flag did not change back (26 s
+watched on Orca 1.4.327). The chat's own session row changed within about a second. Before a page promises where
+something goes, change the state under it on a real server and see which source follows. Require all of them to agree and
+say nothing otherwise.
+
+`position: sticky; bottom: 0` stops at the scroll container's padding in Chromium, so rows show below the stuck part. In
+the dialog body give it the padding back as a negative `bottom` (`BotDialog.tsx`).

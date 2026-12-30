@@ -708,6 +708,9 @@ function QuestionBodyPreview({ text, markdown, option = false }: { text: string;
   );
 }
 
+/** Where the answer goes when the bot's chat that asked is closed (#50239): loads with such a card. */
+const BotAnswerPlace = lazyPage(() => import("./BotAnswerPlace").then((m) => m.BotAnswerPlace));
+
 export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; canApprove: boolean; onAnswer?: (answers: Record<string, string>) => Promise<boolean> }) {
   const ime = useComposition();
   const qs = ix.questions ?? [];
@@ -948,6 +951,7 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
       <DelegateContext lines={context} />
       {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
       {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
+      {ix.bot && !ix.bot.home && <Suspense fallback={null}><BotAnswerPlace ix={ix} /></Suspense>}
       {/* with previews, more room between one option and the next than between an option and its own preview */}
       <div key={qi} className={cx("flex flex-col", q.options?.some((o) => optionPreviewText(o.preview)) ? "gap-3" : "gap-1.5")} style={{ animation: `fade-up 300ms ${EASE} both` }}>
         {(q.options ?? []).map((o, i) => {
@@ -1918,7 +1922,10 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
   const marks = <InteractionMarks interaction={ix} />;
   // a permission card says it in its body (PermissionBody); a secret run's, hand-off's or command input's card has none,
   // so it says it here
-  const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
+  // A bot's closed chat is folded too, but on its own page the card is not from elsewhere (#50239).
+  const page = useContext(ApprovalHostChat);
+  const ownPage = Boolean(ix.bot) && page?.sid === ix.session_id && page.mid === ix.machine_id;
+  const from = ix.folded_under && !ownPage && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
   const about = cardLine(ix);
   // a held or read-only card has no answers to lock, and its Expand and Details must work where the session cannot be answered

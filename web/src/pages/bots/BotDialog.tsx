@@ -7,7 +7,7 @@ import { t } from "../../i18n";
 import { onAgentsChanged } from "../../lib/agent-more";
 import type { AgentSession, BotWaiting } from "../../lib/agents";
 import { ApiError, credentialOwner, errorText, isAbort } from "../../lib/api";
-import { BotChatMismatch, botChatTarget, botTargetKey, createBotChat, fetchBotChats, groupBotChats, openBotChat, unconfirmedBotChat, unresolvedBotChat, type BotChat, type BotChats, type OpenedBotChat } from "../../lib/bot-chats";
+import { BOT_CHATS_MAX, BotChatMismatch, botChatTarget, botTargetKey, createBotChat, fetchBotChats, groupBotChats, openBotChat, unconfirmedBotChat, unresolvedBotChat, type BotChat, type BotChats, type OpenedBotChat } from "../../lib/bot-chats";
 import { botApp, botChatRoute } from "../../lib/bot-rows";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, cx, Dialog, Spinner, toast } from "../../ui/atoms";
@@ -155,7 +155,9 @@ function Chats({ target, row, sid, onClose }: { target: NonNullable<ReturnType<t
         : <p className="px-2 py-2 text-meta text-ink-3">{t("bot-chats.empty")}</p>}
       {fold("automatic", automatic)}
       {fold("closed", closed)}
-      <div className="mt-2 flex flex-col gap-2 px-2">
+      {chats.chats.length >= BOT_CHATS_MAX && <p data-bot-chats-more className="px-2 py-2 text-xs text-ink-3">{t("bot-chats.newest_only", { count: BOT_CHATS_MAX, app: botApp() })}</p>}
+      {/* within reach however long the list is, over the dialog's own lower padding (ui/atoms.tsx Dialog) */}
+      <div className="sticky -bottom-4 z-[1] -mb-4 flex flex-col gap-2 bg-surface px-2 pt-2 pb-4 max-sm:-bottom-[calc(--spacing(4)+env(safe-area-inset-bottom))] max-sm:-mb-[calc(--spacing(4)+env(safe-area-inset-bottom))] max-sm:pb-[calc(--spacing(4)+env(safe-area-inset-bottom))]">
         {failed && <p role="alert" className="text-xs break-words text-red">{failed}</p>}
         {!failed && unconfirmed && <p role="status" className="text-xs text-ink-2">{t("bot-chats.unconfirmed_earlier")}</p>}
         {fresh && chats.canCreate

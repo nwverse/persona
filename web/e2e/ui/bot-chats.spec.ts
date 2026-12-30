@@ -11,7 +11,7 @@ const PHONE = { width: 390, height: 844 };
 const NOW = Date.parse(AT);
 const ago = (minutes: number) => NOW - minutes * 60_000;
 
-const MACHINES = [MACHINE, { id: "studio", name: "Studio", online: true, os: "linux", host: "orca", home: "/home/me" }, { id: "attic", name: "Attic PC", online: true, os: "linux", host: "orca" }];
+const MACHINES = [MACHINE, { id: "studio", name: "Studio", online: true, os: "linux", host: "orca", home: "/home/me", engines: [{ id: "orca", name: "Orca", available: true, version: "1.4.327" }] }, { id: "attic", name: "Attic PC", online: true, os: "linux", host: "orca" }];
 type Row = Record<string, unknown> & { id: string; bot: Record<string, unknown> };
 const bot = (key: string, title: string, minutes: number, facts: Record<string, unknown>, over: Record<string, unknown> = {}): Row => ({
   id: `bot_orca-${key}:endpoint`, source: `bot_orca-${key}`, sessionKey: "endpoint", accountId: `orca-${key}`, provider: "bot", kind: "bot", title, canSend: true, unreadCount: 0, rankTimeMs: ago(minutes), ...over,
@@ -172,6 +172,17 @@ for (const theme of ["light", "dark"] as const) {
     await side.getByRole("link", { name: /Keep the old button colors/ }).click();
     await at(page, "fix-old");
     await expect(card(page, "Change")).toBeVisible();
+    // its answer goes to the Home Chat: said before the choices, with a way there and nothing done by itself
+    await expect(page.locator("[data-bot-answer-place]")).toHaveText("The chat that asked this is closed. Your answer goes to Frontend fix’s home chat.");
+    await shot(page, `closed-question-wide-${theme}`);
+    await page.locator("main nav").getByRole("link", { name: "Home chat" }).click();
+    await at(page, "fix-home");
+    await page.goBack();
+    await at(page, "fix-old");
+    await side.getByRole("link", { name: /Roll back or fix first/ }).click(); // an open branch keeps its answer
+    await at(page, "fix-login");
+    await expect(card(page, "Roll back")).toBeVisible();
+    await expect(page.locator("[data-bot-answer-place]")).toHaveCount(0);
     // and the bot's row is still the way to its Home Chat
     await side.getByRole("link", { name: /^Frontend fix/ }).click();
     await at(page, "fix-home");
@@ -236,6 +247,26 @@ test("a double press starts one chat, and what is typed there goes there", async
   await expect.poll(() => state.posts.filter((p) => !p.path.endsWith("/chats")).map((p) => p.path)).toContainEqual(expect.stringContaining("/sessions/studio/fix-new/"));
   expect(state.posts.some((p) => p.path.includes("fix-home"))).toBe(false);
 });
+
+for (const viewport of [DESKTOP, PHONE]) {
+  test(`a list as long as the hub makes it keeps New chat in reach (${viewport.width})`, async ({ openApp }) => {
+    const { state, options } = hub();
+    state.chats = [state.chats[0], ...Array.from({ length: 199 }, (_, i) => ({ chatId: `n${i}`, sessionId: `n${i}`, title: `Chat ${i}`, closed: i > 30, lastActiveMs: ago(100 + i) }))];
+    const page = await openApp({ ...options, viewport, path: "/s/studio/fix-home" });
+    await page.getByTestId("bot-chats-action").click();
+    const box = page.getByRole("dialog"), start = page.getByTestId("bot-chat-new");
+    await box.getByRole("button", { name: /^Closed/ }).click();
+    await expect(box.getByRole("link")).toHaveCount(200);
+    await expect(start).toBeInViewport({ ratio: 1 });
+    // nothing of the list shows under it, and the last line is not behind it once scrolled to
+    expect(await start.evaluate((b) => { const r = b.getBoundingClientRect(); return document.elementFromPoint(r.left + 20, r.bottom + 6)?.closest("li") ?? null; })).toBeNull();
+    const note = box.getByText("The newest 200 chats are listed here. Older ones are in Orca.");
+    await note.scrollIntoViewIfNeeded();
+    expect(await note.evaluate((n) => { const r = n.getBoundingClientRect(); return document.elementFromPoint(r.left + 12, r.bottom - 3) === n; })).toBe(true);
+    await shot(page, `chats-many-${viewport.width}`);
+    await noOverflow(page);
+  });
+}
 
 test("a lost answer, a reload and a retry are still one chat", async ({ openApp }, testInfo) => {
   const { state, options } = hub();

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { useAgentList } from "../../lib/agents";
-import { newBotHome, noteBotHome } from "../../lib/bot-home";
-import { botChatRoute } from "../../lib/bot-rows";
+import { answerHome, newBotHome, noteBotHome } from "../../lib/bot-home";
+import { botChatRoute, botRowOf } from "../../lib/bot-rows";
 import { conversationPage, spacePage } from "../../lib/conversation-page";
 import { useSidebarDerivedNav } from "../../lib/labs";
 import { machineWithHub } from "../../lib/mesh";
@@ -39,19 +39,27 @@ export interface SessionRelationBarProps {
 
 const NO_CONVERSATIONS: Session[] = [];
 
-/** The new Home Chat of the bot whose former one this chat is (#50239). */
-function useNewBotHome(session: Session): string | undefined {
+/** Of a bot's chat (#50239): `moved`, the bot's new Home Chat when this one was it before; `home`, the Home Chat this bar
+ *  leads to, that one or the one the answer to a question asked here goes to. It stays once it has been shown, so there
+ *  is a way after the answer. */
+function useBotHome(session: Session): { moved?: string; home?: string } {
   const { sessions: rows } = useAgentList();
   const here = useStore((s) => s.sessions[session.machine_id] ?? NO_CONVERSATIONS);
-  const home = session.bot?.home;
-  useEffect(() => { if (home) noteBotHome(session); }, [home, session]);
-  return newBotHome(session, rows, here);
+  const machine = useStore((s) => s.machines.find((m) => m.id === session.machine_id));
+  const [answered, setAnswered] = useState("");
+  const own = session.bot?.home;
+  useEffect(() => { if (own) noteBotHome(session); }, [own, session]);
+  const moved = newBotHome(session, rows, here);
+  const sid = session.session_id;
+  if (answered !== sid && answerHome(session, rows, machine)) setAnswered(sid);
+  const home = moved ?? (answered === sid ? botRowOf(rows, session)?.bot?.sessionId : undefined);
+  return { moved, home: home === sid ? undefined : home };
 }
 
 /** Over a bot's former Home Chat the bar says that the bot has a new one and leads there, and nothing else. Nothing moves
  *  by itself: what is typed stays here and still goes to this chat. */
 export function SessionRelationBar({ session, assistant }: SessionRelationBarProps) {
-  const moved = useNewBotHome(session);
+  const { moved, home: botHome } = useBotHome(session);
   const derived = useSidebarDerivedNav() && !moved;
   const cached = useStore((s) => (derived ? Object.values(s.sessions).flat() : NO_CONVERSATIONS));
   const summaries = useStore((s) => (derived ? s.sessionSummaries : NO_CONVERSATIONS));
@@ -79,7 +87,7 @@ export function SessionRelationBar({ session, assistant }: SessionRelationBarPro
   const [olderOpen, setOlderOpen] = useState(false);
   const [derivedOlderOpen, setDerivedOlderOpen] = useState(false);
   const crumbs: { label: string; to: Route; kind: "main" | "chat" | "todo" }[] = [];
-  if (moved) crumbs.push({ label: t("bot-chats.moved_go"), to: botChatRoute(session.machine_id, moved), kind: "chat" });
+  if (botHome) crumbs.push({ label: t(moved ? "bot-chats.moved_go" : "bot-chats.home"), to: botChatRoute(session.machine_id, botHome), kind: "chat" });
   if (root) crumbs.push({ label: root.label, to: relationRoute(root), kind: "main" });
   if (direct) crumbs.push({ label: direct.label, to: relationRoute(direct), kind: "chat" });
   if (todo) crumbs.push({ label: todo.title || t("session-relations.todo"), to: { name: "todos", id: todo.id, manager: todo.manager }, kind: "todo" });
@@ -148,7 +156,7 @@ export function SessionRelationBar({ session, assistant }: SessionRelationBarPro
           <li key={href(to)} className="flex min-w-0 items-center gap-0.5">
             {i > 0 && <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />}
             <a href={href(to)} onClick={(e) => onLinkClick(e, to)} title={label}
-              className={cx("flex h-7 min-w-0 items-center gap-1 rounded-control bg-field px-1.5 text-ink-2 hover:bg-hover hover:text-ink", moved && "touch-hit")}>
+              className={cx("flex h-7 min-w-0 items-center gap-1 rounded-control bg-field px-1.5 text-ink-2 hover:bg-hover hover:text-ink", botHome && "touch-hit")}>
               {kind === "main" && <Icon name="arrowLeft" size={12} className="shrink-0" />}
               {kind === "chat" && <Icon name="chat" size={11} className="shrink-0 text-ink-3" />}
               {kind === "todo" && <Icon name="todo" size={11} className="shrink-0 text-ink-3" />}

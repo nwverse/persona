@@ -10,9 +10,13 @@ vi.hoisted(() => {
 import { initI18n, t } from "../../i18n";
 import { agentsChanged, refreshAgentSessions, resetAgents, type AgentSession } from "../../lib/agents";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
-import type { Session } from "../../lib/types";
+import { setSideFold } from "../../lib/side-fold";
+import { applyCompleteSessions, getState, reset } from "../../lib/store";
+import type { Interaction, Machine, Session } from "../../lib/types";
 import { BotChatsDialog } from "../../pages/bots/BotDialog";
 import { BotEyebrow, botChatTitle } from "./BotHeader";
+import { ApprovalHostChat } from "./chat-context";
+import { InteractionCard } from "./Interactions";
 import { SessionRelationBar } from "./SessionRelationBar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -221,6 +225,18 @@ describe("BotChatsDialog", () => {
     expect(dialog()!.querySelectorAll("a")).toHaveLength(0);
   });
 
+  it("says that a list as long as the hub makes it is not all of them", async () => {
+    let n = 199;
+    on = (path, method) => (path.endsWith("/chats") && method === "GET" ? list({ chats: Array.from({ length: n }, (_, i) => ({ chatId: `c${i}`, sessionId: `s${i}`, title: `Chat ${i}`, closed: i > 3 })) }) : undefined);
+    await show();
+    expect(dialog()!.querySelector("[data-bot-chats-more]")).toBeNull();
+    n = 200;
+    await act(async () => agentsChanged([row.id]));
+    await settle();
+    expect(dialog()!.querySelector("[data-bot-chats-more]")!.textContent).toBe(t("bot-chats.newest_only", { count: 200, app: "Orca" }));
+    expect(dialog()!.querySelectorAll("a")).toHaveLength(4); // the closed ones stay folded
+  });
+
   it("draws only the latest read, and nothing of another bot's", async () => {
     const held: ((r: Response) => void)[] = [];
     on = (path) => (path.endsWith("/chats") ? new Promise((r) => { held.push(r); }) : undefined);
@@ -270,5 +286,42 @@ describe("a bot's chat page", () => {
     // a chat this tab never showed as the Home Chat has nothing to say
     await draw(session(false, { session_id: "side1", title: "Paint" }));
     expect(host.innerHTML).toBe("");
+  });
+
+  it("says before the answer that it goes to the Home Chat once the chat that asked is closed, and leads there", async () => {
+    const card = { id: "i1", machine_id: "m1", session_id: "old1", kind: "question", bot: { id: "b-1", name: "Helper", home: false }, session_title: "Home", folded_under: "home2", folded_as: "side", created_at: "2026-01-01T00:00:00Z", questions: [{ question: "Which color?", multi_select: false, options: [{ label: "Red" }, { label: "Blue" }] }] } as unknown as Interaction;
+    const bot = (over: object) => { on = (path) => (path === "/agents/sessions" ? answer({ sessions: [{ ...row, bot: { ...row.bot!, sessionId: "home2", waiting: [{ id: "q", sessionId: "old1", closed: true }], ...over } }] }) : undefined); return act(async () => { await refreshAgentSessions(); }); };
+    const draw = async (status: string, page = "old1") => {
+      const old = session(false, { session_id: "old1", title: "Home", status, capabilities: { read: true, send: true, interrupt: true, approve: true } } as Partial<Session>);
+      await act(async () => applyCompleteSessions([old]));
+      await act(async () => root.render(<ApprovalHostChat.Provider value={{ mid: "m1", sid: page }}><SessionRelationBar session={old} assistant={null} /><InteractionCard ix={card} /></ApprovalHostChat.Provider>));
+    };
+    const place = () => host.querySelector("[data-bot-answer-place]");
+    setSideFold(true);
+    const from = t("lib-elicitation.from_side", { agent: "Home" });
+    getState().machines = [{ id: "m1", name: "Studio", online: true, engines: [{ id: "orca", name: "Orca", available: true, version: "1.4.327" }] }] as Machine[];
+    try {
+      storePageDraft("m1/old1", "half a sentence");
+      await bot({ waiting: [{ id: "q", sessionId: "old1" }] }); // an open branch: its answer stays, and nothing is said
+      await draw("idle");
+      expect([place(), host.querySelector("nav")]).toEqual([null, null]);
+      await bot({});
+      await draw("offline");
+      expect(place()!.textContent).toBe(t("bot-chats.answers_home", { bot: "Helper" }));
+      expect(place()!.compareDocumentPosition([...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Red"))!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // read before the choices
+      expect(host.querySelector("nav a")!.getAttribute("href")).toBe("/s/m1/home2?view=chat");
+      expect(host.textContent).not.toContain(from); // it is this chat's own page
+      await draw("done"); // a message opened it again: the line still says closed, the answer stays here
+      expect(place()).toBeNull();
+      await draw("offline", "home2"); // on another page this chat's row is not kept current
+      expect(place()).toBeNull();
+      expect(host.textContent).toContain(from);
+      await bot({ waiting: [] }); // answered: the way there stays
+      expect(host.querySelector("nav a")!.textContent).toBe(t("bot-chats.home"));
+      expect([location.pathname, posts().length, storedPageDraft("m1/old1"), storedPageDraft("m1/home2")]).toEqual(["/s/m1/home1", 0, "half a sentence", ""]);
+    } finally {
+      reset();
+      setSideFold(false);
+    }
   });
 });

@@ -28,6 +28,9 @@ export interface BotChats {
   chats: BotChat[];
 }
 
+/** The most chats the hub lists: the Home Chat, then the newest. */
+export const BOT_CHATS_MAX = 200;
+
 /** The bot a request is for: its row's id, and the bot on its computer that the answer has to name. */
 export interface BotChatTarget {
   rowId: string;
