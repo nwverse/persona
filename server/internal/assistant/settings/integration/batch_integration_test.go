@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	publishingtest "github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
@@ -310,7 +311,7 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	for _, want := range []string{
 		"Apply 5 setting changes:",
 		"1. ", "2. ", "3. ", "4. ", "5. ",
-		"sandbox -> prompt",
+		"sandbox → prompt",
 		guidance,
 		"Work Box", "/srv/dev/projects/demo",
 		"retired-node", "/srv/old/app",
@@ -928,10 +929,10 @@ func TestPersonaSettingsBatchNotes(t *testing.T) {
 			revs, err := st.SettingsWithRevisions(ctx, map[string]any{"assistant": &saved})
 			wantNotes, wantMode, wantText := "new notes", "prompt", "Applied 2 setting changes"
 			if stale {
-				wantNotes, wantMode, wantText = "concurrent", "", "fresh approval"
+				wantNotes, wantMode, wantText = "concurrent", "sandbox", "fresh approval"
 			}
-			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || saved.ReadonlyMode != wantMode || !strings.Contains(toolResultText(got), wantText) {
-				t.Fatalf("notes=%v mode=%q revs=%v err=%v result=%s", saved.Notes, saved.ReadonlyMode, revs, err, toolResultText(got))
+			if err != nil || revs["assistant"] != 1 || saved.Notes == nil || *saved.Notes != wantNotes || saved.Permissions.Readonly() != wantMode || !strings.Contains(toolResultText(got), wantText) {
+				t.Fatalf("notes=%v mode=%q revs=%v err=%v result=%s", saved.Notes, saved.Permissions.Readonly(), revs, err, toolResultText(got))
 			}
 		})
 	}
@@ -943,7 +944,7 @@ func TestPersonaSettingsBatchChatRelay(t *testing.T) {
 			ctx := t.Context()
 			st := &menuMCPStore{labsTestStore: &labsTestStore{durableBatchMemStore: newDurableBatchMemStore()}}
 			on := true
-			profile := assistant.Settings{ChatReplyRelay: &on, PinnedDirectionsMigrated: true}
+			profile := assistant.Settings{ChatReplyRelay: &on, Lists: pintest.Migrated()}
 			if err := st.PutSettings(ctx, map[string]any{"assistant": profile, "assistant.relay": json.RawMessage(`{"queue":{"target":[{"tool":"chat_reply"},{"tool":"conversation_send"}]}}`)}); err != nil {
 				t.Fatal(err)
 			}

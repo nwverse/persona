@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"reflect"
@@ -18,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -111,7 +114,7 @@ func (s *Service) ownerOnRecord(ctx context.Context, t Todo) string {
 			}
 		}
 	}
-	if all, err := s.standingAuthorizations(ctx); err == nil {
+	if all, err := standing.Read(ctx, s); err == nil {
 		for _, a := range all.Authorizations {
 			b.WriteString("\n" + strings.Join(a.Actions, " ") + "\n" + a.Quote)
 		}
@@ -289,7 +292,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 		}
 		scopes := current.ScopeCount()
 		scopeLimit := briefs.LogMax
-		if s.modelLedOrchestration(ctx) {
+		if s.autonomousOrchestration(ctx) {
 			scopeLimit = briefs.LogMaxModelLed
 		}
 		if scopes >= scopeLimit {
@@ -350,9 +353,9 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 				continue
 			}
 			if ev.WorkMode != "" {
-				s.restage(ctx, id, nil)
+				s.restage(ctx, id, stages.Mark{})
 			}
-			if ev.CompletionMode != "" && o.Delivery != nil && o.Delivery.State == deliveryMerged {
+			if ev.CompletionMode != "" && o.Delivery != nil && o.Delivery.State == stages.DeliveryMerged {
 				s.reconcileTaskDeployment(ctx, id)
 			}
 			// A task with no ledger gets none here: a ledger moves its notices into supervision messages (#4101).
@@ -578,7 +581,7 @@ func (s *Service) toolTaskScope(ctx context.Context, machine, self string, args 
 	if contract.WorkMode != "" {
 		fmt.Fprintf(&b, " Effective work_mode is %s.", brief.WorkModeNow)
 	}
-	if s.modelLedOrchestration(ctx) {
+	if s.autonomousOrchestration(ctx) {
 		scopes := brief.ScopeCount()
 		if scopes > briefs.LogMax {
 			fmt.Fprintf(&b, " Note: this task has %d scope updates (hard limit %d); consider splitting into a new task if goals diverged.", scopes, briefs.LogMaxModelLed)
@@ -1088,7 +1091,7 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 		s.logf("brief: read %s on %s: %v", short(conversation), machine, err)
 		return rec
 	}
-	it, source, words, ok := turnread.SelectBriefInputWithOrigin(res, stripContext)
+	it, source, words, ok := turnread.SelectBriefInputWithOrigin(res, channelpace.ClipContext)
 	if !ok {
 		return rec
 	}

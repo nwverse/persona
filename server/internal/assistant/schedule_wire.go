@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -140,7 +141,7 @@ func (h scheduleHost) KnownMain(ctx context.Context) (string, bool) { return h.s
 
 func (h scheduleHost) SchedulesPaused(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
-	return schedulesPausedOf(v)
+	return v.Schedules.Paused()
 }
 
 func (h scheduleHost) LastTurnItems(ctx context.Context, machine string, sid string) ([]proto.Item, bool) {
@@ -240,13 +241,13 @@ func (h scheduleHost) HealthWorkoutsDisabled() bool {
 	return !h.s.healthClaimed(context.Background())
 }
 
-func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
+func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run
-	return v.OrchestrationPolicy, v.ScheduleConclusionRelay
+	return v.Schedules.ConclusionRelay(v.Permissions.SavedAutonomous())
 }
 func (h scheduleHost) MainBackgroundToNotifications(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
-	return v.mainBackgroundToNotifications()
+	return v.MainBackground.ToNotifications()
 }
 
 func (h scheduleHost) ConversationLink(ctx context.Context, machine, sid string) (string, string) {
@@ -257,9 +258,9 @@ func (h scheduleHost) KeepConclusionLater(to, src, title, text, onceID string) (
 	return h.s.keepRelayLater(to, relayMsg{From: src, FromTitle: title, Tool: src, Text: text, OnceID: onceID, At: time.Now().UTC()})
 }
 
-func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) (string, *bool) {
+func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes on every failed run
-	return v.OrchestrationPolicy, v.ScheduleLauncherFallback
+	return v.Schedules.LauncherFallback(v.Permissions.SavedAutonomous())
 }
 
 func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
@@ -337,7 +338,9 @@ func (h scheduleHost) TaskKnowledge(ctx context.Context) (string, bool) {
 }
 
 func (h scheduleHost) TaskOwnOrigin(ctx context.Context, t schedule.Task) bool {
-	return h.s.taskOwnOrigin(ctx, t)
+	// The saved destination belongs to an ordinary task conversation.
+	o, _ := h.s.origins().Of(ctx, t.RunSessionID)
+	return o.Is(conversationhistory.OriginTask) && (o.Ref() == "" || o.Ref() == t.ID) && o.Names(t.RunMachineID)
 }
 
 func (h scheduleHost) TitleFixed(machine, id string, started time.Time, topic string) {
@@ -411,7 +414,7 @@ func (s *Service) knownMain(ctx context.Context) (string, bool) {
 
 func taskStartParams(t schedule.Task, text string, ex schedule.TaskExecution) startParams {
 	return startParams{modelSource: modelhttp.Source{Role: "routine", Todo: t.TodoID, Routine: t.ID}, Text: text, Source: schedule.TaskMessageSource(t), PermissionMode: t.PermissionMode,
-		Purpose: "task." + t.ID, Space: t.Space, Origin: OriginTask, OriginRef: t.ID, MachineID: ex.MachineID, Cwd: ex.Cwd,
+		Purpose: "task." + t.ID, Space: t.Space, Origin: conversationhistory.OriginTask, OriginRef: t.ID, MachineID: ex.MachineID, Cwd: ex.Cwd,
 		TaskExecution: true, LegacyTaskExecution: ex.LegacyCompatible, PromptSelections: t.PromptSelections, Visitor: t.Visitor, DMVisitor: t.DMVisitor,
 		TaskModel: &ModelBinding{Provider: models.LauncherProvider(ex.Launcher), Model: ex.Model, Effort: ex.Effort, PermissionMode: ex.PermissionMode}}
 }
@@ -538,7 +541,7 @@ func (s *Service) settingsMachineID(ctx context.Context) string { return s.setti
 
 // defaultPermissionMode is the settings' permission mode for a new run.
 func (s *Service) defaultPermissionMode(ctx context.Context) string {
-	return s.settings(ctx).DefaultPermissionMode
+	return s.settings(ctx).Permissions.DefaultMode()
 }
 
 // transientTriageOn: the triage retries a turn that failed for a transient reason.

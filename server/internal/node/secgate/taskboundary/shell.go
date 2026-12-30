@@ -3,7 +3,9 @@ package taskboundary
 import (
 	"cmp"
 	"maps"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/readonlycmd"
@@ -1185,6 +1187,45 @@ func checkWgetOutward(args []resolvedArg) bool {
 	return false
 }
 
+const maxTrackedCwds = 16
+
+type trackedCwd struct {
+	physical string
+	logical  string
+}
+
+type cwdOutcome struct {
+	onZero    []trackedCwd
+	onNonZero []trackedCwd
+}
+
+func (o cwdOutcome) all() []trackedCwd {
+	return mergeCwds(o.onZero, o.onNonZero)
+}
+
+func initialTrackedCwd(cwd string) trackedCwd {
+	logical := filepath.Clean(cwd)
+	if phys, err := filepath.EvalSymlinks(cwd); err == nil {
+		return trackedCwd{physical: filepath.Clean(phys), logical: logical}
+	}
+	return trackedCwd{physical: cwd, logical: logical}
+}
+
+func mergeCwds(sets ...[]trackedCwd) []trackedCwd {
+	var out []trackedCwd
+	for _, set := range sets {
+		for _, dir := range set {
+			if dir.physical == "" || dir.logical == "" {
+				continue
+			}
+			if !slices.Contains(out, dir) {
+				out = append(out, dir)
+			}
+		}
+	}
+	return out
+}
+
 // checkShellWritableRoots verifies a non-readonly shell command strictly confines every write
 // target (redirections and simple file-mutating builtins) to wb. Anything dynamic, wrapped,
 // unparseable, or unknown fails closed.
@@ -1197,18 +1238,44 @@ func checkShellWritableRoots(cmd, cwd string, wb writeboundary.Boundary) (string
 	if err != nil {
 		return "unparseable shell", false
 	}
-	curCwd := cwd
-	for _, stmt := range file.Stmts {
-		if subj, ok := verifyStmtWritableRoots(stmt, &curCwd, wb); !ok {
-			return subj, false
-		}
-	}
-	return "", true
+	_, subj, ok := verifyStmtsWritableRoots(file.Stmts, []trackedCwd{initialTrackedCwd(cwd)}, wb)
+	return subj, ok
 }
 
-func verifyStmtWritableRoots(stmt *syntax.Stmt, curCwd *string, wb writeboundary.Boundary) (string, bool) {
+func verifyStmtsWritableRoots(stmts []*syntax.Stmt, inCwds []trackedCwd, wb writeboundary.Boundary) (cwdOutcome, string, bool) {
+	cur := inCwds
+	last := cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+	hasStmt := false
+	for _, stmt := range stmts {
+		if stmt == nil {
+			continue
+		}
+		if len(cur) == 0 || len(cur) > maxTrackedCwds {
+			return cwdOutcome{}, "cwd", false
+		}
+		out, subj, ok := verifyStmtWritableRoots(stmt, cur, wb)
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
+		last = out
+		cur = out.all()
+		hasStmt = true
+	}
+	if !hasStmt {
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	return last, "", true
+}
+
+func verifyStmtWritableRoots(stmt *syntax.Stmt, inCwds []trackedCwd, wb writeboundary.Boundary) (cwdOutcome, string, bool) {
 	if stmt == nil {
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	if len(inCwds) == 0 || len(inCwds) > maxTrackedCwds {
+		return cwdOutcome{}, "cwd", false
+	}
+	if stmt.Coprocess {
+		return cwdOutcome{}, "unsupported shell construct", false
 	}
 	for _, redir := range stmt.Redirs {
 		if redir == nil {
@@ -1216,50 +1283,194 @@ func verifyStmtWritableRoots(stmt *syntax.Stmt, curCwd *string, wb writeboundary
 		}
 		if isWriteRedir(redir.Op) {
 			if redir.Word == nil {
-				return "redirection", false
+				return cwdOutcome{}, "redirection", false
 			}
 			target, ok := staticLiteralWord(redir.Word)
 			if !ok || strings.TrimSpace(target) == "" {
-				return "dynamic redirection", false
+				return cwdOutcome{}, "dynamic redirection", false
 			}
 			if target == "/dev/null" {
 				continue
 			}
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
+			if subj, ok := checkWriteTargetsInCwds(inCwds, []string{target}, wb); !ok {
+				return cwdOutcome{}, subj, false
 			}
 		}
 	}
+
+	var out cwdOutcome
 	switch x := stmt.Cmd.(type) {
 	case nil:
-		return "", true
+		out = cwdOutcome{onZero: inCwds, onNonZero: inCwds}
 	case *syntax.BinaryCmd:
-		if subj, ok := verifyStmtWritableRoots(x.X, curCwd, wb); !ok {
-			return subj, false
+		var subj string
+		var ok bool
+		switch x.Op {
+		case syntax.AndStmt:
+			outX, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb)
+			if !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, outX.onZero, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			out = cwdOutcome{
+				onZero:    outY.onZero,
+				onNonZero: mergeCwds(outX.onNonZero, outY.onNonZero),
+			}
+			ok = true
+		case syntax.OrStmt:
+			outX, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb)
+			if !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, outX.onNonZero, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			out = cwdOutcome{
+				onZero:    mergeCwds(outX.onZero, outY.onZero),
+				onNonZero: outY.onNonZero,
+			}
+			ok = true
+		case syntax.Pipe, syntax.PipeAll:
+			if _, s, okX := verifyStmtWritableRoots(x.X, inCwds, wb); !okX {
+				return cwdOutcome{}, s, false
+			}
+			outY, s, okY := verifyStmtWritableRoots(x.Y, inCwds, wb)
+			if !okY {
+				return cwdOutcome{}, s, false
+			}
+			// Pipeline stages run in subshells by default, leaving the parent cwd at inCwds.
+			// Retaining outY's possible cwds also covers shells with lastpipe enabled.
+			out = cwdOutcome{
+				onZero:    mergeCwds(inCwds, outY.onZero),
+				onNonZero: mergeCwds(inCwds, outY.onNonZero),
+			}
+			ok = true
+		default:
+			subj = "unsupported shell construct"
+			ok = false
 		}
-		return verifyStmtWritableRoots(x.Y, curCwd, wb)
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
 	case *syntax.CallExpr:
 		// A prefix assignment's value can contain a command substitution that
 		// writes before the traced command runs; inspect it before trusting args.
 		if assignmentHasSubstitution(x.Assigns) {
-			return "dynamic assignment", false
+			return cwdOutcome{}, "dynamic assignment", false
+		}
+		if hasShellCwdEnvAssignment(x.Assigns) {
+			return cwdOutcome{}, "cd environment assignment", false
 		}
 		if len(x.Args) == 0 {
-			return "", true
+			out = cwdOutcome{onZero: inCwds, onNonZero: inCwds}
+			break
 		}
 		args := make([]string, 0, len(x.Args))
 		for _, w := range x.Args {
 			s, ok := staticLiteralWord(w)
 			if !ok {
-				return "dynamic argument", false
+				return cwdOutcome{}, "dynamic argument", false
 			}
 			args = append(args, s)
 		}
-		return verifySimpleCommandWritableRoots(args, curCwd, wb)
+		var subj string
+		var ok bool
+		out, subj, ok = verifySimpleCommandWritableRoots(args, len(x.Assigns) > 0, inCwds, wb)
+		if !ok {
+			return cwdOutcome{}, subj, false
+		}
 	default:
 		// Loops, subshells, conditionals, functions, etc. with non-readonly side effects fail closed.
-		return "unsupported shell construct", false
+		return cwdOutcome{}, "unsupported shell construct", false
 	}
+
+	// Any redirection failure aborts the statement before Cmd executes, leaving cwd at inCwds.
+	if len(stmt.Redirs) > 0 {
+		out.onNonZero = mergeCwds(out.onNonZero, inCwds)
+	}
+	if stmt.Negated {
+		out.onZero, out.onNonZero = out.onNonZero, out.onZero
+	}
+	// Background statements run in an asynchronous subshell and never change the parent cwd.
+	if stmt.Background {
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
+	}
+	if len(out.onZero) > maxTrackedCwds || len(out.onNonZero) > maxTrackedCwds {
+		return cwdOutcome{}, "cwd", false
+	}
+	return out, "", true
+}
+
+func hasShellCwdEnvAssignment(assigns []*syntax.Assign) bool {
+	for _, assign := range assigns {
+		if assign == nil || assign.Name == nil {
+			continue
+		}
+		switch assign.Name.Value {
+		case "CDPATH", "PWD", "OLDPWD", "HOME":
+			return true
+		}
+	}
+	return false
+}
+
+func checkWriteTargetsInCwds(cwds []trackedCwd, targets []string, wb writeboundary.Boundary) (string, bool) {
+	for _, cwd := range cwds {
+		for _, target := range targets {
+			if d := wb.CheckPaths(cwd.physical, []string{target}); d.Action() != writeboundary.Allow {
+				return target, false
+			}
+		}
+	}
+	return "", true
+}
+
+// resolveExistingCdDir verifies that target resolves to an existing directory under both
+// logical (cd -L) and physical (cd -P) resolution without crossing a symlink/.. mismatch,
+// and retains the lexical logical PWD alongside the canonical physical path for later cd steps.
+func resolveExistingCdDir(cur trackedCwd, target string) (trackedCwd, bool) {
+	if target == "" || strings.HasPrefix(target, "-") || strings.HasPrefix(target, "~") || strings.ContainsRune(target, 0) {
+		return trackedCwd{}, false
+	}
+	var physRaw, nextLogical string
+	if filepath.IsAbs(target) {
+		physRaw = target
+		nextLogical = filepath.Clean(target)
+	} else {
+		if !filepath.IsAbs(cur.physical) || !filepath.IsAbs(cur.logical) {
+			return trackedCwd{}, false
+		}
+		if strings.HasSuffix(cur.physical, string(filepath.Separator)) {
+			physRaw = cur.physical + target
+		} else {
+			physRaw = cur.physical + string(filepath.Separator) + target
+		}
+		nextLogical = filepath.Clean(filepath.Join(cur.logical, target))
+	}
+	physReal, err := filepath.EvalSymlinks(physRaw)
+	if err != nil {
+		return trackedCwd{}, false
+	}
+	logicalReal, err := filepath.EvalSymlinks(nextLogical)
+	if err != nil {
+		return trackedCwd{}, false
+	}
+	physClean := filepath.Clean(physReal)
+	if physClean != filepath.Clean(logicalReal) {
+		return trackedCwd{}, false
+	}
+	info, err := os.Stat(physClean)
+	if err != nil || !info.IsDir() {
+		return trackedCwd{}, false
+	}
+	return trackedCwd{
+		physical: physClean,
+		logical:  nextLogical,
+	}, true
 }
 
 func isWriteRedir(op syntax.RedirOperator) bool {
@@ -1298,86 +1509,91 @@ func assignmentHasSubstitution(assigns []*syntax.Assign) bool {
 	return false
 }
 
-func verifySimpleCommandWritableRoots(args []string, curCwd *string, wb writeboundary.Boundary) (string, bool) {
+func verifySimpleCommandWritableRoots(args []string, hasAssigns bool, inCwds []trackedCwd, wb writeboundary.Boundary) (cwdOutcome, string, bool) {
+	if args[0] == "cd" {
+		if hasAssigns || len(args) != 2 {
+			return cwdOutcome{}, "cd", false
+		}
+		nextCwds := make([]trackedCwd, 0, len(inCwds))
+		for _, cur := range inCwds {
+			next, ok := resolveExistingCdDir(cur, args[1])
+			if !ok {
+				return cwdOutcome{}, "cd", false
+			}
+			if !slices.Contains(nextCwds, next) {
+				nextCwds = append(nextCwds, next)
+			}
+		}
+		return cwdOutcome{
+			onZero:    nextCwds,
+			onNonZero: inCwds,
+		}, "", true
+	}
+
 	base := execBaseName(args[0])
 	switch base {
 	case "cd":
-		if len(args) != 2 || strings.HasPrefix(args[1], "-") {
-			return "cd", false
-		}
-		next := args[1]
-		if !filepath.IsAbs(next) {
-			next = filepath.Join(*curCwd, next)
-		}
-		*curCwd = filepath.Clean(next)
-		return "", true
+		// External or case-folded cd binaries do not change the parent shell's cwd.
+		return cwdOutcome{}, "cd", false
 
 	case "echo", "printf", "true", "false", "pwd", "cat", "head", "tail", "wc", "cut", "tr", "ls":
 		// Pure stdout producers; any write redirection was already checked against wb.
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "sort":
 		targets, ok := sortOutputTargets(args[1:])
 		if !ok {
-			return "sort", false
+			return cwdOutcome{}, "sort", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "uniq":
 		target, ok := uniqOutputTarget(args[1:])
 		if !ok {
-			return "uniq", false
+			return cwdOutcome{}, "uniq", false
 		}
 		if target != "" {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
+			if subj, ok := checkWriteTargetsInCwds(inCwds, []string{target}, wb); !ok {
+				return cwdOutcome{}, subj, false
 			}
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "touch", "mkdir", "rmdir", "rm", "tee":
 		targets, ok := simpleWriteTargets(base, args[1:])
 		if !ok || len(targets) == 0 {
-			return base, false
+			return cwdOutcome{}, base, false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "cp":
 		targets, ok := cpDestTargets(args[1:])
 		if !ok || len(targets) == 0 {
-			return "cp", false
+			return cwdOutcome{}, "cp", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	case "mv":
 		targets, ok := mvAllTargets(args[1:])
 		if !ok || len(targets) < 2 {
-			return "mv", false
+			return cwdOutcome{}, "mv", false
 		}
-		for _, target := range targets {
-			if d := wb.CheckPaths(*curCwd, []string{target}); d.Action() != writeboundary.Allow {
-				return target, false
-			}
+		if subj, ok := checkWriteTargetsInCwds(inCwds, targets, wb); !ok {
+			return cwdOutcome{}, subj, false
 		}
-		return "", true
+		return cwdOutcome{onZero: inCwds, onNonZero: inCwds}, "", true
 
 	default:
-		return base, false
+		return cwdOutcome{}, base, false
 	}
 }
 

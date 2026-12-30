@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -276,10 +277,8 @@ func TestOutcomeLineOfAQuietHealthFeedConversation(t *testing.T) {
 	}
 	e.must("PUT", "/api/v1/todos/"+task.ID+"/agents/server/s2", "")
 	e.must("PATCH", "/api/v1/todos/"+task.ID, `{"project":"诊断能力"}`)
-	if _, err := e.s.appendFeedAt(ctx, "h1", feedRouted, task.ID, map[string]string{"text": "Resting heart rate was 48",
-		"machine_id": "server", "session_id": "s2"}, time.Now().UTC().Add(time.Minute)); err != nil {
-		t.Fatal(err)
-	}
+	keepFeed(t, e.s, "h1", feedRouted, task.ID, map[string]string{"text": "Resting heart rate was 48",
+		"machine_id": "server", "session_id": "s2"}, time.Now().UTC().Add(time.Minute))
 	e.must("PATCH", "/api/v1/todos/"+task.ID, `{"done":true}`)
 	e.s.tasks.outcomeRuns.Wait()
 	if log := kbEng(t, e.s).Store.Log("诊断能力", 10); len(log) != 0 {
@@ -427,10 +426,7 @@ func TestNeverNotedConversationsAreListedUntilNoted(t *testing.T) {
 		e.must("PATCH", "/api/v1/todos/"+gone.ID, `{"done":true}`)
 		// A done task of the main conversation another quiet chat wrote to (its history).
 		told := task("Pay the deposit", "conv1")
-		if _, err := e.s.appendFeedAt(ctx, "conv_told", feedRouted, told.ID, map[string]string{"text": "Paid by card"},
-			time.Now().UTC()); err != nil {
-			t.Fatal(err)
-		}
+		keepFeed(t, e.s, "conv_told", feedRouted, told.ID, map[string]string{"text": "Paid by card"}, time.Now().UTC())
 		e.must("PATCH", "/api/v1/todos/"+told.ID, `{"done":true}`)
 		all := []Todo{done, open, gone, fromMain, told}
 		quiet := []string{"conv_old", "conv_gone", "conv_told"}
@@ -626,13 +622,13 @@ func TestNeverNotedChatIsNotToldByAnotherComputersAssistantRow(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
+		e.s.originSet(ctx, "studio", "conv_far", conversationhistory.OriginLarkAgent, "", "")
 		// An unrelated computer lists an assistant row with default space "" under h0's id,
 		// and even runs origin backfill on its list.
 		spoof := scopeSession("h0", "Not health", "")
 		spoof.Assistant = true
 		e.sessions("other", spoof)
-		if _, err := e.s.backfillOrigins(ctx, "other", []proto.Session{spoof}, false); err != nil {
+		if _, _, err := e.s.origins().Backfill(ctx, "other", []proto.Session{spoof}, false); err != nil {
 			t.Fatal(err)
 		}
 		waitFor(t, "listed spaces settled", e.s.listedSpacesWritten)
@@ -681,7 +677,7 @@ func TestDeletedConversationLookupUsesOriginMachine(t *testing.T) {
 		return json.RawMessage(fmt.Sprintf(`{"machine_id":%q,"session_id":%q,"space":%q}`, machine, id, space))
 	}
 	for _, id := range []string{"conv_gone", "conv_backfill_gone"} {
-		e.s.originSet(ctx, "studio", id, OriginLarkAgent, "", "")
+		e.s.originSet(ctx, "studio", id, conversationhistory.OriginLarkAgent, "", "")
 		if err := database.PutConversationDeletion(ctx, "studio", id, row("studio", id, "qa-notes")); err != nil {
 			t.Fatal(err)
 		}
@@ -1060,8 +1056,8 @@ func TestSpaceBackfillKeepsAChatOnTheComputerItStartedOn(t *testing.T) {
 	}
 	// The Lark agent's chats on studio, quiet since before the manager noted spaces: one's transcript is there, the
 	// other's is gone.
-	e.s.originSet(ctx, "studio", "conv_far", OriginLarkAgent, "", "")
-	e.s.originSet(ctx, "studio", "conv_far_gone", OriginLarkAgent, "", "")
+	e.s.originSet(ctx, "studio", "conv_far", conversationhistory.OriginLarkAgent, "", "")
+	e.s.originSet(ctx, "studio", "conv_far_gone", conversationhistory.OriginLarkAgent, "", "")
 	crash, err := e.s.createTodo(ctx, "Fix the landscape crash", "", "conv_far", "")
 	if err != nil {
 		t.Fatal(err)

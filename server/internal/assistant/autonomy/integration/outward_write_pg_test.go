@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -14,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -134,22 +135,102 @@ func (e *outwardExt) OutwardWrite(name string, args json.RawMessage) (bool, stri
 	return false, ""
 }
 
+// mailOutwardPreview builds the same canonical preview the mail extension carries from its draft: the
+// actual body and recipients, never a summary that hides the content. The test mail tool accepts either a
+// single "to" string or a list of address objects.
+func mailOutwardPreview(input json.RawMessage) *proto.ApprovalMessagePreview {
+	var raw struct {
+		AccountID string          `json:"account_id"`
+		To        json.RawMessage `json:"to"`
+		Subject   string          `json:"subject"`
+		Text      string          `json:"text"`
+	}
+	_ = json.Unmarshal(input, &raw)
+	recipients := mailPreviewRecipients(raw.To)
+	return &proto.ApprovalMessagePreview{
+		Channel:        "mail_send",
+		Operation:      "send",
+		TargetName:     strings.Join(recipients, ", "),
+		TargetID:       proto.ApprovalMessageTargetID(raw.AccountID),
+		Subject:        raw.Subject,
+		SenderIdentity: "user",
+		BodyFormat:     "plain",
+		Body:           raw.Text,
+		BodySHA256:     proto.DraftSHA256(raw.Text),
+		OriginalRunes:  len([]rune(raw.Text)),
+	}
+}
+
+func mailPreviewRecipients(raw json.RawMessage) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var single string
+	if json.Unmarshal(raw, &single) == nil {
+		if strings.TrimSpace(single) != "" {
+			return []string{single}
+		}
+		return nil
+	}
+	var addresses []struct {
+		Name  string `json:"name"`
+		Email string `json:"email"`
+	}
+	if json.Unmarshal(raw, &addresses) != nil {
+		return nil
+	}
+	recipients := make([]string, 0, len(addresses))
+	for _, address := range addresses {
+		if address.Name != "" {
+			recipients = append(recipients, address.Name+" <"+address.Email+">")
+		} else {
+			recipients = append(recipients, address.Email)
+		}
+	}
+	return recipients
+}
+
+// extensionOutwardPreview builds the canonical mcp_outward preview for a simulated extension write,
+// with the exact comment body its call sends.
+func extensionOutwardPreview(tool string, body string) *proto.ApprovalMessagePreview {
+	return &proto.ApprovalMessagePreview{
+		Channel:        "mcp_outward",
+		Operation:      "write",
+		TargetName:     tool,
+		TargetID:       proto.ApprovalMessageTargetID(tool),
+		SenderIdentity: "user",
+		BodyFormat:     "plain",
+		Body:           body,
+		BodySHA256:     proto.DraftSHA256(body),
+		Editable:       true,
+		OriginalRunes:  len([]rune(body)),
+	}
+}
+
 // askOutward puts write id up in session through the prepared-card bridge and reports whether it raised a card for
-// the owner (true) or ran without one (false).
+// the owner (true) or ran without one (false). The fake executor verifies the same autonomous authorization the
+// real sender re-checks before recording a send.
 func askOutward(t *testing.T, ctx context.Context, svc *assistant.Service, hub *autonomyTestHub, session, id string) bool {
 	t.Helper()
 	wctx, wcancel := context.WithCancel(ctx)
 	defer wcancel()
 	now := time.Now().UTC()
+	ix := proto.Interaction{
+		ID: id, MachineID: "server", SessionID: session,
+		Kind: proto.IxPermission, ToolName: "mail_send", OutwardWrite: true,
+		ToolInput: json.RawMessage(`{"to":"team@example.com","text":"hello"}`),
+		CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
+	}
+	ix.MessagePreview = mailOutwardPreview(ix.ToolInput)
 	done := make(chan bool, 1)
 	go func() {
 		applied := false
-		_, _ = svc.AskPreparedCard(wctx, proto.Interaction{
-			ID: id, MachineID: "server", SessionID: session,
-			Kind: proto.IxPermission, ToolName: "mail_send", OutwardWrite: true,
-			ToolInput: json.RawMessage(`{"to":"team@example.com","text":"hello"}`),
-			CreatedAt: now, ExpiresAt: now.Add(5 * time.Minute),
-		}, approval.Operation{Apply: func(context.Context, proto.Resolution) (string, error) {
+		_, _ = svc.AskPreparedCard(wctx, ix, approval.Operation{Apply: func(_ context.Context, r proto.Resolution) (string, error) {
+			if !proto.AutonomousAllowed(ix, r, time.Now()) {
+				// A real executor refuses the write when the card no longer carries valid autonomous approval;
+				// never count the call as sent.
+				return "", errors.New("outward write failed autonomous revalidation")
+			}
 			applied = true
 			return "sent", nil
 		}})
@@ -188,7 +269,7 @@ func TestExternalDataToolReplayTaintsTheTurnItReaches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			ext := &outwardExt{}
 			svc.SetExtensions(ext)
 			call := func() {
@@ -266,7 +347,7 @@ func TestOwnerWordsLeaveAToolsTaint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			svc.SetExtensions(&outwardExt{})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusIdle, "side-sess": proto.StatusIdle})
 			caller, origin := "main-sess", ""
@@ -341,7 +422,7 @@ func TestASharesMarkLeavesAToolsTaint(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil)
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 			svc.SetExtensions(&outwardExt{})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusIdle})
 			statusesListed(svc, hub, map[string]string{"main-sess": proto.StatusWorking})
@@ -370,7 +451,7 @@ func TestASharesMarkLeavesAToolsTaint(t *testing.T) {
 func TestLegacyAskCardTakesAnOutwardWriteToTheOwner(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	svc, hub, database := seedPGService(t, settings.OrchestrationAutonomous, nil)
+	svc, hub, database := seedPGService(t, permissions.OrchestrationAutonomous, nil)
 	svc.SetExtensions(&outwardExt{})
 	now := time.Now().UTC()
 	card := func(id, tool string) proto.Interaction {
@@ -426,7 +507,7 @@ func TestLegacyAskCardTakesAnOutwardWriteToTheOwner(t *testing.T) {
 func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, map[string]any{"outbound_voice_gate": "strict"})
+	svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, map[string]any{"outbound_voice_gate": "strict"})
 	svc.SetExtensions(&outwardExt{})
 	now := time.Now().UTC()
 	wctx, wcancel := context.WithCancel(ctx)
@@ -454,6 +535,12 @@ func TestOutwardWriteCardIsLintedOverEveryVisibleField(t *testing.T) {
 	<-done
 }
 
+// relaySendRecord is one assistant.send observed by relayHub, with the stable once_id and the exact text sent.
+type relaySendRecord struct {
+	onceID string
+	text   string
+}
+
 // relayHub is the test hub noting each message the assistant sends into a conversation (assistant.send).
 // relayHub hands the text of every assistant.send to sent; with queued, the node answers each as queued behind a turn
 // already running in its conversation, else as taken at once (queued: false); with fail, it fails each with that
@@ -471,6 +558,7 @@ type relayHub struct {
 	mu         sync.Mutex
 	last       string
 	onceIDs    []string // the once_id of each message sent, in order
+	sends      []relaySendRecord
 }
 
 // onceID is the once_id the nth message sent went under ("" before it was sent).
@@ -481,6 +569,29 @@ func (h *relayHub) onceID(n int) string {
 		return ""
 	}
 	return h.onceIDs[n]
+}
+
+// sendRecords returns every assistant send in order, including a repeat of the same OnceID with its regenerated text.
+func (h *relayHub) sendRecords() []relaySendRecord {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.sends)
+}
+
+// waitSendAfter waits for the send record after n existing records, or ctx cancellation.
+func (h *relayHub) waitSendAfter(ctx context.Context, n int) (relaySendRecord, bool) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if records := h.sendRecords(); len(records) > n {
+			return records[n], true
+		}
+		select {
+		case <-tick.C:
+		case <-ctx.Done():
+			return relaySendRecord{}, false
+		}
+	}
 }
 
 func (h *relayHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
@@ -497,6 +608,8 @@ func (h *relayHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (j
 			h.last = p.Text
 			repeat = p.OnceID != "" && slices.Contains(h.onceIDs, p.OnceID)
 			h.onceIDs = append(h.onceIDs, p.OnceID)
+			record := relaySendRecord{onceID: p.OnceID, text: p.Text}
+			h.sends = append(h.sends, record)
 			h.mu.Unlock()
 			select {
 			case h.sent <- p.Text:
@@ -613,7 +726,7 @@ func TestDetachedExternalDataResultTaintsTheTurnItStarts(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 			defer cancel()
 			sent := make(chan string, 16)
-			svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
+			svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
 				return &relayHub{autonomyTestHub: h, sent: sent, queued: tc.queued}
 			})
 			svc.SetExtensions(&feedPostExt{svc: svc, fail: tc.fail})
@@ -669,7 +782,7 @@ func TestOutwardWriteCardHoldsTheTurnOnlyForItsInitialWait(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	sent := make(chan string, 16)
-	svc, hub, _ := seedPGService(t, settings.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
+	svc, hub, _ := seedPGService(t, permissions.OrchestrationAutonomous, nil, func(h *autonomyTestHub) assistant.Hub {
 		return &relayHub{autonomyTestHub: h, sent: sent}
 	})
 	svc.SetExtensions(&outwardExt{})

@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1192,7 +1193,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		return prompts.SuperviseEntry{}, false, false
 	}
 	var replyAsk acceptance.Ask
-	var draft *TodoPRStatus
+	var draft *stages.TodoPRStatus
 	if g.Kind == sigReport && strings.HasPrefix(g.Key, "promise:") && !s.outboundSignalHolds(ctx, g) {
 		return prompts.SuperviseEntry{}, false, false
 	}
@@ -1390,7 +1391,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			}
 		}
 		if g.reportedBlock() {
-			if b := t.currentRuntimeBlock(); b == nil || b.key() != g.Key {
+			if b := t.currentRuntimeBlock(); b == nil || blockKey(*b) != g.Key {
 				return prompts.SuperviseEntry{}, false, false
 			}
 		}
@@ -1500,8 +1501,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		_ = s.inboxReady(ctx) // the item's PRs now when the Inbox reads back; the ones the signal carries when it does not
 		if g.Inbox == nil || !s.supervise.inboxReminders.remindersEnabled(ctx) {
 			return prompts.SuperviseEntry{}, false, false // switch went off meanwhile
-		} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); foreign || err != nil {
-			return prompts.SuperviseEntry{}, false, err != nil // another task's PR, or its PR roles unread now
+		}
+		if sendable, err := s.inboxItemSendable(ctx, t, g.Inbox); err != nil {
+			return prompts.SuperviseEntry{}, false, true // PR roles or visibility unreadable: keep and retry
+		} else if !sendable {
+			return prompts.SuperviseEntry{}, false, false // another task's PR or hidden after queueing
 		}
 		if !s.supervise.inboxReminders.taskReceivesReminder(t, g.Inbox) {
 			if needsUserWakeEligible(t) && !s.agentSupervised(t) && g.Inbox.ToAgent != "unhandled" {
@@ -1655,7 +1659,11 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 		e.Detail, e.Parked = "", s.parkedEntry(ctx, v.parking())
 	}
 	if g.Kind == sigParkedDue && e.Parked != nil {
-		e.Parked.Resent, _ = parkedDueReminder(v.parking(), g.Key)
+		p := v.parking()
+		e.Parked.Resent, _ = parkedDueReminder(p, g.Key)
+		if w := p.AgentWait; w != nil && w.Fallback && w.Outcome == agentWaitOutcomeTimeout && w.LastError != "" {
+			e.Detail = agentWaitFallbackPrefix + w.LastError
+		}
 	}
 	if g.Kind == sigParkDecided && st == reviewParked { // parked again before this went: what it waits for now
 		e.Parked = s.parkedEntry(ctx, v.parking())

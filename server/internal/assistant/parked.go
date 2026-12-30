@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/watchstall"
@@ -140,7 +141,7 @@ func readParkInput(reason, until, waitingOn string, evidence *ParkEvidence, now 
 	missing = append(missing, fields...)
 	if e != nil && (e.Kind == "external_event" || e.Kind == "merge_review") && e.Deploy == nil && e.InteractionID == "" &&
 		githubParkPRURL(e.URL) == "" && githubIssueURL(e.URL) == "" && strings.TrimSpace(until) == "" {
-		until = unobservedExternalWait.String()
+		until = stages.UnobservedWait.String()
 	}
 	parse := parseParkUntil
 	if review {
@@ -402,7 +403,7 @@ func (s *Service) parkedEntry(ctx context.Context, r *TaskReview) *prompts.Super
 	if r.WaitReading != nil {
 		reading = r.WaitReading.Count
 	}
-	count, left := parkwatch.EntryBudget(r.Parks, reading, reminderOnlyPark(r.Evidence), reparkLimitForPolicy(s.modelLedOrchestration(ctx)))
+	count, left := parkwatch.EntryBudget(r.Parks, reading, reminderOnlyPark(r.Evidence), reparkLimitForPolicy(s.autonomousOrchestration(ctx)))
 	return &prompts.SuperviseParked{Fingerprinted: r.WaitReading != nil, ReminderOnly: reminderOnlyPark(r.Evidence), Reason: r.Reason + parkProgressWarning(r), WaitingOn: r.WaitingOn, Count: count,
 		Until: r.Until.In(s.location(ctx)).Format(toolTimeLayout), Left: left}
 }

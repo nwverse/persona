@@ -252,6 +252,51 @@ it("drops the detail's ask when a Core task summary has no open ask pending", ()
   expect(todoWithDetail(summaryRow, { loading: true, data: detailTodo }).ask).toBeUndefined();
 });
 
+it("drops a stale needs_user or blocked decision ask when a Core summary moves to pending_review or working with frozen updated_at", () => {
+  const decideAsk: NonNullable<Todo["ask"]> = {
+    outcome: "decide",
+    verdict: "Which remote alias?",
+    asked_at: at,
+    options: [
+      { label: "Use fallback path", leads_to: "Continue with fallback workspace" },
+      { label: "Provide host alias", leads_to: "Sync against custom remote host" },
+    ],
+  };
+  const needsUserDetail: Todo = {
+    ...full,
+    phase: "needs_you",
+    ask_pending: true,
+    ask: decideAsk,
+    supervision: { supervisor: "dir-1", state: "needs_user" },
+    decision_review: { review_at: at, dismissal_id: "dismiss-1" },
+    decision_later: { round_at: at, later_until: "2026-12-02T08:00:00Z", receipt: "later-1" as TodoDecisionLaterReceipt },
+  };
+  // 1. Answered -> working (omitempty ask_pending absent, updated_at frozen, settled snapshot).
+  const workingRow = coreSummary({ phase: "working" });
+  const workingMerged = todoWithDetail(workingRow, { loading: false, data: needsUserDetail });
+  expect(workingMerged.ask).toBeUndefined();
+  expect(workingMerged.phase).toBe("working");
+
+  // 2. Promoted to user_check (pending_review + ask_pending: true) while cached detail still holds the old decide ask.
+  const userCheckRow = coreSummary({ phase: "pending_review", ask_pending: true });
+  const userCheckLoading = todoWithDetail(userCheckRow, { loading: true, data: needsUserDetail });
+  expect(userCheckLoading.ask).toBeUndefined();
+  expect(userCheckLoading.decision_review).toBeUndefined();
+  expect(userCheckLoading.decision_later).toBeUndefined();
+  expect(userCheckLoading.supervision?.state).toBe("user_check");
+
+  const userCheckSettled = todoWithDetail(userCheckRow, { loading: false, data: needsUserDetail });
+  expect(userCheckSettled.ask).toBeUndefined();
+  expect(userCheckSettled.supervision?.state).toBe("user_check");
+
+  // 3. Blocked decision ask on cached detail is also dropped on pending_review.
+  const blockedDetail: Todo = {
+    ...needsUserDetail,
+    ask: { ...decideAsk, delivery: "blocked", chosen: "Use fallback path" },
+  };
+  expect(todoWithDetail(userCheckRow, { loading: true, data: blockedDetail }).ask).toBeUndefined();
+});
+
 it("honors a row that carries the decision fields and omits them", () => {
   const detailTodo: Todo = {
     ...full,
@@ -449,6 +494,49 @@ it("refreshes the open detail if the revision probe skips the list read", async 
   expect(getCalls(searchURL)).toHaveLength(1);
   expect(getCalls(detailURL)).toHaveLength(2);
   expect(detail().textContent).toBe(full.notes);
+});
+
+it.each([200, 500])("rereads the open detail once after a Core 304 and a personal list response of %i", async (status) => {
+  const coreDetail = "/api/v1/tasks/" + projected.id;
+  const revision = "/api/v1/tasks/revision";
+  const personal = "/api/v1/modules/personal-todos/items";
+  const pending = deferred();
+  let pushed = false;
+  getState().features = ["tasks_contracts_v1", "module.personal-todos"];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url === revision) return new Response(null, { status: 304 });
+    if (url === personal) return pushed ? pending.promise : Response.json({ items: [] });
+    if (url === coreDetail) return Response.json({ task: full });
+    if (url.startsWith("/api/v1/tasks?")) {
+      return Response.json({ tasks: [] }, { headers: { "X-Persona-Tasks-Revision": listRevision, "X-Persona-Tasks-Owner-Rows": "1" } });
+    }
+    return Response.json({});
+  }));
+  await act(refreshTodos);
+  await show(<DetailProbe manager={row.manager} />);
+  expect(getCalls(coreDetail)).toHaveLength(1);
+
+  vi.useFakeTimers();
+  try {
+    pushed = true;
+    await act(async () => {
+      todosPushed();
+      await vi.dynamicImportSettled();
+      await vi.advanceTimersByTimeAsync(200);
+    });
+    expect(getCalls(revision)).toHaveLength(1);
+    expect(getCalls(personal)).toHaveLength(2);
+    expect(getCalls(coreDetail)).toHaveLength(1);
+    full = { ...full, notes: "Notes after the push" };
+    const response = status === 200 ? { items: [{ id: "personal-1", title: "Reminder" }] } : { error: "Unavailable" };
+    await act(async () => pending.resolve(Response.json(response, { status })));
+    if (status === 200) expect(getState().todos.map((item) => item.id)).toContain("personal-1");
+    else expect(getState().todosError).toBeTruthy();
+    expect(getCalls(coreDetail)).toHaveLength(2);
+    expect(detail().textContent).toBe(full.notes);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("waits for the full row before handing over and sends notes beyond the preview", async () => {

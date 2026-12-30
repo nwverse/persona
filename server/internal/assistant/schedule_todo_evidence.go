@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
@@ -75,10 +77,10 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 	}
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var origins map[string]shownOrigin
+	var opened map[string]origins.Origin
 	if len(t.Agents) > 0 {
 		var read bool
-		origins, read = s.conversationOrigins()
+		opened, read = s.origins().All(context.Background())
 		if !read {
 			out.Unknown, out.GlobalUnknown = true, true
 			out.Unreadable = map[string]bool{}
@@ -95,7 +97,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 			a.MachineID == task.RunMachineID && a.SessionID == task.RunSessionID {
 			continue
 		}
-		if o := origins[a.SessionID]; o.machine == a.MachineID && o.origin == OriginTask && o.ref == task.ID {
+		if o := opened[a.SessionID]; o.Machine() == a.MachineID && o.Is(conversationhistory.OriginTask) && o.Ref() == task.ID {
 			continue // Origin ownership outlives rotation, bounded run history and manager restarts.
 		}
 		items, read := s.lastTurnItems(ctx, a.MachineID, a.SessionID)
@@ -179,7 +181,7 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 	// Never overwrite another question already waiting for the owner, and ask only once the task went without progress
 	// for as long as the no_progress signal waits (scheduleAskAfter): two short windows are no reason on a long task.
 	// Nor while its supervisor holds it on something external under autonomous: the review would end that wait.
-	policy := s.settings(ctx).OrchestrationPolicy
+	policy := s.settings(ctx).Permissions.SavedPolicy()
 	due := quiet > 0 && quiet >= s.scheduleAskAfter(t) &&
 		!autonomy.StallStaysWithSupervisor(policy, task.StallPolicy, progress.Snapshot.Waiting) &&
 		!autonomy.ParkedStallStaysWithSupervisor(policy, parkedExternally(t, time.Now()))

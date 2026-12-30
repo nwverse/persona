@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/traex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/omp"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -84,7 +85,7 @@ func (s catalogShell) ErrorDetail(parts ...string) string {
 	if len(nonEmpty) == 0 {
 		return ""
 	}
-	return textfmt.LauncherErrorSummary(redactSecrets(strings.Join(nonEmpty, "\n")), 200)
+	return textfmt.LauncherErrorSummary(nodekit.RedactSecrets(strings.Join(nonEmpty, "\n")), 200)
 }
 
 func (s catalogShell) Command(ctx context.Context, c agentexec.CatalogCommand) (*exec.Cmd, error) {
@@ -206,7 +207,7 @@ func (h claudeRunHost) RunSettings(ctx context.Context, launcher, ours, dir, pur
 
 func (h claudeRunHost) Forget(dir string)            { h.n.removeCheckProject(dir) }
 func (h claudeRunHost) Summary(output string) string { return checkOutput(output) }
-func (h claudeRunHost) Clip(text string) string      { return clipText(redactCheck(text), 400) }
+func (h claudeRunHost) Clip(text string) string      { return textfmt.ClipText(redactCheck(text), 400) }
 
 type codexModelsHost struct{ n *Node }
 

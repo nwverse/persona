@@ -1944,7 +1944,7 @@ func recallSourcesFromLedger(led *ledger.State, tombstones []entry.LineageTombst
 			ents = append(ents, "space:"+r.OriginSpace)
 		}
 		count := max(r.EvidenceCount, 2)
-		confirmed := r.Status == ledger.StatusHard || r.ConfirmedBy == "user" || r.ConfirmedBy == "seed" || r.UserEdited
+		confirmed := r.Status == ledger.StatusHard || entry.HasConfirmedBy(r.ConfirmedBy) || r.UserEdited
 		out = append(out, memsrc.RecallSource{
 			ID:           "led:" + r.ID,
 			Kind:         kind,
@@ -2158,8 +2158,7 @@ type liveRecallHit struct {
 type liveScanCand struct {
 	e          *entry.Entry
 	sidecarIdx int
-	anchorMask uint64
-	bodyMask   uint64
+	termMask   uint64
 	entMask    uint16
 	projMask   uint16
 }

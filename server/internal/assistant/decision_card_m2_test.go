@@ -710,7 +710,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 		current, _ := s.todoNow(todo.ID)
 		t.Fatalf("persisted decision missing from owner projection: decide=%t open=%t stale=%t waits=%t state=%+v ask=%+v",
 			ask.IsDecision(), ask.Open(taskFacts(current)), ask.Stale(taskFacts(current)),
-			ask.Waits(taskFacts(current), s.settings(ctx).OrchestrationPolicy, false), current.Supervision, ask)
+			ask.Waits(taskFacts(current), s.settings(ctx).Permissions.SavedPolicy(), false), current.Supervision, ask)
 	}
 	shared, err := taskWorkspaceOf(s).TodoStory(ctx, todo.ID)
 	if err != nil {
@@ -1356,7 +1356,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 	if err := json.Unmarshal([]byte(js), &card); err != nil {
 		t.Fatal(err)
 	}
-	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 	if wantDeadline == "" {
 		t.Fatal("expected non-empty auto-take deadline text")
 	}
@@ -1414,7 +1414,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 			},
 			CostOfWaiting: "Delays tomorrow's 13:17 slot.", AskedAt: time.Now().UTC(),
 		}
-		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 		if n := utf8.RuneCountInString(wantLongDeadline); n <= decisionCardMetaMaxRunes {
 			t.Fatalf("expected deadline len > %d to exercise Meta overflow fallback, got %d (%q)", decisionCardMetaMaxRunes, n, wantLongDeadline)
 		}
@@ -1870,7 +1870,7 @@ func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T
 			})
 
 			waitsForReview(t, s, f, todo.ID, "Ready for decision.")
-			s.sendReports() // the turn's own progress report is not one of the decision's cards
+			waitReportQueue(t, s) // the turn's own progress report is not one of the decision's cards
 			before := len(posts())
 			reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict": "needs_user", "why_owner": whyVisible, "headline": tc.headline, "evidence_detail": metricsDetail,

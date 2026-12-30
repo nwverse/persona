@@ -32,11 +32,6 @@ func (n *Node) claudeItself(id, launcher string) bool {
 	return nodeassistant.ClaudeItself(w12ProfileDeps{n: n}, id, launcher)
 }
 
-// startedOnAgentSDK says whether the first entrypoint on the transcript at path is the Agent SDK's.
-func startedOnAgentSDK(path string) bool {
-	return nodeassistant.StartedOnAgentSDK(path, readFirstEntrypoint, firstEntrypointReach)
-}
-
 // holdsNewestCopy reports whether copy exists and is no older than newest: the same file reached through a symlink, or
 // an equally recent copy. Comparing times rather than paths also holds when newest came from a stale remembered path.
 func holdsNewestCopy(copy, newest string) bool {
@@ -131,22 +126,6 @@ func commandInProfile(cmd, dir string, q func(string) string) string {
 // resolution core lives in internal/node/assistant behind ProfileDeps; these
 // methods bridge it to Node state, the process map and the root helpers.
 
-// w12ProfileProc wraps a root assistantProc for the narrow ProfileProcess port.
-type w12ProfileProc struct {
-	p *assistantProc
-}
-
-func (w w12ProfileProc) Lock()             { w.p.mu.Lock() }
-func (w w12ProfileProc) Unlock()           { w.p.mu.Unlock() }
-func (w w12ProfileProc) Agent() string     { return w.p.agent }
-func (w w12ProfileProc) Alive() bool       { return w.p.alive() }
-func (w w12ProfileProc) Launcher() string  { return w.p.launcher }
-func (w w12ProfileProc) ConfigDir() string { return w.p.model.ConfigDir }
-func (w w12ProfileProc) WorkingLocked() bool {
-	return w.p.workingLocked()
-}
-func (w w12ProfileProc) ReleaseCompaction() bool { return w.p.releaseCompaction }
-
 // w12ProfileDeps adapts Node state to nodeassistant.ProfileDeps.
 type w12ProfileDeps struct {
 	n *Node
@@ -212,12 +191,8 @@ func (d w12ProfileDeps) StateConfigDir(id string) string {
 func (d w12ProfileDeps) NodeLock()   { d.n.mu.Lock() }
 func (d w12ProfileDeps) NodeUnlock() { d.n.mu.Unlock() }
 
-func (d w12ProfileDeps) SessionProcess(id string) nodeassistant.ProfileProcess {
-	p := d.n.processes.Session(id)
-	if p == nil {
-		return nil
-	}
-	return w12ProfileProc{p: p}
+func (d w12ProfileDeps) SessionProcess(id string) *nodeassistant.Process {
+	return d.n.processes.Session(id)
 }
 
 func (d w12ProfileDeps) HasRunningSubagent(id string) bool {

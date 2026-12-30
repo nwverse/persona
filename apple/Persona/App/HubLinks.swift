@@ -1,10 +1,12 @@
 import Foundation
 import Observation
+import PersonaAppCore
 import PersonaModuleAPI
 #if canImport(UIKit)
 import UIKit
 #endif
 import PersonaWire
+import PersonaExtensionWire
 
 /// One group of paired hubs as the app runs it (docs/protocol/multi-hub.md): its socket, the hello of the hub it is on, and the
 /// per-hub things that came with it. The default group's link is the only one until a second group is paired.
@@ -535,6 +537,7 @@ extension AppModel {
         linksSuspendedPathGeneration = nil
         addressBoard.cameToFront(at: .now) // probes from now on say what they came to (#11390)
         TodoStore.shared.cameToFront() // the first conversation opening reads the task list (#41256)
+        ExtensionDeclarations.changed() // what the extensions declare is read again (#41159)
         reportGroups() // a period in front begins for Developing Persona's connection tally
         for link in links {
             link.live.suspended = false

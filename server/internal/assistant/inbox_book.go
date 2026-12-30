@@ -116,13 +116,7 @@ type inboxBook struct {
 	// Deterministic PR/Issue to-do auto-forwarding state (inbox_forward.go).
 	forwarding         sync.Mutex
 	forwardAgain       atomic.Bool
-	forwardStoreMu     sync.Mutex // serializes ledger DB load and save (lock order: forwardStoreMu -> forwardMu)
-	forwardMu          sync.Mutex
-	forwardLoaded      bool
-	forwardGen         uint64
-	forwardLedger      map[string]inboxTodoForwardRecord
-	forwardPending     map[string]inboxTodoForwardRecord
-	forwardInFlight    map[string]bool
+	forwards           inboxlink.Receipts[inboxTodoForwardRecord]
 	taskTerm           taskapp.TerminalQueue
 	debounceWake       inboxautoagent.WakeAlarm         // single coalesced timer waking handInbox when chat debounce elapses
 	autoStartWake      inboxautoagent.WakeAlarm         // single coalesced timer waking checkInboxAutoAgents for sub-minute delays
@@ -209,8 +203,10 @@ func (s *Service) inboxOriginAgentCopies() map[string]*record.InboxItem {
 // inboxItemCopy is a copy of the item id from memory.
 func (s *Service) inboxItemCopy(id string) (record.InboxItem, bool) { return s.inbox.ItemCopy(id) }
 
-// inboxItemHandled says whether the item was dealt with, or is gone.
-func (s *Service) inboxItemHandled(id string) bool { return s.inbox.ItemHandled(id) }
+// inboxItemHandled says whether the item was dealt with, or is gone; read is false until a successful load.
+func (s *Service) inboxItemHandled(ctx context.Context, id string) (handled, read bool) {
+	return s.inbox.ItemHandled(ctx, id)
+}
 
 // inboxHasBriefingUpdates says whether an open item needs action or changed since since.
 func (s *Service) inboxHasBriefingUpdates(since time.Time) bool {

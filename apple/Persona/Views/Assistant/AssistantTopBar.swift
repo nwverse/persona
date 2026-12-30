@@ -77,6 +77,7 @@ struct AssistantTopBar: View {
     var newConversation: () -> Void
     var openKnowledge: () -> Void
     var openProfile: () -> Void
+    var openRunHistory: () -> Void
     @State private var showInfo = false
     @State private var showDefaultPermissions = false
     @State private var showBackgroundActivity = false
@@ -131,6 +132,11 @@ struct AssistantTopBar: View {
 
     private var usesPhoneChatHeader: Bool {
         shell?.phoneChats == true && !sidebarIsColumn && UIDevice.current.userInterfaceIdiom == .phone
+    }
+
+    private var namesRunHistoryInDetails: Bool {
+        guard let key, key == model.assistantMain, model.assistantManagerOffline == nil else { return false }
+        return shellPlacements.namesRunHistoryInDetails
     }
 
     private func headerVisibility(_ action: ConversationHeaderPlacement) -> UIPlacementVisibility? {
@@ -316,6 +322,26 @@ struct AssistantTopBar: View {
     }
 
     #if os(iOS)
+    /// Runs open as conversations. Keep the drawer available alongside Back, including in the floating capsule.
+    @ViewBuilder private var runBack: some View {
+        if let key, key == model.assistantRunVisit, model.assistantMain != nil {
+            Button(action: dismiss) {
+                CompactFloatingTopIconLabel(symbol: Theme.Icon.back, font: Theme.Font.bodyStrong)
+                    .frame(minWidth: Theme.Size.tapTarget, minHeight: Theme.Size.tapTarget)
+                    .contentShape(.rect)
+            }
+            .buttonStyle(.plain)
+            // Let the capsule's existing padding contribute to the hit area without covering another line.
+            .padding(.vertical, usesCompactFloatingTopBar ? -Theme.Space.xs : Theme.Space.flush)
+            .accessibilityLabel("Back to Main Chat")
+            .accessibilityIdentifier("assistant-run-back")
+        }
+    }
+
+    private func dismiss() {
+        if let key { model.dismissAssistantRun(key) }
+    }
+
     private var usesCompactFloatingTopBar: Bool {
         CompactFloatingChromeState.showsAssistantCompactFloatingTopBar(
             preferenceEnabled: compactFloatingChrome,
@@ -326,21 +352,28 @@ struct AssistantTopBar: View {
     }
 
     /// Minimalist top-left floating Liquid Glass capsule for compact single-screen Persona conversations:
-    /// 1) Sidebar drawer button with waiting badge (+ long-press session actions),
-    /// 2) Context progress ring (taps open Session Info / Context details; offline shows status icon),
+    /// 1) Sidebar drawer button (two-stroke `HistoryMark` when `usesPhoneChatHeader` is active, else sidebar menu)
+    ///    with waiting badge (+ long-press session actions),
+    /// 2) Offline-only connection status icon button (when `link != .online`, taps open Connection Details),
     /// 3) `•••` More menu mounting full `AssistantTopBarMenuView`.
     /// No `BarFog` and no full-width container so trailing empty space passes touches straight to the transcript.
     @inline(never) private func compactFloatingTopBar() -> AnyView {
         let link = model.connection.shown
+        let usesHistoryMark = usesPhoneChatHeader
         let capsule = CompactFloatingTopCapsule {
+            runBack
             Button {
                 Haptics.tap()
                 openSidebar()
             } label: {
-                CompactFloatingTopIconLabel(
-                    symbol: Theme.Icon.sidebarMenu,
-                    font: Theme.Font.secondaryStrong
-                )
+                if usesHistoryMark {
+                    CompactFloatingHistoryMarkLabel()
+                } else {
+                    CompactFloatingTopIconLabel(
+                        symbol: Theme.Icon.sidebarMenu,
+                        font: Theme.Font.secondaryStrong
+                    )
+                }
             }
             .buttonStyle(.plain)
             .contextMenu {
@@ -351,16 +384,11 @@ struct AssistantTopBar: View {
             .accessibilityHint(key == nil ? "" : String(localized: "Touch and hold for conversation actions."))
             .accessibilityIdentifier("assistant-sidebar-button")
 
-            CompactFloatingSessionContextRing(
-                key: key,
+            CompactFloatingOfflineStatus(
                 connection: link,
-                id: "assistant-top-context"
+                id: "assistant-top-connection"
             ) {
-                if link != .online {
-                    showLink = true
-                } else {
-                    showInfo = true
-                }
+                showLink = true
             }
 
             Menu { AssistantTopBarMenuView(bar: self, link: link) } label: {
@@ -388,6 +416,7 @@ struct AssistantTopBar: View {
         let link = model.connection.shown
         let side = Theme.PhoneChats.doneHeight
         return HStack(alignment: .top, spacing: Theme.Space.s) {
+            runBack
             moshiLeading(drawerEntry: true)
             HStack(alignment: .top, spacing: Theme.Space.s) {
                 if key == nil || key == model.assistantMain {
@@ -482,6 +511,9 @@ struct AssistantTopBar: View {
         @Bindable var model = model
         let link = model.connection.shown
         return ShellSideRail(edge: edge) {
+            #if os(iOS)
+            runBack
+            #endif
             sidebarFace
             knowledgeShortcut
             newChatShortcut
@@ -499,7 +531,11 @@ struct AssistantTopBar: View {
     private var shellRow: some View {
         @Bindable var model = model
         let link = model.connection.shown
-        return HStack(alignment: .top) {
+        let returning = key != nil && key == model.assistantRunVisit
+        return HStack(alignment: .top, spacing: returning ? Theme.Space.flush : nil) {
+            #if os(iOS)
+            runBack
+            #endif
             sidebarFace
             Spacer(minLength: Theme.Space.s)
             ShellSwitch(tab: $model.selectedTab) {
@@ -543,6 +579,7 @@ struct AssistantTopBar: View {
     /// - Second line shows status, machine name, and pure context percentage (`89%`) without duplicating composer model.
     @inline(never) private func moshiBar(compact: Bool, drawerEntry: Bool, shellScaled: Bool) -> AnyView {
         let content = ConversationCapsuleTopBar(compact: compact) {
+            runBack
             moshiLeading(drawerEntry: drawerEntry)
         } center: {
             moshiCenter()
@@ -800,7 +837,11 @@ struct AssistantTopBar: View {
             #endif
         } label: {
             #if os(iOS)
-            Label("More", systemImage: Theme.Icon.more)
+            if namesRunHistoryInDetails {
+                Label("Run History & More", systemImage: Theme.Icon.more)
+            } else {
+                Label("More", systemImage: Theme.Icon.more)
+            }
             #else
             faceLabel(link)
             #endif
@@ -1012,13 +1053,15 @@ struct AssistantTopBar: View {
         model.toast = Toast(String(localized: "Using the default, \(defaultLauncher), from the next message"), style: .success)
     }
 
-    /// Each launcher's /model list; a failure just leaves the submenu without entries.
+    /// Each launcher's /model list, from the model's short copy (`assistantLauncherModelOptions`); a failure just leaves
+    /// the submenu without entries.
     private func loadModelOptions() async {
         let machine = model.hubRef(machineID)
-        guard let api = model.api(machine.group), !launchers.isEmpty, !Task.isCancelled else { return }
+        guard model.api(machine.group) != nil, !launchers.isEmpty, !Task.isCancelled else { return }
+        let model = model
         await withTaskGroup(of: (String, [AgentModelOption]?).self) { group in
             for l in launchers {
-                group.addTask { (l.name, try? await api.launcherModels(machine: machine.id, launcher: l.name, purpose: "assistant")) }
+                group.addTask { (l.name, try? await model.assistantLauncherModelOptions(machine, launcher: l.name)) }
             }
             // An empty answer counts too (the last typed ID forgotten); a failed one keeps what was there.
             for await (name, options) in group {
@@ -1274,6 +1317,13 @@ struct AssistantTopBar: View {
         }
         #if os(iOS)
         let phone = presentation == .phone
+        if presentation != .phoneExtras, let key, key == model.assistantMain,
+           HubLink.placementScope == .iPhone, headerVisibility(.runHistory) == .more {
+            Button(action: openRunHistory) {
+                Label("Run History", systemImage: Theme.Icon.recent)
+            }
+            .accessibilityIdentifier("assistant-run-history")
+        }
         let newChat = Group {
             if HubLink.placementScope == .iPhone, headerVisibility(.newChat) == .more, phone || key != nil {
                 Button(action: newConversation) {
@@ -1335,7 +1385,18 @@ struct AssistantTopBar: View {
                     if presentation == .phoneExtras { knowledge.accessibilityIdentifier("assistant-top-knowledge") }
                     else { knowledge }
                 }
-                Button(action: openProfile) { Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person) }
+                Button(action: openProfile) {
+                    #if os(iOS)
+                    if namesRunHistoryInDetails {
+                        Label("Run History & Details", systemImage: Theme.Icon.person)
+                    } else {
+                        Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person)
+                    }
+                    #else
+                    Label("Details [Assistant Top Bar 1932da]", systemImage: Theme.Icon.person)
+                    #endif
+                }
+                .accessibilityIdentifier("assistant-profile-menu")
                 if key != nil, key == model.assistantMain {
                     #if os(iOS)
                     if UIDevice.current.userInterfaceIdiom == .phone { ReplySpeechMenuToggle() }
@@ -1350,7 +1411,7 @@ struct AssistantTopBar: View {
                 }
                 if let main = model.assistantMain, key != main {
                     Button {
-                        withAnimation(Theme.Motion.standard) { model.assistantCurrent = main }
+                        withAnimation(Theme.Motion.standard) { model.pickAssistantConversation(main) }
                         Haptics.tap()
                     } label: { Label("Back to Main Chat", systemImage: Theme.Icon.home) }
                 }

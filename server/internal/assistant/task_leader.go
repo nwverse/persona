@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
@@ -77,9 +78,9 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 	} else {
 		mode.replacement = taskapp.NewReplacement(t.stopped)
 	}
-	if ls, ok := s.store().(planTaskSettlementStore); ok && t.planID != "" {
+	if ls, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
-			return ls.LinkTodoAgentForPlanTask(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, !allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
 		}
 	} else if t.planID != "" {
 		mode.beforeWrite = func() error {
@@ -237,7 +238,7 @@ func (s *Service) runtimeLeaderTools(ctx context.Context, machine, session strin
 }
 
 func (s *Service) leaderWireTools(ctx context.Context) []proto.Tool {
-	return prompts.LeaderWireToolsGated(s.storeFn.Load() != nil && s.collaborationRolesEnabled(ctx), s.toolLanguage(ctx), coveredByTaskOn(s.settings(ctx)))
+	return prompts.LeaderWireToolsGated(s.storeFn.Load() != nil && s.collaborationRolesEnabled(ctx), s.toolLanguage(ctx), s.settings(ctx).Features.On(featurechannel.FeatureCoveredByTask()))
 }
 
 // leaderTools are the tools only a task leader's agent gets, on top of any agent's: none for any other agent.
@@ -1003,7 +1004,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		}
 		leaderGuard = db.TodoSupervisionGuard{Run: run, ClearStartFailureAt: t.DoneAt}
 	}
-	modelLed := s.modelLedOrchestration(ctx)
+	modelLed := s.autonomousOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
 	// The round view is re-read inside the write closure under completionMu:
 	// a turn start after the pre-check must invalidate the accept (#33827 P1).
@@ -1092,11 +1093,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	b.init()
 	var keys []string
 	for _, k := range []string{sigReview, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigOrphaned, sigRecovered, sigEstimateDue, sigFailed, sigStuck, sigStuckEscalated} {
-		key := t.ID + "|" + k
-		delete(b.pending, key) // reviewed: what waited is answered
-		keys = append(keys, key)
+		keys = append(keys, t.ID+"|"+k)
 	}
-	s.forgetSupervisePending(keys...)
+	forgetPendingLocked(s, keys...)
 	b.mu.Unlock()
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		s.dismissAgentSendReplyWaitsForTodo("", t.ID, time.Now(), t.Agents...)

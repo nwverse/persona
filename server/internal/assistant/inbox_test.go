@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
@@ -445,7 +446,7 @@ func TestInboxSaveFailureRollback(t *testing.T) {
 		it.Agent = &record.InboxAgent{State: record.AgentQueued, Task: "t"}
 		h.Service.inbox.look().Items()["a"] = it
 		before := stateOf(h, it)
-		h.Service.originSet(ctx, "server", "s-found", OriginInbox, it.ID, "")
+		h.Service.originSet(ctx, "server", "s-found", conversationhistory.OriginInbox, it.ID, "")
 		h.f.setSessions("server", proto.Session{SessionID: "s-found", Status: proto.StatusIdle})
 		st.failAll = true
 		h.Service.startInboxAgents(ctx, InboxAgentConfig{Enabled: true})
@@ -945,7 +946,7 @@ func TestInboxRoundRollsBackFailedRows(t *testing.T) {
 		old := thing("a", now)
 		old.Thread, old.Tier = "old:1", record.TierFYI
 		h.Service.inbox.Hold()
-		h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{old}, now)
+		h.Service.inbox.bare().ApplyConnector("example", "Example", []connector.InboxThing{old}, now, false)
 		h.Service.inbox.Release()
 		it := itemOf(h, "example", old.Thread)
 		before := stateOf(h, it)

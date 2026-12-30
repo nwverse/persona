@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/matter/gate"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
@@ -330,9 +331,9 @@ func (s *Service) verifiedOwnerAutoReviewDecision(ctx context.Context, t Todo, i
 }
 
 func (s *Service) toolTaskReview(ctx context.Context, self string, args json.RawMessage) (string, error) {
-	modelLed := s.modelLedOrchestration(ctx)
+	modelLed := s.autonomousOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
-	rc, err := readTaskReviewArgs(ctx, args, modelLed, time.Now(), coveredByTaskOn(s.settings(ctx)))
+	rc, err := readTaskReviewArgs(ctx, args, modelLed, time.Now(), s.settings(ctx).Features.On(featurechannel.FeatureCoveredByTask()))
 	if err != nil {
 		return "", err
 	}
@@ -426,7 +427,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		a.UserCheck = true // the supervisor rechecks delivery; the owner still owns Pass.
 	}
-	a.UserCheck = a.UserCheck || a.Verdict == reviewAccepted && a.Outcome != acceptance.OutcomeCannot && autonomy.BoolSetting(s.settings(ctx).OrchestrationPolicy, "tasks.require_owner_acceptance", s.settings(ctx).RequireOwnerAcceptance) // #38708
+	a.UserCheck = a.UserCheck || a.Verdict == reviewAccepted && a.Outcome != acceptance.OutcomeCannot && autonomy.BoolSetting(s.settings(ctx).Permissions.SavedPolicy(), "tasks.require_owner_acceptance", s.settings(ctx).RequireOwnerAcceptance) // #38708
 	if a.OwnerCancelDecisionID != "" {
 		if a.Verdict != reviewCancelled || a.Note == "" {
 			return "", errors.New("owner_cancel_decision_id requires cancelled and a note explaining the owner's choice")
@@ -808,17 +809,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			strings.TrimSuffix(decision.Headline, "…"),
 		))
 	}
-	decisionDeadline, reversible := supervisepure.DecisionDefault(deadline, a.Reversible, parkDelayConsent || findingDrop,
+	briefingDeadline, reversible := supervisepure.DecisionDefault(deadline, a.Reversible, parkDelayConsent || findingDrop,
 		acceptance.NeverDefault(decision.WhyOwner) || recommendedHasFollowUp || grantsByPress(decision.Options, decision.Recommend), time.Now().Add(decisionDefaultAfter).UTC())
+	decisionDeadline, ownerWaits := supervisepure.OwnerWaits(deadline, briefingDeadline, reversible && s.directionDecisionWaits(ctx, decision.WhyOwner))
 	// In autonomous orchestration mode, routine reversible decisions without an irreversible, outward-visible,
 	// or explicit only-owner-knows or acceptance reason hold for the briefing instead of sending a blocking push.
 	autoHoldReversible := modelLed && mayRaiseDecision && !parkDelayConsent && reversible &&
 		!acceptance.NeverDefault(decision.WhyOwner) && decision.WhyOwner != whyOnlyOwnerKnow && decision.WhyOwner != whyAcceptance
 	held, notHeld := false, ""
 	if (a.CanWait || autoHoldReversible) && mayRaiseDecision {
-		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
+		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, briefingDeadline, reversible, time.Now()) // as with direction_decisions_wait off
 		if !a.CanWait {
-			if !held && !directionwake.CannotUndo(decisionDeadline, reversible, acceptance.NeverDefault(decision.WhyOwner)) {
+			if !held && !directionwake.CannotUndo(briefingDeadline, reversible, acceptance.NeverDefault(decision.WhyOwner)) {
 				held = true
 			}
 			notHeld = ""
@@ -839,7 +841,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if priorReply != nil {
 		cur, ok := s.todoNow(t.ID)
 		if !ok || cur.DoneAt != nil || !cur.UpdatedAt.Equal(t.UpdatedAt) ||
-			s.activeTodoOf(priorReply.MachineID, priorReply.SessionID) != t.ID {
+			s.ActiveTodoOf(priorReply.MachineID, priorReply.SessionID) != t.ID {
 			return "", fmt.Errorf("the task changed while checking the Agent conversation: review it again")
 		}
 	}
@@ -1334,21 +1336,18 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if verdict == reviewRework || verdict == reviewNeedsUser || a.UserCheck || a.Outcome == acceptance.OutcomeCannot {
 		s.setTaskStageKind(ctx, t.ID, "unverified", "", "", false)
 	}
+	releaseExecuteWakeTodo(s, t.ID)
 	b := &s.supervise
 	b.mu.Lock()
 	b.init()
 	var keys []string
 	for _, k := range []string{sigAcceptanceRecheck, sigReview, sigReviewNudge, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigAllStopped, sigTimedOut, sigOrphaned, sigRecovered, sigOverdue, sigEstimateDue, sigRecheck, sigUndecidable, sigDeliveryHold, sigOwnerCannot, sigParkedDue, sigCardlessWait, sigFailed, sigStuck, sigStuckEscalated} {
-		key := t.ID + "|" + k
-		delete(b.pending, key) // reviewed: what waited is answered
-		keys = append(keys, key)
+		keys = append(keys, t.ID+"|"+k)
 	}
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		// Closed: a decision that ended a parking has nothing left to move. A review that leaves the task open, parking
 		// it again included, does not say its supervisor heard of the decision: that waits for its message (decidedPark).
-		key := t.ID + "|" + sigParkDecided
-		delete(b.pending, key)
-		keys = append(keys, key)
+		keys = append(keys, t.ID+"|"+sigParkDecided)
 	}
 	extPrefix := t.ID + "|" + sigNeedsUserExternalInfo + "@"
 	for k := range b.pending {
@@ -1356,7 +1355,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			delete(b.pending, k)
 		}
 	}
-	s.forgetSupervisePending(keys...)
+	forgetPendingLocked(s, keys...)
 	s.forgetSupervisePendingPrefix(extPrefix)
 	b.mu.Unlock()
 	if verdict == reviewAccepted || verdict == reviewCancelled {
@@ -1388,7 +1387,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if background { // it took no turn of t.Origin: the apps may draw this entry there as the only word of it
 		body.By = reviewByBackground
 	}
-	_, _ = s.appendFeed(ctx, cmp.Or(t.Origin, v.Supervisor), feedReview, t.ID, body)
+	_, _ = s.appendFeedAt(ctx, cmp.Or(t.Origin, v.Supervisor), feedReview, t.ID, body, time.Now())
 	if wasNeedsUser && !(verdict == reviewNeedsUser && priorReply != nil) {
 		// Supersede and clear any previous pending needs_user card across clients before posting any replacement card (#13112).
 		s.supersedeDecision(ctx, t.ID, supersededReason)
@@ -1398,7 +1397,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	switch verdict {
 	case reviewAccepted, reviewCancelled:
 		if verdict == reviewAccepted && a.UserCheck {
-			s.dropTaskReport(t.ID)
+			s.reports().Drop(t.ID)
 			s.supersedeDecision(ctx, t.ID, "")
 			s.sendsAccepted(ctx, t.ID, time.Now())
 			s.clearDriftCheck(t.ID)
@@ -1431,9 +1430,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				case closed && withdraw:
 					// The supervisor took its needs_user back: no conclusion card, no push, no closed report (the owner
 					// was never asked by anyone but the supervisor, and nothing of this is theirs to read).
-					s.dropTaskReport(t.ID)
+					s.reports().Drop(t.ID)
 				case closed && ownerDelivery.messageID() != "":
-					s.dropTaskReport(t.ID) // the checked reply or the committed notice carries this task's result
+					s.reports().Drop(t.ID) // the checked reply or the committed notice carries this task's result
 					if verdict == reviewAccepted && !withdraw {
 						cur := t
 						if latest, ok := s.todoNow(t.ID); ok {
@@ -1447,7 +1446,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 						conclusion.KeepOffChat = keepOff
 					}
 					// Keep one conclusion rather than a second line in the task report.
-					s.dropTaskReport(t.ID)
+					s.reports().Drop(t.ID)
 					if cur, ok := s.todoNow(t.ID); ok {
 						conclusion.Verified = supervisorVerified(cur)
 						carded = s.askConclusion(ctx, cur, conclusion)
@@ -1576,8 +1575,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				s.accept.Unpushed(ctx, t.ID, conclusion.AskedAt)
 			}
 		}
-		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner), directionwake.NoWaitReason(notHeld, decisionDeadline, !acceptance.NeverDefault(decision.WhyOwner) && grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
-			reversible, grantsByPress(decision.Options, decision.Recommend), over, overSafetyCap, held, briefingOn, heldMainTold, pushNotice, carded, conclusion.Recommend != "", background,
+		return supervisepure.NeedsUserReviewReply(t.ID, deadlineStr, supervisepure.NoDefaultReason(ownerWaits, permconfirm.NoDefaultReason(decision.Options, decision.Recommend, decision.WhyOwner)), directionwake.NoWaitReason(notHeld, decisionDeadline, !acceptance.NeverDefault(decision.WhyOwner) && grantsByPress(decision.Options, decision.Recommend)), waitBacklogHint, visualNotice,
+			reversible, grantsByPress(decision.Options, decision.Recommend), ownerWaits, over, overSafetyCap, held, briefingOn, heldMainTold, pushNotice, carded, conclusion.Recommend != "", background,
 			overCount, reworkCap, maxTotalReworkRounds), nil
 	case reviewParked:
 		if !ledgerChanged {
@@ -2007,9 +2006,7 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		return nil, nil, nil
 	}
 	if notice != nil && !persisted {
-		s.tasks.mu.Lock()
-		s.tasks.feed[notice.Conversation] = append(s.tasks.feed[notice.Conversation], feedwindow.FeedItemOfRow(*notice))
-		s.tasks.mu.Unlock()
+		s.tasks.memory.RecordReviewNotice(feedwindow.FeedItemOfRow(*notice))
 	}
 	return &row, func() {
 		if notice != nil {
@@ -2167,8 +2164,8 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		}
 		codereview.NotifyReworkDelivered(ctx, c)
 		dc.RetrySent(ctx, s.store(), t.ID, c.MachineID, c.SessionID)
-		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
-			"machine_id": c.MachineID, "session_id": c.SessionID}) // the run it told (#10465)
+		_, err := s.appendFeedAt(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
+			"machine_id": c.MachineID, "session_id": c.SessionID}, time.Now()) // the run it told (#10465)
 		if err != nil && (event != nil || rework) {
 			// The node already accepted this event/rework; a feed failure cannot revoke delivery.
 			s.logf("task %s: delivery feed: %v", t.ID, err)

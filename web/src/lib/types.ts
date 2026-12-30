@@ -224,6 +224,7 @@ export interface SessionCapabilities {
   approve?: boolean;
   /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
   queue_expected?: boolean;
+  queue_revision?: string;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -308,7 +309,7 @@ export interface Closeout {
   checked?: { merged?: string; deployed?: string };
 }
 
-/** Settings › Session triage (GET / PUT /agents/triage): all off until the user turns them on. */
+/** Settings › Session triage (GET / PUT /agents/triage): most switches are off until enabled. */
 export interface TriageSwitches {
   enabled: boolean;
   auto_continue: boolean;
@@ -325,6 +326,8 @@ export interface TriageSwitches {
   reply_reminder?: boolean;
   /** How long after the user saw it the reminder goes out, in minutes (the hub's default when absent). */
   reply_reminder_minutes?: number;
+  /** Continue after transient model errors (#3208): on when absent, and independent of `enabled`. */
+  transient_retry?: boolean;
 }
 
 /** A port an agent's processes listen on that answers HTTP (docs/operations/ports.md): its dev server. */

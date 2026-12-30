@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -551,7 +553,8 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 	leader, mainOnly := assistantwire.RulebookAudience{Roles: []string{"leader"}, InjectSnapshot: true}, assistantwire.RulebookAudience{Roles: []string{"main"}, InjectSnapshot: true}
 	alphaOnly := assistantwire.RulebookAudience{Roles: []string{"leader"}, Project: "proj-alpha", InjectSnapshot: true}
 	setSettings(t, s, func(v *Settings) {
-		v.Main, v.Rulebooks = "qa-main", []assistantwire.RulebookConfig{{Slug: "lead", Title: "Lead", Audience: leader}, {Slug: "alpha", Title: "Alpha", Audience: alphaOnly}, {Slug: "general", Title: "General", Audience: mainOnly}}
+		v.Main = "qa-main"
+		v.Rulebooks.Save([]assistantwire.RulebookConfig{{Slug: "lead", Title: "Lead", Audience: leader}, {Slug: "alpha", Title: "Alpha", Audience: alphaOnly}, {Slug: "general", Title: "General", Audience: mainOnly}})
 	})
 	rule := func(id, book, text string) proto.AssistantEntry {
 		return proto.AssistantEntry{ID: proto.AssistantEntryID(id), Type: "rule", Status: "active", Text: text, Rule: &proto.AssistantEntryRule{Rulebook: book, Key: id}}
@@ -580,7 +583,7 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 	kbtoolstest.CheckMainRuleProfiles(t, general.Text, func(primary, direct bool, machine, session string, cleared bool) string {
 		s.setMemorySources(&kbtoolstest.SceneReader{Configured: primary})
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = map[bool]string{true: orchestrationAutonomous, false: orchestrationGuided}[direct]
+			v.Permissions = savedtest.With(v.Permissions, "orchestration_policy", map[bool]string{true: permissions.OrchestrationAutonomous, false: permissions.OrchestrationGuided}[direct])
 		})
 		return s.Context(context.WithValue(ctx, directionClearFirstTurnKey{}, cleared), ContextParams{MachineID: machine, SessionID: session}).Text
 	})
