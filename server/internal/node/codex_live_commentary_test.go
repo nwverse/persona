@@ -3,17 +3,72 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
-	"strings"
+	"io"
+	"slices"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+type capturedDelta struct {
+	SessionID string `json:"session_id"`
+	Text      string `json:"text"`
+	ItemID    string `json:"item_id"`
+}
+
+func captureNodeDeltas(t *testing.T, n *Node) (count func() int, all func() []capturedDelta, last func() capturedDelta) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	n2hR, n2hW := io.Pipe()
+	h2nR, h2nW := io.Pipe()
+	peer := rpc.New("n", n2hW)
+	n.peer = peer
+	hub := rpc.New("h", h2nW)
+	var mu sync.Mutex
+	var deltas []capturedDelta
+	hub.OnEvent = func(event string, params json.RawMessage) {
+		if event != "session.delta" {
+			return
+		}
+		var d capturedDelta
+		if json.Unmarshal(params, &d) == nil {
+			mu.Lock()
+			deltas = append(deltas, d)
+			mu.Unlock()
+		}
+	}
+	go func() { _ = hub.Serve(ctx, n2hR) }()
+	go func() { _ = peer.Serve(ctx, h2nR) }()
+	t.Cleanup(func() { cancel(); _ = n2hW.Close(); _ = h2nW.Close() })
+	count = func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(deltas)
+	}
+	all = func() []capturedDelta {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(deltas)
+	}
+	last = func() capturedDelta {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(deltas) == 0 {
+			return capturedDelta{}
+		}
+		return deltas[len(deltas)-1]
+	}
+	return count, all, last
+}
 
 func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *testing.T) {
 	n := remoteTestNode(t)
-	fh := withFakeHub(t, n)
+	deltaCount, allDeltas, lastDelta := captureNodeDeltas(t, n)
 	home := t.TempDir()
 	writeRollout(t, home, remoteRaw, t.TempDir(), time.Now(), time.Now(),
 		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"`+remoteRaw+`","cwd":"/work"}}`,
@@ -35,64 +90,65 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 		}
 		c.message(agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(raw)})
 	}
-	deltaCount := func() int {
-		fh.mu.Lock()
-		defer fh.mu.Unlock()
-		return len(fh.deltas)
-	}
-	lastDelta := func() string {
-		fh.mu.Lock()
-		defer fh.mu.Unlock()
-		if len(fh.deltas) == 0 {
-			return ""
-		}
-		return fh.deltas[len(fh.deltas)-1]
-	}
 
 	const commentary = "Checking the logs and running the test suite."
 	send("turn/started", map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}})
-	send("item/started", map[string]any{"item": map[string]any{"id": "m1", "type": "agentMessage"}})
-	send("item/agentMessage/delta", map[string]any{"itemId": "m1", "delta": commentary})
-	send("item/completed", map[string]any{"item": map[string]any{
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m1", "type": "agentMessage"}})
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-1", "itemId": "m1", "delta": "Checking the logs"})
+
+	// Pre-completion assertions: liveStreaming is active, item_id is m1, and watchFor replays with item_id.
+	if th := threadOf(c, remoteRaw); !th.liveStreaming || th.partial != "Checking the logs" || th.liveItemID != "m1" {
+		t.Fatalf("pre-completion state = %+v", th)
+	}
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "Checking the logs" || itemID != "m1" {
+		t.Fatalf("pre-completion DeltaWithItem = (%q, %q), want (%q, %q)", text, itemID, "Checking the logs", "m1")
+	}
+	waitFor(t, "pre-completion streaming delta with item_id", func() bool {
+		d := lastDelta()
+		return d.Text == "Checking the logs" && d.ItemID == "m1"
+	})
+
+	// Complete commentary message m1.
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{
 		"id": "m1", "type": "agentMessage", "phase": "commentary", "text": commentary,
 	}})
-
-	if got := threadOf(c, remoteRaw).partial; got != commentary {
-		t.Fatalf("partial after commentary item/completed = %q, want %q", got, commentary)
+	if th := threadOf(c, remoteRaw); th.liveStreaming || th.partial != commentary || th.liveItemID != "m1" {
+		t.Fatalf("post-completion state = %+v", th)
 	}
-	if got := n.execution().Output().Delta(publicID); got != commentary {
-		t.Fatalf("RememberDelta after commentary item/completed = %q, want %q", got, commentary)
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != commentary || itemID != "m1" {
+		t.Fatalf("post-completion DeltaWithItem = (%q, %q), want (%q, %q)", text, itemID, commentary, "m1")
 	}
-	waitFor(t, "commentary delta sent", func() bool { return lastDelta() == commentary })
+	waitFor(t, "commentary completion delta sent with item_id", func() bool {
+		d := lastDelta()
+		return d.Text == commentary && d.ItemID == "m1"
+	})
 
 	beforeTool := deltaCount()
-	// Tool #1 starts: stale commentary must be cleared from t.partial, Output.RememberDelta, and hub subscribers.
-	send("item/started", map[string]any{"item": map[string]any{"id": "cmd-1", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "" || th.buffer != nil {
-		t.Fatalf("stale partial survived commandExecution item/started: partial=%q buffer=%v", th.partial, th.buffer)
+	// Tool #1 starts: completed commentary must be cleared from t.partial, Output.RememberDelta, and hub subscribers.
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}})
+	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" || th.buffer != nil || th.liveStreaming {
+		t.Fatalf("stale commentary survived commandExecution item/started: %+v", th)
 	}
-	if got := n.execution().Output().Delta(publicID); got != "" {
-		t.Fatalf("RememberDelta still holds commentary after tool start: %q", got)
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "" || itemID != "" {
+		t.Fatalf("DeltaWithItem still populated after tool start: (%q, %q)", text, itemID)
 	}
 	waitFor(t, "empty delta clears live slot on tool start", func() bool {
-		return deltaCount() > beforeTool && lastDelta() == ""
+		d := lastDelta()
+		return deltaCount() > beforeTool && d.Text == "" && d.ItemID == ""
 	})
 
 	afterClear := deltaCount()
 	// Consecutive tool calls (#1 complete, #2 fileChange, #3 mcpToolCall) keep live text empty without re-emitting.
-	send("item/completed", map[string]any{"item": map[string]any{"id": "cmd-1", "type": "commandExecution"}})
-	send("item/started", map[string]any{"item": map[string]any{
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}})
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{
 		"id": "fc-2", "type": "fileChange", "changes": []map[string]string{{"path": "/work/a.go"}},
 	}})
-	send("item/completed", map[string]any{"item": map[string]any{"id": "fc-2", "type": "fileChange"}})
-	send("item/started", map[string]any{"item": map[string]any{"id": "mcp-3", "type": "mcpToolCall"}})
-	send("item/completed", map[string]any{"item": map[string]any{"id": "mcp-3", "type": "mcpToolCall"}})
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "fc-2", "type": "fileChange"}})
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "mcp-3", "type": "mcpToolCall"}})
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "mcp-3", "type": "mcpToolCall"}})
 
-	if got := threadOf(c, remoteRaw).partial; got != "" {
-		t.Fatalf("partial non-empty during multi-tool sequence: %q", got)
-	}
-	if got := n.execution().Output().Delta(publicID); got != "" {
-		t.Fatalf("RememberDelta non-empty during multi-tool sequence: %q", got)
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "" || itemID != "" {
+		t.Fatalf("DeltaWithItem non-empty during multi-tool sequence: (%q, %q)", text, itemID)
 	}
 
 	// A new subscriber watching the running session must not receive the stale commentary replay.
@@ -101,47 +157,56 @@ func TestCodexRemoteCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *te
 	}
 	t.Cleanup(func() { n.unwatch(publicID) })
 
-	// A genuinely new agentMessage after the tools with the exact same text must still stream normally.
+	// A genuinely new agentMessage (m2) after the tools with the exact same text must stream with item_id "m2".
 	// Flush the RPC pipe via item/started (which emits "") and verify no stale commentary preceded it.
-	send("item/started", map[string]any{"item": map[string]any{"id": "m2", "type": "agentMessage"}})
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m2", "type": "agentMessage"}})
 	waitFor(t, "follow-up item/started flushed pipe", func() bool { return deltaCount() > afterClear })
-	fh.mu.Lock()
-	between := append([]string(nil), fh.deltas[afterClear:]...)
-	fh.mu.Unlock()
-	if len(between) != 1 || between[0] != "" {
-		t.Fatalf("unexpected delta(s) emitted during multi-tool run / new watch: %q, want single empty clear from m2 start", between)
+	between := allDeltas()[afterClear:]
+	if len(between) != 1 || between[0].Text != "" || between[0].ItemID != "" {
+		t.Fatalf("unexpected delta(s) emitted during multi-tool run / new watch: %+v", between)
 	}
 
 	beforeFollowUp := deltaCount()
-	send("item/agentMessage/delta", map[string]any{"itemId": "m2", "delta": commentary})
-	send("item/completed", map[string]any{"item": map[string]any{
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-1", "itemId": "m2", "delta": commentary})
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{
 		"id": "m2", "type": "agentMessage", "phase": "final_answer", "text": commentary,
 	}})
-	if got := threadOf(c, remoteRaw).partial; got != commentary {
-		t.Fatalf("partial after identical follow-up message = %q, want %q", got, commentary)
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != commentary || itemID != "m2" {
+		t.Fatalf("DeltaWithItem after identical follow-up = (%q, %q), want (%q, %q)", text, itemID, commentary, "m2")
 	}
-	if got := n.execution().Output().Delta(publicID); got != commentary {
-		t.Fatalf("RememberDelta after identical follow-up message = %q, want %q", got, commentary)
-	}
-	waitFor(t, "identical follow-up delta emitted", func() bool {
-		return deltaCount() > beforeFollowUp && lastDelta() == commentary
+	waitFor(t, "identical follow-up delta emitted with new item_id", func() bool {
+		d := lastDelta()
+		return deltaCount() > beforeFollowUp && d.Text == commentary && d.ItemID == "m2"
 	})
+
+	// Plan items must never emit an item_id.
+	beforePlan := deltaCount()
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "plan-1", "type": "plan"}})
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "plan-1", "type": "plan", "text": "Step A"}})
+	waitFor(t, "plan completion emitted without item_id", func() bool {
+		d := lastDelta()
+		return deltaCount() > beforePlan && d.Text == "Step A" && d.ItemID == ""
+	})
+	if text, itemID := n.execution().Output().DeltaWithItem(publicID); text != "Step A" || itemID != "" {
+		t.Fatalf("plan DeltaWithItem = (%q, %q), want (%q, %q)", text, itemID, "Step A", "")
+	}
 
 	beforeDone := deltaCount()
 	send("turn/completed", map[string]any{"turn": map[string]any{"id": "turn-1", "status": "completed"}})
-	if got := threadOf(c, remoteRaw).partial; got != "" {
-		t.Fatalf("partial after turn/completed = %q, want empty", got)
+	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" || th.liveStreaming {
+		t.Fatalf("state after turn/completed = %+v", th)
 	}
 	waitFor(t, "turn/completed clears final live delta", func() bool {
-		return deltaCount() > beforeDone && lastDelta() == ""
+		d := lastDelta()
+		return deltaCount() > beforeDone && d.Text == "" && d.ItemID == ""
 	})
 }
 
-func TestCodexRemoteLiveClearEdgeCases(t *testing.T) {
+func TestCodexRemoteLiveClearAndInterleavedTurnItemValidation(t *testing.T) {
 	n := remoteTestNode(t)
-	fh := withFakeHub(t, n)
+	_, _, lastDelta := captureNodeDeltas(t, n)
 	c := &codexRemote{n: n, ready: true, threads: map[string]remoteThread{
-		remoteRaw: {id: remoteRaw, publicID: remoteRaw, files: map[string][]string{}},
+		remoteRaw: {id: remoteRaw, publicID: remoteRaw, turn: "turn-2", ended: "turn-1", files: map[string][]string{}},
 	}}
 	t.Cleanup(c.refreshWG.Wait)
 
@@ -154,114 +219,125 @@ func TestCodexRemoteLiveClearEdgeCases(t *testing.T) {
 		}
 		c.message(agentexec.CodexMessage{Method: method, Params: agentexec.CodexPayload(raw)})
 	}
-	lastDelta := func() string {
-		fh.mu.Lock()
-		defer fh.mu.Unlock()
-		if len(fh.deltas) == 0 {
-			return ""
-		}
-		return fh.deltas[len(fh.deltas)-1]
-	}
 
 	// 1. Reasoning started after a completed commentary clears the stale commentary.
-	send("item/completed", map[string]any{"item": map[string]any{
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
 		"id": "m1", "type": "agentMessage", "phase": "commentary", "text": "Step one.",
 	}})
-	waitFor(t, "commentary emitted", func() bool { return lastDelta() == "Step one." })
-	send("item/started", map[string]any{"item": map[string]any{"id": "r1", "type": "reasoning"}})
-	if got := threadOf(c, remoteRaw).partial; got != "" {
-		t.Fatalf("reasoning item/started left stale partial: %q", got)
+	waitFor(t, "commentary emitted", func() bool { d := lastDelta(); return d.Text == "Step one." && d.ItemID == "m1" })
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "r1", "type": "reasoning"}})
+	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
+		t.Fatalf("reasoning item/started left stale partial: %+v", th)
 	}
-	if got := n.execution().Output().Delta(remoteRaw); got != "" {
-		t.Fatalf("reasoning item/started left stale RememberDelta: %q", got)
-	}
-	waitFor(t, "reasoning item/started emitted clear", func() bool { return lastDelta() == "" })
+	waitFor(t, "reasoning item/started emitted clear", func() bool { return lastDelta().Text == "" })
 
-	// 2. subAgentActivity and non-text item/completed must NOT clobber an actively streaming agentMessage.
-	send("item/started", map[string]any{"item": map[string]any{"id": "m2", "type": "agentMessage"}})
-	send("item/agentMessage/delta", map[string]any{"itemId": "m2", "delta": "Actively streaming"})
-	send("item/started", map[string]any{"item": map[string]any{"id": "sub-1", "type": "subAgentActivity"}})
-	send("item/completed", map[string]any{"item": map[string]any{"id": "bg-1", "type": "commandExecution"}})
-	if th := threadOf(c, remoteRaw); th.partial != "Actively streaming" || th.buffer == nil {
-		t.Fatalf("active stream clobbered: partial=%q buffer=%v", th.partial, th.buffer)
+	// 2. Actively streaming agentMessage (m2) must NOT be clobbered by interleaved non-message
+	// item/started, item/completed, subAgentActivity, stale itemId, or stale turnId events.
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "m2", "type": "agentMessage"}})
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m2", "delta": "Actively streaming"})
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-interleaved", "type": "commandExecution"}})
+	send("item/started", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "sub-1", "type": "subAgentActivity"}})
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "bg-1", "type": "commandExecution"}})
+	send("item/agentMessage/delta", map[string]any{"turnId": "turn-2", "itemId": "m1", "delta": "STALE_DELTA"})
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "m1", "type": "agentMessage", "text": "STALE_COMPLETED"}})
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m-old", "type": "agentMessage"}})
+	send("item/completed", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "m-old", "type": "agentMessage", "text": "OLD_TURN"}})
+	if th := threadOf(c, remoteRaw); !th.liveStreaming || th.partial != "Actively streaming" || th.liveItemID != "m2" || th.buffer == nil {
+		t.Fatalf("active stream clobbered by interleaved/stale events: %+v", th)
 	}
 
-	// 3. A completed commentary (buffer == nil) is also cleared if a tool's item/completed arrives without item/started.
-	send("item/completed", map[string]any{"item": map[string]any{
+	// 3. After m2 completes, a stale-turn tool start must not clear it, while an active-turn tool
+	// item/completed (with missed item/started) safely clears it.
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{
 		"id": "m2", "type": "agentMessage", "phase": "commentary", "text": "Actively streaming done.",
 	}})
-	waitFor(t, "completed commentary emitted", func() bool { return lastDelta() == "Actively streaming done." })
-	send("item/completed", map[string]any{"item": map[string]any{"id": "cmd-missed", "type": "commandExecution"}})
-	if got := threadOf(c, remoteRaw).partial; got != "" {
-		t.Fatalf("missed-start tool completion left stale partial: %q", got)
+	waitFor(t, "completed commentary emitted", func() bool { d := lastDelta(); return d.Text == "Actively streaming done." && d.ItemID == "m2" })
+
+	send("item/started", map[string]any{"turnId": "turn-1", "item": map[string]any{"id": "cmd-old-turn", "type": "commandExecution"}})
+	if th := threadOf(c, remoteRaw); th.partial != "Actively streaming done." || th.liveItemID != "m2" {
+		t.Fatalf("stale-turn tool start cleared active-turn commentary: %+v", th)
 	}
-	if got := n.execution().Output().Delta(remoteRaw); got != "" {
-		t.Fatalf("missed-start tool completion left stale RememberDelta: %q", got)
+
+	send("item/completed", map[string]any{"turnId": "turn-2", "item": map[string]any{"id": "cmd-missed", "type": "commandExecution"}})
+	if th := threadOf(c, remoteRaw); th.partial != "" || th.liveItemID != "" {
+		t.Fatalf("missed-start tool completion left stale partial: %+v", th)
 	}
-	waitFor(t, "missed-start tool completion emitted clear", func() bool { return lastDelta() == "" })
+	if text, itemID := n.execution().Output().DeltaWithItem(remoteRaw); text != "" || itemID != "" {
+		t.Fatalf("missed-start tool completion left stale DeltaWithItem: (%q, %q)", text, itemID)
+	}
+	waitFor(t, "missed-start tool completion emitted clear", func() bool { return lastDelta().Text == "" })
 }
 
-func TestCodexAssistantCommentaryClearedOnToolStartAndAllowsIdenticalFollowUp(t *testing.T) {
+func TestCodexAssistantCommentaryClearedOnToolStartSnapshotAndInterleavedEvents(t *testing.T) {
 	n := codexTestNode(t)
-	fh := withFakeHub(t, n)
+	deltaCount, _, lastDelta := captureNodeDeltas(t, n)
 	cwd := t.TempDir()
 	p, _, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{Thread: testThread, Turn: "turn-1"}, func(s *procNow) { s.ID = testThread })
 
-	deltaCount := func() int {
-		fh.mu.Lock()
-		defer fh.mu.Unlock()
-		return len(fh.deltas)
-	}
-	lastDelta := func() string {
-		fh.mu.Lock()
-		defer fh.mu.Unlock()
-		if len(fh.deltas) == 0 {
-			return ""
-		}
-		return fh.deltas[len(fh.deltas)-1]
-	}
-
+	const partialChunk = "Checking assistant logs"
 	const commentary = "Checking assistant logs before running commands."
 	f.push(map[string]any{"method": "turn/started", "params": map[string]any{"threadId": testThread, "turn": map[string]any{"id": "turn-1"}}})
-	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "item": map[string]any{"id": "m1", "type": "agentMessage"}}})
-	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "itemId": "m1", "delta": commentary}})
-	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "item": map[string]any{
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "m1", "type": "agentMessage"}}})
+	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "itemId": "m1", "delta": partialChunk}})
+	waitFor(t, "pre-completion assistant delta with item_id", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		d := lastDelta()
+		return text == partialChunk && itemID == "m1" && d.Text == partialChunk && d.ItemID == "m1"
+	})
+
+	// Interleaved tool start / completion, stale item delta, and wrong-turn events must NOT clobber actively streaming m1.
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-interleaved", "type": "commandExecution"}}})
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-interleaved", "type": "commandExecution"}}})
+	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "itemId": "m0", "delta": "STALE"}})
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-old", "item": map[string]any{"id": "m-old", "type": "agentMessage"}}})
+
+	// Complete m1 with a fuller final snapshot: reconnect snapshot (nowOf(p).Partial) must update to commentary, not remain partialChunk.
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{
 		"id": "m1", "type": "agentMessage", "phase": "commentary", "text": commentary,
 	}}})
-	waitFor(t, "assistant commentary delta", func() bool {
-		return n.execution().Output().Delta(p.ID()) == commentary && lastDelta() == commentary
+	waitFor(t, "assistant commentary completed snapshot updated", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		d := lastDelta()
+		return nowOf(p).Partial == commentary && text == commentary && itemID == "m1" && d.Text == commentary && d.ItemID == "m1"
 	})
 
 	beforeTool := deltaCount()
-	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}}})
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "cmd-1", "type": "commandExecution"}}})
 	waitFor(t, "assistant commentary cleared on tool start", func() bool {
-		return n.execution().Output().Delta(p.ID()) == "" && deltaCount() > beforeTool && lastDelta() == ""
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		d := lastDelta()
+		return nowOf(p).Partial == "" && text == "" && itemID == "" && deltaCount() > beforeTool && d.Text == "" && d.ItemID == ""
 	})
 
-	// Non-delta commentary item/completed followed by a tool call must also clear cleanly.
+	// Non-delta commentary followed by a tool item/completed with missed item/started must also clear cleanly.
 	const shortNote = "Running next check."
-	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "item": map[string]any{
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{
 		"id": "m2", "type": "agentMessage", "phase": "commentary", "text": shortNote,
 	}}})
-	waitFor(t, "non-delta commentary emitted", func() bool {
-		return n.execution().Output().Delta(p.ID()) == shortNote && lastDelta() == shortNote
+	waitFor(t, "non-delta commentary emitted with item_id", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		return nowOf(p).Partial == shortNote && text == shortNote && itemID == "m2"
 	})
-	beforeSecondTool := deltaCount()
-	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "item": map[string]any{
-		"id": "fc-2", "type": "fileChange", "changes": []map[string]string{{"path": cwd + "/a.go"}},
+	beforeMissedStartTool := deltaCount()
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{
+		"id": "cmd-missed", "type": "commandExecution",
 	}}})
-	waitFor(t, "non-delta commentary cleared on fileChange start", func() bool {
-		return n.execution().Output().Delta(p.ID()) == "" && deltaCount() > beforeSecondTool && lastDelta() == ""
+	waitFor(t, "non-delta commentary cleared on missed-start tool completion", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		d := lastDelta()
+		return nowOf(p).Partial == "" && text == "" && itemID == "" && deltaCount() > beforeMissedStartTool && d.Text == "" && d.ItemID == ""
 	})
 
-	// A genuinely new follow-up message with identical text streams normally.
+	// A genuinely new follow-up message (m3) with identical text streams with item_id "m3".
 	beforeFollowUp := deltaCount()
-	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "item": map[string]any{"id": "m3", "type": "agentMessage"}}})
-	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "itemId": "m3", "delta": commentary}})
-	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "item": map[string]any{
+	f.push(map[string]any{"method": "item/started", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{"id": "m3", "type": "agentMessage"}}})
+	f.push(map[string]any{"method": "item/agentMessage/delta", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "itemId": "m3", "delta": commentary}})
+	f.push(map[string]any{"method": "item/completed", "params": map[string]any{"threadId": testThread, "turnId": "turn-1", "item": map[string]any{
 		"id": "m3", "type": "agentMessage", "phase": "final_answer", "text": commentary,
 	}}})
-	waitFor(t, "identical follow-up emitted", func() bool {
-		return n.execution().Output().Delta(p.ID()) == commentary && deltaCount() > beforeFollowUp && strings.TrimSpace(lastDelta()) == commentary
+	waitFor(t, "identical follow-up emitted with m3", func() bool {
+		text, itemID := n.execution().Output().DeltaWithItem(p.ID())
+		d := lastDelta()
+		return text == commentary && itemID == "m3" && deltaCount() > beforeFollowUp && d.Text == commentary && d.ItemID == "m3"
 	})
 }

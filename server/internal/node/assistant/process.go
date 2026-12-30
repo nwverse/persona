@@ -97,8 +97,10 @@ type Process struct {
 	finalMessage bool
 	lastActive   time.Time
 	parentTextAt time.Time       // last nonempty parent text, including a delta still waiting for flushPartial
-	partial      strings.Builder // text of the assistant message being generated
-	lastDelta    time.Time
+	partial         strings.Builder // text of the assistant message being generated
+	codexLiveItemID string          // Codex agentMessage item id for live delta handoff
+	codexStreaming  bool            // true while a Codex agentMessage is mid-stream before item/completed
+	lastDelta       time.Time
 	deltaSent    string // the partial text last sent (textAdded, textUnsent)
 	deltaArmed   bool   // a trailing send of the partial text is on its way (flushPartial)
 
@@ -666,6 +668,7 @@ func (p *Process) BeginClaudeTurn(clientID string, execution modelswitch.Executi
 	p.Printed()         // Claude's idle record and transcript can still describe the previous turn.
 	p.compacted = false // a new turn: compact again when it is idle and long
 	p.partial.Reset()
+	p.codexLiveItemID, p.codexStreaming = "", false
 	return wasBusy
 }
 
@@ -860,7 +863,15 @@ func (p *Process) ResultRead(r agentexec.TurnResult, line []byte, usage map[stri
 	end.Unanswered = p.work.End(line, r.Recovering || end.Compaction || p.turnError != "", len(p.tasks) > 0, cmp.Or(p.start.Launcher, "claude"), p.model.Model, p.replyModel, time.Now())
 	p.lastActive = time.Now()
 	p.partial.Reset()
+	p.codexLiveItemID, p.codexStreaming = "", false
 	return end, turn
+}
+
+// CodexLiveItemID returns the Codex agentMessage item id associated with the current live preview, or "".
+func (p *Process) CodexLiveItemID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.codexLiveItemID
 }
 
 // HasShownText: some text of p's went out as the conversation's live text, or is about to.
@@ -910,6 +921,7 @@ func (p *Process) Rewound() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.partial.Reset()
+	p.codexLiveItemID, p.codexStreaming = "", false
 	p.supervisionDecisions.Reset()
 	p.turnError, p.turnErrorKind, p.turnInterrupted = "", "", false
 }

@@ -4,6 +4,7 @@
 package assistant
 
 import (
+	"cmp"
 	"encoding/json"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
@@ -39,6 +40,7 @@ func ParseW123CodexNotification(params json.RawMessage) (W123CodexNotification, 
 		ThreadID string              `json:"threadId"`
 		Settings codex.SettingsEvent `json:"threadSettings"`
 		TurnID   string              `json:"turnId"`
+		ItemID   string              `json:"itemId"`
 		Delta    string              `json:"delta"`
 		Turn     struct {
 			ID     string          `json:"id"`
@@ -76,7 +78,7 @@ func ParseW123CodexNotification(params json.RawMessage) (W123CodexNotification, 
 	return W123CodexNotification{
 		threadID: ev.ThreadID, settings: ev.Settings, turnID: ev.TurnID, delta: ev.Delta,
 		turnIDObj: ev.Turn.ID, turnStatus: ev.Turn.Status, turnError: ev.Turn.Error,
-		itemType: ev.Item.Type, itemID: ev.Item.ID, itemText: ev.Item.Text, itemChanges: changes,
+		itemType: ev.Item.Type, itemID: cmp.Or(ev.Item.ID, ev.ItemID), itemText: ev.Item.Text, itemChanges: changes,
 		errorMsg: ev.Error.Message, willRetry: ev.WillRetry, requestID: ev.RequestID,
 		inputTokens: ev.TokenUsage.Last.InputTokens, contextWindow: ev.TokenUsage.ModelContextWindow,
 	}, true

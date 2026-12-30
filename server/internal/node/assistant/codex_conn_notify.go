@@ -74,8 +74,9 @@ func (c *CodexConn) StartTurn(ctx context.Context, thread string, params, out an
 func (p *Process) CodexTurnStarted() (had, resumed bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	had, resumed = p.partial.Len() > 0, !p.busy
+	had, resumed = p.partial.Len() > 0 || p.codexLiveItemID != "", !p.busy
 	p.partial.Reset()
+	p.codexLiveItemID, p.codexStreaming = "", false
 	p.turnInterrupted = false
 	p.turnError, p.turnErrorKind = "", ""
 	p.busy = true
@@ -83,24 +84,78 @@ func (p *Process) CodexTurnStarted() (had, resumed bool) {
 	return had, resumed
 }
 
-// CodexMessageStarted clears the last message's live text and says whether there was any.
-func (p *Process) CodexMessageStarted() (had bool) {
+// CodexMessageStarted begins a new Codex agentMessage, clearing any prior live text and reporting whether there was any.
+func (p *Process) CodexMessageStarted(itemID string) (had bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	had = p.partial.Len() > 0
+	had = p.partial.Len() > 0 || p.codexLiveItemID != ""
 	p.partial.Reset()
+	p.codexLiveItemID = itemID
+	p.codexStreaming = true
 	p.lastActive = time.Now()
 	return had
 }
 
-// CodexMessageEnded notes text, a whole message, as shown.
-func (p *Process) CodexMessageEnded(text string) {
+// CodexAcceptsDelta checks whether an item/agentMessage/delta for itemID belongs to the active message stream
+// (or opens one when no item/started preceded it). Late deltas for superseded or completed items are rejected.
+func (p *Process) CodexAcceptsDelta(itemID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if text != "" && p.partial.Len() == 0 {
-		p.partial.WriteString(text)
+	if p.codexStreaming {
+		if p.codexLiveItemID != "" && itemID != "" && itemID != p.codexLiveItemID {
+			return false
+		}
+		if p.codexLiveItemID == "" && itemID != "" {
+			p.codexLiveItemID = itemID
+		}
+		return true
 	}
-	p.deltaSent = cmp.Or(text, p.deltaSent)
+	if p.partial.Len() > 0 && p.codexLiveItemID != "" && itemID != "" && itemID == p.codexLiveItemID {
+		return false
+	}
+	p.partial.Reset()
+	p.codexLiveItemID = itemID
+	p.codexStreaming = true
+	return true
+}
+
+// CodexMessageEnded records the completed message snapshot (updating partial for reconnect/handover)
+// and marks the message no longer actively streaming. Returns false for a stale completion from an older item
+// while a newer message is already streaming.
+func (p *Process) CodexMessageEnded(itemID, text string) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.codexStreaming && p.codexLiveItemID != "" && itemID != "" && itemID != p.codexLiveItemID {
+		return false
+	}
+	p.partial.Reset()
+	if text != "" {
+		p.partial.WriteString(text)
+		p.codexLiveItemID = cmp.Or(itemID, p.codexLiveItemID)
+		p.deltaSent = text
+	} else {
+		p.codexLiveItemID = ""
+	}
+	p.codexStreaming = false
+	p.lastActive = time.Now()
+	return true
+}
+
+// CodexClearCompletedLive clears a completed message's retained live preview when a subsequent non-message
+// turn item starts or completes. Actively streaming messages are never cleared by interleaved turn items.
+func (p *Process) CodexClearCompletedLive() (had bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.lastActive = time.Now()
+	if p.codexStreaming {
+		return false
+	}
+	had = p.partial.Len() > 0 || p.codexLiveItemID != ""
+	if had {
+		p.partial.Reset()
+		p.codexLiveItemID = ""
+	}
+	return had
 }
 
 // CodexTurnEnded takes a turn/completed in; recovering: a recovery goes on with the turn. manual: a compaction asked for
@@ -118,6 +173,7 @@ func (p *Process) CodexTurnEnded(recovering, completed bool, failure, kind strin
 	p.turnInterrupted = false
 	p.lastActive = time.Now()
 	p.partial.Reset()
+	p.codexLiveItemID, p.codexStreaming = "", false
 	manual = p.manual
 	p.manual, p.compacting = false, false
 	return manual, turnOK
@@ -171,6 +227,20 @@ func (c *CodexConn) SettingsChanged(ev W123CodexNotification) {
 		c.serviceTier = tier
 		c.serviceTierRevision++
 	}
+}
+
+// MatchesTurn reports whether turnID belongs to the active turn (or is empty).
+// Notifications from an ended turn or a different active turn return false.
+func (c *CodexConn) MatchesTurn(turnID string) bool {
+	if turnID == "" {
+		return true
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.turnID != "" {
+		return turnID == c.turnID
+	}
+	return turnID != c.endedTurnID
 }
 
 // TurnStarted: turn runs on c. False for one that already ended: its late notice does not make it active again.
