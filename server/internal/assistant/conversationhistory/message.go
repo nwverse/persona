@@ -73,7 +73,7 @@ func projectMessage(it proto.Item, receipts OwnerReceipts, allowFirstTurn, cardA
 	msg := assistantwire.AssistantMessage{Seq: it.Seq, At: it.TS, Truncated: it.FullSize > 0, Origin: origin, SenderKind: senderKind}
 	switch it.Role {
 	case "user":
-		if cardAnswers {
+		if cardAnswers && it.From == "" && it.Botmux == nil {
 			if text, ok := ownerCardAnswerText(it); ok {
 				msg.Role, msg.Text = "user", text
 				// The state proves the owner's decision, not a direct send: leave Origin unknown rather than

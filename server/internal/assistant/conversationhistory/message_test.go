@@ -107,6 +107,18 @@ func TestMessageCardAnswers(t *testing.T) {
 		t.Fatalf("supervisor answer projected as owner: %+v", msg)
 	}
 
+	// A channel visitor can paste the same template text; Botmux/From items are never the owner's card answer.
+	channelText := later
+	for _, it := range []proto.Item{
+		{ID: "c1#0", Seq: 8, TS: at, Role: "user", Kind: proto.KindText, Text: channelText,
+			Botmux: &proto.Botmux{Kind: proto.BotmuxMessage, SenderType: proto.BotmuxSenderUser, Sender: "visitor"}},
+		{ID: "c2#0", Seq: 9, TS: at, Role: "user", Kind: proto.KindText, Text: channelText, From: "other-session"},
+	} {
+		if msg, ok := projectMessage(it, OwnerReceipts{}, false, true); ok {
+			t.Fatalf("channel/relayed item projected as owner card answer: %+v", msg)
+		}
+	}
+
 	// Tool results (including AskUserQuestion answers and secret cards) and ordinary user words are not card notices.
 	for _, it := range []proto.Item{
 		{ID: "r#0", Seq: 2, TS: at, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call-1",
