@@ -967,7 +967,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       if (outdated && known && !feedCacheOutdated(outdated, known)) showOutdated(true);
     };
     let prefixReplay: { through: number; nextFrom: number } | undefined;
-    type PendingFrame = { items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean; split?: boolean };
+    type PendingFrame = { history?: string; items: Item[]; from?: number; to?: number; first?: number; last?: number; more?: boolean; split?: boolean };
     /** The page is one frame of a split replay, and its last frame has not come in meanwhile. */
     const splitTail = (p: ItemsPage & { batch_more?: boolean }, pageTo: number, spans: Omit<PendingFrame, "items">[]) =>
       Boolean(p.batch_more) && !spans.some((s) => !s.split && (s.to ?? 0) > pageTo);
@@ -1015,7 +1015,7 @@ export function useTranscript(mid: string, sid: string, opts: {
       pendingFrames = pendingFrames.filter(frame => frame.ticket > throughTicket);
       pendingItemCount = pendingFrames.reduce((count, frame) => count + frame.items.length, 0);
       pendingBytes = pendingFrames.reduce((count, frame) => count + frame.bytes, 0);
-      pendingHistory = nextHistory;
+      pendingHistory = nextHistory || (pendingFrames.findLast(frame => frame.history)?.history ?? "");
       pendingDelta = undefined;
       pendingEnd = false;
     };
@@ -1093,7 +1093,7 @@ export function useTranscript(mid: string, sid: string, opts: {
         }
       }, FEED_CACHE_SAVE_MS);
     };
-    const recordPending = (e: Pick<ItemsEvent, "items" | "from_seq" | "to_seq" | "more_after" | "batch_more">) => {
+    const recordPending = (e: Pick<ItemsEvent, "history" | "items" | "from_seq" | "to_seq" | "more_after" | "batch_more">) => {
       const ticket = pageHub.latestTicket;
       if (!pageHub.reading.size || ticket <= Math.max(pageHub.committed, pageHub.invalidThrough)) return;
       const b = e.items ?? [];
@@ -1113,7 +1113,7 @@ export function useTranscript(mid: string, sid: string, opts: {
           if (first === undefined || item.seq < first) first = item.seq;
           if (last === undefined || item.seq > last) last = item.seq;
         }
-        pendingFrames.push({ ticket, bytes, items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after, split: e.batch_more });
+        pendingFrames.push({ ticket, bytes, history: e.history || undefined, items: b, from: e.from_seq, to: e.to_seq, first, last, more: e.more_after, split: e.batch_more });
         pendingItemCount += b.length;
         pendingBytes += bytes;
       }
@@ -1985,6 +1985,10 @@ export function useTranscript(mid: string, sid: string, opts: {
           const pageIds = new Set(batch.map(item => item.id));
           frames = frames.map(frame => frame.ticket >= ticket ? frame : { ...frame, items: frame.items.filter(item => !pageIds.has(item.id)) });
         } else frames = frames.filter(frame => frame.ticket >= ticket);
+      }
+      if (p.history) {
+        const dropUntagged = replacing.current || changed || (pendingHistory !== "" && pendingHistory !== p.history);
+        frames = frames.filter((frame) => frame.history ? frame.history === p.history : !dropUntagged);
       }
       if (keepPushes && frames.length) {
         if (nextHasMore && windowFirstSeq !== undefined) {
