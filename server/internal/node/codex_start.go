@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
@@ -451,7 +452,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if execution.Visitor && !n.state.claimVisitorThread(id, cwd, launcher) {
 		return nil, n.startTabFailed(ctx, launch, created, ws, "", nodekit.ErrVisitorMismatch)
 	}
-	n.bindPane(pane, id)
+	n.bindPaneSeen(pane, id, time.Now)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.state.startCodex(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, mode, execution, began, dedicatedInstructions)
 	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
@@ -772,7 +773,7 @@ func codexRunnerPorts() codexstart.RunnerPorts {
 		HookEnvVar:             launchhook.EnvVar,
 		ProbeNoDaemon:          codexProbeNoDaemonLeaf,
 		CommandLineCheck:       codexstart.CheckCommandLine,
-		HasReadOnlyNetworkArgs: codexHasReadOnlyNetworkArgs,
+		HasReadOnlyNetworkArgs: func(argv []string) bool { return codex.HasReadOnlyNetworkArgs(argv, codexstart.ValueFlags) },
 		HerdrNativeExecutable:  herdrCoreNativeExecutable,
 		HerdrFallbackArgv:      herdrCoreFallbackArgv,
 		AgentEnvName:           func() string { return herdrAgentEnv },

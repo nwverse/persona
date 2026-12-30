@@ -1,16 +1,35 @@
 // @vitest-environment jsdom
 import { existsSync, readFileSync } from "node:fs";
-import { parse } from "postcss";
+import { parse, type ChildNode, type Container, type Rule } from "postcss";
 import { describe, expect, it } from "vitest";
-import { FONT_FALLBACKS } from "./font-preference";
+import { FONT_FALLBACKS, SERIF_LATIN_RANGE, SERIF_PROSE_CSS } from "./font-preference";
 
 const initial = readFileSync("src/styles.css", "utf8");
 const deferred = readFileSync("src/ui/font-assets/faces.css", "utf8");
+const deferredSerif = readFileSync("src/ui/font-assets/serif.css", "utf8");
 const streamInitial = readFileSync("src/ui/stream/stream.css", "utf8");
 const css = parse(initial);
+const serifCss = parse(deferredSerif);
 const streamCss = parse(streamInitial);
-const mono = [".font-mono", "code", "pre", "kbd", "samp", ".state-tally > span"];
+const mono = [".font-mono", "code", "pre", "kbd", "samp", ".state-tally > span", ".cm-scroller"];
 const latin = "U+0000-00FF,U+0131,U+0152-0153,U+02BB-02BC,U+02C6,U+02DA,U+02DC,U+0304,U+0308,U+0329,U+2000-206F,U+20AC,U+2122,U+2191,U+2193,U+2212,U+2215,U+FEFF,U+FFFD";
+
+function ancestorSelectors(node: Container | ChildNode | undefined): string[] {
+  const selectors: string[] = [];
+  for (let current: Container | ChildNode | undefined = node; current; current = current.parent as Container | undefined) {
+    if (current.type === "rule") selectors.push((current as Rule).selector);
+  }
+  return selectors.reverse();
+}
+
+function autospaceSelectorChains(root: ReturnType<typeof parse>): string[] {
+  const chains: string[] = [];
+  root.walkDecls("text-autospace", decl => {
+    const chain = ancestorSelectors(decl.parent);
+    if (chain.length > 0) chains.push(chain.join(" >> "));
+  });
+  return chains;
+}
 
 function faces(source: string) {
   const result: Record<string, string>[] = [];
@@ -35,7 +54,9 @@ function properties(selector: string) {
 }
 
 it("keeps Inter variants out of code and preserves tabular digits", () => {
+  expect(properties("html")).toMatchObject({ "text-autospace": "normal" });
   expect(properties("body")).toMatchObject({
+    "text-autospace": "normal",
     "font-optical-sizing": "auto",
     "font-kerning": "normal",
     "font-synthesis": "style",
@@ -45,15 +66,84 @@ it("keeps Inter variants out of code and preserves tabular digits", () => {
   expect(properties("body")["text-rendering"]).toBeUndefined();
   for (const selector of mono) {
     expect(properties(selector)["font-feature-settings"]).toBe('"liga" 0, "calt" 0');
+    expect(properties(selector)["text-autospace"]).toBe("no-autospace");
   }
-  for (const selector of ["code", "pre", "kbd", "samp"]) {
+  for (const selector of ["code", "pre", "kbd", "samp", ".cm-scroller"]) {
     expect(properties(selector)["line-break"]).toBe("auto");
   }
   expect(properties(".state-tally > span")["font-variant-numeric"]).toBe("tabular-nums");
+  // Global html/body autospace covers all locales and chrome without redundant :lang(zh) rules.
+  // Walk full ancestor selector chains so nested rules under a :lang(zh) block cannot slip through.
+  const autospaceChains = autospaceSelectorChains(css);
+  expect(autospaceChains.length).toBeGreaterThan(0);
+  expect(autospaceChains.filter(chain => chain.includes(":lang(zh)"))).toEqual([]);
+  // Self-check that nested :lang(zh) autospace rules are detected by the chain walker.
+  const nestedSample = parse(".prose-j:lang(zh) { & :is(p, li) { text-autospace: normal; } }");
+  expect(autospaceSelectorChains(nestedSample).some(chain => chain.includes(":lang(zh)"))).toBe(true);
+});
+
+it("keeps antialiased smoothing and regular 400 prose weight across light and dark modes", () => {
+  expect(properties("body")).toMatchObject({
+    "-webkit-font-smoothing": "antialiased",
+    "-moz-osx-font-smoothing": "grayscale",
+  });
+  // No rule should override light-mode smoothing to auto (which triggers macOS CoreText CJK dilation).
+  css.walkDecls(/^(?:-webkit-font-smoothing|-moz-osx-font-smoothing)$/, decl => {
+    expect(decl.value, `${ancestorSelectors(decl.parent).join(" >> ")} ${decl.prop}`).not.toBe("auto");
+  });
+  // Keep .prose-j at 400 Regular so discrete CJK fallback fonts (e.g. PingFang SC) never snap up to 500 Medium.
+  expect(properties(".prose-j")["font-weight"]).toBe("400");
+  expect(properties(".dark .prose-j")["font-weight"]).toBeUndefined();
+  expect(properties(".prose-j strong")["font-weight"]).toBe("600");
+  expect(properties(".prose-j :is(h1, h2, h3, h4)")["font-weight"]).toBe("600");
+});
+
+it("uses integer @theme font-size tokens with paired integer line heights and tuned tracking", () => {
+  const tokens: Record<string, string> = {};
+  css.walkAtRules("theme", atRule => {
+    atRule.walkDecls(decl => {
+      if (decl.prop.startsWith("--text-")) tokens[decl.prop] = decl.value;
+    });
+  });
+  const sizeEntries = Object.entries(tokens).filter(([prop]) => !prop.includes("--", 2));
+  expect(sizeEntries.length).toBeGreaterThanOrEqual(5);
+  for (const [prop, value] of sizeEntries) {
+    // Reject fractional px tokens such as 14.5px / 12.5px / 11.5px.
+    expect(value, prop).toMatch(/^\d+px$/);
+    const size = Number.parseInt(value, 10);
+    const lh = tokens[`${prop}--line-height`];
+    expect(lh, `${prop}--line-height`).toMatch(/^calc\(\d+ \/ \d+\)$/);
+    const [, num, den] = lh!.match(/^calc\((\d+) \/ (\d+)\)$/)!;
+    expect(Number(den), `${prop}--line-height denominator`).toBe(size);
+    expect(Number(num), `${prop}--line-height numerator`).toBeGreaterThan(size);
+    expect(tokens[`${prop}--letter-spacing`], `${prop}--letter-spacing`).toBeDefined();
+  }
+  expect(tokens).toMatchObject({
+    "--text-card-title": "15px",
+    "--text-card-title--line-height": "calc(22 / 15)",
+    "--text-card-title--letter-spacing": "-.01em",
+    "--text-meta": "13px",
+    "--text-meta--line-height": "calc(20 / 13)",
+    "--text-meta--letter-spacing": "-.005em",
+    "--text-tree-row": "13px",
+    "--text-tree-row--line-height": "calc(18 / 13)",
+    "--text-tree-row--letter-spacing": "-.005em",
+    "--text-label": "12px",
+    "--text-label--line-height": "calc(16 / 12)",
+    "--text-label--letter-spacing": "0em",
+    "--text-submeta": "11px",
+    "--text-submeta--line-height": "calc(16 / 11)",
+    "--text-submeta--letter-spacing": ".01em",
+  });
+  expect(properties(".uppercase:is(.text-submeta, .text-\\[11px\\], .text-\\[10\\.5px\\])")).toMatchObject({
+    "--tw-tracking": ".06em",
+    "letter-spacing": ".06em",
+  });
 });
 
 it("lets tracking utilities override the default monospace spacing", () => {
   for (const selector of mono) {
+    expect(properties(selector)["--tw-tracking"]).toBe("normal");
     expect(properties(selector)["letter-spacing"]).toBe("normal");
     css.walkRules(rule => {
       if (!rule.selectors.includes(selector)) return;
@@ -249,6 +339,41 @@ describe("font loading", () => {
     for (const face of shipped) {
       expect(face["font-display"]).toBe("swap");
       expect(face["unicode-range"]).toBe(latin);
+      expect(face["font-family"]).not.toContain("Serif");
     }
+  });
+
+  it("isolates Source Serif 4 Variable and its metric-adjusted fallbacks off default first paint", () => {
+    expect(initial).not.toContain("Source Serif 4");
+    expect(deferred).not.toContain("Source Serif 4");
+
+    const serifFaces = faces(deferredSerif);
+    const localFallbacks = serifFaces.filter((f) => f.src.startsWith("local("));
+    const webfonts = serifFaces.filter((f) => f.src.startsWith("url("));
+    expect(webfonts).toHaveLength(2);
+    for (const style of ["normal", "italic"]) {
+      expect(webfonts).toContainEqual(expect.objectContaining({
+        "font-family": '"Source Serif 4 Variable"', "font-style": style, "font-weight": "200 900",
+        "font-display": "swap",
+        src: `url("./source-serif-4-latin-wght-${style}.woff2") format("woff2")`,
+        "unicode-range": SERIF_LATIN_RANGE,
+      }));
+      expect(existsSync(`src/ui/font-assets/source-serif-4-latin-wght-${style}.woff2`)).toBe(true);
+    }
+
+    const expectedFamilies = ['"Source Serif 4 Fallback"', '"Source Serif 4 Fallback Times"', '"Source Serif 4 Fallback DejaVu"'];
+    for (const source of [localFallbacks, faces(SERIF_PROSE_CSS)]) {
+      expect(source).toHaveLength(9);
+      expect(source.map((f) => f["font-family"])).toEqual(expect.arrayContaining(expectedFamilies));
+      for (const face of source) {
+        expect(face.src).toMatch(/^local\("[^"]+"\)(, local\("[^"]+"\))*$/);
+        expect(face["unicode-range"]).toBe(SERIF_LATIN_RANGE);
+        expect(face["line-gap-override"]).toBe("0%");
+        const scale = parseFloat(face["size-adjust"]) / 100;
+        expect(parseFloat(face["ascent-override"]) * scale).toBeCloseTo(103.6, 1);
+        expect(parseFloat(face["descent-override"]) * scale).toBeCloseTo(33.5, 1);
+      }
+    }
+    expect(propertiesIn(serifCss, ":root")["--font-literary"]).toContain('"Source Serif 4 Variable"');
   });
 });

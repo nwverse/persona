@@ -47,6 +47,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -157,7 +158,7 @@ func admissionMarkWorking(s *Service, machine string, sessionIDs ...string) {
 	for _, id := range sessionIDs {
 		rows = append(rows, proto.Session{SessionID: id, Status: proto.StatusWorking, State: proto.StateWorking})
 	}
-	s.fleetKeepPrevious(machine, rows)
+	keepRows(s, machine, rows)
 }
 
 // admissionDirTask builds one open, supervised task of direction with a linked agent.
@@ -205,7 +206,7 @@ func admissionFleet(s *Service, machine string, rows ...fleetRow) {
 		}
 		list = append(list, proto.Session{SessionID: r.id, Status: status, Launcher: r.launcher})
 	}
-	s.fleetKeepPrevious(machine, list)
+	keepRows(s, machine, list)
 }
 
 // runningTask puts an open task of direction with one linked agent into the todo book.
@@ -1819,7 +1820,6 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 	}
 	e.f.ownModels = true
 	e.f.mu.Unlock()
-
 	todo, err := e.s.createTaskTodo(ctx, "Fix auth token refresh race", "Investigate and fix the refresh race.", "m1", "", "")
 	mustDo(t, err)
 	brief, err := e.s.tbriefs.Create(ctx, e.s, briefs.BriefRecord{
@@ -1845,7 +1845,6 @@ func setupHandoffFixture(t *testing.T, store Store, srcLauncher, srcAgent, srcPe
 		srcSess.UpdatedAt = time.Now().UTC()
 	}
 	e.sessions("box", srcSess)
-
 	e.f.mu.Lock()
 	e.f.nodes = map[string]nodeAnswer{
 		DeviceSessionItems: func(_ string, _ json.RawMessage) (any, error) {
@@ -2325,9 +2324,9 @@ func decodeTodoWithImages(t *testing.T, raw []byte) todoWithImages {
 
 const importPath = "/api/v1/todos/import/reminders"
 
-func importBatch(t *testing.T, e *todoEnv, body string) ImportResult {
+func importBatch(t *testing.T, e *todoEnv, body string) modapi.ReminderImportResult {
 	t.Helper()
-	var res ImportResult
+	var res modapi.ReminderImportResult
 	if err := json.Unmarshal(e.must("POST", importPath, body).Body.Bytes(), &res); err != nil {
 		t.Fatal(err)
 	}

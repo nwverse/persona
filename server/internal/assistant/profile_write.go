@@ -157,7 +157,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 	resets := settings.UILabResets(raw, uiLabs, in.ExpectedUILabs)
 	if (in.Permission != nil || in.Prompt.Saved(promptprofile.WorkGuideKey) || in.Prompt.Saved(promptprofile.RuntimeSlimKey) || in.Topics.Saved(topics.ContextKey) || in.Topics.Saved(topics.AutoKey) ||
 		in.AutoApproveReversible != nil || fields.Has(daemonalert.ProfileField) ||
-		in.UsageOutcomes.Saved() || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.Knowledge.Saved() || in.AgentMemorySearch != nil || in.ToolBudgets.Sent() ||
+		in.UsageOutcomes.Saved() || in.AgentNotesDispatch != nil || in.AgentNotesDispatchBytes != nil || in.Knowledge.Saved() || in.AgentMemorySearch != nil || in.AgentMemoryCrossProject != nil || in.ToolBudgets.Sent() ||
 		in.RestartAutoResume != nil || in.TasksKernel != nil || jsonHasKey(raw, "tasks_kernel") ||
 		in.TodosV2AutoSeen != "" || in.TodosV2PendingReviewSLAHours != nil ||
 		in.TodosV2CanWaitSLAHours != nil || in.TodosV2FoldChildren != nil ||
@@ -747,6 +747,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 		settings.ApplyOptionalBools(
 			settings.CopyBool(&v.AgentNotesDispatch, in.AgentNotesDispatch),
+			settings.CopyBool(&v.AgentMemoryCrossProject, in.AgentMemoryCrossProject),
 			settings.CopyBool(&v.AgentMemorySearch, in.AgentMemorySearch),
 		)
 		if in.AgentNotesDispatchBytes != nil {
@@ -784,7 +785,7 @@ func (s *Service) putSettings(w http.ResponseWriter, r *http.Request) {
 			v.Lists.SetOrder(conversationOrder)
 		}
 		if tr, err := v.Groups.Edit(ctx, write, in.Groups.SavedGroups() != nil, conversationGroups, tagFiltersWritten, conversationTagFilters, func(prev, next []assistantwire.ConversationGroup, records convtags.Records) (convtags.ResidentTransition, error) {
-			return s.syncResidentsInMemory(ctx, v, prev, next, records, records, nil)
+			return s.syncResidentsInMemory(ctx, v, prev, next, records, records, nil, settings.GuardedReader(write))
 		}); err != nil {
 			return err
 		} else {
