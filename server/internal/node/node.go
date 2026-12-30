@@ -46,9 +46,11 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	termherdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
@@ -59,6 +61,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/machineops"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -108,7 +111,7 @@ type Node struct {
 	runtimeUsage             runtimeUsageReports
 	runtimeItemsFlights      runtimeItemsFlightGroup
 	runtimeUserInputsFlights runtimeUserInputsFlightGroup
-	runtimeBackfillGate      runtimeReadGate // yields bulk runtime backfills to foreground reads/watches (runtimeunlisted.go)
+	runtimeBackfillGate      runtimereg.ReadGate // yields bulk runtime backfills to foreground reads/watches (runtimeunlisted.go)
 	// usageDirs resolves the directories the usage names, while this connection's manager keeps them (usage_dirs.go).
 	usageDirs usageDirsOn
 
@@ -267,7 +270,6 @@ type Node struct {
 	claudeStartDir atomic.Pointer[string]
 
 	mu      sync.Mutex
-	titleMu sync.Mutex // orders the custom-title lines renames write (rename.go retitle)
 	deltaMu sync.Mutex // orders the session.delta sends (emitDelta, flushPartial)
 	state   *stateFile
 	files   map[string]*transcript.File // session id -> parsed transcript
@@ -284,13 +286,6 @@ type Node struct {
 	senders            senderIndex           // the sending calls in this disk's transcripts (senders.go)
 	projectDirectories projectDirectoryCache // directory entries shared by session discovery and the usage sweep
 	dirProbes          localpath.Probes      // bounded availability probes for Claude and Antigravity directories
-	// claudeSearchDirsMemo memoizes claudeSessionSearchDirs, the pid-miss fan-out root list, for a short window: an agent
-	// poll resolves it once per pid, so without the memo a fleet burst re-probes every root for every pid (#27051).
-	// Keyed by the process-scan generation and invalidated by hub config edits; the TTL bounds state/FS changes.
-	claudeSearchDirsMu    sync.Mutex
-	claudeSearchDirsAt    time.Time
-	claudeSearchDirsGen   uint64
-	claudeSearchDirsCache *mcpcatalog.SessionFileIndex
 	// liveClaudeScans counts liveClaudes calls, each a glob+stat+proc scan of every sessions/*.json directory.
 	liveClaudeScans atomic.Int64
 	listPush        listPush // the list pushes sends ask for, one build at a time (notifySessionsSoon)
@@ -363,7 +358,7 @@ type Node struct {
 	agyQueues        agy.QueueBook                      // busy agy pane -> queued follow-up prompts and screen previews (agyqueue.go)
 	events           *herdrEvents                       // herdr's event stream (herdrevents.go)
 	hostSig          map[string]*watcherSignals         // change signals of the registered watcher hosts, by host kind (herdrevents.go)
-	cdirs            *claudeDirs                        // Claude Code config directories in use (claudedirs.go)
+	claudeDirs       *machineops.ClaudeDirs             // Claude config directories, blocked Agent folders and process scan (machineops)
 	cfiles           claudeFiles                        // every claude's sessions/<pid>.json as last parsed (claudefiles.go)
 	agySnapshots     *lru[string, *agyPaneSnapshot]
 	agySnapshotBytes int64
@@ -391,18 +386,19 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
-	takeovers       codexTakeovers
-	claudeTakeovers claudeTakeovers
-	usageWin        usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
-	machineID       string
-	channelStarts   channelStartBook  // receipts for plugin-channel first turns
-	echoes          echoLog           // sends tied to their transcript lines (echo.go)
-	goalSync        codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
-	withdraws       withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
-	cx              codexCards        // Codex questions and approvals listed to the hub (codexask.go)
-	kept            map[string]bool   // sessions always listed (node.configure keep_sessions)
-	forked          map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
+	oldCache         map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
+	takeovers        codexTakeovers
+	claudeTakeovers  claudeTakeovers
+	usageWindowsOnce sync.Once
+	usageWindows     *orchestrator.Windows // subscription rate-limit windows (agentexec/usagequota, #2432)
+	machineID        string
+	channelStarts    channelStartBook  // receipts for plugin-channel first turns
+	echoes           echoLog           // sends tied to their transcript lines (echo.go)
+	goalSync         codexGoalSyncBook // one pause/resume attempt per task wait generation (codex_goal_sync.go)
+	withdraws        withdrawState     // messages Claude Code took back before answering them (withdrawn.go)
+	cx               codexCards        // Codex questions and approvals listed to the hub (codexask.go)
+	kept             map[string]bool   // sessions always listed (node.configure keep_sessions)
+	forked           map[string]bool   // sessions "Branch to new chat" made (fork.go): listed however short they are
 	// forked background supervision round session id -> base supervisor id (assistant_round.go)
 	// ccPlugins: Persona's Claude Code plugin in the sessions outside Persona's terminals that loaded it (ccplugin.go).
 	ccPlugins ccPluginRegistry
@@ -559,17 +555,12 @@ type Node struct {
 	larkCfgTransport     uint64
 	larkCfgTransportLive bool
 	larkCfgTransportSeen bool
-	larkAllowed          map[string]bool
+	gateAlways           larkgate.Always // what "Always allow in this session" covers
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
-	// gp is the proxy that adds the gates' credentials, made at its first use (gateproxy.go, #1317).
-	gp *gateProxy
-	// lark-cli (larkcligate.go): each command's risk level as lark-cli reported it, where the binary is, and the login
-	// shell's PATH directories (larkLoginPATH, trustedPATH).
-	larkRisks    map[string]string
-	larkCLIPaths map[string]string
-	larkPATH     []string
-	larkPATHAt   time.Time
+	// gateProxies has the proxy that adds the gates' credentials when no keeper does (gateOwner, #1317).
+	gateProxies larkgate.Gates
+	larkKnown   larkgate.CLI // what this connection learned about lark-cli (larkCLI)
 
 	// assistantPrepared keeps each assistant directory's last prepare state (clicall.go).
 	assistantPrepared map[string]assistantPrepareState
@@ -583,8 +574,6 @@ type Node struct {
 
 	// agentFilters: the extensions' filters of sessions kept out of the list (node.configure, agentfilters.go)
 	agentFilters []proto.AgentFilter
-	// agentDirsBlocked: the patterns of the Agent folder rules that block (node.configure agent_dirs_blocked, agentdirs.go)
-	agentDirsBlocked []string
 	// herdrBlocked owns the blocked named-session list and remembered session IDs (termhost/herdr).
 	herdrBlocked termherdr.BlockedState
 
@@ -742,11 +731,11 @@ func New(version string, args ...any) (*Node, error) {
 		allowTempCodexHomes: os.Getenv("PERSONA_NODE_E2E_ALLOW_TEMP_CODEX_HOMES") == "1",
 		claudeTiming:        claude.DefaultPaneTiming(),
 		codexPaste:          codexstart.DefaultPasteTiming(),
-		cdirs:               newClaudeDirs(),
 		hooks:               newHookTurns(),
 		codices:             newCodexRegistry(),
 		runtimes:            newRuntimeRegistry(),
 	}
+	n.claudeDirs = machineops.NewClaudeDirs(claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, claudeDirHost{n: n}, machineops.HostProcessSource{})
 	n.initFileEngines()
 	n.boot.node, n.boot.host = time.Now().UTC(), sysmon.BootTime()
 	// The screen-share module's per-node media service (live video, Phone Screen, RFB login). The host reads n's mux,
@@ -879,9 +868,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.sessionConfigReady = make(chan struct{})
 	n.assistantConfigReady = make(chan struct{})
 	n.sessionListingPending.Store(true)
-	n.usageWin.mu.Lock()
-	n.usageWin.awaitingConfig = true
-	n.usageWin.mu.Unlock()
+	n.quotaWindows().AwaitConfig()
 	n.mu.Lock()
 	n.gateClosedSince, n.gateDropLogAt, n.gateDropCount, n.gateLoggedDrop = time.Now(), time.Time{}, 0, false
 	n.mu.Unlock()
@@ -955,7 +942,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.reload.peer(n.peer, nil)
 	// Existing runners can call their gate before the first new session starts.
 	// Bind once here so an old callback cannot switch a resident proxy back.
-	defer n.gates().cur.Bind(n).Release()
+	defer n.gates().Serve(gateHost{n})()
 	n.filesService().WatchStart(ctx, func(c any) { _ = n.peer.Notify(methodFsChanged, c) })
 	defer n.filesService().WatchClose()
 	if local != nil {
@@ -963,7 +950,6 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 		n.runtimes = local.runtime.reg
 	}
 
-	n.cdirs.report = func(dirs []string) { _ = n.peer.Notify("claude.dirs", map[string]any{"dirs": dirs}) }
 	go n.watchClaudePlugin(ctx) // claudeplugin.go
 	n.engRep.extraKick = make(chan struct{}, 1)
 	go n.watchEngineReports(ctx) // orcaengine.go
@@ -1009,7 +995,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	}
 	go n.meterUsage(ctx, n.stateReady)
 	go n.backfillUsage(ctx, n.stateReady) // the days before the hub's history, once (usage_backfill.go)
-	go n.runUsageWindows(ctx)
+	go n.quotaWindows().Run(ctx)
 	go n.sampleMetrics(ctx)
 	go nodeerrors.Run(ctx, n.peer) // its own error reports, to the manager (nodeerrors.Report)
 	go n.watchPorts(ctx)
@@ -1964,7 +1950,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if pane, a, held := n.agyOpenCall(method, targetSID); held { // a leased route never drives what a terminal agy has open
 			return n.agyHeldCall(ctx, method, targetSID, pane, a, params, paneMessage{Text: p.Text, Images: p.Images, Source: p.MessageSource})
 		}
-		cleanParams := cleanRuntimeRouteParams(params, targetSID)
+		cleanParams := sessionexec.CleanRuntimeParams(params, targetSID)
 		if err := n.switchNowElsewhere(method, targetSID, cleanParams); err != nil {
 			return nil, err
 		}
@@ -2272,13 +2258,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.setCursorDefaultPermissionMode(*c.CursorDefaultPermissionMode)
 		}
 		if c.ClaudeDirsBlocked != nil {
-			n.setBlockedClaudeDirs(*c.ClaudeDirsBlocked)
+			n.claudeDirsOwner().SetBlockedClaude(*c.ClaudeDirsBlocked)
 		}
 		if c.ClaudeDirs != nil || ((c.HubFeatures == nil || c.MachineID != "") &&
 			c.Keep == nil && c.AgyIdleCompaction == nil && c.PendingInteractionSessions == nil &&
 			c.BotmuxOwnerUnionID == nil && c.ManagerFeatures == nil && c.CodexDirsBlocked == nil && !providersPresent &&
 			c.CursorHistory == nil && c.CursorACP == nil && c.CursorDefaultPermissionMode == nil && c.NextSuggestions == nil && len(c.LegacyCursorAssistant) == 0) { // partial updates leave the directories
-			n.setKnownClaudeDirsWithExplicit(c.ClaudeDirs, c.ClaudeConfigDirs)
+			n.claudeDirsOwner().SetKnown(c.ClaudeDirs, c.ClaudeConfigDirs)
 		}
 		if c.CodexDirsBlocked != nil {
 			n.setBlockedCodexDirs(*c.CodexDirsBlocked)
@@ -2324,23 +2310,21 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			n.applyGlobalHooks(*c.ClaudeGlobalHooks)
 		}
 		if c.UsageWindows != nil && !*c.UsageWindows { // stop collection before changing provider opt-outs
-			n.setUsageWindows(false)
+			n.quotaWindows().SetEnabled(false)
 		}
 		if disabledProviders != nil {
-			n.setUsageWindowsDisabledProviders(disabledProviders)
+			n.quotaWindows().SetDisabledProviders(disabledProviders)
 		} else if usageConfigWithoutValues {
-			n.usageWin.mu.Lock()
-			n.usageWin.awaitingConfig = false
-			n.usageWin.mu.Unlock()
+			n.quotaWindows().ConfigReady()
 		}
 		if c.UsageWindows != nil && *c.UsageWindows {
-			n.setUsageWindows(true)
+			n.quotaWindows().SetEnabled(true)
 		}
 		if c.AgentFilters != nil {
 			n.setAgentFilters(*c.AgentFilters)
 		}
 		if c.AgentDirsBlocked != nil {
-			n.setBlockedAgentDirs(*c.AgentDirsBlocked)
+			n.claudeDirsOwner().SetBlockedAgent(*c.AgentDirsBlocked)
 		}
 		if c.HerdrSessionsBlocked != nil {
 			n.setBlockedHerdrSessions(*c.HerdrSessionsBlocked)
@@ -2398,9 +2382,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			}
 			n.mu.Unlock()
 		}
-		return map[string]any{"claude_dirs": n.claudeConfigDirs()}, nil
-	case "usage.windows": // subscription rate-limit windows collected on this computer (usagewindows.go, #2432)
-		return n.usageSnapshot(), nil
+		return map[string]any{"claude_dirs": n.claudeDirsOwner().ConfigDirs()}, nil
+	case "usage.windows": // subscription rate-limit windows collected on this computer (#2432)
+		return n.quotaWindows().Snapshot(), nil
 	case "launchers.list":
 		if p.Source == proto.ExternalLauncherSource {
 			return n.externalLauncherList(ctx, p.Refresh)
@@ -2634,7 +2618,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if known {
 				return map[string]any{"session_id": p.NewSessionID, "existed": true}, nil
 			}
-			sctx = withNewID(sctx, p.NewSessionID)
+			sctx = sessionassistant.WithNewID(sctx, p.NewSessionID)
 		}
 		if p.Guest != nil {
 			if p.SessionID != "" {
@@ -2658,16 +2642,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		_ = json.Unmarshal(params, &opts)
 		sctx = compactbeforeinput.WithExplicit(sctx, opts.CompactIfFull)
 		if p.ModelSource.Role != "" && !n.isAssistantSession(p.SessionID) {
-			n.state.update(p.SessionID, func(st *sessionState) bool {
-				st.ModelSource = p.ModelSource.Safe()
-				return true
-			})
+			n.state.recordSendSource(p.SessionID, p.ModelSource)
 		}
 		if !nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID) {
-			sctx = withClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
+			sctx = runtimeextras.WithClientMsgID(sctx, opts.ClientMsgID) // a runtime's message goes under it (assistant_runtime.go)
 		}
 		sctx = runtimeextras.WithAgyMigrateAuthMode(runtimeextras.WithOnceID(sctx, opts.OnceID), params)
-		sctx = nodekit.WithStartOpID(withSupervisionDelivery(sctx, p.MessageSource), p.OpID)
+		sctx = nodekit.WithStartOpID(sessionassistant.WithSource(sctx, p.MessageSource), p.OpID)
 		if p.ContentTaint.Active() || p.ClearContentTaint {
 			ct, clr := p.ContentTaint.Clone(), p.ClearContentTaint && nodekit.ClearContentTaintExact(params)
 			if pre := cmp.Or(p.SessionID, p.NewSessionID); pre != "" {
@@ -2838,10 +2819,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if p.ModelSource.Role != "" {
 			isAssistant, assistantCwd = n.assistantSessionRoute(p.SessionID, nil)
 			if !isAssistant {
-				n.state.update(p.SessionID, func(st *sessionState) bool {
-					st.ModelSource = p.ModelSource.Safe()
-					return true
-				})
+				n.state.recordSendSource(p.SessionID, p.ModelSource)
 			}
 		}
 		if cause := n.stopCause(p.SessionID); strings.HasPrefix(opts.ClientMsgID, "model-retry:") && cause != "" && !cause.AllowsSupervisorResume() {
@@ -2861,9 +2839,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, echoUnconfirmed()
 			}
 		}
-		ctx = context.WithValue(ctx, sendTraceKey{}, opts.ClientMsgID)
+		ctx = sessionexec.WithSendTrace(ctx, opts.ClientMsgID)
 		ctx = telemetry.WithNodeSend(ctx, telemetry.BeginNodeSend(n.logf, proto.SendTraceID(opts.ClientMsgID), rpc.CallerTrace(ctx))) // message.node, whichever way it goes
-		ctx = withSupervisionDelivery(ctx, p.MessageSource)
+		ctx = sessionassistant.WithSource(ctx, p.MessageSource)
 		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
 		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession}, opts.RelayFromMachine)
 		ctx, waits := claude.WithComputerWait(ctx) // claudebg.go: an outside Claude took it behind a dialog
@@ -2879,7 +2857,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		clearTaint := !p.ContentTaint.Active() && ((p.ClearContentTaint && nodekit.ClearContentTaintExact(params)) || (owner != nil && nodekit.IsCleanOwnerText(p.Text)))
 		interject := opts.Steer || p.Interject || a2aPriorityFrom(ctx).Interrupt
 		if p.Steer != nil {
-			ctx = withRuntimeInterject(ctx, interject)
+			ctx = sessionassistant.WithInterject(ctx, interject)
 		}
 		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID)
 		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
@@ -2906,7 +2884,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 					n.setSessionCategories(p.SessionID, p.Categories, p.CategoriesUnknown)
 					msgCtx := ctx
 					if !syntheticSegment {
-						msgCtx = withClientMsgID(msgCtx, opts.ClientMsgID)
+						msgCtx = runtimeextras.WithClientMsgID(msgCtx, opts.ClientMsgID)
 						if p.RecoverOwnerInput && p.MessageSource == nil && opts.OnceID == "" {
 							msgCtx = context.WithValue(msgCtx, tuiOwnerInputKey{}, opts.ClientMsgID)
 							msgCtx = context.WithValue(msgCtx, tuiHubTimeKey{}, p.HubInputAt)
@@ -3472,7 +3450,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		list, err := n.getGrokSettings()
 		return map[string]any{"settings": list}, err
 	case "claude.dirs.list": // every config directory the node knows, blocked ones too (claudedirs.go)
-		return map[string]any{"dirs": n.listClaudeDirs()}, nil
+		return map[string]any{"dirs": n.claudeDirsOwner().ListDirs()}, nil
 	case "claude.settings", "claude.settings.set":
 		var a struct {
 			Key    string `json:"key"`
@@ -4113,7 +4091,7 @@ func (n *Node) privateChat(id string) focusbox.Client {
 			if !codexDesktopChat(codexSource{home: src.home, thread: src.thread, path: rolloutPath(src.home, src.thread)}) {
 				return ""
 			}
-			return codexDesktopQueueCLI(src.home)
+			return codexdesktop.CodexDesktopQueueCLI(src.home)
 		},
 			func(ctx context.Context) bool { return n.codexDesktopQueuePaused(ctx, src) },
 			func(ctx context.Context, cli string) (focusbox.Call, func(), error) {

@@ -72,9 +72,8 @@ var movedClusters = []struct {
 	// callers. Those five file names are the old stems and stay, so only the 82 moved exports are locked.
 	{"node", "node/assistantrecovery", nil, nil},
 	// The Codex queue extraction (#32591): the queue cache/edit/send-now and native queue rules. The root keeps the
-	// same-stem adapters codex_queue_cache.go, codex_queue_edit.go, codex_queue_sendnow.go, codex_native_queue.go and
-	// codex_desktop_native_queue.go (plus codex_registry.go and codex_remote.go as callers); the package's exports are
-	// the moved cluster and are absent from the root.
+	// same-stem adapters codex_queue_cache.go and codex_native_queue.go (plus codex_registry.go and codex_remote.go as
+	// callers); the package's exports are the moved cluster and are absent from the root.
 	{"node", "node/codexqueue", nil, nil},
 	// The local-extension coarse domain (W8-1b #33387) absorbs the former node/mcpcatalog micro-package whole
 	// (CacheKey/Query/Snapshots and the prepare/evict/clear path) and the former node/memoryselect micro-package
@@ -146,13 +145,13 @@ var movedClusters = []struct {
 	// The session-execution / runner-handover split (#33560): routes, queues, deliveries, receipt and stream types and
 	// the runner constructors moved to internal/node/sessionexec (W10-2g #33387, from the former top-level
 	// internal/sessionexec). Eighteen node-root files import it
-	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go, gateproxy.go and the route_* files). The root
+	// (assistant_runner.go, runner_handover.go, node.go, node_methods.go and the route_* files). The root
 	// keeps its own Admission request descriptor in node_methods.go:28, a separate root-side admission type, so
 	// Admission is in autoScanNameSkip; every other immediate export is auto-checked.
 	{"node", "node/sessionexec", nil, nil},
 	// The Wave-4 Lark gateway extraction (#34265, #33387) moved thirteen root files into the sibling
 	// internal/larkgate, now internal/node/larkgate after W10-2c. The root keeps the larkgate.go entry plus the
-	// shim/seam/edit/env/host-method/message-preview/refresh/usage files and larkcli_runtime.go, so the broad
+	// edit/env/host-method/refresh files, gateproxy.go (the *Node side of the gate proxy) and larkcli_runtime.go, so the broad
 	// larkgate_ stem is unsafe; each exact moved basename is a prefix and the 375 exported names are additionally
 	// auto-checked.
 	{"node", "node/larkgate", []string{"larkcli_flags_generated.go", "larkcligate.go", "lark_family.go",

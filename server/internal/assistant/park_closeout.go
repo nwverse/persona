@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -262,9 +263,9 @@ func (s *Service) backfillCloseout(ctx context.Context, t Todo, lists machineSes
 	b.mu.Unlock()
 	// Reuse this sweep's reachable inventory; admission still rechecks current-turn identity before the write CAS.
 	if s.parkCloseout(ctx, t, agents[0], now) {
-		if e, ok := s.turnOf(ctx, t.ID); ok && e.Machine == agents[0].MachineID &&
+		if e, ok, _ := s.tasks.turns.Lookup(ctx, t.ID); ok && e.Machine == agents[0].MachineID &&
 			e.Session == agents[0].SessionID && e.Rev == agents[0].Rev && e.Signal != nil && e.Signal.Kind == sigIdle {
-			s.turnsTold(ctx, []superviseSignal{{Todo: t.ID, Kind: sigIdle, Key: e.Signal.Key}})
+			s.tasks.turns.RememberTold(ctx, turnReceipts([]superviseSignal{{Todo: t.ID, Kind: sigIdle, Key: e.Signal.Key}}), turns.Batch{})
 		}
 		b.mu.Lock()
 		for key, g := range b.pending {
@@ -428,7 +429,7 @@ func (s *Service) parkCloseout(ctx context.Context, t Todo, c proto.Session, now
 	if t.hasTaskRuntime() {
 		p, ok = runtimeCloseoutPark(t, now)
 	} else {
-		_, reply := s.triageRead(ctx, c.MachineID, c)
+		_, reply, _ := s.triageRead(ctx, c.MachineID, c)
 		if reply == "" {
 			reply = c.LastText
 		}
@@ -635,7 +636,7 @@ func (s *Service) backfillStoppedWait(ctx context.Context, t Todo, agents []prot
 	if (t.Phase != assistantwire.TaskPhaseWorking && t.Phase != assistantwire.TaskPhaseReviewing) || !primary.UpdatedAt.After(t.runtimeAt) {
 		return t, false
 	}
-	_, reply := s.triageRead(ctx, primary.MachineID, primary)
+	_, reply, _ := s.triageRead(ctx, primary.MachineID, primary)
 	if reply == "" {
 		reply = primary.LastText
 	}

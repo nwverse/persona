@@ -1416,7 +1416,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		answer, queued := s.reportLater(ctx, t, machine, session, text, evidence, byMode, now)
 		if queued {
 			s.clearSpawnedDone(machine, session)
-			if !strings.HasPrefix(answer, "Nobody receives this:") {
+			if !strings.HasPrefix(answer, "Nobody receives this:") && phase == assistantwire.TaskPhaseWaiting && a.Wait != nil {
 				s.syncSupervisorReportCloseout(ctx, machine, session, a.Kind, fullReport, evidence, a.PR, phase, a.Wait, now)
 			}
 			return answer + receipt, nil
@@ -1569,7 +1569,8 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	}
 	noted := s.noteProgress(ctx, t.ID, progress)
 	// Suppressing a wake must still allow the report to update the ledger and feed.
-	if !s.turnSignalSuppressed(ctx, g) && !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
+	_, signalDealt := s.tasks.turns.SignalNotice(ctx, turnSaid(g), g.queuedCopy)
+	if !signalDealt && !s.deliverReportingReport(ctx, t, g) && s.supervisionAllowed(ctx, g) && !s.reporterStopped(ctx, t.Origin) {
 		if ctx.Value(queuedReportDeliveryKey{}) != nil && g.level() != supervisionInfo {
 			if !s.signalReplacing(nil, g) && !s.supervisePendingDurably([]superviseSignal{g}) {
 				s.supervise.mu.Lock()

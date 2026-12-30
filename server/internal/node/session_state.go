@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compaction/discussion"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -1388,7 +1389,7 @@ func (s *stateFile) codexAssistantCwds() map[string]string {
 	defer s.mu.Unlock()
 	cwds := map[string]string{}
 	for id, v := range s.Sessions {
-		if validID(id) && (v.Cwd != "" || canRestoreCodexAssistant(v)) {
+		if validID(id) && (v.Cwd != "" || v.canRestoreCodexAssistant()) {
 			cwds[id] = v.Cwd
 		}
 	}
@@ -2061,54 +2062,37 @@ func (s *stateFile) provisionalGuestRoom(id string) string {
 	return s.provisionalGuestRooms.Get(id)
 }
 
-// revokeGuest permanently revokes guest session id in memory and persists a fail-closed empty-tools record
-// when persisted guest state existed, preventing aborted/escalated/deleted guest sessions from losing isolation.
-func (s *stateFile) revokeGuest(id, kind string) {
-	s.revokeGuestWithCwd(id, kind, "")
+// guestRevocation is the explicit evidence for revoking a guest session. A
+// nil pointer is an ordinary removal (abandoning an unstarted launch or
+// deleting a non-guest record), which must not invent guest state or stamp a
+// new start time.
+type guestRevocation struct {
+	kind string
+	cwd  string
 }
 
-func (s *stateFile) revokeGuestWithCwd(id, kind, cwd string) {
-	if s == nil || id == "" {
-		return
-	}
-	s.persistMu.Lock()
-	defer s.persistMu.Unlock()
-	s.mu.Lock()
-	old := s.Sessions[id]
-	prevRev := s.revokedGuests[id]
-	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms.Take(id)))
-	old = s.dropLocked(id)
-	effectiveKind := record.SpecificGuestKind(kind, old.GuestKind, prevRev.kind)
-	tombstoneKind := cmp.Or(effectiveKind, "revoked")
-	effectiveCwd := cmp.Or(strings.TrimSpace(cwd), strings.TrimSpace(old.Cwd), strings.TrimSpace(prevRev.cwd))
-	if s.revokedGuests == nil {
-		s.revokedGuests = map[string]revokedGuest{}
-	}
-	s.revokedGuests[id] = revokedGuest{kind: tombstoneKind, cwd: effectiveCwd}
-	if roomID != "" {
-		if s.revokedGuestRooms == nil {
-			s.revokedGuestRooms = map[string]revokedGuest{}
-		}
-		prevRoom := s.revokedGuestRooms[roomID]
-		s.revokedGuestRooms[roomID] = revokedGuest{kind: cmp.Or(record.SpecificGuestKind(prevRoom.kind, effectiveKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, effectiveCwd)}
-	}
-	persist := s.persist
-	s.mu.Unlock()
-	if persist != nil {
-		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
-		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
-		old.Cwd = cmp.Or(old.Cwd, effectiveCwd)
-		if old.StartedAt.IsZero() {
-			old.StartedAt = time.Now().UTC()
-		}
-		persist(id, old)
-	}
+// RevokeGuest permanently revokes guest session id in memory and persists a
+// fail-closed empty-tools record when a persisted record or explicit
+// revocation evidence exists, preventing aborted/escalated/deleted guest
+// sessions from losing isolation. Empty kind and cwd are still explicit
+// revocation evidence: the row is tombstoned and a missing row is sent too.
+func (s *stateFile) RevokeGuest(id, kind, cwd string) {
+	s.removeSession(id, &guestRevocation{kind: kind, cwd: cwd})
 }
 
-// delete removes session id from in-memory state (used when permanently deleting or aborting a guest meeting room).
-// When the session carried any guest state (Guest, GuestKind, or GuestRoomID), it is recorded as revoked in memory
-// and persisted with empty tools and a non-empty tombstone kind so subsequent RPCs and restarts stay fail-closed.
-func (s *stateFile) delete(id string) {
+// abandonStart drops the record of a start that never became a delivered
+// session, without treating it as a guest revocation.
+func (s *stateFile) abandonStart(id string) {
+	s.removeSession(id, nil)
+}
+
+// removeSession is the single deletion implementation for explicit guest
+// revocation, abandoning a start and ordinary session deletion. The row is
+// dropped and the revocation book updated inside one persistMu→mu critical
+// section, so a new start cannot claim the id between the drop and the
+// tombstone book update. The pending taint/boundary books and the provisional
+// room of other ids are left untouched.
+func (s *stateFile) removeSession(id string, revoke *guestRevocation) {
 	if s == nil || id == "" {
 		return
 	}
@@ -2119,10 +2103,15 @@ func (s *stateFile) delete(id string) {
 	prevRev := s.revokedGuests[id]
 	roomID := cmp.Or(strings.TrimSpace(old.GuestRoomID), strings.TrimSpace(s.provisionalGuestRooms.Take(id)))
 	old = s.dropLocked(id)
-	wasGuest := (had && (old.Guest != nil || old.GuestKind != "" || old.GuestRoomID != "")) || roomID != ""
-	effKind := record.SpecificGuestKind(old.GuestKind, prevRev.kind)
-	tombstoneKind := cmp.Or(effKind, "revoked")
-	effectiveCwd := cmp.Or(strings.TrimSpace(old.Cwd), strings.TrimSpace(prevRev.cwd))
+	wasGuest := revoke != nil || (had && (old.Guest != nil || old.GuestKind != "" || old.GuestRoomID != "")) || roomID != ""
+	explicit := revoke != nil
+	explicitKind, explicitCwd := "", ""
+	if revoke != nil {
+		explicitKind, explicitCwd = revoke.kind, revoke.cwd
+	}
+	effectiveKind := record.GuestRevocationKind(explicit, explicitKind, old.GuestKind, prevRev.kind)
+	tombstoneKind := cmp.Or(effectiveKind, "revoked")
+	effectiveCwd := record.GuestRevocationCwd(explicit, explicitCwd, old.Cwd, prevRev.cwd)
 	if wasGuest {
 		if s.revokedGuests == nil {
 			s.revokedGuests = map[string]revokedGuest{}
@@ -2133,7 +2122,10 @@ func (s *stateFile) delete(id string) {
 				s.revokedGuestRooms = map[string]revokedGuest{}
 			}
 			prevRoom := s.revokedGuestRooms[roomID]
-			s.revokedGuestRooms[roomID] = revokedGuest{kind: cmp.Or(record.SpecificGuestKind(prevRoom.kind, effKind), guestMeeting), cwd: cmp.Or(prevRoom.cwd, effectiveCwd)}
+			s.revokedGuestRooms[roomID] = revokedGuest{
+				kind: record.GuestRevocationRoomKind(prevRoom.kind, effectiveKind),
+				cwd:  cmp.Or(prevRoom.cwd, effectiveCwd),
+			}
 		}
 	}
 	persist, onDelete := s.persist, s.onDelete
@@ -2142,10 +2134,40 @@ func (s *stateFile) delete(id string) {
 		old.Guest, old.GuestKind, old.GuestRoomID = []string{}, tombstoneKind, ""
 		old.RevokedGuestRoomID = cmp.Or(roomID, strings.TrimSpace(old.RevokedGuestRoomID))
 		old.Cwd = cmp.Or(old.Cwd, effectiveCwd)
+		// Only an explicit revocation stamps a missing/zero-time row; ordinary
+		// deletion never backfills a start time, even for a guest row.
+		if record.ShouldStampStartedAt(explicit, old.StartedAt.IsZero()) {
+			old.StartedAt = time.Now().UTC()
+		}
 		persist(id, old)
 	} else if !wasGuest && onDelete != nil {
 		onDelete(id)
 	}
+}
+
+// reuseCodexDirectory fills an empty Codex assistant directory only while the
+// row still carries the identity the offline evidence was gathered for. The
+// manager pointer is compared by identity, so a new pointer holding the same
+// text still counts as a manager change; the three creation/incarnation ids
+// must match as well. Any conflict leaves the row untouched and returns "".
+// A directory already equal to cwd is returned without a write.
+func (s *stateFile) reuseCodexDirectory(id, cwd, creation, incarnation, todo string, manager *string, current func() *string) (resolved string) {
+	s.update(id, func(v *sessionState) bool {
+		if current() != manager || !v.canRestoreCodexAssistant() ||
+			v.CreationID != creation || v.Incarnation != incarnation || v.TodoCreationID != todo {
+			return false
+		}
+		if v.Cwd != "" {
+			if v.Cwd == cwd {
+				resolved = cwd
+			}
+			return false
+		}
+		v.Cwd = cwd
+		resolved = cwd
+		return true
+	})
+	return resolved
 }
 
 // ---- compaction, idle and context-recovery operations (#33387) ----
@@ -2912,6 +2934,18 @@ func (s *stateFile) forkRuntimeAssistant(id string, from forkSource, launcher, c
 	s.put(id, v)
 }
 
+// forkRound records a background supervision round's branch of base, which keeps the assistant's identity.
+func (s *stateFile) forkRound(id, base string, from forkSource, opening *record.OpeningRecord, at time.Time) {
+	from.dispatch = false
+	v := forkBase(from, forkLimits{})
+	v.Origin, v.OriginKnown, v.ConfigDir = from.origin, from.known, from.config
+	v.SupervisionInstructions, v.SupervisionRole, v.StyleInstructions = from.supervision, from.role, from.style
+	v.Opening, v.FollowsSetting = opening.Clone(), from.follows
+	v.AppMode, v.AppModeExplicit, v.AppEffort = from.appMode, from.explicit, from.appEffort
+	v.StartedAt, v.RoundForkOf = at, base
+	s.put(id, v)
+}
+
 // markFreshFork marks an existing branch row as not yet started; it never creates a record.
 func (s *stateFile) markFreshFork(id string) {
 	s.update(id, func(v *sessionState) bool {
@@ -2977,6 +3011,313 @@ func (v *sessionState) advanceStop(cause proto.StopCause, now time.Time) int64 {
 	nextCause, at := record.AdvanceStop(string(cause), now.UnixNano(), v.StopCauseAt)
 	v.StopCause, v.StopCauseAt = proto.StopCause(nextCause), at
 	return at
+}
+
+// sendOrigin is where a send's conversation comes from.
+type sendOrigin struct {
+	origin                 string
+	known, visitor, router bool
+}
+
+// recordSendSource records whose model access a send to an ordinary session uses.
+func (s *stateFile) recordSendSource(id string, src modelhttp.Source) {
+	s.update(id, func(v *sessionState) bool { v.ModelSource = src.Safe(); return true })
+}
+
+// confirmMeetingKind records that guest id was found to be a meeting's room.
+func (s *stateFile) confirmMeetingKind(id string) {
+	s.update(id, func(v *sessionState) bool { v.GuestKind = guestMeeting; return true })
+}
+
+// startLocalGuest records a guest before its process starts, which reads its tools from here.
+func (s *stateFile) startLocalGuest(id, launcher, cwd string, e modelExecution, kind string, tools []string, web *bool) {
+	s.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: e.Model, ModelFingerprint: e.Fingerprint, ModelEffort: e.Effort,
+		Guest: slices.Clone(tools), GuestKind: kind, GuestWebRead: web})
+}
+
+// prepareSend records whose conversation id is before its process starts. It says whether the record took it: the id of
+// a removed guest does not.
+func (s *stateFile) prepareSend(id, launcher, cwd, fileCwd string, e modelExecution, from sendOrigin, resume bool) (ran bool) {
+	s.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: fileCwd, Model: e.Model, ModelFingerprint: e.Fingerprint, ModelEffort: e.Effort, Visitor: from.visitor}, func(v *sessionState) bool {
+		ran = true
+		v.Origin, v.OriginKnown = from.origin, from.known
+		v.Visitor = from.visitor // a visitor's record stays one (storeLocked)
+		if from.router {
+			v.SessionProfile = string(assistantwire.SessionProfileRouter)
+		}
+		if (from.origin != "" || from.visitor || from.router) && !e.Supervision {
+			v.Launcher, v.Cwd = launcher, cmp.Or(cwd, v.Cwd, fileCwd)
+		}
+		if !resume {
+			v.Model, v.ModelFingerprint, v.ModelEffort = e.Model, e.Fingerprint, e.Effort
+		}
+		return true
+	})
+	return ran
+}
+
+// rememberSend records what conversation id's process was started with or goes on with, once it is known to run. A record
+// that says so already is not written.
+func (s *stateFile) rememberSend(id, launcher, cwd string, e modelExecution, fromRecovery, resume, hasInput bool) {
+	s.updateOrCreate(id, sessionState{}, func(v *sessionState) bool {
+		opening := record.PersistOpening(v.Opening, e.opening, v.Guest != nil || e.Visitor || v.Visitor)
+		newLauncher := v.Launcher != launcher
+		changed := newLauncher || !v.Opening.Equal(opening) || !fromRecovery && (v.Model != e.Model || v.ModelFingerprint != e.Fingerprint ||
+			v.ModelEffort != e.Effort || v.ModelFromRecovery && !e.PersistedModel)
+		for _, set := range []bool{
+			record.SetIf(&v.Cwd, cwd, cwd != ""),
+			record.SetIf(&v.Origin, e.Origin, true),
+			record.SetIf(&v.OriginKnown, e.OriginKnown, true),
+			record.SetIf(&v.Visitor, true, e.Visitor),
+			record.SetIf(&v.ModelSource, e.Source, true),
+			record.SetIf(&v.IsMain, e.IsMain, true),
+			record.SetIf(&v.IsLeader, e.IsLeader, true),
+			record.SetIf(&v.MainCompactWindow, e.MainCompactWindow, true),
+			record.SetIf(&v.ConfigDir, e.ConfigDir, true),
+			record.SetIf(&v.FollowsSetting, e.FollowsSetting, true),
+			record.SetIf(&v.SessionProfile, string(assistantwire.SessionProfileRouter), e.IsRouter()),
+			record.SetIf(&v.TaskExecution, e.Strict, hasInput),
+			record.SetIf(&v.AwaitingFirstMessage, true, !resume && !hasInput),
+			v.takePolicy(runtimePolicy{policy: e.SupervisionInstructions, style: e.StyleInstructions, prompt: e.SystemPrompt, role: e.SupervisionRole, supported: true, roleKnown: true}),
+		} {
+			changed = changed || set
+		}
+		if !changed {
+			return false
+		}
+		if v.StartedAt.IsZero() {
+			v.StartedAt = time.Now().UTC()
+		}
+		v.Launcher, v.Opening = launcher, opening
+		if !fromRecovery || newLauncher {
+			v.Model, v.ModelFingerprint, v.ModelEffort = e.Model, e.Fingerprint, e.Effort
+			if fromRecovery || !e.PersistedModel {
+				v.ModelFromRecovery = fromRecovery
+			}
+		}
+		return true
+	})
+}
+
+// startCursor records a new Cursor conversation.
+func (s *stateFile) startCursor(id, launcher, cwd, model, effort, mode string, explicit, main bool, from sendOrigin, e modelExecution, opening *record.OpeningRecord) {
+	s.put(id, sessionState{Launcher: launcher, Cwd: cwd, Model: model, ModelEffort: effort, ModelSource: e.Source, AppMode: mode, AppModeExplicit: explicit,
+		IsMain: main, RuntimeAssistant: true, Origin: from.origin, OriginKnown: from.known, AwaitingFirstMessage: true, FollowsSetting: e.FollowsSetting, Opening: opening})
+}
+
+// cursorDelivered records a message Cursor took. It is no acceptInput: a stop before it stays.
+func (s *stateFile) cursorDelivered(id, launcher, cwd, mode string, explicit, main bool, opening *record.OpeningRecord) {
+	s.update(id, func(v *sessionState) bool {
+		v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher), cmp.Or(v.Cwd, cwd), false
+		if opening != nil {
+			v.Opening = record.MergeOpening(v.Opening, opening)
+		}
+		v.IsMain = v.IsMain || main
+		if explicit && mode != "" {
+			v.AppMode, v.AppModeExplicit = mode, true
+		}
+		return true
+	})
+}
+
+// runtimePolicy is the instructions a runtime conversation goes by, for one that takes them (supported).
+type runtimePolicy struct {
+	policy, style, prompt        string
+	role                         assistantwire.SupervisionRole
+	supported, roleKnown, router bool
+}
+
+func (v *sessionState) takePolicy(p runtimePolicy) (changed bool) {
+	changed = record.SetIf(&v.SupervisionInstructions, p.policy, p.supported)
+	changed = record.SetIf(&v.StyleInstructions, p.style, p.supported) || changed
+	changed = record.SetIf(&v.SystemPrompt, p.prompt, p.supported) || changed
+	changed = record.SetIf(&v.SupervisionRole, p.role, p.supported && p.roleKnown) || changed
+	return record.SetIf(&v.SessionProfile, string(assistantwire.SessionProfileRouter), p.router) || changed
+}
+
+// runtimeSend is what is known of a runtime conversation before a message goes to it.
+type runtimeSend struct {
+	launcher, readonlyLauncher, cwd string
+	requestedID, startOp            string // what a new conversation was asked for as
+	readonlyRuntime                 string // the runtime that keeps a new conversation read-only
+	from                            sendOrigin
+	policy                          runtimePolicy
+	source                          modelhttp.Source
+	opening                         *record.OpeningRecord
+	guest                           *agentexec.GuestPolicy
+	started, known, degraded, main  bool
+	remote, remoteBefore            bool
+	agy, sandboxed                  bool // with readonlyRuntime
+	hasInput, strict                bool
+	keepOrigin                      bool // until the message is delivered: a failed send changes no origin
+}
+
+// rememberRuntimeSend records send over v, the record as the send read it, and returns v as it now stands. Nothing is
+// written when the record says all of it. mismatch: a visitor was given an id that is somebody else's (taken).
+func (s *stateFile) rememberRuntimeSend(id string, v sessionState, send runtimeSend, taken func() bool) (_ sessionState, mismatch bool) {
+	from := send.from
+	if send.started {
+		v.AutoDegraded = v.AutoDegraded || send.degraded
+		v.AwaitingFirstMessage = true
+		if from.router {
+			if send.requestedID != "" && send.requestedID != id {
+				v.RouterPreassignedID = send.requestedID
+			}
+			v.StartOpID = cmp.Or(v.StartOpID, send.startOp)
+		}
+		v.takePolicy(send.policy)
+		if send.opening != nil {
+			v.Opening = record.MergeOpening(v.Opening, send.opening)
+		}
+	}
+	v.RemoteAgent = v.RemoteAgent || send.remote
+	if send.readonlyRuntime != "" {
+		v.DispatchReadonly, v.EnforceReadonlyRuntime = true, send.readonlyRuntime
+		if send.agy {
+			v.EnforceReadonlyOSSandbox = send.sandboxed
+		}
+	}
+	newOrigin := !send.keepOrigin && (v.Origin != from.origin || v.OriginKnown != from.known)
+	newSource := send.source.Role != "" && v.ModelSource != send.source
+	newGuest := send.guest != nil && (v.Guest == nil || v.GuestKind == "")
+	if !send.started && send.known && v.RuntimeAssistant && v.IsMain == send.main && v.Launcher == send.launcher && v.Cwd == send.cwd &&
+		(!send.hasInput || v.TaskExecution == send.strict) && (!send.remote || send.remoteBefore) && !newOrigin && !newSource && !newGuest && (!from.visitor || v.Visitor) {
+		return v, false
+	}
+	if v.StartedAt.IsZero() {
+		v.StartedAt = time.Now().UTC()
+	}
+	if v.EnforceReadonlyRuntime == "" {
+		v.Launcher = send.launcher
+	} else {
+		v.Launcher = cmp.Or(v.Launcher, send.readonlyLauncher)
+	}
+	v.Cwd = send.cwd
+	if newSource {
+		v.ModelSource = send.source
+	}
+	if newOrigin {
+		v.Origin, v.OriginKnown = from.origin, from.known
+	}
+	v.RuntimeAssistant, v.IsMain = true, send.main
+	if send.guest != nil {
+		if v.Guest == nil { // an empty list is one whose tools were taken away
+			v.Guest = slices.Clone(send.guest.Tools)
+		}
+		v.GuestKind = cmp.Or(v.GuestKind, send.guest.Kind)
+	}
+	if from.visitor {
+		if taken() {
+			return v, true
+		}
+		v.Visitor = true
+	}
+	if send.hasInput {
+		v.TaskExecution = send.strict
+	}
+	s.put(id, v)
+	return v, false
+}
+
+// confirmRuntimeOrigin records the origin a delivered message gave a runtime conversation (runtimeSend.keepOrigin).
+func (s *stateFile) confirmRuntimeOrigin(id, launcher, cwd, origin string, known bool) {
+	s.updateOrCreate(id, sessionState{Cwd: cwd, Launcher: launcher}, func(v *sessionState) bool {
+		v.Origin, v.OriginKnown, v.RuntimeAssistant = origin, known, true
+		v.Launcher, v.Cwd = cmp.Or(v.Launcher, launcher), cmp.Or(v.Cwd, cwd)
+		return true
+	})
+}
+
+// runtimeDelivered records what a delivered message told the runtime: the instructions, and the opening unless nil.
+// Nothing is written when sent, the record the message went out on, says so already.
+func (s *stateFile) runtimeDelivered(id string, sent sessionState, p runtimePolicy, opening *record.OpeningRecord) {
+	if !sent.takePolicy(p) && opening == nil {
+		return
+	}
+	s.update(id, func(v *sessionState) bool {
+		v.takePolicy(p)
+		if opening != nil && v.Guest == nil && !v.Visitor {
+			v.Opening = record.MergeOpening(v.Opening, opening)
+		}
+		return true
+	})
+}
+
+// acceptInput records in one write what an input settles by going in: the stop before it, the rewind it went on from
+// (rewound) and, when it is a held one, its place among them. Two writes would let a restart between them send it twice.
+// An interrupt can be recorded before it takes the typing lock, so a stop newer than previousStopAt stays.
+func (s *stateFile) acceptInput(id string, previousStopAt int64, rewound bool, held assistantwire.RewindHeldID) {
+	s.update(id, func(v *sessionState) bool {
+		stop := v.StopCauseAt == previousStopAt && (v.StopCause.UserStopped() || v.StopCause == proto.StopRestart)
+		if stop {
+			v.advanceStop(proto.StopUnknown, time.Now())
+		}
+		if rewound {
+			v.RewindCuts = record.SettleCuts(v.RewindCuts, v.PendingRewindCut, v.PendingRewindReset)
+			v.PendingRewindAnchor, v.PendingRewindCutUUID, v.PendingRewindReset, v.PendingRewindCut = "", "", false, nil
+		}
+		var wasHeld bool
+		v.RewindHeld, wasHeld = record.DropHeld(v.RewindHeld, held)
+		return stop || rewound || wasHeld
+	})
+}
+
+// saveRewind records the rewind plan describes, from which the next input goes on, and the messages it took back.
+func (s *stateFile) saveRewind(id, cwd string, plan transcript.RewindPlan, back []assistantwire.RewindHeld) {
+	from, last, keep := plan.Cut()
+	s.updateOrCreate(id, sessionState{Cwd: cwd}, func(v *sessionState) bool {
+		v.Cwd = cmp.Or(v.Cwd, cwd)
+		v.PendingRewindCutUUID, v.PendingRewindReset, v.PendingRewindAnchor = plan.TargetUUID(), plan.FirstMessage(), ""
+		if !v.PendingRewindReset {
+			v.PendingRewindAnchor = plan.AnchorUUID()
+		}
+		// An earlier rewind, with no message since: this one need not cover it.
+		v.RewindCuts, v.PendingRewindCut = record.SettleCuts(v.RewindCuts, v.PendingRewindCut, false), nil
+		if last != "" {
+			v.PendingRewindCut = &assistantwire.RewindCut{From: from, Last: last, Keep: keep}
+		}
+		v.RewindHeld = record.Hold(v.RewindHeld, back, newUUID)
+		return true
+	})
+}
+
+// holdInputs keeps the messages that go in again after a rewind, behind any that still wait for that.
+func (s *stateFile) holdInputs(id string, back []assistantwire.RewindHeld) {
+	s.update(id, func(v *sessionState) bool {
+		v.RewindHeld = record.Hold(v.RewindHeld, back, newUUID)
+		return len(back) > 0
+	})
+}
+
+// The held messages (sessionassistant.HeldRecords). A read waits for a write that is on its way to the hub.
+
+func (s *stateFile) NextHeld(id string) (m assistantwire.RewindHeld, ok bool) {
+	s.update(id, func(v *sessionState) (named bool) {
+		v.RewindHeld, named = record.NameHeld(v.RewindHeld, newUUID)
+		m, ok = record.NextHeld(v.RewindHeld)
+		return named
+	})
+	return m, ok
+}
+
+func (s *stateFile) HeldMessages(id string) (held []assistantwire.RewindHeld) {
+	s.update(id, func(v *sessionState) bool { held = v.RewindHeld; return false })
+	return held
+}
+
+func (s *stateFile) FailedHeld(id string, message assistantwire.RewindHeldID, started time.Time, reason string, final bool) (over bool) {
+	s.update(id, func(v *sessionState) (changed bool) {
+		v.RewindHeld, changed, over = record.FailHeld(v.RewindHeld, message, started, time.Now(), reason, final)
+		return changed
+	})
+	return over
+}
+
+func (s *stateFile) DropHeld(id string, message assistantwire.RewindHeldID) {
+	s.update(id, func(v *sessionState) (dropped bool) {
+		v.RewindHeld, dropped = record.DropHeld(v.RewindHeld, message)
+		return dropped
+	})
 }
 
 // stopped records cause and returns its version and the replaced cause; the version never moves backwards. The clock

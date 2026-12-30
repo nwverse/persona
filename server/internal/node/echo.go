@@ -305,6 +305,12 @@ func (l *echoLog) markQueuedStatus(id, clientMsgID string, consumed bool, at tim
 	return echoRecord{}, false, false
 }
 
+// matchedLine is whether the transcript has the line of this send.
+func (l *echoLog) matchedLine(id, clientMsgID string) bool {
+	r, ok := l.record(id, clientMsgID)
+	return ok && r.Line != ""
+}
+
 // hasExpected reports whether clientMsgID is an unmatched, non-withdrawn, non-consumed send Persona still expects.
 func (l *echoLog) hasExpected(id, clientMsgID string) bool {
 	if id == "" || clientMsgID == "" {
@@ -522,7 +528,6 @@ func (l *echoLog) tagReadOnlyOwned(id string, serial int, gen uint64, in string,
 }
 
 func stripEchoDecorations(s string) string { return echomatch.StripDecorations(s) }
-func echoWords(s string) []rune            { return echomatch.Words(s) }
 
 func echoFits(r *echoRecord, line []proto.Item) bool {
 	return echomatch.Fits(echomatch.NewSend(r.Text, r.Literal, r.Images), line, inertControls)
@@ -738,7 +743,7 @@ func (n *Node) readEchoOwned(ctx context.Context, id, clientMsgID, lookupKey str
 	// Runtime and terminal-only sends can take paths that do not write to this transcript. Commands can succeed
 	// without a user line, and an unmatchable input cannot prove its own absence.
 	if _, _, runtime := n.runtimes.belongs(id); runtime || isCodexWaitID(id) || n.isAssistantSession(id) ||
-		strings.HasPrefix(strings.TrimSpace(r.Text), "/") || len(echoWords(r.Text)) == 0 && r.Images == 0 && r.Literal == "" {
+		strings.HasPrefix(strings.TrimSpace(r.Text), "/") || len(echomatch.Words(r.Text)) == 0 && r.Images == 0 && r.Literal == "" {
 		return unknown
 	}
 	if _, terminalOnly := n.terminalOnly(id); terminalOnly {
