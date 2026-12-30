@@ -2,6 +2,7 @@ package extmgr
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -169,6 +170,13 @@ const (
 
 var extensionIDPattern = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 
+func errText(err error, l i18n.Lang) string {
+	if err == nil {
+		return ""
+	}
+	return i18n.Localize(err, l)
+}
+
 // hubExtension is one plugin as the hub runs it now.
 type hubExtension struct {
 	recordUpdatedAt  time.Time
@@ -198,7 +206,7 @@ type hubExtension struct {
 	conns   []*proc.Conn // its connectors
 	links   []*proc.Link // theirs, to proc
 	status  string       // when proc is nil
-	err     string
+	err     error
 
 	speechReady atomic.Bool
 
@@ -381,9 +389,9 @@ type extensions struct {
 	voiceID          string
 	voiceConfigID    string // accepted config entry for the built-in program, even with the module off
 	voiceGatewaySent string
-	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceVolcSpec).
+	// voiceVolcSent is the Volcengine upstream the built-in voice extension was last started with (voiceSources).
 	voiceVolcSent string
-	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceDeepSeekSpec).
+	// voiceDeepSeekSent is the DeepSeek upstream the built-in voice extension was last started with (voiceSources).
 	voiceDeepSeekSent string
 	// hubRelay is how a relayed manager's extensions reach the hub's API (hub_relay.go).
 	hubRelay hubRelay
@@ -497,9 +505,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	if c, ok := p.Legacy.(ExtensionConfig); ok {
 		v.Kind, v.Version = c.Kind, ""
 	}
-	ps.mu.Lock()
-	hp := ps.byID[p.Record.ID]
-	ps.mu.Unlock()
+	hp := ps.runtimeAt(p.Record.ID)
 	switch {
 	case p.Problem != "":
 		v.Status, v.Error = extensionIncompatible, p.ProblemText(l)
@@ -508,7 +514,7 @@ func (ps *extensions) summaryView(ctx context.Context, p *extension.Extension) E
 	case hp == nil:
 		v.Status = host.StateStarting
 	case hp.proc == nil:
-		v.Status, v.Error = hp.status, hp.err
+		v.Status, v.Error = hp.status, errText(hp.err, l)
 	default:
 		v.Status, v.Error = hp.proc.Status()
 	}
@@ -981,18 +987,18 @@ func (ps *extensions) changed(c extension.Change) {
 	}
 	ps.notifyAssistantGateChange(ctx, c, p, hp)
 	ps.notifyModelChannelsLifecycle(ctx, c, p, hp)
-	if vid := ps.voiceID; vid != "" && c.ID != vid {
-		next, nextVolc := string(ps.voiceGatewaySpec(ctx)), string(ps.voiceVolcSpec(ctx, true))
-		nextDeepSeek := string(ps.voiceDeepSeekSpec(ctx, true))
+	if c.ID == ps.voiceID && !ps.isVoice(p) {
 		ps.mu.Lock()
-		changedGW := next != ps.voiceGatewaySent || nextVolc != ps.voiceVolcSent || nextDeepSeek != ps.voiceDeepSeekSent
+		ps.voiceGatewaySent, ps.voiceVolcSent, ps.voiceDeepSeekSent = "", "", ""
 		ps.mu.Unlock()
-		if changedGW {
-			// Only the built-in is given the gateway's and Volcengine's upstreams (voiceSpec); an installed official
-			// package runs its own program and is not restarted, which would drop its calls.
-			if vp := ps.reg.Get(vid); vp != nil && vp.Record.Enabled && ps.isVoice(vp) {
-				ps.apply(ctx, vid)
-			}
+	} else if vp := ps.reg.SnapshotExact(ps.voiceID); ps.isVoice(vp) && vp.Record.Enabled && c.ID != vp.Record.ID {
+		old := ps.runtimeAt(vp.Record.ID)
+		inputs, _ := ps.voiceSources(ctx, true)
+		ps.mu.Lock()
+		changed := string(inputs.Gateway) != ps.voiceGatewaySent || string(inputs.Volc) != ps.voiceVolcSent || string(inputs.DeepSeek) != ps.voiceDeepSeekSent
+		ps.mu.Unlock()
+		if changed && (old != nil || ps.isVoice(ps.reg.SnapshotExact(vp.Record.ID))) {
+			ps.applyOver(ctx, vp.Record.ID, old)
 		}
 	}
 	ps.forgetAuth(c.ID) // another version, removed, switched, set up again: ask again
@@ -1152,15 +1158,11 @@ func (ps *extensions) watchUpgrade(ctx context.Context, p *extension.Extension, 
 		case extensionDisabled, extensionNeedsSetup:
 			return watchConfirmed, ""
 		case host.StateError, extensionIncompatible:
-			why := hp.err
-			if why == "" {
-				why = hp.status
-			}
 			// The unattended path rolls instance-creation failure back; an
 			// explicit owner handoff keeps the committed row and its own
 			// retry/rollback controls (pre-PR behavior, e.g. no bwrap).
 			if auto {
-				return ps.rollBackUpgrade(ctx, p, hp, backup, why)
+				return ps.rollBackUpgrade(ctx, p, hp, backup, cmp.Or(errText(hp.err, ps.h.contextLang(ctx)), hp.status))
 			}
 			return watchConfirmed, ""
 		default:
@@ -1388,21 +1390,21 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 	var published chan struct{}
 	switch missing := ps.reg.Missing(ctx, p); {
 	case p.Problem != "":
-		hp.status, hp.err = extensionIncompatible, p.Problem
+		hp.status, hp.err = extensionIncompatible, errors.New(p.Problem)
 	case !p.Record.Enabled:
 		hp.status = extensionDisabled
 	case needsMac:
 		hp.status = extensionNeedsSetup
 	case len(missing) > 0:
 		l := ps.h.contextLang(ctx)
-		hp.status, hp.err = extensionNeedsSetup, i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))})
+		hp.status, hp.err = extensionNeedsSetup, errors.New(i18n.T(l, "hub-extensions.missing", i18n.Args{"fields": strings.Join(missing, i18n.T(l, "hub-extensions.list_separator"))}))
 	case p.Manifest.Runtime == nil:
 		hp.status = host.StateRunning // nothing to run: its declarations are in effect
 	default:
 		spec, err := ps.spec(ctx, p, hp)
 		if err != nil {
 			ps.logf("plugin %s: %v", id, err)
-			hp.status, hp.err = host.StateError, err.Error()
+			hp.status, hp.err = host.StateError, err
 			if hp.sandboxRetry != nil {
 				hp.status = host.StateStarting
 			}
@@ -1415,8 +1417,6 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 			if ps.h.opts.Runtime != nil {
 				ps.h.opts.Runtime.BindRun(id, &spec)
 			}
-		}
-		if ps.h != nil {
 			name := func(l i18n.Lang) string { return p.L10n.Name(l, p.Full.Name) }
 			spec.OnPaused = func(health host.RestartHealth) {
 				oom, count, signal := pausedBy(health)
@@ -1455,11 +1455,7 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		if p.SpeechProvider() != nil {
 			ps.bindSpeechProvider(p, hp, &spec, published)
 		}
-		processCtx := ctx
-		if ps.processCtx != nil {
-			processCtx = ps.processCtx
-		}
-		hp.proc = host.Start(processCtx, spec)
+		hp.proc = host.Start(cmp.Or(ps.processCtx, ctx), spec)
 		for _, l := range hp.links {
 			l.Proc = hp.proc
 		}
