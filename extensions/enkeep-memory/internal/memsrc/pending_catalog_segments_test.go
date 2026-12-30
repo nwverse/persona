@@ -39,6 +39,8 @@ func TestNucleus4K11PendingAnd61CatalogRowsNotLost(t *testing.T) {
 	for i := 0; i < 61; i++ {
 		cands = append(cands, segmentTestCandidate(fmt.Sprintf("catalog-%02d", i), false))
 	}
+	// Repeating an existing hard requirement is still a pending correction signal.
+	cands[1].Text = cands[0].Text
 	chosen, _ := ResidentWithinWithOptions(cands, Nucleus4KTotalBudgetBytes, 100, ResidentOptions{
 		StandingProfile: StandingProfileNucleus4K, AsOfDay: "2026-12-30",
 	})
@@ -137,7 +139,7 @@ func TestPendingGrantCorrectionStaysBlockedOutsideUnabsorbedPath(t *testing.T) {
 
 func TestPendingDispositionRemovesRowAndUndoRestoresIt(t *testing.T) {
 	e := &entry.Entry{ID: "i-pending-roundtrip", Facet: entry.Interaction, Type: "correction", Status: entry.Candidate,
-		Flags: []string{entry.FlagFastHot + "2026-12-01"}}
+		Text: "Synthetic pending roundtrip requirement", Flags: []string{entry.FlagFastHot + "2026-12-01"}}
 	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
 	compile := func() (bool, PendingCorrectionSummary) {
 		chosen, traces := CompileResidentWithOptions(st, nil, Nucleus4KTotalBudgetBytes, CompileOptions{

@@ -48,9 +48,9 @@ type Nucleus4KStandingSummary struct {
 	OtherWarnBytes int  `json:"other_warn_bytes"`
 	OverMain       bool `json:"over_main"`
 	OverOther      bool `json:"over_other"`
-	CatalogCount   int  `json:"catalog_count"`
-	CatalogBytes   int  `json:"catalog_bytes"`
-	OverCatalog    bool `json:"over_catalog"`
+	CatalogCount   int  `json:"catalog_count,omitempty"`
+	CatalogBytes   int  `json:"catalog_bytes,omitempty"`
+	OverCatalog    bool `json:"over_catalog,omitempty"`
 }
 
 const (
