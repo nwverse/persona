@@ -41,7 +41,7 @@ jobs:
       # above the 16 GB local/hosted defaults in android/gradle.properties.
       ANDROID_CI_MAX_WORKERS: '8'
       ANDROID_CI_GRADLE_JVMARGS: '-Xmx12g -Xss2m -Dfile.encoding=UTF-8'
-      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx8g -Xss2m'
+      ANDROID_CI_KOTLIN_JVMARGS: '-Xmx10g -Xss2m'
     outputs:
       commit: ${{ steps.source.outputs.commit }}
     steps:
