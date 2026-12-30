@@ -92,8 +92,9 @@ func (r *Route) ResetRungClock(now time.Time) {
 func (r *Route) PauseHold(now time.Time) { r.since = now }
 
 // PauseStandalone restarts a bounded standalone card's hold at now while its reviewer is busy, preserving the hold
-// duration without extending past held+busyMax or expiresAt-safety. It never re-holds an unbounded or explicitly
-// released route, and leaves standaloneUntil itself untouched so Restore can distinguish pause ticks from real transitions.
+// duration without extending past held+busyMax or expiresAt-safety. Out-of-order or duplicate timestamps (not after
+// since) are treated idempotently so since never rewinds. It never re-holds an unbounded or explicitly released route,
+// and leaves standaloneUntil itself untouched so Restore can distinguish pause ticks from real transitions.
 func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt time.Time, safety time.Duration) bool {
 	if r == nil || !r.standaloneBounded || r.standaloneReleased || r.standaloneUntil.IsZero() {
 		return false
@@ -102,28 +103,17 @@ func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt 
 	if r.since.IsZero() || !curUntil.After(r.since) {
 		return false
 	}
+	var expCap time.Time
 	if !expiresAt.IsZero() {
-		expCap := expiresAt
+		expCap = expiresAt
 		if safety > 0 {
 			expCap = expiresAt.Add(-safety)
 		}
 		if !now.Before(expCap) {
 			return false
 		}
-		hold := curUntil.Sub(r.since)
-		next := now.Add(hold)
-		if busyMax > 0 && !r.held.IsZero() {
-			if cap := r.held.Add(busyMax); next.After(cap) {
-				next = cap
-			}
-		}
-		if next.After(expCap) {
-			next = expCap
-		}
-		if next.After(curUntil) {
-			r.pauseShift = next.Sub(r.standaloneUntil)
-		}
-		r.since = now
+	}
+	if !now.After(r.since) {
 		return true
 	}
 	hold := curUntil.Sub(r.since)
@@ -133,11 +123,21 @@ func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt 
 			next = cap
 		}
 	}
+	if !expCap.IsZero() && next.After(expCap) {
+		next = expCap
+	}
 	if next.After(curUntil) {
 		r.pauseShift = next.Sub(r.standaloneUntil)
 	}
 	r.since = now
 	return true
+}
+
+// StandalonePastSafety reports whether a bounded standalone route has reached the pre-expiry safety margin before
+// expiresAt so a busy reviewer releases it instead of holding past the safety window.
+func (r *Route) StandalonePastSafety(now, expiresAt time.Time, safety time.Duration) bool {
+	return r != nil && r.standaloneBounded && !r.standaloneUntil.IsZero() &&
+		!expiresAt.IsZero() && safety > 0 && !now.Before(expiresAt.Add(-safety))
 }
 
 // Advance moves a non-chain route one rung up its ladder, resetting the rung clock and delivery markers. It returns the
@@ -353,5 +353,5 @@ func (r *Route) BindsWake(to string, at time.Time, routed bool, now time.Time) b
 	if routed {
 		return r.held.Equal(at)
 	}
-	return r.routedAt.Equal(at) && now.Before(r.standaloneUntil)
+	return r.routedAt.Equal(at) && now.Before(r.StandaloneUntil())
 }

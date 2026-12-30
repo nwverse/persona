@@ -287,3 +287,34 @@ func TestRestoreAllowsStandalonePauseOnly(t *testing.T) {
 		t.Fatal("Restore must reject explicit BecomeStandalone release")
 	}
 }
+
+func TestBindsWakeUsesExtendedStandaloneUntilAndMonotonicSince(t *testing.T) {
+	now := time.Now()
+	r := Internal("", "h", "a", now.Add(5*time.Minute), now)
+	r.MarkBounded()
+
+	// Pause at +2m extends effective deadline from +5m to +7m.
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone at +2m should pause")
+	}
+	if !r.BindsWake("a", now, false, now.Add(6*time.Minute)) {
+		t.Fatal("BindsWake must stay valid during extended pause window (+6m < +7m)")
+	}
+	if r.BindsWake("a", now, false, now.Add(7*time.Minute)) {
+		t.Fatal("BindsWake must expire at extended deadline (+7m)")
+	}
+
+	// Out-of-order (+1m) and duplicate (+2m) ticks must not rewind since or inflate hold.
+	if !r.PauseStandalone(now.Add(time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("out-of-order PauseStandalone should be idempotent")
+	}
+	if !r.PauseStandalone(now.Add(2*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("duplicate PauseStandalone should be idempotent")
+	}
+	if !r.PauseStandalone(now.Add(3*time.Minute), time.Hour, now.Add(2*time.Hour), 2*time.Minute) {
+		t.Fatal("PauseStandalone at +3m should extend by 1m to +8m")
+	}
+	if want := now.Add(8 * time.Minute); !r.StandaloneUntil().Equal(want) {
+		t.Fatalf("StandaloneUntil after 2m->1m->2m->3m = %v, want %v", r.StandaloneUntil(), want)
+	}
+}

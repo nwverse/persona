@@ -285,7 +285,7 @@ func (c *Card) advanceLocked(out *Overdue, now time.Time, h Holds, states map[[2
 			r.PauseStandalone(now, h.busy, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety) {
 			return
 		}
-		if !now.Before(until) && now.Before(c.ix.ExpiresAt) {
+		if (!now.Before(until) || (busy && r.StandalonePastSafety(now, c.ix.ExpiresAt, cardpolicy.ChainExpirySafety))) && now.Before(c.ix.ExpiresAt) {
 			out.Shown = append(out.Shown, c.unrouteLocked())
 		}
 		return

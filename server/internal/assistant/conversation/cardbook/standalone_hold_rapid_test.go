@@ -20,8 +20,8 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 		notDead := func(string) bool { return false }
 
 		bounded := rapid.Bool().Draw(rt, "bounded")
-		unattended := !bounded && rapid.Bool().Draw(rt, "unattended")
-		expiryMin := rapid.Int64Range(3, 180).Draw(rt, "expiryMin")
+		unattended := rapid.Bool().Draw(rt, "unattended")
+		expirySec := rapid.Int64Range(90, 10800).Draw(rt, "expirySec")
 		isInternalQ := rapid.Bool().Draw(rt, "isInternalQ")
 
 		var b Book
@@ -32,12 +32,12 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 		} else {
 			ix = permission("ix_rapid")
 		}
-		ix.ExpiresAt = start.Add(time.Duration(expiryMin) * time.Minute)
+		ix.ExpiresAt = start.Add(time.Duration(expirySec) * time.Second)
 		c := put(&b, ix)
 
 		rev := NewReview("", "mac", "rev")
 		if bounded {
-			rev = rev.For(hold, time.Second)
+			rev = rev.For(hold, 30*time.Second)
 		}
 		if unattended {
 			rev = rev.Unattended()
@@ -51,28 +51,30 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 
 		initialUntil := c.route.StandaloneUntil()
 		heldAt := c.route.Held()
-		maxBoundedUntil := ix.ExpiresAt
+		safetyLine := ix.ExpiresAt.Add(-cardpolicy.ChainExpirySafety)
+		maxBusyUntil := ix.ExpiresAt
 		if bounded {
-			if cap := heldAt.Add(busyMax); cap.Before(maxBoundedUntil) {
-				maxBoundedUntil = cap
+			if cap := heldAt.Add(busyMax); cap.Before(maxBusyUntil) {
+				maxBusyUntil = cap
 			}
-			safetyCap := ix.ExpiresAt.Add(-cardpolicy.ChainExpirySafety)
-			if safetyCap.Before(initialUntil) {
-				safetyCap = initialUntil
-			}
-			if safetyCap.Before(maxBoundedUntil) {
-				maxBoundedUntil = safetyCap
+			if safetyLine.Before(maxBusyUntil) {
+				maxBusyUntil = safetyLine
 			}
 		}
 
 		now := start
 		shownCount := 0
 		releasedExplicitly := false
+		var releasedAt time.Time
 		steps := rapid.IntRange(4, 16).Draw(rt, "steps")
 
 		for i := 0; i < steps; i++ {
-			stepSec := rapid.Int64Range(1, 900).Draw(rt, "stepSec")
-			now = now.Add(time.Duration(stepSec) * time.Second)
+			stepSec := rapid.Int64Range(-120, 900).Draw(rt, "stepSec")
+			candNow := now.Add(time.Duration(stepSec) * time.Second)
+			if candNow.Before(start) {
+				candNow = start
+			}
+			now = candNow
 			action := rapid.IntRange(0, 5).Draw(rt, "action")
 
 			switch action {
@@ -81,6 +83,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				if c.route == nil {
 					continue
 				}
+				prevSince := c.route.Since()
 				out := b.AdvanceOverdue(now, holds, working, notDead, "", anyone)
 				if len(out.Shown) > 0 {
 					shownCount += len(out.Shown)
@@ -95,20 +98,33 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				if c.route == nil {
 					continue
 				}
-				// Normal pause must never change Held.
+				// Normal pause must never change Held or rewind Since.
 				if !c.route.Held().Equal(heldAt) {
 					rt.Fatalf("pause mutated Held: got %v, want %v", c.route.Held(), heldAt)
 				}
-				if releasedExplicitly && now.Before(ix.ExpiresAt) {
-					rt.Fatalf("explicitly released card was re-held at %v (until=%v)", now, c.route.StandaloneUntil())
+				if c.route.Since().Before(prevSince) {
+					rt.Fatalf("busy tick rewound Since from %v to %v at now=%v", prevSince, c.route.Since(), now)
+				}
+				if releasedExplicitly && !now.Before(releasedAt) && now.Before(ix.ExpiresAt) {
+					rt.Fatalf("explicitly released card was re-held at %v (releasedAt=%v until=%v)", now, releasedAt, c.route.StandaloneUntil())
+				}
+				if bounded && !now.Before(safetyLine) && now.Before(ix.ExpiresAt) {
+					rt.Fatalf("bounded card stayed held past safetyLine %v at busy now=%v (ExpiresAt=%v)", safetyLine, now, ix.ExpiresAt)
 				}
 				until := c.route.StandaloneUntil()
 				if until.After(ix.ExpiresAt) {
 					rt.Fatalf("StandaloneUntil %v exceeded ExpiresAt %v", until, ix.ExpiresAt)
 				}
-				if bounded && until.After(maxBoundedUntil) {
-					rt.Fatalf("bounded StandaloneUntil %v exceeded cap %v (held=%v busyMax=%v expires=%v)",
-						until, maxBoundedUntil, heldAt, busyMax, ix.ExpiresAt)
+				if bounded && until.After(maxBusyUntil) && until.After(initialUntil) {
+					rt.Fatalf("bounded StandaloneUntil %v exceeded cap %v (initial=%v held=%v busyMax=%v expires=%v)",
+						until, maxBusyUntil, initialUntil, heldAt, busyMax, ix.ExpiresAt)
+				}
+				// During any active pause extension before expiry, the wake must remain bound.
+				if now.Before(until) && now.Before(ix.ExpiresAt) {
+					w := NewWake(ix.ID, c.route.At(), ix.CreatedAt, c.route.RoutedAt(), false)
+					if _, ok := b.Woken(w, now); !ok {
+						rt.Fatalf("Woken returned false while still held (now=%v until=%v)", now, until)
+					}
 				}
 
 			case 2: // idle tick
@@ -125,8 +141,8 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 					if !now.Before(ix.ExpiresAt) {
 						rt.Fatalf("expired card shown at %v (ExpiresAt=%v)", now, ix.ExpiresAt)
 					}
-				} else if releasedExplicitly && now.Before(ix.ExpiresAt) {
-					rt.Fatalf("explicitly released card was not shown while idle at %v", now)
+				} else if releasedExplicitly && !now.Before(releasedAt) && now.Before(ix.ExpiresAt) {
+					rt.Fatalf("explicitly released card was not shown while idle at %v (releasedAt=%v)", now, releasedAt)
 				}
 
 			case 3: // explicit failed unattended release
@@ -136,6 +152,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				w := NewWake(ix.ID, c.route.At(), ix.CreatedAt, c.route.RoutedAt(), false)
 				if _, carried, rel := b.AfterWake(w, true, now); carried && rel {
 					releasedExplicitly = true
+					releasedAt = now
 				}
 
 			case 4: // failed Transfer + busy tick + UndoTransfer
@@ -160,7 +177,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				}
 
 			case 5: // failed TakeOver + busy tick + PutBack
-				if c.route == nil || shownCount > 0 || releasedExplicitly || !now.Before(c.route.StandaloneUntil()) {
+				if c.route == nil || shownCount > 0 || releasedExplicitly || !now.Before(c.route.StandaloneUntil()) || !now.Before(ix.ExpiresAt) {
 					continue
 				}
 				before := c.route.Snapshot()
@@ -168,7 +185,7 @@ func TestRapidStandaloneHoldInvariants(t *testing.T) {
 				w := NewWake(ix.ID, oldAt, ix.CreatedAt, c.route.RoutedAt(), false)
 				found, _, taken := b.TakeOver(w, ix, "mac", NewReviewer("main_take", "mac", ""), "mac", b.Ownership(), now, func(a, b string) bool { return a == b })
 				if found != TakeoverQueue {
-					continue
+					rt.Fatalf("TakeOver while still held (now=%v until=%v) = %v, want TakeoverQueue", now, c.route.StandaloneUntil(), found)
 				}
 				busy := &sessionList{state: map[string]string{"main_take": stateWorking}}
 				out := b.AdvanceOverdue(now.Add(time.Second), holds, busy, notDead, "", anyone)

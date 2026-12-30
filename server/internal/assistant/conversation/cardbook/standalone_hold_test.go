@@ -224,9 +224,13 @@ func TestStandaloneHoldPausesWhileReviewerWorking(t *testing.T) {
 		before := c.route.Snapshot()
 		failed := b.Transfer("next", start.Add(time.Minute), func(todo, _ string, _ proto.Interaction) string { return "todo-1" })
 		busy := &sessionList{state: map[string]string{"next": stateWorking}}
+		prevUntil := c.route.StandaloneUntil()
 		out := b.AdvanceOverdue(start.Add(2*time.Minute), holds, busy, notDead, "", anyone)
 		if len(out.Shown) != 0 {
 			t.Fatalf("released during busy pause: %+v", out.Shown)
+		}
+		if !c.route.StandaloneUntil().After(prevUntil) {
+			t.Fatalf("expected busy pause to extend StandaloneUntil past %v, got %v", prevUntil, c.route.StandaloneUntil())
 		}
 		b.UndoTransfer(failed)
 		if !reflect.DeepEqual(c.route.Snapshot(), before) {
@@ -249,13 +253,106 @@ func TestStandaloneHoldPausesWhileReviewerWorking(t *testing.T) {
 			t.Fatalf("TakeOver = %v, want TakeoverQueue", found)
 		}
 		busy := &sessionList{state: map[string]string{"main": stateWorking}}
+		prevUntil := c.route.StandaloneUntil()
 		out := b.AdvanceOverdue(start.Add(2*time.Minute), holds, busy, notDead, "", anyone)
 		if len(out.Shown) != 0 {
 			t.Fatalf("released during busy pause: %+v", out.Shown)
 		}
+		if !c.route.StandaloneUntil().After(prevUntil) {
+			t.Fatalf("expected busy pause to extend StandaloneUntil past %v, got %v", prevUntil, c.route.StandaloneUntil())
+		}
 		b.PutBack(taken)
 		if !reflect.DeepEqual(c.route.Snapshot(), before) {
 			t.Fatalf("PutBack failed after standalone busy pause: got %+v, want %+v", c.route.Snapshot(), before)
+		}
+	})
+
+	t.Run("wake remains bound during extended pause for Woken, TakeOver, and failed unattended release", func(t *testing.T) {
+		var b Book
+		ix := permission("ix_wake_ext")
+		ix.ExpiresAt = start.Add(2 * time.Hour)
+		put(&b, ix)
+		if _, got := b.RouteReview(ix, NewReview("", "mac", "rev").For(hold, time.Second).Unattended(), start); got != RouteAttached {
+			t.Fatalf("RouteReview = %v, want RouteAttached", got)
+		}
+		working := &sessionList{state: map[string]string{"rev": stateWorking}}
+		// Pause at +4m extends StandaloneUntil from +5m to +9m.
+		out := b.AdvanceOverdue(start.Add(4*time.Minute), holds, working, notDead, "", anyone)
+		if len(out.Shown) != 0 {
+			t.Fatalf("released during busy pause: %+v", out.Shown)
+		}
+		w := NewWake(ix.ID, "rev", ix.CreatedAt, start, false)
+		// Past original +5m deadline (+6m < +9m): wake still binds.
+		if _, ok := b.Woken(w, start.Add(6*time.Minute)); !ok {
+			t.Fatal("Woken returned false during extended pause window")
+		}
+		// At extended deadline (+9m): wake expires.
+		if _, ok := b.Woken(w, start.Add(9*time.Minute)); ok {
+			t.Fatal("Woken returned true at extended pause deadline")
+		}
+		// TakeOver during extension succeeds and PutBack restores cleanly.
+		found, _, taken := b.TakeOver(w, ix, "mac", NewReviewer("main", "mac", ""), "mac", b.Ownership(), start.Add(6*time.Minute), func(a, b string) bool { return a == b })
+		if found != TakeoverQueue {
+			t.Fatalf("TakeOver during extended pause = %v, want TakeoverQueue", found)
+		}
+		b.PutBack(taken)
+		// Failed unattended wake during extension releases immediately and is never re-held.
+		b.mu.Lock()
+		b.cards[ix.ID].route.MarkDeliveredAt(start, false)
+		b.mu.Unlock()
+		if _, carried, rel := b.AfterWake(w, true, start.Add(7*time.Minute)); !carried || !rel {
+			t.Fatalf("AfterWake during extended pause = carried:%v released:%v, want true/true", carried, rel)
+		}
+		out = b.AdvanceOverdue(start.Add(8*time.Minute), holds, working, notDead, "", anyone)
+		if len(out.Shown) != 1 || out.Shown[0].ID != ix.ID {
+			t.Fatalf("failed unattended release during extension was re-held: Shown = %+v", out.Shown)
+		}
+	})
+
+	t.Run("short-lived 180s and 90s bounded cards release at safety line while busy", func(t *testing.T) {
+		working := &sessionList{state: map[string]string{"rev": stateWorking}}
+		idle := &sessionList{state: map[string]string{"rev": "idle"}}
+
+		// 180s TTL -> initial hold 90s, safety line at 60s (180s - 120s).
+		var b180 Book
+		ix180 := permission("ix_ttl_180")
+		ix180.ExpiresAt = start.Add(180 * time.Second)
+		put(&b180, ix180)
+		if _, got := b180.RouteReview(ix180, NewReview("", "mac", "rev").For(hold, 30*time.Second), start); got != RouteAttached {
+			t.Fatalf("RouteReview 180s = %v, want RouteAttached", got)
+		}
+		if out := b180.AdvanceOverdue(start.Add(59*time.Second), holds, working, notDead, "", anyone); len(out.Shown) != 0 {
+			t.Fatalf("180s card released before safety line (59s): %+v", out.Shown)
+		}
+		if out := b180.AdvanceOverdue(start.Add(60*time.Second), holds, working, notDead, "", anyone); len(out.Shown) != 1 || out.Shown[0].ID != ix180.ID {
+			t.Fatalf("180s card not released at 60s safety line while busy: %+v", out.Shown)
+		}
+
+		// Idle reviewer on 180s card keeps existing idle hold until 90s.
+		var b180Idle Book
+		ix180Idle := permission("ix_ttl_180_idle")
+		ix180Idle.ExpiresAt = start.Add(180 * time.Second)
+		put(&b180Idle, ix180Idle)
+		if _, got := b180Idle.RouteReview(ix180Idle, NewReview("", "mac", "rev").For(hold, 30*time.Second), start); got != RouteAttached {
+			t.Fatalf("RouteReview 180s idle = %v, want RouteAttached", got)
+		}
+		if out := b180Idle.AdvanceOverdue(start.Add(60*time.Second), holds, idle, notDead, "", anyone); len(out.Shown) != 0 {
+			t.Fatalf("180s idle card released early at 60s: %+v", out.Shown)
+		}
+		if out := b180Idle.AdvanceOverdue(start.Add(90*time.Second), holds, idle, notDead, "", anyone); len(out.Shown) != 1 {
+			t.Fatalf("180s idle card not released at 90s: %+v", out.Shown)
+		}
+
+		// 90s TTL -> initial hold 45s, already inside 120s safety window: releases on first busy tick.
+		var b90 Book
+		ix90 := permission("ix_ttl_90")
+		ix90.ExpiresAt = start.Add(90 * time.Second)
+		put(&b90, ix90)
+		if _, got := b90.RouteReview(ix90, NewReview("", "mac", "rev").For(hold, 30*time.Second), start); got != RouteAttached {
+			t.Fatalf("RouteReview 90s = %v, want RouteAttached", got)
+		}
+		if out := b90.AdvanceOverdue(start.Add(30*time.Second), holds, working, notDead, "", anyone); len(out.Shown) != 1 || out.Shown[0].ID != ix90.ID {
+			t.Fatalf("90s card not released immediately on busy tick inside safety window: %+v", out.Shown)
 		}
 	})
 }
