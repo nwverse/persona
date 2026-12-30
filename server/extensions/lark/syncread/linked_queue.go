@@ -58,7 +58,7 @@ func (*Syncer) MergePendingLinks(existingCursor string, add []wire.PendingLinkCa
 	for _, c := range add {
 		if c.ObjType != "minutes" {
 			candidates = append(candidates, syncalgo.LinkCandidate{
-				Token: c.Token, ObjType: syncalgo.ObjectType(c.ObjType), URL: c.URL, MessageAt: c.MessageAt,
+				Binding: c.Binding, Token: c.Token, ObjType: syncalgo.ObjectType(c.ObjType), URL: c.URL, MessageAt: c.MessageAt,
 			})
 		}
 	}
@@ -94,7 +94,9 @@ func (r *run) loadPendingLinks() {
 		r.pendingLinksDirty = true
 	}
 	for _, it := range st.Items {
-		if it.Token == "" || it.ObjType == "" {
+		// Old queues mixed unattributed external stubs with personal links.
+		if !r.permittedLink(&it) {
+			r.pendingLinksDirty = true
 			continue
 		}
 		if recovered {
@@ -121,10 +123,11 @@ func (r *run) enqueueDocLeads() {
 	}
 	r.docLeadsEnqueued = true
 	for _, l := range r.docLeads {
-		if l.token == "" || l.objType == "" || !r.valid(l.resource) {
+		if l.token == "" || l.objType == "" || !r.valid(l.resource) || !r.sites.Allows(l.url) {
 			continue
 		}
 		r.upsertPendingLink(pendingLink{
+			Binding:   r.b.Key,
 			Token:     l.token,
 			ObjType:   syncalgo.ObjectType(l.objType),
 			URL:       l.url,
@@ -184,7 +187,7 @@ func (r *run) removePendingLink(token string) {
 // A document already waiting for a scope keeps its retry schedule, while preserving its originating entry and signals.
 func (r *run) deferForScope(entry string, c docCandidate, err error) {
 	r.loadPendingLinks()
-	if r.upsertPendingLink(pendingLink{Token: c.objToken, ObjType: syncalgo.ObjectType(c.objType), URL: c.url, Alias: c.alias, Title: c.title,
+	if r.upsertPendingLink(pendingLink{Binding: r.b.Key, Token: c.objToken, ObjType: syncalgo.ObjectType(c.objType), URL: c.url, Alias: c.alias, Title: c.title,
 		Entries: linkRules.CompactEntries([]string{entry}), Signals: linkRules.CompactSignals(c.signals), Edited: c.edited, Backfill: true}, false) {
 		r.pendingLinksDirty = true
 	}
@@ -303,6 +306,14 @@ func isPermissionError(err error) bool {
 		strings.Contains(msg, "export disabled")
 }
 
+func (r *run) permittedLink(it *pendingLink) bool {
+	if it.Binding != r.b.Key || it.Token == "" || !it.ObjType.Valid() {
+		return false
+	}
+	kind, token, ok := r.sites.link(it.URL)
+	return ok && (token == it.Token && kind == string(it.ObjType) || kind == "wiki" && token == it.Alias)
+}
+
 // readLinkedDocs drains the persistent per-binding pending linked-doc queue merged with links discovered in this run's
 // messages, prioritizing newer live links ahead of historical backfill links. Unfinished links on budget exhaustion or
 // rate limits remain in the queue for the next run (including ModeIM), and forbidden (403) / scope_missing links record
@@ -366,6 +377,10 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			it := r.pendingLinks[tok]
 			if it == nil {
 				continue // already resolved/deduplicated earlier in this run
+			}
+			if !r.permittedLink(it) {
+				r.removePendingLink(tok)
+				continue
 			}
 			if it.ObjType == syncalgo.ObjMinutes {
 				if serr := scopeBlocked["minutes"]; serr != nil {
@@ -570,6 +585,10 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 			for _, i := range needMeta {
 				tok := direct[i].objToken
 				if m, ok := metas[tok]; ok {
+					if m.url != "" && !r.sites.Allows(m.url) {
+						r.removePendingLink(tok)
+						continue
+					}
 					if direct[i].title == "" {
 						direct[i].title = m.title
 					}
@@ -618,6 +637,9 @@ func (r *run) readLinkedDocs(ctx context.Context) error {
 		// Step 3: read each resolved document via consider, isolating per-document failures and keeping retryable
 		// permission / scope / transient errors in the persistent queue.
 		for _, c := range direct {
+			if r.pendingLinks[c.objToken] == nil || !r.sites.Allows(c.url) {
+				continue
+			}
 			if r.overBudget() {
 				r.partial = true
 				return nil

@@ -347,6 +347,7 @@ const (
 
 // PendingLinkCandidate is a cloud document or wiki link extracted from a synced message during one-time remediation.
 type PendingLinkCandidate struct {
+	Binding   string
 	Token     string
 	ObjType   LinkObjType
 	URL       string

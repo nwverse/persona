@@ -95,7 +95,7 @@ func TestDocSignalsByDiscoverySource(t *testing.T) {
 			searchUnitWithMeta("DOC", "dox000000000046xxxxxxxxxxxx", "DOCX", "https://tenant.feishu.cn/docx/dox000000000046xxxxxxxxxxxx", testOwner, edited),
 			searchUnitWithMeta("WIKI", "wik000000000016xxxxxxxxxxxx", "", "https://tenant.feishu.cn/wiki/wik000000000016xxxxxxxxxxxx", otherOwner, edited),
 			searchUnitWithMeta("WIKI", "wik000000000008xxxxxxxxxxxx", "", "https://tenant.feishu.cn/wiki/wik000000000008xxxxxxxxxxxx", "", edited),
-			searchUnitWithMeta("DOC", "fldShared", "FOLDER", "", otherOwner, edited),
+			searchUnitWithMeta("DOC", "fldShared", "FOLDER", "https://personal.example.test/drive/folder/fldShared", otherOwner, edited),
 		}})
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, r *http.Request) {
@@ -134,7 +134,7 @@ func TestDocSignalsByDiscoverySource(t *testing.T) {
 
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", wire.TierDocs)
-	queueRaw, _ := marshalPendingLinksState("", []pendingLink{
+	queueRaw, _ := queueForBinding(b, "", []pendingLink{
 		{Token: "dox000000000028xxxxxxxxxxxx", ObjType: "docx", URL: "https://tenant.feishu.cn/docx/dox000000000028xxxxxxxxxxxx"},
 		{Token: "dox000000000027xxxxxxxxxxxx", ObjType: "docx", URL: "https://tenant.feishu.cn/docx/dox000000000027xxxxxxxxxxxx"},
 	})
@@ -226,7 +226,7 @@ func TestDocSignalsSingleRunMultiPhaseUnionAndScopeDeferral(t *testing.T) {
 	b := binding(f, "primary~a1", wire.TierDocs)
 	b.AuthorizedAt = syncreadtest.Now.Add(-time.Hour)
 	idx := newMemIndex()
-	queueRaw, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+	queueRaw, _ := queueForBinding(b, authEpoch(b), []pendingLink{
 		{Token: "dox000000000012xxxxxxxxxxxx", ObjType: "docx", URL: "https://tenant.feishu.cn/docx/dox000000000012xxxxxxxxxxxx"},
 		{Token: "dox000000000044xxxxxxxxxxxx", ObjType: "docx", URL: "https://tenant.feishu.cn/docx/dox000000000044xxxxxxxxxxxx"},
 	})
@@ -381,7 +381,7 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 
 	// Run 1: sheets scope missing -> all three sheets are deferred via deferForScope; shtDeferredAndLinked is also
 	// queued from a message link before recovery.
-	seedQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+	seedQueue, _ := queueForBinding(b, authEpoch(b), []pendingLink{
 		{Token: "sht000000000002xxxxxxx", ObjType: "sheet", URL: "https://tenant.feishu.cn/sheets/sht000000000002xxxxxxx", Status: linkStatusScopeMissing, RetryAfter: syncreadtest.Now.Add(time.Hour).Unix()},
 	})
 	res1, err := s.Run(t.Context(), b, staticToken("tok"), map[string]string{wire.PendingLinksCursor: seedQueue}, idx)
@@ -459,7 +459,7 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 	searchRev = 3
 	clk.Advance(5 * time.Minute)
 	cursors = mergeTestCursors(cursors, res3.Cursors)
-	msgQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
+	msgQueue, _ := queueForBinding(b, authEpoch(b), []pendingLink{
 		{Token: "sht000000000008xxxxxxx", ObjType: "sheet", URL: "https://tenant.feishu.cn/sheets/sht000000000008xxxxxxx"},
 	})
 	cursors[wire.PendingLinksCursor] = msgQueue
@@ -473,8 +473,8 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 
 	// Verify savePendingLinks prunes a scope-deferred doc already fetched in the same run without injecting
 	// EntryMessage, and legacy cursors carrying non-mentions Signals without Entries default to EntryDocSearch.
-	sameRunQueue, _ := marshalPendingLinksState(authEpoch(b), []pendingLink{
-		{Token: "shtSameRun", ObjType: "sheet", Entries: []string{wire.EntryDocSearch}, Signals: []string{wire.SignalViewed}},
+	sameRunQueue, _ := queueForBinding(b, authEpoch(b), []pendingLink{
+		{Token: "shtSameRun", ObjType: "sheet", URL: "https://personal.example.test/sheets/shtSameRun", Entries: []string{wire.EntryDocSearch}, Signals: []string{wire.SignalViewed}},
 	})
 	rSame := newRun(s.Syncer, b, staticToken("tok"), map[string]string{wire.PendingLinksCursor: sameRunQueue}, idx, syncreadtest.Now.Add(time.Minute))
 	rSame.docs[wire.KeyDoc+"shtSameRun"] = &docState{
@@ -556,7 +556,7 @@ func TestDocSignalsMultiRunPreservationAndPromotion(t *testing.T) {
 	}
 
 	searchDone, _ := json.Marshal(docSearchProgress{Version: searchProgressV2, Done: true, Since: syncreadtest.Now.Add(-time.Hour).Unix()})
-	queueRaw, _ := marshalPendingLinksState("", []pendingLink{
+	queueRaw, _ := queueForBinding(b, "", []pendingLink{
 		{Token: "dox000000000054xxxxxxxxxxxx", ObjType: "docx", URL: "https://tenant.feishu.cn/docx/dox000000000054xxxxxxxxxxxx"},
 	})
 	cursors := map[string]string{

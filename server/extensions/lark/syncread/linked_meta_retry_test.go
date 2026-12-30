@@ -2,7 +2,6 @@ package syncread
 
 import (
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -119,7 +118,7 @@ func TestPendingLinkedFileAndMetadataDocsRetryAfterTransientBatchMetaError(t *te
 		t.Fatalf("run 2 errors = %+v", res2.Errors)
 	}
 	fileDoc, ok := docByKey(res2.Docs, wire.KeyDoc+"boxMeta503file01")
-	if !ok || fileDoc.Title != "release-notes.md" || !strings.Contains(fileDoc.Body, "All services healthy.") || fileDoc.Note != "" {
+	if !ok || fileDoc.Title != "release-notes.md" || fileDoc.Body != "" || fileDoc.Note != fileDisabled {
 		t.Fatalf("run 2 recovered file doc = %+v", fileDoc)
 	}
 	slideDoc, ok := docByKey(res2.Docs, wire.KeyDoc+"sldMeta503deck01")
@@ -164,7 +163,7 @@ func TestRapidNeedsMetaBeforeReadAndTransientMetaRecovery(t *testing.T) {
 		tok := "boxRapidMeta00001"
 		linkURL := "https://my.feishu.cn/" + pathSeg + "/" + tok
 		seeded, added := s.MergePendingLinks("", []wire.PendingLinkCandidate{
-			{Token: tok, ObjType: wire.LinkObjType(objType), URL: linkURL, MessageAt: syncreadtest.Now},
+			{Binding: b.Key, Token: tok, ObjType: wire.LinkObjType(objType), URL: linkURL, MessageAt: syncreadtest.Now},
 		})
 		if added != 1 {
 			rt.Fatalf("MergePendingLinks added = %d, want 1", added)

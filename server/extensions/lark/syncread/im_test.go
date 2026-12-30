@@ -1346,7 +1346,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 	if _, ok := byID1["om_p2p_1"]; !ok {
 		t.Errorf("run 1 starved readP2PDiscovery")
 	}
-	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "linked doc body" {
+	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "" || res1.Docs[0].Note != fileDisabled {
 		t.Fatalf("run 1 starved readLinkedDocs: docs = %+v", res1.Docs)
 	}
 
@@ -2164,7 +2164,7 @@ func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
 		t.Errorf("error = %+v, want oc_restricted unreadable with its name", e)
 	}
 	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
-		if d, ok := docByKey(res.Docs, wire.KeyMinute+tok); !ok || d.Body == "" {
+		if d, ok := docByKey(res.Docs, wire.KeyMinute+tok); !ok || d.Body != "" || d.Note != transcriptDisabled {
 			t.Errorf("minute %s = %+v (found %v), want read despite the restricted chat", tok, d, ok)
 		}
 	}
