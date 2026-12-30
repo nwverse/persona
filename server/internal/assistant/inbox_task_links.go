@@ -250,12 +250,6 @@ func todoTerminalEvent(t Todo) taskapp.TerminalEvent {
 		ForItemType(t.ItemType, t.DoneAt, t.Cancelled(), t.StartError, t.IsConcern(), isAskTodo(t.ID))
 }
 
-func (b *todoBook) inboxURLCandidates() []Todo {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.InboxURLCandidates(b.todos)
-}
-
 func (s *Service) validateFollowTaskTarget(ctx context.Context, itemID, currentTodoID, taskID string, tl *assistantwire.TwinTaskLinkInput) error {
 	if s.ensureTodosLoaded(ctx) != nil {
 		return errSuggestion{"tasks are unavailable; cannot validate follow.task_id"}
@@ -526,7 +520,7 @@ func (b *todoBook) terminalRows() []todobook.TerminalRow {
 }
 
 func (s *Service) matchInboxTaskURL(ctx context.Context, target *record.InboxItem) string {
-	tasks := s.todos.inboxURLCandidates()
+	tasks, _ := s.todos.inboxTargets()
 	if len(tasks) == 0 {
 		return ""
 	}

@@ -219,7 +219,6 @@
 (*todoBook).inboxLinkSource: mu
 (*todoBook).inboxTargets: mu
 (*todoBook).inboxTodoBacklinks: mu
-(*todoBook).inboxURLCandidates: mu
 (*todoBook).journeyNeighbors: mu
 (*todoBook).knownRow: mu
 (*todoBook).leaderProjects: mu

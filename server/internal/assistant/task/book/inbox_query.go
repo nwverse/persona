@@ -55,18 +55,6 @@ func InboxBacklinks(rows map[string]*Todo, ids []string) []db.InboxTodoLink {
 	})
 }
 
-// InboxURLCandidates returns open non-cancelled non-ask snapshots for URL matching.
-func InboxURLCandidates(rows map[string]*Todo) []Todo {
-	out := make([]Todo, 0)
-	for _, row := range rows {
-		if row == nil || row.Cancelled() || row.DoneAt != nil || isAskTodo(row.ID) {
-			continue
-		}
-		out = append(out, CopyTodo(row))
-	}
-	return out
-}
-
 // HandoffRefs returns open rows as handoff task references.
 func HandoffRefs(rows map[string]*Todo) []taskapp.HandoffTaskRef {
 	out := make([]taskapp.HandoffTaskRef, 0)
