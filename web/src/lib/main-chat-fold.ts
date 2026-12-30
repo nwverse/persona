@@ -1,5 +1,6 @@
 import { stripLeadingContextBlocks } from "./compatibility";
 import { agyQuotaLimit, inlineMediaBudgetError, parseAPIError } from "./api-errors";
+import type { TimelineEntryClass } from "./assistant-timeline-wire";
 import { injectedOf } from "./injected";
 import { hasOwnerRequestContext, sourceMetadataKind, sourceOf } from "./message-source";
 import { readPersonaToolCall } from "./persona-tool-call";
@@ -19,6 +20,18 @@ export type BackgroundFoldCategory =
   | "settled_approval"
   | "extension"
   | "notice";
+
+/** Maps a client background-fold category onto its configurable timeline entry class. */
+export const BACKGROUND_FOLD_CLASS: Readonly<Record<BackgroundFoldCategory, TimelineEntryClass>> = {
+  supervision: "supervision",
+  conversation: "conversation_relay",
+  patrol: "patrol_followup",
+  scheduled_task: "scheduled_task",
+  internal_review: "settled_dispatch",
+  settled_approval: "settled_approval",
+  extension: "extension_info",
+  notice: "task_done_notice",
+};
 
 /** Live pending approval/decision/plan identifiers for keeping active cards fail-visible while letting settled rounds fold. */
 export interface ActivePendingSignals {

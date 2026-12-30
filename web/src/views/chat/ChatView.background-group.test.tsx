@@ -104,6 +104,39 @@ const everyClassInside = {
   recommendation: { digest: "d", baseline: [] }, effective: [],
   effective_timeline: [{ scope: "global", grouping: "adjacent", entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({ class_id, position: "inside" })) }],
 };
+const layoutWithOutside = (...outsideClasses: string[]) => {
+  const outside = new Set(outsideClasses);
+  return {
+    ...everyClassInside,
+    effective_timeline: [{
+      scope: "global",
+      grouping: "adjacent",
+      entries: TIMELINE_ENTRY_CLASSES.map((class_id) => ({
+        class_id,
+        position: outside.has(class_id) ? "outside" : "inside",
+      })),
+    }],
+  };
+};
+const quietSupervision: Item[] = [
+  { id: "sup1#0", seq: 31, ts: "2026-12-21T08:51:00Z", role: "user", kind: "text", text: "Check background tasks.", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+  { id: "sup2#0", seq: 32, ts: "2026-12-21T08:51:10Z", role: "assistant", kind: "tool_use", tool_use_id: "sup-call-2", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent", summary: "All clear." } },
+  { id: "sup3#0", seq: 33, ts: "2026-12-21T08:51:15Z", role: "user", kind: "tool_result", tool_use_id: "sup-call-2", text: '{"visibility":"silent"}' },
+];
+const quietScheduledTask: Item[] = [
+  { id: "st1#0", seq: 34, ts: "2026-12-21T08:52:00Z", role: "user", kind: "text", text: "Run morning check.", source: { kind: "scheduled_task", title: "Morning check" } },
+  { id: "st2#0", seq: 35, ts: "2026-12-21T08:52:10Z", role: "assistant", kind: "tool_use", tool_use_id: "st-call-2", tool_name: "Bash", tool_input: { command: "date" } },
+  { id: "st3#0", seq: 36, ts: "2026-12-21T08:52:15Z", role: "user", kind: "tool_result", tool_use_id: "st-call-2", text: "ok" },
+];
+const quietRelay: Item[] = [
+  { id: "cr1#0", seq: 37, ts: "2026-12-21T08:53:00Z", role: "user", kind: "text", text: "Relay update from side chat.", source: { kind: "conversation", title: "Release desk" } },
+  { id: "cr2#0", seq: 38, ts: "2026-12-21T08:53:10Z", role: "assistant", kind: "tool_use", tool_use_id: "cr-call-2", tool_name: "Read", tool_input: { file_path: "README.md" } },
+  { id: "cr3#0", seq: 39, ts: "2026-12-21T08:53:15Z", role: "user", kind: "tool_result", tool_use_id: "cr-call-2", text: "ok" },
+];
+const pendingQuestion: Item[] = [
+  { id: "pq1#0", seq: 40, ts: "2026-12-21T08:54:00Z", role: "user", kind: "text", text: "Check pending decision.", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+  { id: "pq2#0", seq: 41, ts: "2026-12-21T08:54:10Z", role: "assistant", kind: "tool_use", tool_use_id: "pq-call-2", tool_name: "mcp__persona__ask_user", tool_input: { questions: [{ question: "Keep the old route?" }] } },
+];
 
 let host: HTMLDivElement, root: Root, answer: { feed: FeedItem[]; feedMeta: unknown[]; items: Item[]; watermark?: string }, reads: URLSearchParams[];
 let feedRequests: string[];
@@ -355,4 +388,76 @@ it("does not let a stale verdict response overwrite a newer failed push", async 
   await settle();
   expect(host.textContent).toContain("Build artifacts are corrupt.");
   expect(groups()).toHaveLength(0);
+});
+
+describe("per-class timeline outside placement (#45548)", () => {
+  it("keeps patrol_followup rounds on the timeline when only patrol_followup is set outside, while folding inside classes", async () => {
+    placements.value = layoutWithOutside("patrol_followup");
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietSupervision];
+    await open();
+
+    const latestRead = reads.findLast((query) => query.get("timeline_meta") === "1" && query.has("fold_classes"));
+    expect(latestRead).toBeDefined();
+    const requestedClasses = latestRead!.get("fold_classes")!.split(",");
+    expect(requestedClasses).not.toContain("patrol_followup");
+    expect(requestedClasses).toContain("supervision");
+
+    // Only the supervision round (inside) folds into the background group; patrol_followup (outside) stays on the timeline.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="patrol"]')).toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps other movable classes on the timeline when set outside while folding patrol_followup when set inside", async () => {
+    placements.value = layoutWithOutside("scheduled_task", "conversation_relay");
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietScheduledTask, ...quietRelay];
+    await open();
+
+    // patrol_followup (inside) folds; scheduled_task and conversation_relay (outside) stay directly on the timeline.
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+    expect(host.querySelector('[data-message-source="scheduled_task"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="conversation"]')).not.toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="scheduled_task"]')).toBeNull();
+    expect(host.querySelector('[data-background-fold-group] [data-message-source="conversation"]')).toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps every round on the timeline when all timeline classes are set outside", async () => {
+    placements.value = layoutWithOutside(...TIMELINE_ENTRY_CLASSES);
+    answer.items = [...quietRound, ...owner(10, 10, "First"), ...quietSupervision, ...quietScheduledTask];
+    await open();
+
+    expect(groups()).toHaveLength(0);
+    expect(host.querySelector('[data-message-source="patrol"]')).not.toBeNull();
+    expect(host.querySelector('[data-message-source="scheduled_task"]')).not.toBeNull();
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("keeps failures, pending decisions, and owner content outside the background group even when their class is inside", async () => {
+    placements.value = everyClassInside;
+    answer.items = [...owner(10, 10, "First"), ...failedLater, ...pendingQuestion];
+    await open();
+
+    expect(groups()).toHaveLength(0);
+    expect(host.textContent).toContain(FAILURE);
+    expect(host.textContent).toContain("Answer to First");
+  });
+
+  it("preserves legacy folding when the timeline layout is not adopted", async () => {
+    placements.value = {
+      ...layoutWithOutside("patrol_followup"),
+      layout: {
+        ...everyClassInside.layout,
+        timeline: { adopted: false, baseline: [], overrides: [] },
+      },
+    };
+    answer.items = [...quietRound, ...owner(10, 10, "First")];
+    await open();
+
+    expect(groups()).toHaveLength(1);
+    expect(groups()[0]!.getAttribute("data-background-fold-count")).toBe("1");
+  });
 });

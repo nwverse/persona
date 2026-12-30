@@ -84,3 +84,108 @@ describe("round locks", () => {
     expect(hidden(projectChatLines(cutOff.items, { ...DEFAULT, roundLocks: locksOf(cutOff.items, cutOff.lock) }).lines)).toEqual([]);
   });
 });
+
+describe("adopted timeline foldClasses filtering (#45548)", () => {
+  const quietPatrol = cases.find((c) => c.name === "quiet_patrol")!.items;
+  const openQuestion = cases.find((c) => c.name === "open_question")!.items;
+  const reviewNeedsOwner = cases.find((c) => c.name === "review_needs_owner")!.items;
+  const roundByClass: readonly { classId: string; foldCategory: string; items: Item[] }[] = [
+    { classId: "patrol_followup", foldCategory: "patrol", items: quietPatrol },
+    {
+      classId: "supervision",
+      foldCategory: "supervision",
+      items: [
+        { id: "s1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Check tasks", source: { kind: "supervision" }, injected: { kind: "system", state: "supervise", line: "Supervision" } },
+        { id: "s2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "s-call", tool_name: "mcp__persona__supervision_finish", tool_input: { visibility: "silent" } },
+        { id: "s3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "s-call", text: '{"visibility":"silent"}' },
+      ],
+    },
+    {
+      classId: "conversation_relay",
+      foldCategory: "conversation",
+      items: [
+        { id: "c1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Relay note", source: { kind: "conversation", title: "Release desk" } },
+        { id: "c2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "c-call", tool_name: "Read", tool_input: { file_path: "README.md" } },
+        { id: "c3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "c-call", text: "ok" },
+      ],
+    },
+    {
+      classId: "scheduled_task",
+      foldCategory: "scheduled_task",
+      items: [
+        { id: "t1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Run daily check", source: { kind: "scheduled_task", title: "Daily check" } },
+        { id: "t2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "t-call", tool_name: "Bash", tool_input: { command: "date" } },
+        { id: "t3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "t-call", text: "ok" },
+      ],
+    },
+    {
+      classId: "settled_approval",
+      foldCategory: "settled_approval",
+      items: [
+        { id: "p1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Patrol prompt", source: { kind: "patrol", title: "Nightly sync" }, injected: { kind: "followup", state: "daily", title: "Nightly sync", line: "Nightly sync" } },
+        { id: "p2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "p-call", tool_name: "mcp__persona__ask_user", tool_input: { questions: [{ question: "Proceed?" }] } },
+        { id: "p3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "p-call", text: "Yes" },
+      ],
+    },
+    {
+      classId: "extension_info",
+      foldCategory: "extension",
+      items: [
+        { id: "e1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Calendar synced", injected: { kind: "extension_event", state: "info", line: "Calendar synced" } },
+        { id: "e2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "text", text: "Noted.", narration: true },
+      ],
+    },
+    {
+      classId: "task_done_notice",
+      foldCategory: "notice",
+      items: [
+        { id: "n1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Weekly backup finished", injected: { kind: "task_notice", state: "done", title: "Weekly backup", line: "Weekly backup finished" } },
+        { id: "n2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "text", text: "Logged.", narration: true },
+      ],
+    },
+    {
+      classId: "task_done_notice",
+      foldCategory: "notice",
+      items: [
+        { id: "r1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Thumbs up", source: { kind: "reaction", reaction_id: "rx-1" } },
+        { id: "r2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "tool_use", tool_use_id: "rx-call", tool_name: "mcp__persona__message_react", tool_input: {} },
+        { id: "r3#0", seq: 3, ts: "2026-12-21T08:03:00Z", role: "user", kind: "tool_result", tool_use_id: "rx-call", text: '{"disposition":"silent","reaction_id":"rx-1"}' },
+      ],
+    },
+  ];
+  const allTranscriptClasses = [...new Set(roundByClass.map((entry) => entry.classId))];
+
+  it.each(roundByClass)("keeps $classId ($foldCategory) on the timeline when excluded from foldClasses and folds it when included", ({ classId, foldCategory, items }) => {
+    const withoutClass = new Set(allTranscriptClasses.filter((id) => id !== classId));
+    const outsideResult = projectChatLines(items, { ...DEFAULT, foldClasses: withoutClass });
+    expect(hidden(outsideResult.lines)).toEqual([]);
+    expect(outsideResult.lines.some((line) => line.kind === "segment")).toBe(true);
+
+    const insideResult = projectChatLines(items, { ...DEFAULT, background: false, foldClasses: new Set([classId]) });
+    expect(insideResult.lines).toHaveLength(1);
+    expect(insideResult.lines[0]).toMatchObject({ kind: "supervision", foldCategory });
+    expect(insideResult.inlineBackgroundFold).toBe(true);
+  });
+
+  it("keeps every round unfolded and disables inlineBackgroundFold when foldClasses is empty", () => {
+    for (const { items } of roundByClass) {
+      const projected = projectChatLines(items, { ...DEFAULT, foldClasses: new Set() });
+      expect(hidden(projected.lines)).toEqual([]);
+      expect(projected.inlineBackgroundFold).toBe(false);
+    }
+  });
+
+  it("keeps failures, pending decisions, and owner rounds outside even when their class is in foldClasses", () => {
+    const allInside = new Set(allTranscriptClasses);
+    for (const { items } of failed) {
+      expect(hidden(projectChatLines(items, { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+    }
+    expect(hidden(projectChatLines(openQuestion, { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+    expect(hidden(projectChatLines(reviewNeedsOwner, { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+    const ownerRound: Item[] = [
+      { id: "u1#0", seq: 1, ts: "2026-12-21T08:01:00Z", role: "user", kind: "text", text: "Summarize status", client_msg_id: "owner-1" },
+      { id: "a2#0", seq: 2, ts: "2026-12-21T08:02:00Z", role: "assistant", kind: "text", text: "All green." },
+    ];
+    expect(hidden(projectChatLines(ownerRound, { ...DEFAULT, foldClasses: allInside }).lines)).toEqual([]);
+  });
+});

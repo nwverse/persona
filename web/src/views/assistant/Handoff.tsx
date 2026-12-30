@@ -558,6 +558,9 @@ export interface GroupAssistantOptions {
    *  dividers (`sectionKind === "auto"`) into inline background fold groups. True only when inline background folding
    *  is active; false in Leader legacy / Full log or when folding is off. */
   coalesceBackground?: boolean;
+  /** Allow automatic context-rollover dividers (`sectionKind === "auto"`) to coalesce into background fold groups
+   *  when `coalesceBackground` is active. Omitted defaults to true for legacy callers. */
+  autoRollover?: boolean;
   /** Feed cards the layout puts in the background group and the hub says may move (`TimelineReadPolicy.inside`).
    *  When the unified timeline is adopted, this set decides `lockedByBody` cards and automated routed receipts that
    *  carry a verdict. Cards without a verdict keep the source rules; task/plan cards always keep their live-state
@@ -694,7 +697,7 @@ export function groupAssistantLines(input: readonly DisplayLine[], opts: GroupAs
     || (opts.coalesceBackground === true && (
       isSourceCoalescedFeedDisplay(d, opts)
       || isVerdictedFeedDisplay(d, opts)
-      || isAutoRolloverDisplay(d)
+      || (opts.autoRollover !== false && isAutoRolloverDisplay(d))
     ));
   const skipDays = (from: number) => {
     let k = from, lastDay: DisplayLine | undefined;

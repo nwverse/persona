@@ -14,6 +14,7 @@ import { IMAGE_EXTS, isImagePath } from "./files";
 import { injectedOf } from "./injected";
 import { markModelChanges, markReplyModels, type ModelChange, type ReplyModel } from "./model-change";
 import {
+  BACKGROUND_FOLD_CLASS,
   backgroundFoldCategory,
   backgroundNewsNotice,
   canHideBackgroundReplay,
@@ -1664,6 +1665,10 @@ export interface ChatLinesOptions {
   /** Rounds the hub locked outside every background group (`timeline_entries`). An older hub and several reads have none,
    *  so a failure never depends on them (roundFailed). */
   roundLocks?: RoundLocks;
+  /** Adopted unified-timeline classes set to position="inside". When supplied, client-side round folding is limited
+   *  strictly to these classes (an empty set keeps every round on the timeline) and never falls back to legacy
+   *  supervision hiding for unselected classes. Undefined keeps the legacy background-fold rules. */
+  foldClasses?: ReadonlySet<string>;
   /** The model the conversation was last asked to run (Session.requested_model): which model its latest replies were
    *  picked to run on, for their footers (markReplyModels, #26534). */
   asked?: string;
@@ -1774,11 +1779,14 @@ function absorbedOwnerSegment(out: ChatLine[], strictDetach = false, unansweredO
 }
 
 function projectTurnDisplay(opts: ChatLinesOptions) {
-  const background = opts.background === true;
+  const hasTimelinePolicy = opts.foldClasses !== undefined;
+  const background = hasTimelinePolicy ? opts.foldClasses!.size > 0 : opts.background === true;
   const fullLog = opts.fullLog === true;
   // Full-caliber background folding (lib/main-chat-fold.ts, #7711): the main chat with the hub push-grading
-  // switch on folds every category that module names.
-  const mainFullFold = foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
+  // switch on folds every category that module names. An adopted timeline policy replaces the legacy switches.
+  const mainFullFold = hasTimelinePolicy
+    ? opts.main === true && background
+    : foldsMainChatBackground({ isMain: opts.main, foldBackground: background, pushGrading: opts.pushGrading });
   // Direction (leader) conversations fold routine automated rounds by default with the leader-focused
   // classification; there is no longer a legacy/focused/full mode switch.
   const directionFold = background && opts.main !== true;
@@ -1939,7 +1947,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
         { items: round.ordered, source: round.source, results: roundResults, ambiguous: roundAmbiguous, active: opts.activePending },
         leaderFold ? { leaderFocused: true } : detachMain ? { strictDetach: true } : undefined,
       );
-      if (fold) {
+      if (fold && (!opts.foldClasses || opts.foldClasses.has(BACKGROUND_FOLD_CLASS[fold]))) {
         out.push({
           kind: "supervision", id: round.lines[0].id, lines: round.lines, live: round.live, source: round.source,
           foldCategory: fold, activity: true, ...(detachMain ? { detached: true as const } : {}), start: round.ordered.find((i) => i.ts)?.ts, until,
@@ -1952,7 +1960,7 @@ export function projectChatLines(items: Item[], input: ChatLinesOptions) {
     // The `foldRoutineRelayReplies` token is the stable identity of this visibility gate in the
     // Core UI host guard. The user-facing switch was retired into the default background fold in
     // #35466; ChatView no longer passes it, and the projector defaults it to the converged behavior.
-    if (round.ownerVisible || answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
+    if (opts.foldClasses !== undefined || round.ownerVisible || answersOwner || disposition === "user" || !triage && !round.live && hasBackgroundReply(round.ordered, disposition === "silent" || opts.foldRoutineRelayReplies === true && relay, attentionReply)) {
       if (opts.main && !round.ownerVisible && (disposition === "user" || effectiveFullFold)) {
         for (const line of round.lines) {
           const user = line.kind === "segment" ? line.seg.user : undefined;
