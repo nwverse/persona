@@ -13,7 +13,7 @@ import { putTodo, refreshTodos, reset, upsertSession } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
 import type { Session } from "../../lib/types";
 import { AssistantTrayContents } from "../shell/overlays/AssistantTrayContents";
-import { taskMeterLabel } from "./TaskRows";
+import { ProgressTaskRow, taskMeterLabel } from "./TaskRows";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -747,6 +747,8 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
 
     const fullLabel = t("assistant-tasks.progress_subtasks", { value: 67, total: 69 });
     const truncatedLabel = t("assistant-tasks.progress_subtasks", { value: 19, total: 21 });
+    const fullHeading = t("assistant-tasks.overview_steps_heading_subtasks", { done: 67, total: 69 });
+    const truncatedHeading = t("assistant-tasks.overview_steps_heading_subtasks", { done: 19, total: 21 });
 
     // view.steps wins over truncated childSteps (and keeps own report text alongside)
     const viewRow = row(viewStepsParent.id)!;
@@ -757,6 +759,10 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(times(viewRow.textContent, fullLabel)).toBe(1);
     expect(viewRow.textContent).not.toContain(truncatedLabel);
     expect(viewRow.textContent).toContain(t("assistant-tasks.report_step_of", { step: 2, steps: 4, text: "Checking batch" }));
+    act(() => viewRow.click());
+    const viewHeading = host.querySelector(`[data-row-steps='${viewStepsParent.id}'] [data-row-steps-heading]`)?.textContent;
+    expect(viewHeading).toBe(fullHeading);
+    expect(viewHeading).not.toBe(truncatedHeading);
 
     // child_summary wins over truncated childSteps when view.steps is absent
     const summaryRow = row(summaryParent.id)!;
@@ -766,6 +772,10 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(summaryMeter?.getAttribute("aria-valuetext")).toBe(fullLabel);
     expect(times(summaryRow.textContent, fullLabel)).toBe(1);
     expect(summaryRow.textContent).not.toContain(truncatedLabel);
+    act(() => summaryRow.click());
+    const summaryHeading = host.querySelector(`[data-row-steps='${summaryParent.id}'] [data-row-steps-heading]`)?.textContent;
+    expect(summaryHeading).toBe(fullHeading);
+    expect(summaryHeading).not.toBe(truncatedHeading);
 
     // falls back to local childSteps when hub sends neither view.steps nor child_summary
     const legacyRow = row(legacyParent.id)!;
@@ -773,6 +783,9 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(legacyMeter?.getAttribute("aria-valuenow")).toBe("2");
     expect(legacyMeter?.getAttribute("aria-valuemax")).toBe("3");
     expect(legacyMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 2, total: 3 }));
+    act(() => legacyRow.click());
+    expect(host.querySelector(`[data-row-steps='${legacyParent.id}'] [data-row-steps-heading]`)?.textContent)
+      .toBe(t("assistant-tasks.overview_steps_heading_subtasks", { done: 2, total: 3 }));
 
     // non-subtask ownMeter stays intact
     const soloRow = row(soloParent.id)!;
@@ -780,5 +793,126 @@ describe("In progress tray: one list whose rows open onto their steps (#24551)",
     expect(soloMeter?.getAttribute("aria-valuenow")).toBe("2");
     expect(soloMeter?.getAttribute("aria-valuemax")).toBe("5");
     expect(soloMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 5 }));
+  });
+
+  it("shows ownMeter when steps is omitted and uses hub summary when childSteps is empty (#32030)", async () => {
+    const at = new Date().toISOString();
+    const withHubAndOwn = makeTodo({
+      id: "parent-steps-off",
+      title: "Parent without steps prop",
+      created_at: at,
+      updated_at: at,
+      view: { phase: "working", section: "working", reason: "agent_running", rank: 0, steps: { done: 67, total: 69 } },
+      supervision: { supervisor: "main", progress: { kind: "progress", step: 2, steps: 5, text: "Running step" } },
+    });
+    const emptyChildrenParent = makeTodo({
+      id: "parent-empty-children",
+      title: "Parent with empty local childSteps",
+      created_at: at,
+      updated_at: at,
+      child_summary: { done: 67, total: 69, open: 2, working: 1, needs_you: 0 },
+    });
+    await serveTodos([withHubAndOwn, emptyChildrenParent]);
+
+    await act(async () => {
+      root.render(
+        <>
+          <ProgressTaskRow
+            card={{ id: "card-off", todo_id: withHubAndOwn.id, at, updated_at: at, state: "working" }}
+            conversation="main"
+            countsOpen
+          />
+          <ProgressTaskRow
+            card={{ id: "card-empty", todo_id: emptyChildrenParent.id, at, updated_at: at, state: "working" }}
+            conversation="main"
+            countsOpen
+            steps={{ steps: [] }}
+          />
+        </>,
+      );
+    });
+
+    const offMeter = host.querySelector("[data-task-slot='card-off'] [role=progressbar]");
+    expect(offMeter?.getAttribute("aria-valuenow")).toBe("2");
+    expect(offMeter?.getAttribute("aria-valuemax")).toBe("5");
+    expect(offMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_steps", { value: 2, total: 5 }));
+
+    const emptyMeter = host.querySelector("[data-task-slot='card-empty'] [role=progressbar]");
+    expect(emptyMeter?.getAttribute("aria-valuenow")).toBe("67");
+    expect(emptyMeter?.getAttribute("aria-valuemax")).toBe("69");
+    expect(emptyMeter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 67, total: 69 }));
+  });
+
+  it("excludes cancelled children and counts superseded failed starts as done in legacy fallback (#32030)", async () => {
+    const at = new Date().toISOString();
+    const parent = makeTodo({
+      id: "legacy-edge-parent",
+      title: "Legacy edge cases",
+      created_at: at,
+      updated_at: at,
+    });
+    const doneChild = makeTodo({
+      id: "edge-done",
+      title: "Completed child",
+      part_of: parent.id,
+      done_at: at,
+      created_at: at,
+      updated_at: at,
+    });
+    const supersededChild = makeTodo({
+      id: "edge-superseded",
+      title: "Superseded failed start",
+      part_of: parent.id,
+      done_at: at,
+      start_error: "Offline",
+      failed_start_superseded: true,
+      created_at: at,
+      updated_at: at,
+    });
+    const cancelledChild = makeTodo({
+      id: "edge-cancelled",
+      title: "Cancelled child",
+      part_of: parent.id,
+      cancelled_at: at,
+      done_at: at,
+      created_at: at,
+      updated_at: at,
+    });
+    const openChild = makeTodo({
+      id: "edge-open",
+      title: "Open child",
+      part_of: parent.id,
+      created_at: at,
+      updated_at: at,
+      agents: [{ machine_id: "m1", session_id: "edge-s1", linked_at: at }],
+    });
+    const todos = [parent, doneChild, supersededChild, cancelledChild, openChild];
+    const openSession = makeSession({ machine_id: "m1", session_id: "edge-s1", updated_at: at });
+    await serveTodos(todos);
+    upsertSession(openSession);
+
+    await renderRunningTray(assistantEntries({
+      conversation: "main",
+      main: "main",
+      todos,
+      sessions: [openSession],
+      interactions: [],
+      plans: {},
+      feed: [],
+    }));
+
+    const parentRow = row(parent.id)!;
+    const meter = parentRow.querySelector("[role=progressbar]");
+    // cancelled excluded -> total 3; done + superseded -> value 2
+    expect(meter?.getAttribute("aria-valuenow")).toBe("2");
+    expect(meter?.getAttribute("aria-valuemax")).toBe("3");
+    expect(meter?.getAttribute("aria-valuetext")).toBe(t("assistant-tasks.progress_subtasks", { value: 2, total: 3 }));
+
+    act(() => parentRow.click());
+    const expanded = host.querySelector(`[data-row-steps='${parent.id}']`)!;
+    expect(expanded.querySelector("[data-row-steps-heading]")?.textContent)
+      .toBe(t("assistant-tasks.overview_steps_heading_subtasks", { done: 2, total: 3 }));
+    expect(expanded.querySelector("[data-overview-step='edge-cancelled']")).toBeNull();
+    expect(expanded.querySelector("[data-overview-step='edge-superseded']")?.getAttribute("data-overview-step-state")).toBe("done");
   });
 });

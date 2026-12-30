@@ -401,7 +401,13 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>
-          <RowStepsBody todoId={todo.id} steps={steps} original={original} hasSession={taskChatAgents(todo).length > 0} />
+          <RowStepsBody
+            todoId={todo.id}
+            steps={steps}
+            original={original}
+            hasSession={taskChatAgents(todo).length > 0}
+            subtaskCount={hubSubtaskMeter ? { done: hubSubtaskMeter.value, total: hubSubtaskMeter.total } : undefined}
+          />
         </DisclosureBody>
       )}
     </div>
