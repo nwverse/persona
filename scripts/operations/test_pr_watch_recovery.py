@@ -747,6 +747,50 @@ class RecoveryIntegrationTests(unittest.TestCase):
                 (candidate / ".git").write_text(content, encoding="utf-8")
                 self.assertEqual(pr_watch_recovery.registration_path(self.checkout, candidate), reg_dir.resolve())
 
+    def test_registration_path_rejects_leading_blank_lines_and_skips_rmtree(self):
+        candidate = self.worktrees / "persona-7-leading"
+        candidate.mkdir()
+        missing_reg = self.checkout / ".git/worktrees/persona-7-leading"
+        for content in (
+            f"\ngitdir: {missing_reg}\n",
+            f"\ngitdir:{missing_reg}\n",
+            f"   \ngitdir: {missing_reg}\n",
+        ):
+            with self.subTest(content=content):
+                (candidate / ".git").write_text(content, encoding="utf-8")
+                with self.assertRaises(pr_watch_common.WatchError):
+                    pr_watch_recovery.registration_path(self.checkout, candidate)
+                with patch.object(pr_watch_recovery, "run",
+                                  return_value=subprocess.CompletedProcess([], 1, "", "refused")), \
+                        patch.object(pr_watch_recovery.shutil, "rmtree") as rmtree:
+                    with self.assertRaises(pr_watch_common.WatchError):
+                        pr_watch_recovery.remove_worktree(self.checkout, self.state, candidate)
+                rmtree.assert_not_called()
+        self.assertTrue(candidate.exists())
+
+    def test_registration_path_checks_reverse_registration_when_gitdir_missing(self):
+        candidate = self.worktrees / "persona-7-stale-ref"
+        candidate.mkdir()
+        missing_reg = self.checkout / ".git/worktrees/persona-7-stale-ref"
+        suffixed_reg = self.checkout / ".git/worktrees/persona-7-stale-ref1"
+        suffixed_reg.mkdir(parents=True)
+        (suffixed_reg / "gitdir").write_text(str(candidate / ".git") + "\n", encoding="utf-8")
+        (candidate / ".git").write_text(f"gitdir: {missing_reg}\n", encoding="utf-8")
+
+        self.assertEqual(pr_watch_recovery.registration_path(self.checkout, candidate), suffixed_reg.resolve())
+        with patch.object(pr_watch_recovery, "run",
+                          return_value=subprocess.CompletedProcess([], 1, "", "still registered")), \
+                patch.object(pr_watch_recovery.shutil, "rmtree") as rmtree:
+            with self.assertRaises(pr_watch_common.WatchError):
+                pr_watch_recovery.remove_worktree(self.checkout, self.state, candidate)
+        rmtree.assert_not_called()
+        self.assertTrue(candidate.exists())
+
+        symlink_entry = self.checkout / ".git/worktrees/persona-7-symlink-entry"
+        symlink_entry.symlink_to(suffixed_reg)
+        with self.assertRaises(pr_watch_common.WatchError):
+            pr_watch_recovery.registration_path(self.checkout, candidate)
+
     def test_reclaim_worktrees_indexes_leases_once(self):
         for idx in range(4):
             wt = self.worktrees / f"persona-{idx}-old"

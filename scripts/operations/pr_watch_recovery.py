@@ -241,10 +241,9 @@ def registration_path(checkout, candidate):
             lines = marker.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:
             raise WatchError("worktree registration does not match the owned checkout") from exc
-        non_empty = [line.strip() for line in lines if line.strip()]
-        if len(non_empty) != 1 or not non_empty[0].startswith("gitdir:"):
+        if not lines or not lines[0].strip().startswith("gitdir:") or any(line.strip() for line in lines[1:]):
             raise WatchError("worktree registration does not match the owned checkout")
-        raw_ref = non_empty[0][len("gitdir:"):].strip()
+        raw_ref = lines[0].strip()[len("gitdir:"):].strip()
         if not raw_ref:
             raise WatchError("worktree registration does not match the owned checkout")
         referenced = Path(raw_ref)
@@ -256,19 +255,25 @@ def registration_path(checkout, candidate):
             raise WatchError("worktree registration does not match the owned checkout") from exc
         if referenced.is_symlink() or resolved_ref.is_symlink() or resolved_ref.parent != worktrees_dir:
             raise WatchError("worktree registration does not match the owned checkout")
-        if not resolved_ref.exists():
-            return None
-        target = _gitdir_target(resolved_ref)
-        if target is not None and target != expected_marker:
-            raise WatchError("worktree registration does not match the owned checkout")
-        return resolved_ref
+        if resolved_ref.exists():
+            target = _gitdir_target(resolved_ref)
+            if target is not None and target != expected_marker:
+                raise WatchError("worktree registration does not match the owned checkout")
+            return resolved_ref
 
-    if worktrees_dir.is_dir() and not worktrees_dir.is_symlink():
+    if worktrees_dir.is_symlink():
+        raise WatchError("worktree registration does not match the owned checkout")
+    if worktrees_dir.is_dir():
+        matched = None
         for entry in sorted(worktrees_dir.iterdir()):
-            if not entry.is_dir() or entry.is_symlink():
+            if entry.is_symlink():
+                raise WatchError("worktree registration does not match the owned checkout")
+            if not entry.is_dir():
                 continue
-            if _gitdir_target(entry) == expected_marker:
-                return entry.resolve(strict=False)
+            if matched is None and _gitdir_target(entry) == expected_marker:
+                matched = entry.resolve(strict=False)
+        if matched is not None:
+            return matched
 
     destination = worktrees_dir / candidate.name
     if destination.is_symlink():
