@@ -59,11 +59,6 @@ class Plugin:
             raise RpcError("initialize first", "not_initialized")
         if method == "ping":
             return {}
-        if method == "extension.contributions_changed":
-            setter = getattr(self.connector, "set_outbound_contributions", None)
-            if callable(setter):
-                setter(params.get("contributions_to_me"))
-            return {}
         channel, methods = ID, self.connector.channel_methods
         if params.get("contribution") == REACTION_CHANNEL:
             channel, methods = REACTION_CHANNEL, self.connector.reaction_channel_methods
@@ -78,6 +73,10 @@ class Plugin:
                 raise RpcError("no contribution " + str(params.get("contribution")), "no_contribution")
             return fn(params)
         raise RpcError("unknown method " + method, "unknown_method")
+
+    def handle_event(self, event, params):
+        if event == "extension.contributions_changed":
+            self.connector.set_outbound_contributions(params.get("contributions_to_me"))
 
     def initialize(self, params):
         if params.get("protocol") != PROTOCOL:
@@ -157,9 +156,7 @@ class Plugin:
             if hasattr(self.connector, "_remember_routes_stat"):
                 self.connector._remember_routes_stat(routes_signature)
             self.connector.messaging = bool(os.environ.get("PERSONA_EXTENSION_SOCKET"))
-            set_contributions = getattr(self.connector, "set_outbound_contributions", None)
-            if callable(set_contributions):
-                set_contributions(params.get("contributions_to_me"))
+            self.connector.set_outbound_contributions(params.get("contributions_to_me"))
             self.connector.start()
         return {"protocol": PROTOCOL, "id": self.manifest["id"], "version": self.manifest["version"], "contributes": self.manifest["contributes"]}
 
@@ -182,7 +179,7 @@ def main():
     # stdout is the protocol: anything a library prints goes to the log instead.
     sys.stdout = sys.stderr
     plugin = Plugin(manifest, make_backend)
-    plugin.peer = Peer(stdin, stdout, plugin.handle)
+    plugin.peer = Peer(stdin, stdout, plugin.handle, plugin.handle_event)
     # Connector-only hosts need no socket. Persona supplies its own private
     # Unix socket, never a TCP listener or an address from extension settings.
     path = os.environ.get("PERSONA_EXTENSION_SOCKET")

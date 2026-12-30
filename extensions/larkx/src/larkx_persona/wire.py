@@ -17,10 +17,11 @@ class Peer:
     """Reads requests and answers from reader, writes to writer. A request runs on a thread of its own, so a handler
     can call the hub and wait while the reader goes on."""
 
-    def __init__(self, reader, writer, handle):
+    def __init__(self, reader, writer, handle, handle_event=None):
         self._reader = reader
         self._writer = writer
         self._handle = handle
+        self._handle_event = handle_event
         self._write_lock = threading.Lock()
         self._calls_lock = threading.Lock()
         self._calls = {}
@@ -43,6 +44,9 @@ class Peer:
                     continue
                 if msg.get("method"):
                     self._pool.submit(self._answer, msg)
+                elif msg.get("event") and msg.get("id") is None:
+                    # Server notification (e.g. extension.contributions_changed): no id, no answer.
+                    self._pool.submit(self._event, msg)
                 elif msg.get("id") and not msg.get("event"):
                     self._resolve(msg)
         finally:
@@ -66,6 +70,16 @@ class Peer:
         except Exception as e:  # a bug here must not leave the hub waiting; the type alone says nothing private
             out["error"] = {"message": "内部错误（%s）" % type(e).__name__}
         self._write(out)
+
+    def _event(self, msg):
+        handler = self._handle_event
+        if handler is None:
+            return
+        try:
+            handler(msg.get("event"), msg.get("params") or {})
+        except Exception:
+            # Unknown or failing events must never produce a response the hub waits on.
+            pass
 
     def _resolve(self, msg):
         with self._calls_lock:

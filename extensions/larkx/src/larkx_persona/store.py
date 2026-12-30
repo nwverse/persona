@@ -588,8 +588,11 @@ class Store:
                 cur = self._db.execute("DELETE FROM messages WHERE at < ? AND (history_only = 1 OR seq <= ?)", (before_at, upto_seq))
             gone = cur.rowcount
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
-            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline <= ? AND matched_at = 0",
-                             (time.time(),))
+            # Matched deliveries are durably remembered in sends; unmatched expired rows must survive until the
+            # hub's same-ref retry handles them, so only keep rows younger than a day past their deadline.
+            self._db.execute(
+                "DELETE FROM outbound_deliveries WHERE matched_at > 0 OR deadline < ?",
+                (time.time() - 86400,))
             self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
@@ -660,16 +663,6 @@ class Store:
 
     def outbound_delivery(self, ref):
         return self._one("SELECT * FROM outbound_deliveries WHERE ref = ?", ref)
-
-    def pending_outbound_deliveries(self, now):
-        """Unfinished offers a restarted process can hand to a reconnecting sender."""
-        return self._all(
-            "SELECT * FROM outbound_deliveries WHERE state IN ('offered', 'claimed') AND deadline > ?"
-            " ORDER BY created_at ASC, rowid ASC", now)
-
-    def claim_outbound_delivery(self, ref, extension, now):
-        self._do("UPDATE outbound_deliveries SET state = 'claimed', extension = ?,"
-                 " reported_at = ? WHERE ref = ? AND state = 'offered'", extension, now, ref)
 
     def settle_outbound_delivery(self, ref, state, *, message_id="", now=0):
         """Record a report outcome; matched_at stays for the real read-back echo."""

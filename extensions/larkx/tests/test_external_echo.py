@@ -139,14 +139,25 @@ class DeliveryStoreTest(unittest.TestCase):
         finally:
             reopened.close()
 
-    def test_pending_recovery_and_claim(self):
-        self.create(state="offered", extension="")
-        pending = self.store.pending_outbound_deliveries(self.now + 1)
-        self.assertEqual([r["ref"] for r in pending], ["channel:r1"])
-        self.store.claim_outbound_delivery("channel:r1", "example-sender", self.now + 1)
-        row = self.store.outbound_delivery("channel:r1")
-        self.assertEqual(row["state"], "claimed")
-        self.assertEqual(row["extension"], "example-sender")
+    def test_expired_unmatched_rows_survive_prune_until_retry(self):
+        real_now = time.time()
+        # Expired but recent: the hub retry must still find the row and the sends claim.
+        self.store.create_outbound_delivery(delivery(
+            ref="channel:recent", now=real_now - 100, ttl=1))
+        self.store.prune(real_now + 10_000)
+        self.assertIsNotNone(self.store.outbound_delivery("channel:recent"))
+        # Older than a day past deadline: cleanup may remove it.
+        self.store.create_outbound_delivery(delivery(
+            ref="channel:old", now=real_now - 2 * 86400, ttl=1))
+        self.store.prune(real_now + 10_000)
+        self.assertIsNone(self.store.outbound_delivery("channel:old"))
+
+    def test_matched_rows_are_pruned(self):
+        self.create()
+        self.store.consume_external_echo(
+            ME, "c1", echo_fingerprints("answer"), "m1", now=self.now)
+        self.store.prune(time.time() + 10_000)
+        self.assertIsNone(self.store.outbound_delivery("channel:r1"))
 
     def test_reclaim_and_settle_send_after_restart(self):
         key = "channel:r1"
@@ -180,7 +191,7 @@ class DeliveryRandomTest(unittest.TestCase):
             store = Store(path)
 
         for step in range(500):
-            action = rng.randrange(7)
+            action = rng.randrange(6)
             if action == 0 or not active:
                 ref = "r%d" % step
                 account, chat, text = rng.choice(accounts), rng.choice(chats), rng.choice(texts)
@@ -216,9 +227,6 @@ class DeliveryRandomTest(unittest.TestCase):
                 for ref in [r for r, row in active.items() if row[3] <= now]:
                     active.pop(ref, None)
             elif action == 4:
-                ref = rng.choice([r for r in order if r in active])
-                store.claim_outbound_delivery("channel:" + ref, "example-sender", now)
-            elif action == 5:
                 ref = rng.choice([r for r in order if r in active])
                 fp = echo_fingerprints(rng.choice(texts)).pop()
                 store.update_delivery_fingerprint("channel:" + ref, fp)
