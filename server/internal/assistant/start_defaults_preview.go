@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -44,6 +44,7 @@ func (s *Service) startDefaultsPreviewRoutes() {
 				WorkMode   string `json:"work_mode,omitempty"`
 				Direction  string `json:"direction,omitempty"`
 				Project    string `json:"project,omitempty"`
+				TaskType   string `json:"task_type,omitempty"`
 			} `json:"task"`
 			Caller struct {
 				Launcher  string  `json:"launcher,omitempty"`
@@ -93,10 +94,10 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			return
 		}
 		origin := strings.TrimSpace(in.Task.Origin)
-		if origin == "origin:"+OriginInbox {
-			origin = OriginInbox
+		if origin == "origin:"+conversationhistory.OriginInbox {
+			origin = conversationhistory.OriginInbox
 		}
-		allowedOrigins := []string{OriginUser, OriginChannel, OriginInbox, OriginTask, OriginSpawned, OriginLarkAgent, OriginExtension, OriginWeeklyReview, OriginAside}
+		allowedOrigins := []string{conversationhistory.OriginUser, conversationhistory.OriginChannel, conversationhistory.OriginInbox, conversationhistory.OriginTask, conversationhistory.OriginSpawned, conversationhistory.OriginLarkAgent, conversationhistory.OriginExtension, conversationhistory.OriginWeeklyReview, conversationhistory.OriginAside}
 		if origin != "" && !slices.Contains(allowedOrigins, origin) {
 			apierr.Write(w, http.StatusBadRequest, i18n.ErrEnglish("assistant-start_defaults_preview.field_one_of", i18n.Args{
 				"field": i18n.Verbatim("task.origin"), "values": i18n.Verbatim(strings.Join(allowedOrigins, ", ")),
@@ -126,12 +127,9 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			}))
 			return
 		}
-		if in.Task.Direction != "" && !startdefaults.ValidMatcherID(in.Task.Direction) {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("task.direction must be 1 to %d valid identifier characters", startdefaults.MaxMatcherIDBytes))
-			return
-		}
-		if in.Task.Project != "" && !startdefaults.ValidMatcherID(in.Task.Project) {
-			apierr.Write(w, http.StatusBadRequest, fmt.Errorf("task.project must be 1 to %d valid identifier characters", startdefaults.MaxMatcherIDBytes))
+		taskType, err := startdefaults.ValidatePreviewTaskFacts(in.Task.TaskType, in.Task.Direction, in.Task.Project)
+		if err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
 		var callerAgyMode *string
@@ -164,7 +162,7 @@ func (s *Service) startDefaultsPreviewRoutes() {
 			Machine: m.ID, Role: in.Task.Role, Readonly: in.Task.Readonly,
 			Supervisor: in.Task.Supervisor, DoneWhen: in.Task.DoneWhen,
 			Origin: origin, Guest: in.Task.Guest, Workload: workload, Permission: permission, WorkMode: workMode,
-			Direction: in.Task.Direction, Project: in.Task.Project,
+			Direction: in.Task.Direction, Project: in.Task.Project, TaskType: taskType,
 		}
 		if facts.Role == "" {
 			facts.Role = "worker"

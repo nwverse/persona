@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -298,7 +299,7 @@ func testPureCoreLarkInbox(t *testing.T) {
 	}
 	ref := assistantwire.ExternalRef{Provider: "lark", Container: inboxview.ExternalNode("chat", chat), Item: inboxview.ExternalNode("thread", thread)}
 	f.bind(t, ref, target, externalRealtime())
-	source := assistantwire.InboxSource{ID: "larkcli", Things: []connector.InboxThing{{
+	source := assistantwire.InboxSource{ID: "larkcli", Trusted: true, Things: []connector.InboxThing{{
 		Thread: "larkcli:chat:" + chat + ":thread:" + thread, Last: "om_release_update",
 		Title: "Release update", Preview: "The release needs a decision", At: time.Now(),
 		Tags: []connector.Tag{{Key: connector.TagSender, Value: "ou_reviewer"}},
@@ -332,7 +333,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	mustDo(t, err)
 	e.s.superviseTodo(ctx, task.ID, "conv1", []string{"Release checks pass"}, 0)
 	setDeliveryGate(t, e.s, deliveryGateOff)
-	forge := &statusForge{status: TodoPRStatus{State: "open", HeadOID: "release-head"}}
+	forge := &statusForge{status: stages.TodoPRStatus{State: "open", HeadOID: "release-head"}}
 	e.s.deploy.forge = forge
 	e.s.setTaskStage(ctx, task.ID, "review", fupPR)
 	_, err = runJSON(t, e.s, "conv1", "task_review", map[string]any{
@@ -347,7 +348,7 @@ func testPureCorePRFollowup(t *testing.T) {
 	e = pureCoreEnv(t, st, e.f)
 	e.s.deploy.forge = forge
 	now := time.Now().UTC().Add(time.Minute)
-	forge.status = TodoPRStatus{State: "merged", HeadOID: "release-head", terminalAt: now}
+	forge.status = stages.TodoPRStatus{State: "merged", HeadOID: "release-head", TerminalAt: now}
 	e.s.sweepPRFollowups(ctx, now)
 	if rows := followupRows(t, e.s); len(rows) != 0 {
 		t.Fatalf("merged PR still has a follow-up subscription: %+v", rows)

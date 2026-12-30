@@ -323,16 +323,17 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if recentConv == "" && (main || mainKnown) {
 		recentConv = cfg.Main
 	}
-	// The recently notified list and plan states are read live (the cached snapshot may be 45 s behind or waiting on
-	// slow connector refreshes), and numbered with the read: overlapping sends to one conversation may arrive out of
-	// order, and the node drops the older answer (node/assistant_context.go).
+	// Notifications and plans are read live and numbered with that read; the node drops older answers.
 	if mainKnown {
 		s.notifiedView(ctx) // Warm the log before taking the revision lock.
 	}
 	contextbudget.Step(ctx, "plans and notifications")
 	rev := s.live.rev.ReadLive(ctx, func() {
+		s.schedule().FillSnapshotForContext(ctx, "", self, main && !background, mainKnown || s.isLeader(ctx, self), func(id string) (string, string, string) {
+			t, _ := s.todos.resident(id)
+			return t.Origin, supervisorOf(t), t.DirectionID
+		}, &out)
 		if mainKnown {
-			s.schedule().FillSnapshot(ctx, "", &out)
 			var ok bool
 			out.Notified, out.NotifiedTotal, ok = s.readNotified(ctx, time.Now())
 			out.NotifiedUnavailable = !ok
@@ -352,9 +353,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 		}
 	}
 	if leaderDirect && !main && !background {
-		// A direction leader under the direct prompt profile (leaderDirectOn): the direct snapshot of the tasks its scope
-		// shows. Without a main conversation the scope is "" and the leader sees every task, as under the standard profile.
-		return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.KeepMissed(livesnapshot.Direct(out, scope, true), false)), out.Language), rev
+		// Direct leader profile: missed runs are already limited to this conversation's own origins and linked tasks.
+		return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.Direct(out, scope, true)), out.Language), rev
 	}
 	visitor := s.visitor(ctx, machine, self)
 	if cfg.Features.On(featurechannel.FeatureCollaborationRoles()) {
@@ -372,7 +372,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	} else if !main && scope == "" && self != "" && (cfg.Main != "" || s.runsScheduledTask(ctx, self)) {
 		out.NoOverview = true
 	}
-	out = livesnapshot.KeepMissed(livesnapshot.Scope(out, scope), main && !background)
+	out = livesnapshot.KeepMissed(livesnapshot.Scope(out, scope), !background)
 	if out.NoOverview && s.live.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
@@ -460,6 +460,14 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	wg.Go(func() { snap.Tasks = s.snapshotTasks(ctx, web) })
 	wg.Go(func() { snap.Plans, snap.PlansTotal = s.snapshotPlans(ctx, loc, now) })
 	wg.Go(func() { snap.MatterHealth = s.snapshotMatterHealth(ctx, now, web) })
+	wg.Go(func() { // it looks at every chat and project: slow on a busy or just woken computer
+		snap.KB = livesnapshot.Digest(ctx, s.live.cache.Read(), snapshotStale, func(ctx context.Context) string {
+			if e, err := s.knowledge.Get(ctx); err == nil {
+				return e.PromptContext(ctx, 6, 8)
+			}
+			return ""
+		})
+	})
 	snap.Needs, snap.Unread, snap.Awaiting, snap.Waiting, snap.Done, snap.Muted, snap.Working = s.snapshotAgents(ctx, devices, web)
 	snap.OpenTodos, snap.OpenTodosTotal = s.snapshotOpenTodos(ctx, web)
 	snap.OpenTodosLoaded = snap.OpenTodos != nil
@@ -470,9 +478,6 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	snap.FollowingEnabled = s.inboxConfig(ctx).Agent.Enabled && s.inboxReady(ctx) == nil
 	if snap.FollowingEnabled {
 		snap.Following, snap.FollowingTotal = s.snapshotFollowing(ctx, loc)
-	}
-	if e, err := s.knowledge.Get(ctx); err == nil {
-		snap.KB = e.PromptContext(ctx, 6, 8)
 	}
 	wg.Wait()
 	took := time.Since(start)
@@ -697,17 +702,10 @@ const snapshotQuotaWait = time.Second
 
 // snapshotUsage reads merged usage accounts up to snapshotQuotaWait, falling back to cached usage.
 func (s *Service) snapshotUsage(ctx context.Context) []proto.UsageAccount {
-	got := make(chan []proto.UsageAccount, 1)
-	go func() { got <- s.models().UsageAccounts(context.WithoutCancel(ctx)) }()
-	timer := time.NewTimer(snapshotQuotaWait)
-	defer timer.Stop()
-	select {
-	case accounts := <-got:
-		return accounts
-	case <-timer.C:
-	case <-ctx.Done():
+	usage, ok := livesnapshot.Within(ctx, snapshotQuotaWait, s.models().UsageAccounts)
+	if !ok {
+		usage, _ = s.live.cache.Read().Usage()
 	}
-	usage, _ := s.live.cache.Read().Usage()
 	return usage
 }
 

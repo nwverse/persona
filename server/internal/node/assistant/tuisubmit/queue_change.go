@@ -51,9 +51,10 @@ func StageQueueChange(ctx context.Context, path string, lines []json.RawMessage)
 }
 
 // QueuePath keeps print-mode rewrites out of the interactive bridge's
-// lifetime lock, replay scan and acknowledgement history.
+// lifetime lock, replay scan and acknowledgement history. It is empty where
+// journals cannot be locked: queue changes still work there, unrecorded.
 func QueuePath(path string) string {
-	if path == "" {
+	if path == "" || !journalLocks {
 		return ""
 	}
 	return path + ".queue"

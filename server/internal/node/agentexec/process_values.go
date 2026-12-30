@@ -172,7 +172,6 @@ type ProcessIdentity struct {
 	DeclaredWindow int
 	ConfigDir      string
 	ModelRoutine   string
-	ForeignOwner   bool
 }
 
 // Status separates registration from liveness. Registered means the formal

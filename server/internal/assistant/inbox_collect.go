@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -100,7 +101,7 @@ func (s *Service) InboxCollected(ctx context.Context, r assistantwire.InboxRound
 		if it.Connector.Oncall != nil {
 			oncallInputs = append(oncallInputs, urgentcall.NewOncallInput(it.ID, it.Source, it.Title, it.Summary, it.Preview, it.Connector.Oncall,
 				it.Connector.OwnerAssigned, it.Connector.Oncall.Mentioned,
-				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != ""))
+				it.DoneAt != nil || it.Read || it.OwnerResponse != nil || it.SettledOf != "", it.FromTrustedSource()))
 		}
 	}
 	if len(oncallCandidates) > 0 {
@@ -235,7 +236,7 @@ func (s *Service) collectSource(ctx context.Context, src assistantwire.InboxSour
 	if !src.Counts {
 		things = inboxview.WithoutCounts(things)
 	}
-	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now())...)
+	changed = append(changed, b.sources.Things(src.ID, src.Name, things, own, time.Now(), src.Trusted)...)
 	if src.Settles {
 		changed = append(changed, s.settleConnector(ctx, src.ID)...)
 	}
@@ -361,7 +362,7 @@ func (s *Service) inboxReplayItems(chatID string, messageIDs []string) (string, 
 // publishReviewConflict supplements missing forge notifications, without a second
 // poller or delivery path. Each URL/head has its own durable receipt; recovery or
 // another task observing the same head never creates another notification.
-func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status TodoPRStatus) error {
+func (s *Service) publishReviewConflict(ctx context.Context, todoID string, status stages.TodoPRStatus) error {
 	if !inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID) {
 		return nil
 	}

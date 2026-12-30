@@ -209377,6 +209377,52 @@
       },
       "extractionState": "manual"
     },
+    "Run History & Details": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run History & Details"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行履歴と詳細"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行记录与详细信息"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
+    "Run History & More": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Run History & More"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "実行履歴など"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "运行记录及更多"
+          }
+        }
+      },
+      "extractionState": "manual"
+    },
     "Run Now": {
       "localizations": {
         "en": {
@@ -352582,6 +352628,29 @@
           "stringUnit": {
             "state": "translated",
             "value": "毎日の摂取と筋力トレーニングは「健康」ホームに移動しました。アクティビティと推移は当面このページに残ります。健康診断レポート、健康チャット、ヘルスメモリもこのページに残ります。"
+          }
+        }
+      }
+    },
+    "This task needs your review [To-dos Line]": {
+      "extractionState": "manual",
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This task needs your review"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "这个任务等你处理"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "このタスクにはあなたの確認が必要です"
           }
         }
       }

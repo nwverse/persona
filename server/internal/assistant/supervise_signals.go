@@ -379,7 +379,7 @@ func (g superviseSignal) id() string {
 		WithPR(g.PRURL, g.PREventID, g.DeliveryAssociationPR, g.GenerationKey).
 		WithRoute(mergeRepo, conflictPeer, inboxTo, leaderID, replyID).
 		WithFlags(hasTodoDelivery(g), len(g.Cards) > 0, g.inboxForwardFailed(), g.decisionHandback(), g.Kind == truth.Escalated,
-			g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted || g.Kind == sigNeedsUserExternalInfo)
+			g.Kind == sigParkedDue && strings.HasSuffix(g.Key, wakeRefusalSuffix) || g.Kind == sigOwnerWords || g.Kind == sigBgJobAlert || g.Kind == sigBgJobEscalated || g.Kind == sigBgJobCompleted || g.Kind == sigNeedsUserExternalInfo)
 	return supervisequeue.SignalSlotID(d, normalizePRKey)
 }
 
@@ -1823,7 +1823,7 @@ func watchSignals(t Todo, agents []proto.Session, now time.Time, groups ...super
 	}
 	if b := t.stoppedRuntimeBlock(agents); b != nil && !b.Due.IsZero() && v.state(t) != reviewNeedsUser {
 		if !now.Before(b.Due) {
-			return []superviseSignal{b.stalledSignal(t, now)}
+			return []superviseSignal{blockStalledSignal(*b, t, now)}
 		}
 		if len(currentTaskAgents(agents, supersededAgents(t, agents))) == 1 {
 			return nil // this worker has a bounded recheck already

@@ -161,6 +161,19 @@ extension AppModel {
         assistantDomain.setSidebarConversationTreeEnabled(enabled, in: self)
     }
 
+    /// A `directions` push or a hello says the tree changed: reads asked within a second of the last such read go as one
+    /// read at the end of it (#41159). Each push and each hello started its own, 43.5% of them less than a second after
+    /// the one before. A read the app asks for itself (a setting, a filing, none held yet) goes at once.
+    func directionTreeChanged(_ api: APIClient) async {
+        guard assistantShows(nil), showsPage(of: api) else { return }
+        let key = api.group + "|" + api.config.url.absoluteString + "|" + (api.managerID ?? "")
+        let reads = directionTreeReads[key] ?? ReadCoalescer(window: Self.directionTreeWindow)
+        directionTreeReads[key] = reads
+        await reads.run { [weak self] in await self?.refreshDirectionTree(api) }
+    }
+
+    nonisolated static let directionTreeWindow: Duration = .seconds(1)
+
     func refreshDirectionTree(_ from: APIClient? = nil, followLeaders: Bool = true) async {
         await assistantDomain.refreshDirectionTree(from, followLeaders: followLeaders, in: self)
     }
@@ -178,8 +191,27 @@ extension AppModel {
         AssistantDomainStore.followingMainRoute(current: current, previous: previous, updated: updated, mainID: mainID)
     }
 
-    func openAssistantConversation(_ key: SessionKey, manager: String? = nil) {
-        assistantDomain.openAssistantConversation(key, manager: manager, in: self)
+    enum ConversationOrigin { case standard, runHistory }
+
+    func openAssistantConversation(_ key: SessionKey, manager: String? = nil, origin: ConversationOrigin = .standard) {
+        assistantDomain.openAssistantConversation(key, manager: manager, origin: origin, in: self)
+    }
+
+    /// Explicit conversation picks can return to the live end even when the root view stays mounted.
+    /// A search result supplies its own message jump before calling the same sidebar closure.
+    func pickAssistantConversation(_ key: SessionKey) {
+        let returning = key == assistantMain && (assistantRunVisit != nil || assistantCurrent == key)
+        if returning { assistantRunVisit = nil }
+        assistantCurrent = key
+        if returning, messageJump?.key != key || messageJump?.item == nil {
+            messageJump = .latest(in: key)
+        }
+    }
+
+    func dismissAssistantRun(_ key: SessionKey) {
+        guard assistantRunVisit == key, assistantCurrent == key, let main = assistantMain else { return }
+        pickAssistantConversation(main)
+        assistantReveal += 1
     }
 
     func askPersona(_ text: String) async {
