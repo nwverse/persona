@@ -43,6 +43,19 @@ struct ShellHostsTests {
         }
     }
 
+    @Test func runHistoryCannotTakeTheAgentHeaderPin() {
+        typealias Action = ConversationHeaderPlacement
+        let header = projection(Action.region, scope: .iPhone, entries: [
+            (Action.runHistory.id, .pinned), (Action.files.id, .pinned),
+            (Action.rename.id, .pinned), (Action.terminal.id, .pinned)
+        ])
+        let layout = AppleShellPlacements(scope: .iPhone, header: header)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: false, canTerminal: false) == nil)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: true, canRename: true, canTerminal: true) == .files)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: true, canTerminal: true) == .rename)
+        #expect(layout.pinnedAgentHeaderAction(canFiles: false, canRename: false, canTerminal: true) == .terminal)
+    }
+
     @Test func detailsNamesRunHistoryOnlyWithoutASeparateOrExplicitlyHiddenShortcut() {
         #expect(AppleShellPlacements(scope: .iPhone).namesRunHistoryInDetails)
         #expect(!AppleShellPlacements(scope: .iPad).namesRunHistoryInDetails)

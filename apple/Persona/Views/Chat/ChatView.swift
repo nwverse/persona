@@ -2028,7 +2028,7 @@ struct ChatView: View {
                 case .files: self.panes.contains(.files) && self.pane != .files
                 case .rename: session.canRename
                 case .terminal: session.canTerminal
-                case .overview, .newChat, .share, .knowledge, .find, .contextDetails: false
+                case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
                 }
             }
     }
@@ -2067,7 +2067,7 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(title))
                 .accessibilityIdentifier("chat-pinned-\(action.rawValue)")
-            case .overview, .newChat, .share, .knowledge, .find, .contextDetails:
+            case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory:
                 EmptyView()
             }
         }
@@ -2102,7 +2102,7 @@ struct ChatView: View {
                     default: break
                     }
                 }
-            case .overview, .newChat, .share, .knowledge, .find, .contextDetails:
+            case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory:
                 EmptyView()
             }
         }
