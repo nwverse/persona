@@ -124,15 +124,19 @@ func AgentOf(argv []string, progName func(string) string) string {
 	return ""
 }
 
-// agentOfCmdWithAgy is AgentOf for Orca's scans on Linux and macOS, which also take the Antigravity CLI: without it
-// an agy in an Orca terminal was no agent pane, so its conversation had no pane to go to and every message to it was
-// refused (#16531). Tern, Rex and Windows keep AgentOf as it is.
+// agentOfCmdWithAgy is AgentOf for Orca's scans on Linux and macOS, which also take the Antigravity CLI (including
+// agy.real when a wrapper script named agy execs the real binary): without it an agy in an Orca terminal was no agent
+// pane, so its conversation had no pane to go to and every message to it was refused (#16531). Tern, Rex and Windows
+// keep AgentOf as it is.
 func agentOfCmdWithAgy(argv []string) string {
 	if k := AgentOf(argv, progName); k != "" {
 		return k
 	}
-	if len(argv) > 0 && progName(argv[0]) == agentAgy {
-		return agentAgy
+	if len(argv) > 0 {
+		switch progName(argv[0]) {
+		case agentAgy, "agy.real":
+			return agentAgy
+		}
 	}
 	return ""
 }

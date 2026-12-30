@@ -145,3 +145,42 @@ func TestAgentOfRecognizesOmp(t *testing.T) {
 		t.Fatalf("AgentOf(omp) = %q, want %q", got, agentOmp)
 	}
 }
+
+func TestAgentOfCmdWithAgy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		argv []string
+		want string
+	}{
+		{name: "plain agy", argv: []string{"agy"}, want: agentAgy},
+		{name: "wrapper target agy.real", argv: []string{"/path/agy.real"}, want: agentAgy},
+		{name: "wrapper target with flags", argv: []string{"/path/agy.real", "--model", "example-high"}, want: agentAgy},
+		{name: "agy-helper rejected", argv: []string{"agy-helper"}, want: ""},
+		{name: "agy.realish rejected", argv: []string{"agy.realish"}, want: ""},
+		{name: "empty argv", argv: nil, want: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := agentOfCmdWithAgy(tc.argv); got != tc.want {
+				t.Errorf("agentOfCmdWithAgy(%q) = %q, want %q", tc.argv, got, tc.want)
+			}
+		})
+	}
+	if got := AgentOf([]string{"/path/agy.real"}, progName); got != "" {
+		t.Errorf("AgentOf(agy.real) = %q, want empty", got)
+	}
+	now := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+	cands := ParsePSArgs(strings.Join([]string{
+		"201 S+ 00:05 /path/agy.real --dangerously-skip-permissions",
+		"202 S+ 00:05 /path/agy-helper",
+		"203 S+ 00:05 /path/agy.realish",
+	}, "\n"), now)
+	if p, ok := cands[201]; !ok || p.agent != agentAgy {
+		t.Errorf("ParsePSArgs(agy.real) = (%+v, %v), want agent %q", p, ok, agentAgy)
+	}
+	if _, ok := cands[202]; ok {
+		t.Error("ParsePSArgs accepted agy-helper")
+	}
+	if _, ok := cands[203]; ok {
+		t.Error("ParsePSArgs accepted agy.realish")
+	}
+}

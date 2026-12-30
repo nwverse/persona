@@ -27,8 +27,6 @@ session.start judges claude 8
 session.start judges codex 4
 session.start judges codex-app 1
 session.start judges cursor 4
-session.start judges herdr 1
-session.start judges herdr-core 1
 session.start judges omp 4
 session.start judges opencode 1
 session.start judges orca 2

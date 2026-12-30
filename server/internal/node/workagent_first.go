@@ -66,7 +66,7 @@ type workFirst int
 
 const (
 	workFirstUnseen     workFirst = iota // not taken by the deadline, the agent idle at its last look
-	workFirstTaken                       // working, blocked, done, or an agy conversation reported
+	workFirstTaken                       // TookFirstMessage (working, blocked, or done except Orca agy) or agy conversation reported
 	workFirstUnsure                      // not taken, and the agent not provably idle (unknown status, read failed)
 	workFirstGone                        // the agent left the pane, or another one took it
 	workFirstIneligible                  // agy rejected access after the first submission
@@ -203,14 +203,13 @@ func (n *Node) workFirstSeen(ctx context.Context, pane, kind string) workFirst {
 			// not read: no proof either way
 		case a.Agent != kind:
 			return workFirstGone
-		case a.AgentStatus == proto.StatusWorking || a.AgentStatus == proto.StatusBlocked ||
-			a.AgentStatus == proto.StatusDone || n.agyReported(*a) != "":
+		case panebind.TookFirstMessage(kind, host.ParsePane(pane).Kind, a.AgentStatus) || n.agyReported(*a) != "":
 			return workFirstTaken
 		default:
 			if kind == agyAgent && n.agyPaneIneligible(ctx, pane) {
 				return workFirstIneligible
 			}
-			idle = a.AgentStatus == proto.StatusIdle
+			idle = a.AgentStatus == proto.StatusIdle || a.AgentStatus == proto.StatusDone // done gets here only for agy in Orca
 		}
 		if time.Now().After(deadline) {
 			if idle {

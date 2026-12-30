@@ -168,10 +168,11 @@ func (n *Node) launcherCheckRun(ctx context.Context, name string, o launcherChec
 		defer n.removeCursorCheckArtifacts(dir)
 	}
 	// A runtime's launcher, as a start in ctx's host runs it: where that host's engine runs only its own launchers, its
-	// provider of the name, whatever launcher of the shell's or of Persona's has it too (#8140).
-	h := n.runtimeOfIn(ctx, name)
-	if h == nil && !profile && !n.usesAgyPane(ctx, name, "") {
-		if m, ok := n.managedLauncher(name); ok && m.AgentType() == agyAgent {
+	// provider of the name, whatever launcher of the shell's or of Persona's has it too (#8140); agy panes use the shell.
+	var h *runtimeConn
+	if profile || !n.usesAgyPane(ctx, name, "") {
+		h = n.runtimeOfIn(ctx, name)
+		if m, ok := n.managedLauncher(name); h == nil && !profile && ok && m.AgentType() == agyAgent {
 			h = n.runtimes.launcherRuntime(agyAgent)
 		}
 	}

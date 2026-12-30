@@ -8,12 +8,17 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
+	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -117,6 +122,46 @@ func TestAgyCommandOnPathUsesConnectedAssistantRuntime(t *testing.T) {
 	}
 }
 
+func listenAgyRuntime(t *testing.T, n *Node, f *fakeHerdr) {
+	t.Helper()
+	n.logger = log.New(io.Discard, "", 0)
+	if _, err := listenNodeTestRuntime(t.Context(), n, filepath.Join(filepath.Dir(f.sock), "runtime.sock")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dialAgyCompanion connects an Antigravity companion that starts agy-companion in cwd; caps are added to its own.
+func dialAgyCompanion(t *testing.T, n *Node, f *fakeHerdr, cwd string, caps map[string]any) *fakeRuntime {
+	t.Helper()
+	listenAgyRuntime(t, n, f)
+	hello := assistantRuntimeHello()
+	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
+	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent, "models": []proto.AgentModel{{ID: "companion-model"}}}}
+	maps.Copy(hello["caps"].(map[string]any), caps)
+	c := dialRuntime(t, n, hello)
+	c.mu.Lock()
+	c.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "session.start" {
+			return map[string]any{"session": proto.Session{SessionID: "agy-companion", Cwd: cwd, Status: proto.StatusIdle}}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	c.mu.Unlock()
+	return c
+}
+
+// mockAgyHerdrPane has herdr open w1:p2 and show an idle agy there once a command holding match is typed.
+func mockAgyHerdrPane(f *fakeHerdr, home, match string) {
+	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
+	f.after(func(c herdrCall) {
+		if c.Method == "pane.send_input" && strings.Contains(c.String(), match) {
+			f.reply("session.snapshot", snapshot(nil, nil, []any{agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent)}, nil))
+			f.setScreen("w1:p2", agyIdleScreen)
+		}
+	})
+}
+
 func TestAgyStartRoutesHerdrAndCompanion(t *testing.T) {
 	for _, tc := range []struct {
 		name, startHost, model, effort string
@@ -135,37 +180,10 @@ func TestAgyStartRoutesHerdrAndCompanion(t *testing.T) {
 			n, f, home := herdrNode(t)
 			catalog, calls := fakeAgyModels(t, home)
 			writeFile(t, catalog, "local-model\tLocal Model\n")
-			f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-			f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
-			f.after(func(c herdrCall) {
-				if c.Method == "pane.send_input" && strings.Contains(c.String(), "HERDR_AGENT=agy") {
-					f.reply("session.snapshot", snapshot(nil, nil, []any{
-						agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent),
-					}, nil))
-					f.setScreen("w1:p2", agyIdleScreen) // agy's input box is up: its first message may go in (agytrust.go)
-				}
-			})
+			mockAgyHerdrPane(f, home, "HERDR_AGENT=agy")
 			var companion *fakeRuntime
 			if tc.companion {
-				n.logger = log.New(io.Discard, "", 0)
-				path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-				ctx, cancel := context.WithCancel(t.Context())
-				t.Cleanup(cancel)
-				if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-					t.Fatal(err)
-				}
-				hello := assistantRuntimeHello()
-				hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-				hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent, "models": []proto.AgentModel{{ID: "companion-model"}}}}
-				companion = dialRuntime(t, n, hello)
-				companion.mu.Lock()
-				companion.answer = func(method string, _ json.RawMessage) (any, error) {
-					if method == "session.start" {
-						return map[string]any{"session": proto.Session{SessionID: "agy-companion", Cwd: home, Status: proto.StatusIdle}}, nil
-					}
-					return map[string]any{"ok": true}, nil
-				}
-				companion.mu.Unlock()
+				companion = dialAgyCompanion(t, n, f, home, nil)
 			}
 
 			models, err := nodeCall(t, n, "launchers.models", map[string]any{"name": agyAgent, "host": tc.startHost})
@@ -229,6 +247,87 @@ func TestAgyStartRoutesHerdrAndCompanion(t *testing.T) {
 	}
 }
 
+// A New Agent start with agy opens an Orca terminal, as on herdr, and types its first message again when agy dropped it
+// while signing in; an idle agy reads done there, which is no proof (#49965). Host agy still means the companion.
+func TestAgyStartsInOrca(t *testing.T) {
+	skipPOSIXOnWindows(t, "Orca Antigravity CLI panes")
+	withWorkFirstWaits(t, 150*time.Millisecond)
+	for _, tc := range []struct {
+		name, host string
+		dropped    int32
+	}{
+		{"default host", "", 0},
+		{"explicit host, first message dropped while signing in", proto.EngineOrca, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", "")
+			n, f, o, procs, home := orcaNode(t)
+			fakeAgyModels(t, home)
+			writeFile(t, filepath.Join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"), "test-token")
+			cwd := mkdir(t, filepath.Join(home, "proj"))
+			o.SetWorktrees(orcarttest.Worktree("wt-proj", cwd, "refs/heads/main"))
+			var pastes, submits atomic.Int32
+			o.Handle("terminal.send", func(p map[string]any) any {
+				text, _ := p["text"].(string)
+				handle, _ := p["terminal"].(string)
+				_, line, _ := strings.Cut(strings.TrimSuffix(text, "\r"), " && ")
+				if _, ok := startFileCommand(line); ok {
+					if pane := orcaFakePane(handle); pane != "" {
+						o.SetScreen(handle, agyIdleScreen)
+						o.SetAgentStatus(handle, true, "idle")
+						procs.set(pane, orca.NewProc(4747, agyAgent, cwd, time.Now(), ""))
+					}
+				} else if strings.Contains(text, agyFirstMessage) {
+					pastes.Add(1)
+				} else if text == "\r" && pastes.Load() > 0 && submits.Add(1) > tc.dropped {
+					o.SetAgentStatus(handle, true, "working")
+					n.hookReport("orca:tab_1:leaf_1", "PreInvocation", agyTestID)
+				}
+				return map[string]any{"send": map[string]any{"handle": handle, "accepted": true, "bytesWritten": len(text)}}
+			})
+			companion := dialAgyCompanion(t, n, f, cwd, map[string]any{"check": true})
+			call := func(method string, p map[string]any) (json.RawMessage, error) {
+				raw, _ := json.Marshal(p)
+				ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+				defer cancel()
+				res, err := n.handle(ctx, method, raw)
+				b, _ := json.Marshal(res)
+				return b, err
+			}
+			res, err := call("session.start", map[string]any{"cwd": cwd, "launcher": agyAgent, "host": tc.host, "prompt": agyFirstMessage})
+			var started struct{ Session proto.Session }
+			if err != nil || json.Unmarshal(res, &started) != nil || started.Session.PaneID != "orca:tab_1:leaf_1" {
+				t.Fatalf("orca session = %s, %v (orca calls %v)", res, err, o.Trace())
+			}
+			if c := o.Trace("terminal.create"); len(c) != 1 || !strings.Contains(c[0], `"worktree":"id:wt-proj"`) {
+				t.Fatalf("terminal.create = %v", c)
+			}
+			n.firstWait.Wait()
+			if got := pastes.Load(); got != tc.dropped+1 {
+				t.Fatalf("pastes = %d, want %d", got, tc.dropped+1)
+			}
+			if p, ok := n.lostFirst.get(started.Session.SessionID); ok {
+				t.Fatalf("first message marked lost: %q", p.why)
+			}
+			if starts := companion.got("session.start"); len(starts) != 0 {
+				t.Fatalf("orca start was sent to the companion: %s", starts)
+			}
+			if res, err := call("session.start", map[string]any{"cwd": cwd, "launcher": agyAgent, "host": proto.HostAgy, "prompt": agyFirstMessage}); err != nil || !strings.Contains(string(res), "agy-companion") || len(o.Trace("terminal.create")) != 1 {
+				t.Fatalf("companion session = %s, %v (creates %v)", res, err, o.Trace("terminal.create"))
+			}
+			var orcaCheck, compCheck proto.LauncherCheck
+			if res, err := call("launchers.check", map[string]any{"name": agyAgent, "host": tc.host}); err != nil || json.Unmarshal(res, &orcaCheck) != nil || orcaCheck.OK || orcaCheck.NotLoggedIn || orcaCheck.Agent != agyAgent || len(companion.got("launchers.check")) != 0 {
+				t.Fatalf("orca check = %s, %v (companion %s)", res, err, companion.got("launchers.check"))
+			}
+			// The shell check leaves a launcher scan running, which would reach the next test's home.
+			waitWithin(t, 30*time.Second, "the launcher scan", func() bool { launcherCache.Lock(); defer launcherCache.Unlock(); return !launcherCache.fetching })
+			if res, err := call("launchers.check", map[string]any{"name": agyAgent, "host": proto.HostAgy}); err != nil || json.Unmarshal(res, &compCheck) != nil || !compCheck.OK || compCheck.Agent != agyAgent || len(companion.got("launchers.check")) != 1 {
+				t.Fatalf("companion check = %s, %v (companion %s)", res, err, companion.got("launchers.check"))
+			}
+		})
+	}
+}
+
 // A start naming the companion (host agy) while none is connected is refused with agy_companion_offline before any
 // pane opens, not the generic unknown host; the same start without the host opens its pane, as a task the hub sent to
 // the companion by itself does then (#13447). A companion that connects takes it, and once it leaves it is away again.
@@ -236,16 +335,7 @@ func TestAgyCompanionHostAwayIsRefused(t *testing.T) {
 	n, f, home := herdrNode(t)
 	catalog, _ := fakeAgyModels(t, home)
 	writeFile(t, catalog, "local-model\tLocal Model\n")
-	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
-	f.after(func(c herdrCall) {
-		if c.Method == "pane.send_input" && strings.Contains(c.String(), "HERDR_AGENT=agy") {
-			f.reply("session.snapshot", snapshot(nil, nil, []any{
-				agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent),
-			}, nil))
-			f.setScreen("w1:p2", agyIdleScreen)
-		}
-	})
+	mockAgyHerdrPane(f, home, "HERDR_AGENT=agy")
 	start := func(host string) (json.RawMessage, error) {
 		p := map[string]any{"cwd": home, "launcher": agyAgent, "workspace_id": "w1", "async": true}
 		if host != "" {
@@ -265,25 +355,7 @@ func TestAgyCompanionHostAwayIsRefused(t *testing.T) {
 		t.Fatalf("the same start in the default host = %s, %v", res, err)
 	}
 
-	n.logger = log.New(io.Discard, "", 0)
-	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-		t.Fatal(err)
-	}
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
-	companion := dialRuntime(t, n, hello)
-	companion.mu.Lock()
-	companion.answer = func(method string, _ json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": proto.Session{SessionID: "agy-companion", Cwd: home, Status: proto.StatusIdle}}, nil
-		}
-		return map[string]any{"ok": true}, nil
-	}
-	companion.mu.Unlock()
+	companion := dialAgyCompanion(t, n, f, home, nil)
 	if res, err := start(proto.HostAgy); err != nil || !strings.Contains(string(res), "agy-companion") {
 		t.Fatalf("terminal-less start with the companion connected = %s, %v", res, err)
 	}
@@ -311,17 +383,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 	if !shellLauncherNames()["agy-wrapper"] {
 		t.Fatal("the wrapper was not discovered as a shell launcher")
 	}
-	n.logger = log.New(io.Discard, "", 0)
-	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-		t.Fatal(err)
-	}
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
-	companion := dialRuntime(t, n, hello)
+	companion := dialAgyCompanion(t, n, f, home, nil)
 	if !n.agyRuntimeConnected() {
 		t.Fatal("the companion is not connected")
 	}
@@ -336,16 +398,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 		t.Fatal("a refused companion start reached the terminal")
 	}
 
-	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": "w1:p2"}})
-	f.after(func(c herdrCall) {
-		if c.Method == "pane.send_input" && strings.Contains(c.String(), "agy-wrapper") {
-			f.reply("session.snapshot", snapshot(nil, nil, []any{
-				agentOf(agyAgent, "", proto.StatusIdle, "w1:p2", "w1:t2", "w1", home, agyAgent),
-			}, nil))
-			f.setScreen("w1:p2", agyIdleScreen)
-		}
-	})
+	mockAgyHerdrPane(f, home, "agy-wrapper")
 	delete(params, "host")
 	res, err := nodeCall(t, n, "session.start", params)
 	var started struct{ Session proto.Session }
@@ -378,13 +431,7 @@ func TestAgyShellLauncherUsesDefaultHostAndRefusesCompanion(t *testing.T) {
 func TestAgyCompanionHostTakesExternalCompanionLauncher(t *testing.T) {
 	n, f, home := herdrNode(t)
 	fakeAgyModels(t, home)
-	n.logger = log.New(io.Discard, "", 0)
-	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-		t.Fatal(err)
-	}
+	listenAgyRuntime(t, n, f)
 	dial := func(runtime, launcher, source, session string) *fakeRuntime {
 		hello := assistantRuntimeHello()
 		hello["runtime"], hello["agent"], hello["launcher"] = runtime, agyAgent, launcher
@@ -469,26 +516,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 	for _, readonly := range []bool{true, false} {
 		t.Run(map[bool]string{true: "readonly", false: "unverified"}[readonly], func(t *testing.T) {
 			n, f, home := herdrNode(t)
-			n.logger = log.New(io.Discard, "", 0)
-			path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-			ctx, cancel := context.WithCancel(t.Context())
-			t.Cleanup(cancel)
-			if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-				t.Fatal(err)
-			}
-			hello := assistantRuntimeHello()
-			hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-			hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
-			hello["caps"].(map[string]any)["readonly"] = readonly
-			companion := dialRuntime(t, n, hello)
-			companion.mu.Lock()
-			companion.answer = func(method string, _ json.RawMessage) (any, error) {
-				if method == "session.start" {
-					return map[string]any{"session": proto.Session{SessionID: "agy-readonly", Cwd: home, Status: proto.StatusIdle}}, nil
-				}
-				return map[string]any{"ok": true}, nil
-			}
-			companion.mu.Unlock()
+			companion := dialAgyCompanion(t, n, f, home, map[string]any{"readonly": readonly})
 			_, err := nodeCall(t, n, "session.start", map[string]any{"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
 				"permission_mode": "plan", "prompt": "Inspect the project"})
 			starts := companion.got("session.start")
@@ -508,25 +536,7 @@ func TestAgyCompanionPlanStartNeedsReadonly(t *testing.T) {
 
 func TestAgyCompanionBypassStartReachesCompanion(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.logger = log.New(io.Discard, "", 0)
-	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-		t.Fatal(err)
-	}
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
-	companion := dialRuntime(t, n, hello)
-	companion.mu.Lock()
-	companion.answer = func(method string, _ json.RawMessage) (any, error) {
-		if method == "session.start" {
-			return map[string]any{"session": proto.Session{SessionID: "agy-readonly-bypass", Cwd: home, Status: proto.StatusIdle}}, nil
-		}
-		return map[string]any{"ok": true}, nil
-	}
-	companion.mu.Unlock()
+	companion := dialAgyCompanion(t, n, f, home, nil)
 	_, err := nodeCall(t, n, "session.start", map[string]any{
 		"cwd": home, "launcher": agyAgent, "host": proto.HostAgy,
 		"permission_mode": proto.ModeBypass, "prompt": "Inspect the project",
@@ -582,17 +592,7 @@ func TestAgyRuntimeSessionSendForwardsModelOverride(t *testing.T) {
 
 func TestAgyRuntimeSessionSendForwardsMode(t *testing.T) {
 	n, f, home := herdrNode(t)
-	n.logger = log.New(io.Discard, "", 0)
-	path := filepath.Join(filepath.Dir(f.sock), "runtime.sock")
-	ctx, cancel := context.WithCancel(t.Context())
-	t.Cleanup(cancel)
-	if _, err := listenNodeTestRuntime(ctx, n, path); err != nil {
-		t.Fatal(err)
-	}
-	hello := assistantRuntimeHello()
-	hello["runtime"], hello["agent"], hello["launcher"] = agyAgent, agyAgent, agyAgent
-	hello["launchers"] = []map[string]any{{"name": agyAgent, "agent": agyAgent}}
-	companion := dialRuntime(t, n, hello)
+	companion := dialAgyCompanion(t, n, f, home, nil)
 	nextID := 0
 	sessionIDs := []string{"agy-deferred-send", "agy-deferred-unset"}
 	companion.mu.Lock()

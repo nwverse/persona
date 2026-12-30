@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/agentdesc"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -117,17 +118,16 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 	return h, model
 }
 
-// usesAgyPane keeps explicitly targeted herdr starts in their pane. With herdr as the default, a
-// discovered agy CLI also takes precedence over the builtin companion for Agent starts and model
-// discovery, while a launcher owned exclusively by another connected runtime (e.g. a separate
-// desktop companion advertising its own launcher name) stays on that runtime unless the caller
-// explicitly targeted a terminal host or a matching shell/PATH launcher exists.
+// usesAgyPane keeps explicitly targeted herdr, herdr-core and (Unix) Orca starts in their pane. With one as the default,
+// a discovered agy CLI also takes precedence over the builtin companion for Agent starts and model discovery, while a
+// launcher owned exclusively by another connected runtime (e.g. a separate desktop companion's own name) stays on it
+// unless the caller explicitly targeted a terminal host or a matching shell/PATH launcher exists.
 func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
 	if strings.HasPrefix(name, agyProfilePrefix) {
 		return false
 	}
 	kind, agent := n.startKind(ctx), n.agentKindOf(name, agentType)
-	if assistantLauncherPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) || !companionAgent(agent) {
+	if assistantLauncherPurpose(ctx) || !termhost.RunsAgyPane(kind) || !companionAgent(agent) {
 		return false
 	}
 	if host, _ := ctx.Value(startHostKey{}).(string); host != "" {

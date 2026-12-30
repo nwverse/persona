@@ -698,14 +698,14 @@ func TestRuntimeStartFromTheLauncher(t *testing.T) {
 }
 
 func TestRuntimeStartForwardsAntigravityImageOnlyPrompt(t *testing.T) {
-	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyAgent)
+	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyAgent, proto.HostAgy)
 }
 
 func TestAgyDesktopStartForwardsImageOnlyPrompt(t *testing.T) {
-	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyDesktopRuntimeID)
+	testRuntimeStartForwardsAgyImageOnlyPrompt(t, agyDesktopRuntimeID, proto.EngineOrca)
 }
 
-func testRuntimeStartForwardsAgyImageOnlyPrompt(t *testing.T, runtimeID string) {
+func testRuntimeStartForwardsAgyImageOnlyPrompt(t *testing.T, runtimeID, startHost string) {
 	t.Helper()
 	node, _ := runtimeNode(t)
 	hello := map[string]any{"runtime": runtimeID, "launcher": runtimeID, "version": "test", "caps": map[string]any{"start": true}}
@@ -719,7 +719,7 @@ func testRuntimeStartForwardsAgyImageOnlyPrompt(t *testing.T, runtimeID string) 
 		return nil, nil
 	}
 	images := []proto.Image{{Mime: "image/png", Data: "aW1hZ2U="}}
-	_, err := nodeCall(t, node, "session.start", map[string]any{"cwd": work, "host": proto.EngineOrca,
+	_, err := nodeCall(t, node, "session.start", map[string]any{"cwd": work, "host": startHost,
 		"launcher": runtimeID, "client_msg_id": "start-photo", "images": images})
 	if err != nil {
 		t.Fatal(err)
