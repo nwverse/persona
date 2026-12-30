@@ -1,0 +1,172 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"reflect"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+)
+
+type conversationFixture struct {
+	rows     []wire.AssistantConversation
+	messages []wire.AssistantMessage
+}
+
+func (h conversationFixture) AssistantConversations(_ context.Context, p wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error) {
+	if !p.IncludeArchived {
+		return wire.AssistantConversationsResult{}, errors.New("archives excluded")
+	}
+	n := 1
+	if p.Offset == 0 {
+		return wire.AssistantConversationsResult{NextOffset: &n}, nil
+	}
+	return wire.AssistantConversationsResult{Items: h.rows}, nil
+}
+
+func (h conversationFixture) AssistantMessages(_ context.Context, p wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error) {
+	n := 1
+	if p.AfterSeq == nil && len(h.messages) > 1 {
+		return wire.AssistantMessagesResult{Messages: h.messages[:1], NextSeq: &n}, nil
+	}
+	if p.AfterSeq != nil {
+		return wire.AssistantMessagesResult{Messages: h.messages[1:]}, nil
+	}
+	return wire.AssistantMessagesResult{Messages: h.messages}, nil
+}
+
+func TestConversationPagesAndIdentity(t *testing.T) {
+	h := conversationFixture{rows: []wire.AssistantConversation{
+		{ID: "root", Origin: "user", Project: "atlas", Archived: true},
+		{ID: "personal", Origin: "user", Project: "other"},
+		{ID: "group", Origin: "user", Project: "atlas", Space: "space"},
+		{ID: "task", Origin: "task", Project: "atlas"},
+		{ID: "external", Origin: "channel", Project: "atlas"},
+	}, messages: []wire.AssistantMessage{
+		{Role: "user", SenderKind: "human", Text: "card"},
+		{Role: "user", SenderKind: "human", Origin: "channel_human", Text: "external"},
+		{Role: "user", Text: "unknown"},
+		{Role: "user", SenderKind: "human", Origin: "human_direct", Text: "direct"},
+		{Role: "assistant", SenderKind: "agent", Truncated: true, Text: "available"},
+	}}
+	var sent []conversationRow
+	c := conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in.Rows; return nil, nil }}
+	seen, err := c.sync(t.Context(), h, nil)
+	if err != nil || len(sent) != 1 || sent[0].ID != "root" || !reflect.DeepEqual(sent[0].Messages, []wire.AssistantMessage{h.messages[0], h.messages[3], h.messages[4]}) {
+		t.Fatalf("projection: %v %v", sent, err)
+	}
+	if _, err = c.sync(t.Context(), h, seen); err != nil || len(sent) != 0 {
+		t.Fatal("unchanged rows resent")
+	}
+}
+
+func TestConversationLegacyIsolation(t *testing.T) {
+	f, e := newFake(t)
+	e.mu = &sync.RWMutex{}
+	seedReadDocs(t, f, e, []seedReadDoc{{source: "project:atlas", text: "standing"}})
+	p := entriesV2Params("", []string{"atlas"}, "question")
+	p.Scope, p.Visibility, p.Project, p.CallerScene = "owner", "private", "atlas", "owner_leader"
+	read := func() string {
+		raw, _ := json.Marshal(p)
+		a, err := e.handleMemory(t.Context(), "entries", raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, err := json.Marshal(a)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	old := read()
+	if len(old) == 0 {
+		t.Fatal("missing baseline")
+	}
+	var baseline wire.MemoryEntriesResult
+	if json.Unmarshal([]byte(old), &baseline) != nil || len(baseline.Entries) != 1 {
+		t.Fatal("empty legacy fixture")
+	}
+	c := &conversations{input: conversationInput{Projects: []string{"atlas"}}}
+	e.conversations = c
+	c.run = func(context.Context, conversationInput) ([]labeledEntry, error) {
+		return nil, errors.New("unavailable")
+	}
+	if read() != old {
+		t.Error("error changed original answer")
+	}
+	c.run = func(ctx context.Context, _ conversationInput) ([]labeledEntry, error) {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	if read() != old {
+		t.Error("timeout changed original answer")
+	}
+	c.run = func(ctx context.Context, in conversationInput) ([]labeledEntry, error) {
+		return []labeledEntry{{MemoryEntry: wire.MemoryEntry{Text: "new", SourceRef: "conversation:root"}, entryLabels: entryLabels{"main", "atlas", "private"}}}, nil
+	}
+	var got wire.MemoryEntriesResult
+	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 2 || got.Entries[0].Text != "standing" || got.Entries[1].SourceRef != "conversation:root" {
+		t.Fatal("merge did not preserve old entry")
+	}
+	p.Limit = 1
+	if json.Unmarshal([]byte(read()), &got) != nil || len(got.Entries) != 1 || got.Entries[0].Text != "standing" {
+		t.Fatal("limit")
+	}
+}
+
+func TestConversationAccessBoundary(t *testing.T) {
+	c := &conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(ctx context.Context, in conversationInput) ([]labeledEntry, error) { return nil, nil }}
+	p := entriesV2Params("", []string{"atlas"}, "query")
+	p.Scope, p.Visibility, p.CallerScene, p.Project = "worker", "shared", "work_space", "atlas"
+	if c.lookup(t.Context(), p) == nil {
+		t.Fatal("missing authorized request")
+	}
+	for _, id := range []string{"", "other"} {
+		p.Project = id
+		if c.lookup(t.Context(), p) != nil {
+			t.Error("invalid scope")
+		}
+	}
+	p.Project = "atlas"
+	p.CallerScene = "outward"
+	if c.lookup(t.Context(), p) != nil {
+		t.Fatal("outward")
+	}
+	if startConversations(t.Context(), config{Enabled: true, Endpoint: "http://127.0.0.1:1", ConversationBank: "sample"}, t.TempDir(), nil) != nil {
+		t.Fatal("default on")
+	}
+}
+
+func TestConversationDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Nanosecond)
+	defer cancel()
+	<-ctx.Done()
+	var out entriesAnswer
+	out.addConversations(ctx, make(chan []labeledEntry), 10)
+	if len(out.Entries) > 0 {
+		t.Fatal("late rows")
+	}
+}
+
+func TestConversationSelectionAndRemoval(t *testing.T) {
+	h := conversationFixture{rows: []wire.AssistantConversation{
+		{ID: "root", Origin: "user", Project: "atlas"},
+		{ID: "unselected", Origin: "user", Project: "atlas"},
+		{ID: "home", Origin: "user", Main: true},
+	}, messages: []wire.AssistantMessage{{Role: "user", SenderKind: "human", Text: "card"}}}
+	var sent conversationInput
+	c := conversations{input: conversationInput{IDs: []string{"root", "home"}, Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) { sent = in; return nil, nil }}
+	seen, err := c.sync(t.Context(), h, nil)
+	if err != nil || len(sent.Rows) != 2 || seen["home"].ID != "home" || seen["root"].ID != "root" {
+		t.Fatal("selection mismatch")
+	}
+	c.input.Projects = nil
+	seen, err = c.sync(t.Context(), h, seen)
+	if err != nil || len(seen) != 1 || len(sent.Projects) != 0 || len(sent.Rows) != 0 {
+		t.Fatal("revocation was not forwarded")
+	}
+}

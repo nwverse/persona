@@ -227,6 +227,8 @@ type bankState struct {
 }
 
 type engine struct {
+	conversations *conversations
+
 	mu      *sync.RWMutex
 	cfg     config
 	client  *hindsightClient

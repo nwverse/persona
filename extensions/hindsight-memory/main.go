@@ -108,6 +108,15 @@ func program(client *http.Client) ext.Program {
 			}
 			e.mu.Lock()
 			prevClient := e.client
+			if e.conversations != nil {
+				e.conversations.cancel()
+				e.conversations = nil
+			}
+			if nextClient != nil && slices.Contains(in.Granted.Hub, "assistant.read") && key == "" {
+				local := cfg
+				local.Endpoint = nextClient.base
+				e.conversations = startConversations(ctx, local, nextDir, hub)
+			}
 			e.cfg = cfg
 			e.dir = nextDir
 			e.client = nextClient

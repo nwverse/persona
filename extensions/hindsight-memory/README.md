@@ -95,3 +95,14 @@ HINDSIGHT_TEST_URL=http://127.0.0.1:18888 \
 ```
 
 The remaining repository-wide checks are left to CI.
+
+## Optional conversation source
+
+The default is off. Before packaging this variant, run `npm install --prefix assets/conversations --no-bin-links --ignore-scripts` in this directory.
+Use Node 22.5+ on the extension PATH or place its platform binary at `assets/conversations/node`.
+Use a dedicated empty bank on a local endpoint without an API key. Grant `assistant.read`, set `conversation_bank` and `allowed_projects`, then enable `conversation_enabled`.
+The owner main conversation and user-created, non-space conversations in those projects are eligible. Set `conversation_ids` to restrict them further.
+The official Stop hook sends verified messages as plain text, one document per logical conversation. Keep the private data directory and bank together.
+The source appends up to ten attributed results to spare space on the first v2 page. The original page and cursor take priority.
+Removing a project, narrowing the ID list or adding an ID to `forget_conversations` deletes affected documents on sync. Drain pending writes and check deletion.
+Use `personad extension config hindsight-memory conversation_enabled=false` to stop conversation sync and reads. Existing documents remain.

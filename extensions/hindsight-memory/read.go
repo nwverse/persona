@@ -721,6 +721,22 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	var extra <-chan []labeledEntry
+	var extraCtx context.Context
+	if spaceID == "main" && e.mu != nil {
+		e.mu.RLock()
+		if c := e.conversations; c != nil {
+			deadline := time.Now().Add(1500 * time.Millisecond)
+			if d, ok := ctx.Deadline(); ok && d.Add(-100*time.Millisecond).Before(deadline) {
+				deadline = d.Add(-100 * time.Millisecond)
+			}
+			var stop context.CancelFunc
+			extraCtx, stop = context.WithDeadline(ctx, deadline)
+			defer stop()
+			extra = c.lookup(extraCtx, env)
+		}
+		e.mu.RUnlock()
+	}
 	// The cursor is fingerprint:offset[:token]. Without a held answer, recall
 	// again. The fingerprint still rejects a different result.
 	version, position, _ := strings.Cut(p.After, ":")
@@ -801,6 +817,7 @@ func (e *engine) answerEntries(ctx context.Context, env entriesEnvelope) (entrie
 	} else {
 		e.recalls.drop(token)
 	}
+	out.addConversations(extraCtx, extra, p.Limit)
 	return out, nil
 }
 
