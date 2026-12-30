@@ -81,6 +81,19 @@ func extractFieldEntries(argsJSON []byte, fieldPaths []string) extractedFieldSet
 	return set
 }
 
+func structuralFieldMismatch(value any) bool {
+	switch v := value.(type) {
+	case string:
+		return strings.TrimSpace(v) != ""
+	case []any:
+		return len(v) > 0
+	case map[string]any:
+		return true
+	default:
+		return false
+	}
+}
+
 func parseFieldPath(raw string) ([]pathStep, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -115,6 +128,9 @@ func walkFieldPath(node any, steps []pathStep, fullPath string, set *extractedFi
 	}
 	obj, ok := node.(map[string]any)
 	if !ok {
+		if structuralFieldMismatch(node) {
+			set.complete = false
+		}
 		return
 	}
 	step := steps[0]
@@ -126,7 +142,7 @@ func walkFieldPath(node any, steps []pathStep, fullPath string, set *extractedFi
 	if step.isArray {
 		arr, ok := next.([]any)
 		if !ok {
-			if _, isObject := next.(map[string]any); isObject {
+			if structuralFieldMismatch(next) {
 				set.complete = false
 			}
 			return

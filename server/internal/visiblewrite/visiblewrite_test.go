@@ -263,16 +263,22 @@ func testExtractFieldValuesCompleteness(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name   string
-		fields []string
-		raw    string
+		name         string
+		fields       []string
+		raw          string
+		wantComplete bool
 	}{
-		{"object at leaf", []string{"body"}, `{"body":{"nested":"x"}}`},
-		{"object where array expected", []string{"blocks[].text"}, `{"blocks":{"text":"x"}}`},
+		{"object at leaf", []string{"body"}, `{"body":{"nested":"x"}}`, false},
+		{"object where array expected", []string{"blocks[].text"}, `{"blocks":{"text":"x"}}`, false},
+		{"string where array expected", []string{"mention_names[]"}, `{"mention_names":"Bob"}`, false},
+		{"string element where object expected", []string{"blocks[].text"}, `{"blocks":["hi"]}`, false},
+		{"string where object expected", []string{"body.content"}, `{"body":"hi"}`, false},
+		{"number is not a mismatch", []string{"body"}, `{"body":123}`, true},
+		{"blank text is not a mismatch", []string{"body"}, `{"body":"  "}`, true},
 	} {
 		values, complete := ExtractFieldValuesWithCompleteness([]byte(tc.raw), tc.fields)
-		if complete || len(values) != 0 {
-			t.Fatalf("%s: values=%v complete=%v, want no values and incomplete", tc.name, values, complete)
+		if complete != tc.wantComplete || (!tc.wantComplete && len(values) != 0) {
+			t.Errorf("%s: values=%v complete=%v, want complete=%v", tc.name, values, complete, tc.wantComplete)
 		}
 	}
 

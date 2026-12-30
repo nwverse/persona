@@ -154,7 +154,7 @@ func TestOutwardWriteLegacyAskRefusesAutonomousAllow(t *testing.T) {
 		return proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"}, nil
 	}
 	res, handled := h.CallTool(t.Context(), "server", "sess-legacy", "mcptest_send", json.RawMessage(`{"to":"design","text":"Plan B."}`), true)
-	requireOutward(t, !handled || !res.IsError || asked != 1, "legacy outward write = handled:%v asked:%d %+v", handled, asked, res)
+	requireOutward(t, handled && res.IsError && asked == 1, "legacy outward write must refuse an autonomous allow: handled:%v asked:%d %+v", handled, asked, res)
 	audit.mu.Lock()
 	defer audit.mu.Unlock()
 	if len(audit.rows) != 0 {
