@@ -90,7 +90,7 @@ internal fun visibleAgentRequests(
             (settings.machineFilter.isEmpty() || request.machineId == settings.machineFilter) &&
             (settings.quick == AgentQuickFilter.All || (row?.let { settings.quick.matches(it) || it.id in settings.kept }
                 ?: (settings.quick == AgentQuickFilter.NeedsYou))) &&
-            (settings.query.isEmpty() || (session?.let { listOf(it.title, it.cwd, it.lastText, it.spaceName, it.slotName, it.branch) }
+            (settings.query.isEmpty() || (session?.let { listOf(it.displayTitle, it.cwd, it.lastText, it.spaceName, it.slotName, it.branch) }
                 ?: listOf(request.sessionTitle, request.cwd, request.summary)).any { it?.contains(settings.query, ignoreCase = true) == true })
     }.sortedWith(compareBy<Interaction> { parseTime(it.expiresAt) ?: Instant.MAX }.thenBy { it.id })
 }
@@ -122,6 +122,17 @@ internal fun Interaction.cardTitle(res: Resources): String {
 
 /** The chat a card is from: a bot's by [chatLabel], since the card's title names the bot; any other by its title. */
 internal fun Interaction.chatTitle(res: Resources): String? = bot?.takeIf { it.name.isNotBlank() }?.let { it.chatLabel(sessionTitle, res).orEmpty() } ?: sessionTitle
+
+/**
+ * A bot's card as the lists name it: by its chat's own [row], whose bot and title are the hub's latest. A card keeps what it
+ * was sent with, so it still calls a main chat that was replaced by its old name, and an older hub's names no bot at all. For
+ * the eye only: an answer is given to the hub's own card ([isStill]).
+ */
+internal fun Interaction.named(row: Session?): Interaction =
+    row?.takeIf { it.key == sessionKey && it.bot != null }?.let { copy(bot = it.bot, sessionTitle = it.displayTitle) } ?: this
+
+/** Whether [shown] is still this card of the hub's, whatever [named] wrote on it. */
+internal fun Interaction.isStill(shown: Interaction): Boolean = copy(bot = shown.bot, sessionTitle = shown.sessionTitle) == shown
 
 /** [chatTitle] where nothing beside it names the bot: "Helper · Main chat". */
 internal fun Interaction.chatPath(res: Resources): String? =

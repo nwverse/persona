@@ -1095,7 +1095,12 @@ data class Session(
         }
     }
     val folderName: String get() = compactFolderName(cwd)
-    val displayTitle: String get() = if (title.isEmpty() || title == "Claude Code") folderName.ifEmpty { sessionId.take(8) } else title
+    val displayTitle: String get() = when {
+        // A bot's chat nobody has named: this app's own words, since its folder is the bot's.
+        title.isEmpty() && bot?.untitled == true -> CoreText.of(if (isLive) Key.BotChatNew else Key.BotChatEarlier).shown
+        title.isEmpty() || title == "Claude Code" -> folderName.ifEmpty { sessionId.take(8) }
+        else -> title
+    }
     /** Descriptor-first driver resolution: supplied [driver] wins, else built-in fallback by [sourceKind]/[agent]. */
     val resolvedDriver: DriverDescriptorWire?
         get() = resolveDriver(driver, agent, sourceKind, defaultToClaudeWhenAbsent = true)
@@ -2224,6 +2229,8 @@ data class SessionBot(
     val id: String = "",
     val name: String = "",
     val home: Boolean = false,
+    /** Nobody has named the chat: its title is only the word its app shows for one, which is dropped when it is read. */
+    val untitled: Boolean = false,
 )
 object SessionBotSerializer : WireSerializer<SessionBot>(SessionBot.generatedSerializer())
 object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()) {
@@ -2234,9 +2241,12 @@ object SessionSerializer : WireSerializer<Session>(Session.generatedSerializer()
         if (raw != null) {
             val id = raw.id.trim()
             val name = raw.name.trim()
-            val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home)
+            val normalized = if (id.isEmpty() && name.isEmpty()) null else SessionBot(id = id, name = name, home = raw.home, untitled = raw.untitled && !raw.home)
             if (normalized != raw) result = result.copy(bot = normalized)
         }
+        // "Home" or "Grok Chat" there is no name (#50238): dropped here, no list, search or rename takes it for one. Only the
+        // hub knows; a chat somebody gave that very name keeps it.
+        if (result.bot?.untitled == true) result = result.copy(title = "")
         val pending = result.pendingModel
         if (pending != null) {
             val model = pending.model.trim()
@@ -2262,6 +2272,10 @@ object QuestionSerializer : WireSerializer<Question>(Question.generatedSerialize
 object DialogOptionSerializer : WireSerializer<DialogOption>(DialogOption.generatedSerializer())
 object ScreenDialogSerializer : WireSerializer<ScreenDialog>(ScreenDialog.generatedSerializer())
 object DelegateSerializer : WireSerializer<Delegate>(Delegate.generatedSerializer())
-object InteractionSerializer : WireSerializer<Interaction>(Interaction.generatedSerializer())
+object InteractionSerializer : WireSerializer<Interaction>(Interaction.generatedSerializer()) {
+    /** As for the session itself: the title of a bot's chat that nobody has named is no name. */
+    override fun deserialize(decoder: kotlinx.serialization.encoding.Decoder): Interaction =
+        super.deserialize(decoder).let { if (it.bot?.untitled == true && !it.bot.home) it.copy(sessionTitle = null) else it }
+}
 object InteractionFieldSerializer : WireSerializer<InteractionField>(InteractionField.generatedSerializer())
 object SenderOptionSerializer : WireSerializer<SenderOption>(SenderOption.generatedSerializer())

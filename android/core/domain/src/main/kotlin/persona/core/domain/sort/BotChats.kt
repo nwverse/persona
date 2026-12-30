@@ -1,8 +1,10 @@
 package persona.core.domain.sort
 
+import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
+import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.BotChat
 
 // One bot's chats (docs/android/android.md "A bot's chats"): how the picker groups them, and what became of an open
@@ -30,10 +32,24 @@ fun replacedHome(shown: Session, bots: List<AgentBot>, sessions: List<Session>):
 }
 
 /**
- * Whether a question asked in [chat] is answered in the bot's main chat now: the hub says that chat is closed, and the app the
- * bot lives in then takes the answer to the main one. An open chat takes its own answers, and so does a card that is no
- * question of the bot's. The question and the session must both say so, or nothing may be promised: a closed chat that is
- * opened again is a live session at once, while its question is called closed for up to half a minute more.
+ * The bot's main chat that gets the answer to a question asked in [chat], null when [chat] gets it or that is not certain.
+ * The bot's computer decides as the answer reaches it: the chat that asked while it is open, else the open main one. Which it
+ * is, the [chat]'s own row in the live list says by its status and nothing else does: the question's mark and the fold follow
+ * it. Without that row, without an open main chat in the list or with [bots] that name another, nothing may be promised.
  */
-fun AgentBot.handsOver(chat: Session): Boolean =
-    !chat.isLive && questions.any { it.closed && !it.terminalOnly && !it.ask.isNullOrBlank() && chatOf(it) == chat.key }
+fun mainChatAnsweredFor(chat: Session?, bots: List<AgentBot>, sessions: List<Session>): SessionKey? {
+    val owner = chat?.bot?.takeIf { it.id.isNotEmpty() && !it.home }
+    if (owner == null || chat.isLive) return null
+    val bot = bots.owning(chat)
+    if (bot?.status == AgentBotStatus.Unavailable) return null
+    val open = sessions.filter { it.machineId == chat.machineId && it.bot?.id == owner.id && it.bot?.home == true && it.isLive }
+    return open.map(Session::key).distinct().singleOrNull()?.takeIf { bot?.chat == null || bot.chat == it }
+}
+
+/**
+ * [mainChatAnsweredFor] for a card: null for one that is no question, or that is answered elsewhere, and while its chat is
+ * [reopening] by a message from this phone.
+ */
+fun Interaction.answeredInMainChat(bots: List<AgentBot>, sessions: List<Session>, reopening: Set<SessionKey>): SessionKey? =
+    if (kind != "question" || isTerminalOnly || sessionKey in reopening) null
+    else mainChatAnsweredFor(sessions.firstOrNull { it.key == sessionKey }, bots, sessions)

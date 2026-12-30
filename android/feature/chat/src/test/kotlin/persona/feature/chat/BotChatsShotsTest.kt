@@ -88,7 +88,8 @@ class BotChatsShotsTest {
             Column(Modifier.fillMaxSize().background(PersonaTheme.palette.background), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                 for (session in sessions) ChatHeader(session, Machine("box", "MacBook", online = true), sessions, chrome, null, false,
                     onBack = {}, onOpenSession = {}, onConnectionDetails = {}, onOverlay = {})
-                BotHomeReplacedNotice("Release helper") {}
+                BotMainChatNotice("Release helper", ChatBot(null, SessionKey("box", "home2"))) {}
+                BotMainChatNotice("Release helper", ChatBot(null, null, answersFor = SessionKey("box", "home2"))) {}
             }
         }
         everyLook("bot-header")

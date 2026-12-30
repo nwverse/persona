@@ -31,6 +31,7 @@ class GroupAgentBotsTest {
         val following = AtomicInteger()
         override val bots = MutableStateFlow(names.map { AgentBot(id = "bot_$it:endpoint", name = it, machineId = "desktop", sessionId = "chat") })
         override val restored = MutableStateFlow(true)
+        override val reopening = MutableStateFlow(emptySet<SessionKey>())
         override suspend fun follow() {
             following.incrementAndGet()
             try { awaitCancellation() } finally { following.decrementAndGet() }
@@ -54,6 +55,14 @@ class GroupAgentBotsTest {
         // One hub's change arrives alone.
         theirs.bots.value = emptyList()
         assertEquals(listOf("mybot", "Research bot"), withTimeout(5_000) { bots.bots.first { it.size == 2 } }.map { it.name })
+    }
+
+    @Test fun aChatOpenedAgainFromHereIsTheOneOfItsOwnHub() = runBlocking {
+        val hubs = listOf(Hub("mybot"), Hub("Release bot"))
+        val bots = requireNotNull(merged(hubs[0], hubs[1]))
+        assertEquals(emptySet<SessionKey>(), bots.reopening.first())
+        hubs[1].reopening.value = setOf(SessionKey("desktop", "chat"))
+        assertEquals(setOf(SessionKey("desktop~g0a1b2c3d", "chat")), bots.reopening.first())
     }
 
     @Test fun aPageThatShowsThemKeepsEveryHubCurrent() = runBlocking {

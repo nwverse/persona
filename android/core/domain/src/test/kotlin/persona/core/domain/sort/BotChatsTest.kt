@@ -39,4 +39,28 @@ class BotChatsTest {
         assertNull(replacedHome(home("old"), listOf(row("new")), emptyList()))
         assertNull(replacedHome(left.copy(bot = null), listOf(row("new")), emptyList()))
     }
+
+    @Test fun anAnswerGoesToTheMainChatOnlyWhileTheChatThatAskedIsClosed() {
+        val closed = left.copy(status = "offline")
+        val main = home("new").copy(status = "idle")
+        fun goes(chat: Session? = closed, bots: List<AgentBot> = listOf(row("new")), sessions: List<Session> = listOf(closed, main)) = mainChatAnsweredFor(chat, bots, sessions)
+        assertEquals(main.key, goes())
+        assertEquals("the bot's row may lag or not be followed", listOf(main.key, main.key), listOf(goes(bots = listOf(row(null))), goes(bots = emptyList())))
+        for (open in listOf("idle", "working", "blocked", "done", "interrupted", "unknown")) assertNull(open, goes(chat = closed.copy(status = open)))
+        // The fold and which way round it is say nothing.
+        assertEquals(main.key, goes(chat = closed.copy(foldedUnder = null)))
+        assertNull(goes(chat = left.copy(status = "done", foldedUnder = "new")))
+        // Not certain: no row, a closed chat still called the main one, no open main chat, two of them, or rows that disagree.
+        assertNull(goes(chat = null))
+        assertNull(goes(chat = home("old").copy(status = "offline")))
+        assertNull(goes(sessions = listOf(closed)))
+        assertNull(goes(sessions = listOf(closed, main.copy(status = "offline"))))
+        assertNull(goes(sessions = listOf(closed, main, home("newer"))))
+        assertNull(goes(bots = listOf(row("newer"))))
+        assertNull(goes(bots = listOf(row("new").copy(status = persona.core.contracts.api.AgentBotStatus.Unavailable))))
+        // The same bot id on another computer, and another bot on this one, are other bots.
+        assertNull(goes(sessions = listOf(closed, home("new", machine = "laptop"), home("new", bot = "b-2"))))
+        assertEquals(main.key, goes(sessions = listOf(closed, main, home("there", machine = "laptop")), bots = listOf(row("there", machine = "laptop"), row("new"))))
+        assertNull("no bot's chat", goes(chat = closed.copy(bot = null)))
+    }
 }

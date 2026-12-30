@@ -9,6 +9,7 @@
     <string name="agents_bot_question_main">在主聊天中提问</string>
     <string name="agents_bot_question_other">在另一个聊天中提问</string>
     <string name="agents_bot_question_closed">已关闭</string>
+    <string name="agents_answer_in_main_chat">这个聊天已关闭，回答会发到 %1$s 的主聊天。</string>
     <string name="agents_bot_question_terminal">请在 Orca 中回答</string>
     <string name="agents_bot_question_unavailable">请在 %1$s 的 Orca 中回答</string>
 </resources>

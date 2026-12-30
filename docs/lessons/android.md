@@ -1417,4 +1417,6 @@ features, so another feature neither reads the layout again nor ends an edit.
 A side chat's own page draws its card without `folded_under`, so it reads as the page's own. `ChatTaps.canTap` sends an answer only
 for a card equal to the listed one, so every tap on such a page was dropped without a word, with the options still enabled. Map a
 card changed for display back to the listed one first (`Interaction.listedIn`). A test that calls the answer callback of the drawn
-card directly does not see this; `SideSessionHomeTest.aSidesCardIsAnsweredInItsOwnChatAsTheHubListsIt` does.
+card directly does not see this; `SideSessionHomeTest.aSidesCardIsAnsweredInItsOwnChatAsTheHubListsIt` does. The
+Agents page had the same trap: it writes the bot's and the chat's name on a card for display, so its answers compare with
+`Interaction.isStill`.

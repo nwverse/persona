@@ -20,6 +20,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.isSelected
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -43,11 +44,19 @@ import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 import persona.core.navigation.ConversationKind
+import persona.core.contracts.CoreText
+import persona.core.contracts.Interaction
 import persona.core.contracts.Machine
+import persona.core.contracts.Question
+import persona.core.contracts.QuestionOption
+import persona.core.contracts.Resolution
 import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
 import persona.core.contracts.api.AgentBotStatus
 import persona.core.contracts.api.BotQuestion
+import persona.core.contracts.api.InteractionCenter
+import persona.core.contracts.api.ResolveOutcome
+import persona.core.contracts.api.SessionsRepository
 import persona.core.contracts.generated.UIPlacementVisibility
 import persona.core.designsystem.AppStyle
 import persona.core.designsystem.LocalHomeChrome
@@ -80,10 +89,14 @@ class AgentsBotsUiTest {
     }
     private lateinit var model: AgentsViewModel
 
-    private fun show(style: AppStyle = AppStyle.Glass, sidebar: AgentsSidebarLayout? = null, twoPanes: Boolean = false) {
+    private fun show(style: AppStyle = AppStyle.Glass, sidebar: AgentsSidebarLayout? = null, twoPanes: Boolean = false,
+        sessions: SessionsRepository? = null, interactions: InteractionCenter? = null) {
         // The bot's chat is a session of its computer like any other, so the list below has it too.
         model = agentsModel(listOf(Session("laptop", "chat-Research bot", title = "Compare the sources", state = "needs_you"),
             Session("laptop", "login", title = "Fix the login form", state = "working")), listOf(Machine("laptop", "Laptop", online = true)), bots = service)
+        if (sessions != null && interactions != null) model = agentsDependencies(emptyList(), emptyList(), emptyList(), emptyList()).let {
+            AgentsViewModel(sessions, interactions, it.connection(), it.sender(), it.preferences(), botService = service)
+        }
         rule.setContent {
             PersonaTheme(style = style, reduceMotion = true) {
                 CompositionLocalProvider(LocalHomeChrome provides agentsHomeChrome, LocalUIPlacementState provides placement,
@@ -163,6 +176,46 @@ class AgentsBotsUiTest {
         rule.onNodeWithContentDescription("Research bot, Proceed?, Asked in “Budget” · Open Orca on Laptop to answer").assertIsDisplayed().assertHasNoClickAction()
         rule.onNodeWithContentDescription("Research bot, Needs you, 5").performClick()
         assertEquals(ChatRoute("laptop", "chat-Research bot", agent), opened.last())
+    }
+
+    /** The closed chat's own row decides what a question's row and its card say; the question's mark follows it. */
+    @Test fun aClosedChatsCardSaysWhereItsAnswerGoesAndIsAnsweredFromTheList() {
+        service.bots.value = listOf(bot("Helper", AgentBotStatus.NeedsYou, needsYou = 1, session = "home2").copy(botId = "b-1", waiting = listOf(BotQuestion("q1", "home1", ask = "Which color?"))))
+        val home = Session("laptop", "home2", title = "Helper", status = "idle", bot = SessionBot("b-1", "Helper", home = true))
+        val closed = Session("laptop", "home1", status = "offline", state = "needs_you", bot = SessionBot("b-1", "Helper", untitled = true))
+        val rows = MutableStateFlow(listOf(home, closed))
+        // An older hub's card names no bot; the row beside it does, and the answer is still for the card as the hub has it.
+        val card = Interaction("q1", machineId = "laptop", sessionId = "home1", kind = "question", agent = "claude",
+            questions = listOf(Question("Which color?", options = listOf(QuestionOption("Red"), QuestionOption("Blue")))))
+        val cards = MutableStateFlow(listOf(card))
+        val answered = mutableListOf<Interaction>()
+        show(sessions = object : SessionsRepository {
+            override val sessions = rows
+            override val machines = MutableStateFlow(listOf(Machine("laptop", "Laptop", online = true)))
+            override suspend fun refresh() = Unit
+        }, interactions = object : InteractionCenter {
+            override val pending = cards
+            override suspend fun refresh() = Unit
+            override suspend fun resolve(id: String, resolution: Resolution) = Unit
+            override suspend fun resolveOccurrence(interaction: Interaction, resolution: Resolution, handoffCard: Boolean): ResolveOutcome { answered += interaction; return ResolveOutcome() }
+        })
+        val note = "This chat is closed. Your answer goes to Helper's main chat."
+        fun says(there: Boolean) { rule.waitForIdle(); rule.onAllNodesWithText(note, useUnmergedTree = true).fetchSemanticsNodes().let { assertEquals(there, it.isNotEmpty()) } }
+        says(true)
+        rule.onNodeWithText("${CoreText.of(CoreText.Key.BotChatEarlier).shown} · Laptop", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithContentDescription("Helper, Which color?, Asked in another chat · Closed").assertExists()
+        // Being opened by a message from here, and open again.
+        service.reopening.value = setOf(closed.key); says(false)
+        service.reopening.value = emptySet(); says(true)
+        rows.value = listOf(home, closed.copy(status = "working")); says(false)
+        rule.onNodeWithText("${CoreText.of(CoreText.Key.BotChatNew).shown} · Laptop", useUnmergedTree = true).assertIsDisplayed()
+        rows.value = listOf(home, closed); says(true)
+        // The card was sent while its chat was the main one, and still says so.
+        val stale = card.copy(bot = SessionBot("b-1", "Helper", home = true), sessionTitle = "Helper")
+        cards.value = listOf(stale); says(true)
+        rule.onNodeWithText("${CoreText.of(CoreText.Key.BotChatEarlier).shown} · Laptop", useUnmergedTree = true).assertIsDisplayed()
+        rule.onNodeWithText("Red").performClick(); rule.waitForIdle()
+        assertEquals("the hub's own card, once", listOf(stale), answered)
     }
 
     @Test fun likeNamedBotsSayWhichComputerTheyAreOn() {

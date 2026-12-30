@@ -145,7 +145,8 @@ class GroupStacks @Inject constructor(
             override fun reconnect() = group.reconnect()
             override fun send(message: JsonObject) = connection.send(message)
         }
-        val agentBots = AgentBotsRepository(HttpAgentBots(connection) { current() }, view, data.coroutineScope, repositories.snapshots)
+        val agentBots = AgentBotsRepository(HttpAgentBots(connection) { current() }, view, data.coroutineScope, repositories.snapshots,
+            outbox = data.messages.outbox, sessions = repositories.sessions.sessions)
         val plain = createChatWiring(data, repositories, connection, view, ::current,
             usage = app.quota.machines(data, connection)::usageWindows,
             // The conversation's Undo of the assistant's calendar write (iOS `CalendarTool.remove`): this phone's own

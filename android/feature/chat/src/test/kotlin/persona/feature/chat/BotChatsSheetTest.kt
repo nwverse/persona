@@ -299,6 +299,15 @@ class BotChatsSheetTest {
         assertEquals("nothing is read on once it is there", found, chats.lists)
     }
 
+    @Test fun aChatWithoutANameIsANewOrAnEarlierOne() {
+        chats.chats = listOf(BotChat("c1", "home1", home = true), BotChat("c2", "side1"), BotChat("c3", "old1", closed = true), BotChat("c4", "old2", "Home", closed = true))
+        show()
+        assertEquals("the chat, and the row that starts one", 2, rule.onAllNodes(hasText("New chat") and hasClickAction()).fetchSemanticsNodes().size)
+        tap("Closed")
+        row("Earlier chat").performScrollTo().assertIsEnabled()
+        row("Home").performScrollTo().assertIsEnabled()
+    }
+
     @Test fun hidingTheEntryElsewhereTakesNewChatWithIt() {
         show()
         rule.runOnIdle { layout.value = botChatsLayout(UIPlacementVisibility.Hidden).value }

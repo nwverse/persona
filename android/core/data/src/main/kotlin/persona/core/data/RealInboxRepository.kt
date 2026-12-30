@@ -392,8 +392,9 @@ class RealInboxRepository(
                 Triple(agents.map { AgentSession(it) }, waiting.ownerPendingCards().map {
                     val askLine = inboxInteractionAskLine(it)
                     val listed = agents.firstOrNull { agent -> agent.key == it.sessionKey }
-                    // An older hub names the bot on the session alone. A bot's chat may be outside the listed page: its card says the title.
-                    val bot = (it.bot ?: listed?.bot)?.takeIf { bot -> bot.name.isNotBlank() }
+                    // The session says it best: a card keeps what it was sent with, and an older hub's names no bot. A bot's chat may
+                    // be outside the listed page: then its card says whose and which it is.
+                    val bot = (listed?.bot ?: it.bot)?.takeIf { bot -> bot.name.isNotBlank() }
                     InboxInteraction(it.id, it.machineId, it.sessionId, it.createdAt,
                         listed?.displayTitle ?: it.sessionTitle.takeIf { bot != null }.orEmpty(), it.summary, it.headline.shown,
                         manager = it.manager, kind = it.kind, askLine = askLine, bot = bot, side = it.fromSide)

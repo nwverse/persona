@@ -4,8 +4,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.navigation3.runtime.NavKey
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
+import persona.core.contracts.Interaction
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
@@ -36,6 +39,7 @@ import persona.core.domain.sort.AgentQuickFilter
 import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.activeAt
 import persona.core.domain.sort.agentBotRows
+import persona.core.domain.sort.answeredInMainChat
 import persona.core.domain.sort.asSession
 import persona.core.domain.sort.chatOf
 import persona.core.domain.sort.likeNamedBots
@@ -98,6 +102,8 @@ internal data class AgentBotsSnapshot(
 /** The paired hubs' bots for the Agents list, and the section's fold: kept on this phone, forgotten with a search that made it. */
 internal class AgentBotsState(private val service: AgentBots) {
     private val tap = MutableStateFlow(AgentBotsTap())
+    val all: Flow<List<AgentBot>> get() = service.bots
+    val reopening: Flow<Set<SessionKey>> get() = service.reopening
 
     /** Live bot rows, disk-restore readiness, and section taps. StateFlows emit immediately without a blank placeholder frame. */
     val snapshot: Flow<AgentBotsSnapshot> = combine(
@@ -135,9 +141,27 @@ internal fun rememberWaitingBotsBeside(page: AgentsPageState?, rows: List<NeedsY
     return remember(waiting, rows, sessions) { waitingBotsBeside(waiting, rows.mapTo(HashSet()) { it.key }, sessions) }
 }
 
-/** The section's heading and, while it is open, a row for each bot with the questions it waits on. */
+/** What a card says when its answer goes to the bot's main chat, since the chat that asked is closed; null wherever that is not certain. */
+@Composable
+internal fun rememberAnswerNotes(model: AgentsViewModel, sessions: List<Session>): (Interaction) -> String? {
+    val bots by remember(model) { model.followedBots }.collectAsStateWithLifecycle(emptyList())
+    val reopening by remember(model) { model.reopeningChats }.collectAsStateWithLifecycle(emptySet())
+    val res = agentResources()
+    return remember(bots, reopening, sessions, res) {
+        { card ->
+            card.answeredInMainChat(bots, sessions, reopening)?.let { home ->
+                res.getString(R.string.agents_answer_in_main_chat, sessions.firstOrNull { it.key == home }?.bot?.name.orEmpty())
+            }
+        }
+    }
+}
+
+/**
+ * The section's heading and, while it is open, a row for each bot with the questions it waits on. Whether a question's chat is
+ * closed its own [chatRow] says, and the question's mark, which follows it, only for a chat that is not listed.
+ */
 internal fun LazyListScope.agentsBotsItems(
-    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?, onFold: () -> Unit,
+    section: AgentBotsSection?, now: Instant, detail: NavKey?, computer: (AgentBot) -> String?, chatRow: (SessionKey) -> Session?, onFold: () -> Unit,
     onOpen: (AgentBot) -> Unit, onQuestion: (AgentBot, BotQuestion) -> Unit,
 ) {
     if (section == null) return
@@ -162,8 +186,9 @@ internal fun LazyListScope.agentsBotsItems(
         itemsIndexed(asked, key = { _, question -> "${bot.itemKey}/${question.id}" }, contentType = { _, _ -> "bot-question" }) { at, question ->
             val end = last && at == asked.lastIndex
             val chat = bot.chatOf(question)
+            val closed = chat?.let(chatRow)?.let { !it.isLive } ?: question.closed
             // The main chat is lit as its bot's own row, a question's other chat as the question's.
-            BotQuestionRow(bot, question, computer(bot), GroupPosition(first = false, last = end),
+            BotQuestionRow(bot, question, closed, computer(bot), GroupPosition(first = false, last = end),
                 selected = chat != null && chat != bot.chat && isSessionSelected(detail, chat),
                 onOpen = if (chat == null) null else ({ onQuestion(bot, question) }), modifier = below(end))
         }
@@ -198,7 +223,7 @@ private fun BotRow(bot: AgentBot, now: Instant, position: GroupPosition, selecte
 
 /** A question in the chat that asked it. One no list has is read here and answered where the bot lives. */
 @Composable
-private fun BotQuestionRow(bot: AgentBot, question: BotQuestion, computer: String?, position: GroupPosition, selected: Boolean,
+private fun BotQuestionRow(bot: AgentBot, question: BotQuestion, closed: Boolean, computer: String?, position: GroupPosition, selected: Boolean,
     onOpen: (() -> Unit)?, modifier: Modifier) {
     val chat = when {
         question.sessionId != null && question.sessionId == bot.sessionId -> stringResource(R.string.agents_bot_question_main)
@@ -207,7 +232,7 @@ private fun BotQuestionRow(bot: AgentBot, question: BotQuestion, computer: Strin
     }
     val place = listOfNotNull(
         chat,
-        stringResource(R.string.agents_bot_question_closed).takeIf { question.closed },
+        stringResource(R.string.agents_bot_question_closed).takeIf { closed },
         if (onOpen == null) stringResource(R.string.agents_bot_question_unavailable, computer ?: bot.machineName ?: bot.machineId)
         else stringResource(R.string.agents_bot_question_terminal).takeIf { question.terminalOnly },
     ).joinToString(" \u00B7 ")

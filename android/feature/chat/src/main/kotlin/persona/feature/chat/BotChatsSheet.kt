@@ -25,6 +25,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import persona.core.contracts.CoreText
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.BotChat
@@ -229,7 +230,7 @@ private fun NewBotChatRow(model: BotChatsModel, creating: Boolean, online: Boole
 private fun BotChatRow(chat: BotChat, bot: AgentBot, current: SessionKey?, now: Instant, busy: Boolean, opening: Boolean, online: Boolean, onOpen: () -> Unit) {
     val asks = bot.questions.firstOrNull { it.sessionId != null && it.sessionId == chat.sessionId }
     val needsYou = stringResource(Ds.string.designsystem_status_needs_you)
-    val title = if (chat.home) stringResource(Ds.string.designsystem_bot_main_chat) else chat.title ?: stringResource(R.string.chat_bot_chat_new)
+    val title = if (chat.home) stringResource(Ds.string.designsystem_bot_main_chat) else chat.title ?: CoreText.of(if (chat.closed) CoreText.Key.BotChatEarlier else CoreText.Key.BotChatNew).text()
     JRow(
         title,
         subtitle = when {

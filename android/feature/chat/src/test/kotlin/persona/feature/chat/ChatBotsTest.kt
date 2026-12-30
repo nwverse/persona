@@ -23,6 +23,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
+import persona.core.contracts.CoreText
 import persona.core.contracts.Interaction
 import persona.core.contracts.Item
 import persona.core.contracts.Machine
@@ -31,11 +32,9 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionBot
 import persona.core.contracts.SessionKey
 import persona.core.contracts.UIPlacementEditorState
-import persona.core.contracts.api.AgentBot
 import persona.core.contracts.api.BotQuestion
 import persona.core.contracts.api.ChatRepository
 import persona.core.contracts.api.ChatSnapshot
-import persona.core.contracts.api.DeliveryState
 import persona.core.contracts.api.InteractionCenter
 import persona.core.contracts.api.MessageSender
 import persona.core.contracts.api.OutboxMessage
@@ -73,6 +72,17 @@ class ChatBotsTest {
             }
         }
         rule.waitForIdle()
+    }
+
+    @Test fun aChatNobodyHasNamedGoesByTheAppsOwnWords() {
+        session = chat("side1", "").copy(bot = SessionBot("b-1", "Helper", untitled = true))
+        header()
+        rule.onNodeWithText("${CoreText.of(CoreText.Key.BotChatNew).shown} · MacBook", useUnmergedTree = true).assertIsDisplayed()
+        rule.runOnIdle { session = session.copy(status = "offline") }
+        rule.onNodeWithText("${CoreText.of(CoreText.Key.BotChatEarlier).shown} · MacBook", useUnmergedTree = true).assertIsDisplayed()
+        // One its owner called Home keeps that name.
+        rule.runOnIdle { session = chat("side1", "Home") }
+        rule.onNodeWithText("Home · MacBook", useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test fun theHeaderNamesTheBotAndTheChat() {
@@ -127,7 +137,6 @@ class ChatBotsTest {
         override suspend fun refresh() = Unit
     }
     private val sent = mutableListOf<SessionKey>()
-    private val outbox = MutableStateFlow(emptyList<OutboxMessage>())
     private fun page(): StateRestorationTester {
         val chats = object : ChatRepository {
             override fun observe(session: SessionKey) = MutableStateFlow(ChatSnapshot(items = listOf(Item("u1", 1, role = "user", kind = "text", text = "Hello")), loading = false))
@@ -135,7 +144,7 @@ class ChatBotsTest {
             override suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item> = emptyList()
         }
         val sender = object : MessageSender {
-            override val outbox = this@ChatBotsTest.outbox
+            override val outbox = MutableStateFlow(emptyList<OutboxMessage>())
             override suspend fun send(session: SessionKey, text: String, clientMessageId: String, clearDraft: String?) { sent += session }
         }
         val interactions = object : InteractionCenter {
@@ -153,8 +162,7 @@ class ChatBotsTest {
     }
 
     private val notice = "Helper has started a new main chat. Your draft and the messages you send here stay in this one."
-    private val handedOver = "Helper has started a new main chat and took the open question with it: your answer goes there. " +
-        "Your draft and the messages you send here stay in this one."
+    private val answeredThere = "This chat is closed, so your answer goes to Helper's main chat. Your draft and the messages you send here stay in this one."
 
     @Test fun aReplacedMainChatSaysSoKeepsTheDraftAndLeavesOnlyWhenAsked() {
         val tester = page()
@@ -176,49 +184,37 @@ class ChatBotsTest {
         assertEquals(emptyList<SessionKey>(), sent)
     }
 
-    @Test fun aQuestionTheNewMainChatTookOverSaysWhereItsAnswerGoes() {
-        val _ = page()
-        fun bot(vararg waiting: BotQuestion) = helper.copy(sessionId = "home2", needsYou = waiting.size, waiting = waiting.toList())
-        fun moves(bot: AgentBot) { rule.runOnIdle { service.bots.value = listOf(bot) }; rule.waitForIdle() }
-        fun lists(old: String) { rule.runOnIdle { sessions.sessions.value = listOf(chat("home1", "Home").copy(status = old), chat("home2", "Helper", home = true)) }; rule.waitForIdle() }
-        lists("offline")
-        val asked = BotQuestion("q1", "home1", ask = "Choose a color?")
-        // Not known to be closed yet, another chat's question, a card that is no question, one only its own app answers.
-        for (unsaid in listOf(asked, asked.copy(sessionId = "side1", closed = true), asked.copy(closed = true, ask = null), asked.copy(closed = true, terminalOnly = true))) {
-            moves(bot(unsaid))
-            rule.onNodeWithText(notice).assertIsDisplayed()
-            rule.onNodeWithText(handedOver).assertDoesNotExist()
+    /** The notice as the page draws it, over the hub's rows and the page's own cards. */
+    @Test fun aClosedChatsQuestionSaysThatTheMainChatGetsTheAnswer() {
+        val question = Interaction("q1", machineId = "box", sessionId = "home1", kind = "question", bot = SessionBot("b-1", "Helper", untitled = true))
+        val closed = chat("home1", "").copy(status = "offline", bot = SessionBot("b-1", "Helper", untitled = true))
+        val home = chat("home2", "Helper", home = true)
+        var rows by mutableStateOf(listOf(closed, home))
+        var cards by mutableStateOf(listOf(question))
+        service.bots.value = listOf(helper.copy(sessionId = "home2", waiting = listOf(BotQuestion("q1", "home1", ask = "Choose a color?"))))
+        rule.setContent { PersonaTheme(reduceMotion = true) {
+            val shown = rows.first { it.sessionId == "home1" }
+            rememberChatBot(shown, bindings, rows, cards)?.let { bot -> BotMainChatNotice("Helper", bot) { opened += it } }
+        } }
+        fun says(there: Boolean) {
+            rule.waitForIdle()
+            if (there) rule.onNodeWithText(answeredThere).assertIsDisplayed() else rule.onNodeWithText(answeredThere).assertDoesNotExist()
         }
-        moves(bot(asked.copy(closed = true)))
-        rule.onNodeWithText(handedOver).assertIsDisplayed()
-        rule.onNodeWithText(notice).assertDoesNotExist()
-        // A message from here opens the chat again. The question is still called closed long after, and the session lags a little.
-        fun sending(on: Boolean) { rule.runOnIdle { outbox.value = if (on) listOf(OutboxMessage("m1", SessionKey("box", "home1"), "One more thing", DeliveryState.Sending)) else emptyList() }; rule.waitForIdle() }
-        for (step in listOf({ sending(true) }, { sending(false) }, { lists("working") }, { lists("idle") })) {
-            step()
-            rule.onNodeWithText(handedOver).assertDoesNotExist()
-            rule.onNodeWithText(notice).assertIsDisplayed()
-        }
-        // Closed once more, without a word from here.
-        lists("offline")
-        rule.onNodeWithText(handedOver).assertIsDisplayed()
-        rule.onNodeWithText("Half a thought", useUnmergedTree = true).assertExists()
-        assertEquals("nobody is moved, and nothing is sent", emptyList<Any>(), opened + sent)
+        // The session's own state, though the question is not called closed yet, and though it still is once the chat is open.
+        says(true)
+        service.bots.value = listOf(helper.copy(sessionId = "home2", waiting = listOf(BotQuestion("q1", "home1", ask = "Choose a color?", closed = true))))
+        for (status in listOf("idle", "working", "done", "unknown")) { rows = listOf(closed.copy(status = status), home); says(false) }
+        rows = listOf(closed, home); says(true)
+        // From the tap on Send on until the hub lists the chat as open.
+        service.reopening.value = setOf(SessionKey("box", "home1")); says(false)
+        service.reopening.value = emptySet(); says(true)
+        // A card that is no question of the bot's, one only its own app answers, one from another chat.
+        for (other in listOf(question.copy(kind = "permission"), question.copy(terminalOnly = true), question.copy(sessionId = "side1"))) { cards = listOf(other); says(false) }
+        cards = listOf(question); says(true)
         rule.onNodeWithText("Open new main chat").performClick()
         assertEquals(listOf(SessionKey("box", "home2")), opened)
-        // Answered: the page is an old main chat again.
-        moves(bot())
-        rule.onNodeWithText(notice).assertIsDisplayed()
-    }
-
-    @Test fun aClosedChatOpenedFromItsQuestionSaysSoTooAndAnOpenOneDoesNot() {
-        sessions.sessions.value = listOf(chat("home1", "Home").copy(status = "offline"), chat("home2", "Helper", home = true))
-        service.bots.value = listOf(helper.copy(sessionId = "home2", waiting = listOf(BotQuestion("q1", "home1", ask = "Choose a color?"))))
-        val _ = page()
-        rule.onNodeWithText("Open new main chat").assertDoesNotExist()
-        rule.runOnIdle { service.bots.value = listOf(helper.copy(sessionId = "home2", waiting = listOf(BotQuestion("q1", "home1", ask = "Choose a color?", closed = true)))) }
-        rule.waitForIdle()
-        rule.onNodeWithText(handedOver).assertIsDisplayed()
+        // The bot and the list name different main chats: nothing is promised.
+        service.bots.value = listOf(helper.copy(sessionId = "home3")); says(false)
     }
 
     @Test fun anotherChatOfTheBotsIsNoReplacedMainChat() {

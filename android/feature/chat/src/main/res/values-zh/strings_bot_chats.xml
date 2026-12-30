@@ -15,7 +15,7 @@
     <string name="chat_bot_chat_unresolved">无法确定新聊天是否已经建好。请先在列表中查找，再决定是否另建。</string>
     <string name="chat_bot_chat_another">另建一个</string>
     <string name="chat_bot_replaced">%1$s 已开始新的主聊天。草稿和在这里发送的消息仍留在当前聊天。</string>
-    <string name="chat_bot_replaced_question">%1$s 已开始新的主聊天，这里未答的问题也移交了过去，回答会发到新的主聊天。草稿和在这里发送的消息仍留在当前聊天。</string>
+    <string name="chat_bot_answered_there">这个聊天已关闭，回答会发到 %1$s 的主聊天。草稿和在这里发送的消息仍留在当前聊天。</string>
     <string name="chat_bot_replaced_open">打开新的主聊天</string>
     <string name="chat_bot_chat_starting">正在新建…</string>
 </resources>

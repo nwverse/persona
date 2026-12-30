@@ -135,6 +135,8 @@ internal fun GlassNeedsYouCardRow(
     approvable: Boolean = true,
     readOnly: Boolean = false,
     onInterrupt: ((Interaction) -> Unit)? = null,
+    /** Where the answer goes when the chat that asked does not get it. */
+    answerNote: String? = null,
 ) {
     val palette = PersonaTheme.palette
     val type = PersonaTheme.type
@@ -222,6 +224,8 @@ internal fun GlassNeedsYouCardRow(
 
         blockedNote?.let {
             Text(it, style = type.caption, color = palette.cautionText)
+        } ?: answerNote?.takeUnless { effectiveReadOnly }?.let {
+            Text(it, style = type.caption, color = palette.ink2)
         }
         if (request.answerDeliveryState == null) delivery?.let { RequestDeliveryStatus(it) }
 

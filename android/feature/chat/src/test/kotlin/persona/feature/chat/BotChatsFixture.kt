@@ -47,6 +47,7 @@ internal fun helperChats(now: Instant): List<BotChat> {
 
 internal class FakeAgentBots(vararg bots: AgentBot) : AgentBots {
     override val bots = MutableStateFlow(bots.toList())
+    override val reopening = MutableStateFlow(emptySet<SessionKey>())
     var following = 0
     override suspend fun follow() { following++; try { awaitCancellation() } finally { following-- } }
 }

@@ -136,7 +136,7 @@ fun RequestEditor(
     val side = LocalChatChildren.current?.sides?.takeIf { request.fromSide }?.firstOrNull { it.key == request.sessionKey }
     val requestBlock = resolveRequestApprovalBlockedReason(request, blockedReason)
     val stoppedWork = requestBlock != null && request.isManagerWorkCard
-    val shown = if (!request.foldedUnder.isNullOrBlank() && request.sessionTitle.isNullOrBlank())
+    val shown = if (!request.foldedUnder.isNullOrBlank() && (request.sessionTitle.isNullOrBlank() || side?.bot != null))
         request.copy(sessionTitle = side?.displayTitle
             ?: stringResource(if (request.fromSide) R.string.chat_side_session_untitled else R.string.chat_subagent_untitled)) else request
     val services = remember(context) { EntryPointAccessors.fromApplication(context, RequestEditorServices::class.java) }

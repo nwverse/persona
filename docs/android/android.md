@@ -612,20 +612,27 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
 
 - **Whose chat it is**: the header of a bot's chat is titled by the bot, and the line under it names the chat: Main chat, or the
   chat's own title, then the computer (`Session.botName`, `SessionBot.chatLabel`). Its cards say the same in Needs you, the
-  Inbox and notifications: "Helper asks you a question", then the chat. `Interaction.bot` carries it, since the chat may be
-  outside the listed page; from an older hub the listed session's `bot` is used.
+  Inbox and notifications: "Helper asks you a question", then the chat. The listed session says whose and which chat it is: a card
+  keeps what it was sent with, so it still calls a replaced main chat by its old name, and an older hub's names no bot. Only for a
+  chat outside the listed page does the card's own `Interaction.bot` say it.
 - **A new main chat**: when the bot starts another main chat, the page of the old one stays where it is, with its draft, and a
   notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
   remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
   which would make an ordinary route show the parent: `rememberStaysOnBotChat` keeps a bot's chat that was open here as the page
   it is. The new main chat is itself listed under the old one for a moment, so the notice and the picker open every chat as a page
   of its own (`ChatRoute.side`), and one Back returns to the draft.
-- **A question the old main chat left open**: the app the bot lives in closes that chat and takes the answer to the new main chat.
-  Once the hub says so twice, that the question's chat is closed (`waiting[].closed`) and its session offline (`handsOver`), the
-  notice says it before anyone answers, also on a page opened from the question. Otherwise, for an approval and for a card only
-  that app answers, it promises nothing. A message sent there opens the old chat again, and it then takes its own answers: the
-  session is live within about 1.5 s, while `closed` lags by 20 s and more, so from the tap on Send the notice says nothing
-  about answers. An open side chat takes its own, and messages, files and drafts stay with the page they were written on.
+- **Who gets an answer**: the bot's computer decides that as the answer reaches it. The chat that asked gets it while it is open,
+  else the bot's open main chat does; messages, files and drafts always stay with the chat they were written in. The app only says
+  so, and only from the chat's own row in the live list, by its machine and session: `offline` is closed, anything else is open
+  (`mainChatAnsweredFor`). The question's own mark (`waiting[].closed`) and the fold follow that row and are not asked. Said are the
+  page's notice, the card on the Agents page and its sheet. Nothing is said without that row, without one open main chat of that bot
+  in the list, when the bot's row names another one, for a card that is no question and for one only the bot's app answers. A
+  message sent from here opens the chat again before the list knows: from the tap on Send until its row is open, nothing is said
+  either, on any page (`AgentBots.reopening`).
+- **A chat nobody has named** (`bot.untitled`): its title is only the word its app shows, "Home" or "Grok Chat". It is dropped where
+  a session or a card is read, so no list, search, rename or export takes it for a name, and `Session.displayTitle` says New chat, or
+  Earlier chat once it is closed. The app never compares titles: a chat its owner called Home keeps that name, and an older hub's
+  titles are shown as they are. The picker shows the last words asked in such a chat, which the hub lists for it.
 - **Bot chats** (`core/conversation.bot-chats`, `ConversationHeaderAction.BotChats`): the picker of one bot's chats, **off by
   default**. **Settings › Appearance › Interface layout › Conversation header › Bot chats** puts it in the header or in ⋯. It is
   offered only in a chat whose bot the hub lists with `chatsAvailable`, by the same id on the same computer. Questions and the

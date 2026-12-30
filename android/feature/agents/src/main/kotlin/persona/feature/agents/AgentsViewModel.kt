@@ -188,6 +188,9 @@ internal class AgentsViewModel(
     }
     private val bots = botService?.let { AgentBotsState(it) }
     private val botsShownFlow = MutableStateFlow(initialBotsShown)
+    /** The bots the page follows, none while it does not show them: a kept list may be old. */
+    internal val followedBots: Flow<List<AgentBot>> = bots?.let { state -> combine(state.all, botsShownFlow) { all, shown -> if (shown) all else emptyList() } } ?: flowOf(emptyList())
+    internal val reopeningChats: Flow<Set<SessionKey>> = bots?.reopening ?: flowOf(emptySet())
     fun setBotsShown(shown: Boolean) {
         if (botsShownFlow.value == shown) return
         previous = null
@@ -1428,7 +1431,7 @@ internal class AgentsViewModel(
     }
     fun interruptQueuedAnswer(interaction: Interaction) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || !latest.canInterruptQueuedAnswer || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
+        if (!latest.isStill(interaction) || !latest.canInterruptQueuedAnswer || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
             RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return
@@ -1441,7 +1444,7 @@ internal class AgentsViewModel(
 
     fun answer(interaction: Interaction, action: AnswerAction, draft: AnswerDraft = AnswerDraft(), fullPlanRead: Boolean = false) {
         val latest = interactions.pending.value.firstOrNull { it.id == interaction.id } ?: return
-        if (latest != interaction || latest.answerLocked || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
+        if (!latest.isStill(interaction) || latest.answerLocked || latest.isSupervisorHeld || latest.isTerminalOnly || latest.expired(Instant.now()) ||
             RequestDeliveries.locks(_delivery.value[interaction.id])) return
         if (page.value.sessions.firstOrNull { it.key == latest.sessionKey }?.canAnswerInteraction(latest) == false) {
             _notice.value = AgentText(R.string.agents_notice_approve_blocked); return

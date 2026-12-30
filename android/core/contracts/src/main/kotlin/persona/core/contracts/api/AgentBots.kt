@@ -135,6 +135,12 @@ interface AgentBots {
     val restored: Flow<Boolean> get() = flowOf(true)
 
     /**
+     * The closed chats a message from this phone is opening again. From the tap on Send until the hub lists such a chat as open
+     * nobody here knows whether it takes the answers to its questions.
+     */
+    val reopening: Flow<Set<SessionKey>> get() = flowOf(emptySet())
+
+    /**
      * Keeps [bots] current for as long as it runs, while a page shows them: it reads the list now, after a reconnect and
      * whenever the hub says it changed. A read that fails keeps what is there.
      */

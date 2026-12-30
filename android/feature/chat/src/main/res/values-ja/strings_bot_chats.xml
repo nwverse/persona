@@ -15,7 +15,7 @@
     <string name="chat_bot_chat_unresolved">新しいチャットが作られたか確認できません。もう1つ始める前に、一覧で確かめてください。</string>
     <string name="chat_bot_chat_another">もう1つ始める</string>
     <string name="chat_bot_replaced">%1$sは新しいメインチャットを始めました。下書きとここで送るメッセージは、このチャットに残ります。</string>
-    <string name="chat_bot_replaced_question">%1$sは新しいメインチャットを始め、ここの未回答の質問も引き継ぎました。回答は新しいメインチャットに届きます。下書きとここで送るメッセージは、このチャットに残ります。</string>
+    <string name="chat_bot_answered_there">このチャットは終了しているため、回答は%1$sのメインチャットに届きます。下書きとここで送るメッセージは、このチャットに残ります。</string>
     <string name="chat_bot_replaced_open">新しいメインチャットを開く</string>
     <string name="chat_bot_chat_starting">作成中…</string>
 </resources>

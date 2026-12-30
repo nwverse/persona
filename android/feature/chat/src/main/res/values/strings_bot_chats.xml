@@ -15,7 +15,7 @@
     <string name="chat_bot_chat_unresolved">It isn\'t clear whether the new chat was started. Look for it in the list before you start another.</string>
     <string name="chat_bot_chat_another">Start another</string>
     <string name="chat_bot_replaced">%1$s has started a new main chat. Your draft and the messages you send here stay in this one.</string>
-    <string name="chat_bot_replaced_question">%1$s has started a new main chat and took the open question with it: your answer goes there. Your draft and the messages you send here stay in this one.</string>
+    <string name="chat_bot_answered_there">This chat is closed, so your answer goes to %1$s\'s main chat. Your draft and the messages you send here stay in this one.</string>
     <string name="chat_bot_replaced_open">Open new main chat</string>
     <string name="chat_bot_chat_starting">Starting…</string>
 </resources>
