@@ -27,6 +27,8 @@ func TestClassifyRingsOnlyForOwnerSubscribedOrUrgentCalls(t *testing.T) {
 		{ID: "rt_lunch", Title: "Lunch", Repeat: schedule.RepeatDaily, Enabled: true, RunMachineID: "box", RunSessionID: "lunch-chat"},
 		{ID: "rt_internal", Title: "Internal", Repeat: schedule.RepeatDaily, Enabled: true, Internal: true, RunSessionID: "internal-chat"},
 		{ID: "rt_device", Title: "Device", Repeat: schedule.RepeatDaily, Enabled: true, CreatedBy: "device", RunSessionID: "device-chat"},
+		{ID: "rt_visitor", Title: "Visitor", Repeat: schedule.RepeatDaily, Enabled: true, Visitor: true, RunSessionID: "visitor-chat"},
+		{ID: "rt_dm_visitor", Title: "DM Visitor", Repeat: schedule.RepeatDaily, Enabled: true, DMVisitor: "visitor-session", RunSessionID: "dm-visitor-chat"},
 		{ID: "rt_fresh", Title: "Fresh", Repeat: schedule.RepeatDaily, Enabled: true},
 		{ID: "fu_once", Title: "Follow-up", Repeat: schedule.RepeatOnce, Enabled: true, MachineID: "box", SessionID: "user-chat"},
 	}, nil)
@@ -47,6 +49,8 @@ func TestClassifyRingsOnlyForOwnerSubscribedOrUrgentCalls(t *testing.T) {
 		{"own task conversation, another machine", "other", "lunch-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"internal task", "box", "internal-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"device task", "box", "device-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
+		{"visitor task", "box", "visitor-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
+		{"dm visitor task without bool", "box", "dm-visitor-chat", "", assistantwire.PushGateSilent, "notify_user", "", assistantwire.PushHeldDecisionGate},
 		{"conversation opened for a task", "box", "fresh-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
 		{"live round", "box", "user-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
 		{"external watch", "box", "watch-chat", "", assistantwire.PushGateSubscribed, testScheduledCard, "", ""},
