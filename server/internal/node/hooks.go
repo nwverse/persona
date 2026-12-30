@@ -120,9 +120,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 			out := n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
 			if !req.Resume && in.HookEventName == "PostToolUse" {
-				n.mu.Lock()
-				rows, at := n.sessionProbeList, n.sessionProbeAt
-				n.mu.Unlock()
+				rows, at := n.probeList()
 				if time.Since(at) > sessionProbeInventoryMaxAge {
 					rows = nil
 				}
@@ -208,7 +206,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	}
 	ix := proto.Interaction{
 		ID: hooks.InteractionID(in, req.Attempt), SessionID: sid, Cwd: in.Cwd, CreatedAt: createdAt, ExpiresAt: time.Now().Add(nodeclient.HookTimeout).UTC(), ToolName: in.ToolName, ToolUseID: string(in.ToolUseID),
-		ToolInput: toolInput, Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest", AgentID: string(in.AgentID), AgentType: string(in.AgentType), MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource, ContextText: approvalContextText(in.LastAssistantMessage),
+		ToolInput: toolInput, Resumable: req.Attempt != "", CanAttachReceipt: req.ResultContext && in.HookEventName == "PermissionRequest", AgentID: string(in.AgentID), AgentType: string(in.AgentType), MCPServerName: in.MCPServerName, MCPConfigSource: in.MCPConfigSource, ContextText: hooks.ApprovalContextText(in.LastAssistantMessage),
 	}
 	if in.MCPServer != nil {
 		ix.MCPServerName, ix.MCPConfigSource = in.MCPServer.Name, in.MCPServer.Source
@@ -320,7 +318,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		decided := &hooks.TerminalDecision{}
 		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, hooks.TerminalKey{}, decided))
 		defer endAsk()
-		stopWatch := n.planAfterTerminal(sid, func() {
+		stopWatch := n.watchPlan(sid, planThenWatch, planThenEvery, func() {
 			decided.Store(true) // the card is withdrawn as decided on the computer, not as a hook that went away
 			endAsk()
 		})

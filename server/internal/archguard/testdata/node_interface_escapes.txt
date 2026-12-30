@@ -5,13 +5,6 @@
 #
 # This list only loses lines: python3 scripts/ci/lower_baselines.py --only node-interface-escapes drops the ones that
 # are gone.
-agentexec/claude.ModeReflowPort.RanExecution any-result
-agentexec/claude.ModeReflowPort.StateGet any-result
-agentexec/codex/codexdesktop.Host.OwnPersonaOf any-result
-agentexec/codex/codexdesktop.QuestionTail.Lock lock-method
-agentexec/codex/codexdesktop.QuestionTail.Unlock lock-method
-agentexec/codex/codexdesktop.RegistryView.Lock lock-method
-agentexec/codex/codexdesktop.RegistryView.Unlock lock-method
 agentexec/codex/codexspare.Port.Lock lock-method
 agentexec/modelpool.GatewayPort.KeptProbe any-result
 agentexec/modelpool.UpdatePorts.AssistantEnv any-result
@@ -30,8 +23,6 @@ agentexec/termhost/herdr.StartDeps.LockDir lock-method
 assistant.GateDeps.EditableCall any-result
 assistant.GateDeps.LockSkills lock-method
 assistant.GateDeps.UnlockSkills lock-method
-assistant.HoldDeps.Lock lock-method
-assistant.HoldDeps.Unlock lock-method
 assistant.MemoryDeps.LockMemory lock-method
 assistant.MemoryDeps.UnlockMemory lock-method
 assistant.ProfileDeps.NodeLock lock-method
@@ -41,8 +32,6 @@ assistant.W122CompactSnapshotDeps.Unlock lock-method
 assistant.W122GuestVisitorAccountDeps.RuntimeVisitorRow any-result
 assistant.w122ModelReadDeps.W122Lock lock-method
 assistant.w122ModelReadDeps.W122Unlock lock-method
-assistant.w122PersistDeps.W122PersistLock lock-method
-assistant.w122PersistDeps.W122PersistUnlock lock-method
 assistant.w122ProbeDeps.W122Lock lock-method
 assistant.w122ProbeDeps.W122Unlock lock-method
 assistant.w122RecoveryRunDeps.W122Lock lock-method

@@ -1782,7 +1782,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  "awaits_reply":true,         // stopped (unread / idle) on a question nobody answered, with no card, error or background work. Computed by the hub; clients list an idle one as "Awaiting your reply", not folded with the idle ones
  "view":{"phase":"needs_you","reason":{"kind":"cards","n":2},"counted":true,"rank":0}, // the five-phase view the manager computes (agent_view feature, #15397): phase needs_you|working|done|error|idle, reason tagged by kind, counted in the Agents list's Needs you (fleetcount's decision), rank (lower first); state and status stay as they are. Absent from older hubs and managers (docs/protocol/agent-states.md "Five phases")
  // Session hierarchy (#5120, #5180, see "Session hierarchy" below), each omitted when empty:
- "bot":{"id":"<bot id>","name":"Helper","home":true}, // when this session is a bot's chat (#42034, docs/integrations/orca.md "Bots found on a computer"): Orca's bot id, the bot's display name, and home=true only for the bot's open Home Chat (false for side chats, runs, and earlier Home Chats); carried on summary rows too, absent for every session that is no bot's
+ "bot":{"id":"<bot id>","name":"Helper","home":true}, // when this session is a bot's chat (#42034, docs/integrations/orca.md "Bots found on a computer"): Orca's bot id, the bot's display name, and home=true only for the bot's open Home Chat (false for side chats, runs, and earlier Home Chats), and "untitled":true when nobody has named the chat, so `title` is only the word Orca shows for one ("A bot's chats" below, #50238); carried on summary rows too, absent for every session that is no bot's
  "completed_todo":{"id":"todo_…","title":"…"},  // display-only completed ownership, never active `todo` or supervision (#5929)
  "withdrawn_queued_ids":["<client_msg_id>"],    // Persona-sent client_msg_ids removed from a native runtime queue (for example deleted inside Codex App or via session.queue.edit) before ever entering the transcript (#32509); clients settle matching local outbox bubbles and send receipts without hiding real transcript items. Omitted when empty
  "started_at":"...",                    // when the session began (a Codex rollout's first line, a runtime's created time); set by the node where it knows it
@@ -1954,6 +1954,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  // cwd: for a card of an assistant chat, the chat's directory, where it started (set by the node, and again by the manager when it takes the card), not
  // the hook's directory after a `cd`; a hook directory inside a health space a chat outside it does not have is kept. A card whose cwd is a health space's
  // directory or inside one counts as the health space's: hidden on the lock screen, not forwarded, confirmed each time (#2368, docs/assistant/health.md)
+ "bot":{"id":"…","name":"…","home":false}, // when the session is a bot's chat: its bot, as in Session.bot (#50238). The Inbox says who asks with it, and in which chat with session_title, which is no name when bot.untitled. Set by the manager when sending to clients; absent otherwise. While a bot's card waits, both follow its session's row, the title within the title policy of every card (it can be absent): when the chat is renamed, or is no longer the Home Chat, the same card (id, created_at) comes again as an `interaction` event with the new names. That is no new question: a client replaces the card in place, keeps a draft answer, and alerts nobody (#50482)
  "task_title":"…",   // when the asking Agent works on a task opened from an assistant chat, the hub fills in the task name when sending to clients (docs/assistant/unified-entry.md)
  "folded_under":"<sid>",   // when the asking session is a child folded under another (its folded_under, see "Session hierarchy"): the session whose chat shows the card. Set by the manager when sending to clients; absent otherwise
  "folded_under_machine_id":"<mid>", // beside folded_under when that ancestor lives on another computer; absent for same-machine folds. Set by the manager when sending to clients
@@ -4448,48 +4449,60 @@ the card remains stored but its actions return 404.
 ## Tell Health
 
 `POST /api/v1/assistant/health/tell` (#14714, feature `health_tell`) hands the owner's sentence to Health.
-The core manager stores it in Postgres before answering, without a node call or model work in the receipt path.
-Full and answer-only devices are allowed; extensions and scoped devices are refused before forwarding and again
-by the manager. The source is always `shortcut`; the sentence is not vouched as an in-app owner message or approval.
+The manager forwards it to the claimed Health extension, which stores it before answering, without a node call or model
+work in the receipt path. Full and answer-only devices are allowed; extensions and scoped devices are refused before
+forwarding and again by the manager. The source is always `shortcut`; the sentence is not vouched as an in-app owner
+message or approval.
 
 | Request / response | Contract |
 | --- | --- |
-| Request | `{client_id,text}`; `client_id` is 8–128 ASCII letters, digits, dots, dashes, underscores or colons, reused on every retry. Text is trimmed, must be nonempty valid UTF-8, and is limited to 8 KB; controls except newline and tab are removed. Body limit: 16 KB (invalid input: 400). |
-| First receipt | `202 {id:"tell_<16 hex>",status:"received"}` after the insert commits. Receipt is not delivery or execution. |
+| Request | `{client_id,text}`; `client_id` is 8–128 ASCII letters, digits, dots, dashes, underscores or colons, reused on every retry. Text is trimmed, must be nonempty valid UTF-8 without control characters other than newline and tab, and is limited to 8 KB. Body limit: 16 KB (invalid input: 400). |
+| First receipt | `202 {id,status:"received"}` once the sentence is stored. Receipt is not delivery or execution. |
 | Retry | `200 {id,status,duplicate:true}` for the same client_id, even with different text. The first sentence wins. |
-| States | `received`: waiting; `delivered`: handed to the Health conversation, stored text cleared; `failed`: delivery abandoned, original text retained for recovery. Missing storage: 503; failed insert: 500. |
+| States | `received`: waiting; `delivered`: handed to the Health conversation; `executed`: reserved for a turn known to have run, which no manager reports yet; `failed`: delivery abandoned, original text retained. Missing storage: 503; failed insert: 500. |
 
 Unknown fields are ignored. `space`, `main`, `session_id`, `machine_id`, `source`, `via` and client times cannot
-select a target or change the receipt day. Messages go only to the canonical Health conversation directory on the
-current assistant computer. The first Tell Health message or successfully assembled strength workout report for
-a local day starts that day's training chat; later messages and strength reports continue it. A missing or invalid
-or deleted chat is replaced; an offline computer waits, preserving sentence order without counting attempts.
+select a target or change the receipt day.
 
-Before a continuation is dispatched, its machine and session are saved on the received row. A retry uses only that
-target and the same once-only key, without reselecting the training-chat pointer. Only a definite pre-delivery
-refusal, including `conversation_deleted`, allows a new start; reserving the start clears the old continuation
-target atomically. The hub lookup has no current-connection list-readiness marker. Before a sentence is bound,
-a transient session lookup failure can therefore replace the training pointer and split the day's training across
-chats. An already-bound continuation is not redirected by that lookup failure or a manager restart.
+**Delivery.** The extension owns the sentences, their order and their attempts. It asks the manager to deliver one at a
+time over its process connection, and only the claimed extension's running installation may ask:
 
-The worker runs on receipt and every 30 seconds. Failed attempts for the same row are at least 30 seconds apart;
-new receipts cannot accelerate retries, and later rows keep waiting in order. Continuing a chat uses a stable
-`health-tell:<id>` once-only key; new starts reserve a session ID before dispatch so Claude Code can acknowledge an
-existing start after a restart.
-Other launchers may choose their own IDs: a reported uncertain start is abandoned rather than repeated, but a manager
-restart after a new chat starts and before delivery is recorded can repeat the sentence once. Delivery expires after
-24 hours or five failed attempts. Each worker round sends at most one fixed Health notification for newly abandoned
-rows, saying delivery could not be confirmed without including original text. Responses use
-the existing fixed Health title/body and respect notification settings; even a quick response qualifies for a
-completion notification. Receipt latency and delivery latency are logged separately without sentence content.
+| Host call | Contract |
+| --- | --- |
+| `host.health.tell.deliver` | `{tell_id,text,idempotency_key,received_at}` → `accepted`, `unknown` (it may have gone out) or `disabled` (nothing went out and no attempt is used: Health is off, the computer is offline, or `received_at` is missing). An error means nothing went out, unless the answer itself was lost. |
+| `host.health.tell.receipt` | `{key}` → `found` with `accepted`; `found` alone is a send still in doubt, and not `found` means that nothing has gone out under the key so far. |
 
-The receipt's day uses the manager's receipt time in the owner's time zone. A strength report uses the workout's
+The manager chooses the conversation and accepts no target from the extension. It claims the key in its own send ledger
+(`sent_messages`, the one Inbox replies use) with the chosen conversation before anything goes out, so a key goes out at
+most once across lost answers, a changed training chat and restarts. Only proof that nothing was typed frees the key.
+A new conversation that appears in Health proves nothing: it is listed before its first words are typed. The manager
+keeps the day's or ongoing chat before it records the first sentence as delivered. The extension
+marks a sentence as in doubt before each request and clears the mark on an answer; while it is set the sentence is only
+looked up. Nothing is written to `health_tells`, which is closed after the claim.
+
+Messages go only to the canonical Health conversation directory on the current assistant computer. The first Tell
+Health message or successfully assembled strength workout report for a local day starts that day's training chat; later
+messages and strength reports continue it. A missing, invalid or deleted chat is replaced.
+
+The worker runs every 30 seconds and when a sentence arrives. Failed attempts for the same sentence are at least 30
+seconds apart, and later ones wait in order. Delivery ends as `failed` after 24 hours or five attempts. A sentence in
+doubt is only looked up, and a look-up that fails counts as an attempt too. The last look-up makes it `delivered` when
+the receipt is accepted. After five attempts anything else ends it with `delivery_unknown`, because the last request may
+still be on its way; after 24 hours a sentence without a receipt ends as `expired`. A sentence that ends as `failed`
+hands its turn to the next one in the same round. There is no notification for a failed sentence: it is shown only on the
+extension's Tell page, which says of `delivery_unknown` that delivery is not confirmed. A completed turn uses the existing fixed Health title and body and respects
+notification settings; even a quick response qualifies for a completion notification.
+
+A sentence stored by an extension version that did not yet mark its sends (no `host_receipt` on the record) is never
+sent by the worker: it does not hold up later sentences, ends as `failed` after 24 hours, and until then the owner can
+send it from the Tell page, without waiting out the last try's 30 seconds. An extension that old leaves out `received_at`, so its requests are answered `disabled`.
+
+The receipt's day uses the receipt time in the owner's time zone. A strength report uses the workout's
 start day: a 23:30 workout reported at 00:40 continues the previous day's chat unless a sentence after midnight has
 already opened the new day's chat. A new sentence at 00:10 starts the new day; when it has done so, the late previous-day
 report opens a separate chat. Only the latest day's pointer is retained; an older late report cannot replace it. Simultaneous
-first messages and reports can start separate chats. Tell Health and its capability are mounted with the Health data
-module; without it the route is absent while stored receipts and conversations remain readable. Strength report
-assembly and its training-chat selection require that module.
+first messages and reports can start separate chats. Without a claimed and enabled Health extension the route is absent,
+while stored conversations remain readable. Strength report assembly and its training-chat selection require it too.
 
 ## Ongoing Health conversation
 
@@ -7476,7 +7489,7 @@ hub → node requests:
 | `browser.call` | `{session, script?, look?, full?, screenshot?, timeout_ms?, probe?, secrets?}` → `{output, image?}`: `ego-browser nodejs` (script via stdin) runs the assistant's script in the task space named `session` (`task` and `page` are ready-made), or takes a snapshot for look. The last result line is marked with `@@persona-browser@@` (NUL can't be used: ego drops the whole output); screenshots go separately in `image`. `probe` answers the page's `url` and `title` only. `secrets` (`{ticket, site, items: [{ref, kind}], frame_websites?}`, capability `browser_secret_fill_v1`) are the call's fills: the `secret.stage` ticket (one use: `secret_env_gone` when unknown, used or expired), the approved site (an exact https origin) and the references with their kinds; `frame_websites`, one list per item (its saved websites), lets a field inside a frame of another origin be filled when that frame's origin is on every list (older nodes ignore it and refuse such a field); the output adds `secret_fills`, `secret_fields_cleared` and, when the fields could not all be emptied, `secret_clear_error` (`docs/extensions/secret-providers.md` "Filling a page in the browser") |
 | `plugin.node.have` / `plugin.node.put.begin` / `.chunk` / `.commit` | the plugin's package on this computer (`docs/extensions/extensions.md` ("Programs running on computers")): `{id, version, digest}` → `{have}`; `begin {id, version, digest, size}` → `{upload_id}`, `chunk {upload_id, offset, data}` (in order, 1 MB), `commit {upload_id}`: verifies sha256 and unpacks into `~/.persona/plugins/<id>/<version>/` |
 | `plugin.node.start` / `plugin.node.stop` | `start {id, name, version, command, args?, env?, rpc, http?, keep, lease_seconds, init}` → `{id, version, state, error?}`: starts it (if identical to what is running, leaves it alone and just renews the lease; if a new version doesn't come up within 30 seconds, rolls back to the previous version and reports an error). `init` is the program's `initialize` (config, secrets sent to the computer, never written to disk). `stop {id}` |
-| `plugin.node.sync` / `plugin.node.renew` / `plugin.node.status` | `sync {programs: [{id, version, digest}], installed: [id]}` → `{programs: [state]}`: those not in `programs` are stopped and their packages deleted; those not in `installed` are deleted along with their data. `renew {ids, lease_seconds}`; `status` → `{programs}` |
+| `plugin.node.sync` / `plugin.node.renew` / `plugin.node.status` | `sync {programs: [{id, version, digest}], installed: [slot], retained?: [slot]}` → `{programs: [state]}`: those not in `programs` are stopped and their packages deleted; those not in `installed` are deleted along with their data. `installed` also lists slots that are uninstalled with their data kept; `retained` names the slots of which only the data stays, so that an identity-bound one keeps no rollback package either. The `plugin.node.identity` reply's optional `owned_slots` lists the slots the node has a directory for (`[]`: none; absent: an older node). `renew {ids, lease_seconds}`; `status` → `{programs}` |
 | `agent.skills.apply` | `{skills: [{name, plugin, digest, files?, programs?, granted?}]}` → `{need: [name]}`: the whole set of extension skills the Agents Persona starts on this computer get (`skills[].agents`, `docs/extensions/extensions.md` ("Skills for Agents on every computer")). `digest` is the skill's `p2-` digest; `files` (slash path → base64 contents) come only for a skill the node named in `need`, one skill per call; `programs` name its programs for this platform, at `bin/<name>`. `granted: true` says the manager grants the skill the place of the built-in skill of its name (only the official office package's `persona-office`, `docs/assistant/office.md` ("From the office extension")); the node takes it only for the extension and programs its own table names, and a node before it ignores the field and keeps the built-in. A skill not listed is removed, `[]` removes them all, `null` changes nothing. The node keeps only files that hash to the digest, answers the listed skills it lacks (or whose copy no longer hashes) in `need`, keeps the files that come aside, and only when a call leaves nothing in `need` replaces its kept set with the listed one and writes the next plugin version (so a round makes one version, and a round that stops halfway changes nothing the Agents load); a set it refuses as a whole (a name or path that is not one) changes nothing and is the call's error. Only to a node that announces `agent_skills_v1` |
 | `plugin.node.dial` | `{id, plugin}` → `{}`: connects to this plugin program's HTTP socket and opens a stream `id` (after that, bytes flow over `stream.*` events, same as `port.dial`); if the program isn't running or doesn't serve HTTP it returns `code: not_running` |
 | `plugin.node.call` | `{id, method, params?}` → the program's answer: a plugin protocol method (programs on the hub call it via `nodes.call`); if the program isn't running it returns `code: not_running` |
@@ -7612,7 +7625,7 @@ with `sessions: true` in that reply, a live bucket also carries `sessions`, a ma
 A minute has a bucket per model, launcher and agent (`agent`: `proto.Session.Agent`'s names, absent from an older node, #9984); `launchers: true`: the buckets name their launcher;
 the first one after connecting is `full: true` with the whole last 26 hours of file-metered agents (plus legacy unknown-agent rows), preserving runtime-only agents; `add: true` instead adds the buckets as per-request deltas, without replacing load/CPU metadata, and cannot be combined with `full`; `docs/apple/live-activity.md` ("Usage")),
 `metrics {sample: MetricSample}` (every 10 seconds, aligned to whole 10 seconds; the manager stores it in `machine_metrics`, `docs/server/machines.md`),
-`codex.interactions {interactions, native_evidence?, question_facts?, skippable_questions?, archived_sessions?}` (all open Codex / compatible forks questions and approvals on this machine, the questions of Claude sessions outside Persona's terminals and the commands waiting for input in agy panes ("Commands waiting for input"), sent in full on any change; the manager adds and removes cards; old versions that don't know it keep using screen cards).
+`codex.interactions {interactions, native_evidence?, question_facts?, skippable_questions?, archived_sessions?, archived_through?}` (all open Codex / compatible forks questions and approvals on this machine, the questions of Claude sessions outside Persona's terminals and the commands waiting for input in agy panes ("Commands waiting for input"), sent in full on any change; the manager adds and removes cards; old versions that don't know it keep using screen cards).
 (All of these first reach the manager connected to this computer; interactions, status, usage and monitoring belong to it, and it forwards what the App needs to the hub; see "Computer events" below.)
 
 node → manager / hub requests (`interaction.create`, `computer.elicit`, `mcp.*`, `assistant.lark`, `lark.sent`, `gate.relay`, `mail.attachment` answered by the manager; `notify` answered by the hub; `agents.owner_lines` the manager's alone, never passed on):
@@ -9941,6 +9954,7 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 
 ```json
 "bot": {
+  "botId": "b-1",
   "machineId": "studio",
   "machineName": "Studio",
   "sessionId": "6f1c…",
@@ -9950,12 +9964,15 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
   "status": "needs_you",
   "needsYou": 1,
   "openItems": 3,
-  "ask": "Merge the fix today?"
+  "ask": "Merge the fix today?",
+  "chatsAvailable": true,
+  "waiting": [{"id": "…", "sessionId": "8a2b…", "chatTitle": "Release notes", "ask": "Merge the fix today?"}]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `botId` | the id the sessions of its chats carry in `bot.id`, on the same `machineId` only (#50238) |
 | `machineId`, `machineName` | the computer the bot runs on; the name is left out when unknown |
 | `sessionId` | the session on that computer that is the bot's open Home Chat: a client opens `machineId` + `sessionId` as any Agent's chat. Left out while no list has it (its computer does not run the Orca engine, say): the client then shows the row's own messages |
 | `agent`, `agentLabel` | as `agent` / `agent_label` on a session: what the Home Chat runs, and its name for an Agent the apps do not know |
@@ -9963,8 +9980,36 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 | `status` | what it is doing, a closed set (`proto.BotStatus`) the server decides, the first that holds: `unavailable` (its computer is offline, its Orca cannot be reached, or it has no chat open), `needs_you` (an item waits on the user, or one of its chats waits for an approval or an answer), `working` (one of its chats works, a run it started by itself included), `paused`, `idle`. A client shows a value it does not know as `idle` |
 | `needsYou`, `openItems` | how many of its items wait on the user, and how many are not finished. One whose question they answered in Persona waits no more once the bot has the answer |
 | `ask` | the newest question that waits, one plain line; only while `needsYou` > 0 |
+| `waiting` | what waits on the user and where, newest first, at most 20 (#50238): items that need them, and chats that stand on an approval or a question. A client opens `machineId` + the entry's `sessionId` to find the card. `ask` is left out for an approval, `chatTitle` for a chat without a title, `sessionId` when no list has a chat for it: then the entry cannot be opened, and a client says so instead of opening the Home Chat. `closed`: that session is of a chat Orca has closed ("Who gets an answer" below). `terminalOnly`: the answer is given in Orca |
+| `chatsAvailable` | the chats of the bot can be read now ("A bot's chats" below) |
+
+Bots stand in one order, in the whole list among themselves and in a page of one provider (`provider=bot`), after every start of the manager (#50238): those whose `status` is `needs_you` first, pinned ones (`pins` in the preferences below) first among them and among the others, then the newest `rankTimeMs`, then the `id`. Every other view keeps its order. In the paged form a bot that waits has the state `needs_you`: `provider=bot&state=needs_you` lists those bots, and `counts.state.needs_you` counts them. That is not unread, which a bot never is. `spec/fixtures/agent-bots/order.json` has cases.
 
 Clients never work any of this out themselves; `spec/fixtures/agent-bots/rows.json` has a row for every status and for what is left out. `bot` is absent on every other row and from an older server; clients then behave as before it. An extension's source cannot set it: it is not among the fields of `agentsrc.sessions`. When something in a bot's row changes, the apps get `{"type":"agents","session_ids":["<its id>"]}` for that bot alone. An older node answers its roster without the new facts: `sessionId`, `agentLabel` and `ask` are then left out, there is no `previewText`, and `status` is never `working`. An `unavailable` bot stays in the list, so its source in `GET /api/v1/agents` has no `error`; it says so in `providers[].available`. A bot nobody has read since the manager started (one an entry of `bots.endpoints` binds by `bot_id`, on a computer that has not connected yet) is left out like any source that fails.
+
+### A bot's chats
+
+For a row whose `bot.chatsAvailable` is true (#50238). `{id}` is the row's id, percent-encoded. An older server or Persona Link never says so, and a client then offers none of this.
+
+| Request | Response | Permission |
+|---|---|---|
+| `GET /api/v1/agents/sessions/{id}/chats` | `{"machineId","botId","canCreate","chats":[{"chatId","sessionId"?,"title"?,"home"?,"automatic"?,"closed"?,"canOpen"?,"lastActiveMs"?}]}`, within 20 s | any device; no extension |
+| `POST /api/v1/agents/sessions/{id}/chats/open` `{"machineId","botId","chatId"}` | `{"machineId","botId","chatId","sessionId"}`, within 50 s | the user's own apps with full access |
+| `POST /api/v1/agents/sessions/{id}/chats` `{"machineId","botId","clientId":"<UUID>"}` | the same, within 50 s | the user's own apps with full access |
+
+- The open Home Chat comes first, then the newest activity, at most 200 chats. `automatic` is a run the bot started by itself. A chat with a `sessionId` opens as any session, closed or not. One without can be opened first when `canOpen` says so.
+- `canCreate` is true when the computer's Orca starts chats of a bot and the one asking may. Everything after a new chat goes through its session as for any other: messages, attachments, queueing, permissions.
+- `machineId` and `botId` are the ones the client shows. A row that is another bot's by now refuses the request (409 `bot_chat_conflict`).
+- **One `clientId` is one chat.** A client keeps it, with its target, until it has an answer. The same request again answers with the same chat: at the same time, after the first message, after a restart of either side. A client that got no answer, or 502, does not know yet; the chat may still be on its way, for up to 85 s after the first request. It asks again with the same `clientId`, and never makes another by itself.
+- A refusal (400, 403, 404) of the *first* try means that nothing was made. After a try whose outcome is not known it says nothing about that one: the computer may be away, or the device's access may have changed. A client then keeps the `clientId` and its target, does not retry by itself, and lets the user try again or look at the list. The server helps by looking up the request before the bot: one that has its chat is answered with it while the computer is away, and one that is not decided gets 502, not 404.
+- **A chat nobody has named** has no `title` here, or the last words asked in it. Its session has a `title` all the same, "Home" or "Grok Chat", because Orca shows one, and says `bot.untitled: true`. A client then shows what this list has, else its own words for a new or an earlier chat, never that `title`. Only the server decides this: a chat its owner named "Home" or "Grok Chat" is not `untitled`, so a client never compares titles.
+- **Who gets an answer.** The answer to a question's card goes to the chat that asked while that chat is open. While it is closed (usually the Home Chat before the present one) the answer goes to the bot's open Home Chat, and names the item it is about. An ordinary message always goes to the session it is sent to, and opens a closed chat again; the answer then goes there too. Orca moves neither the item nor its question. When the bot has no open Home Chat either, the question comes back as a card that says so.
+- The computer the bot runs on decides that, at the moment the answer reaches it, by the chats it saw open in its last look, at most 1.5 s before. The session's `status` comes from the same look: `offline` is closed, everything else is open. So a client that says where an answer will go takes it from the live row of the card's `machine_id` + `session_id`, not from `waiting[].closed`, which follows it. No card or entry carries the destination: it would be a copy of that `status` that is sent less often. What a client shows is where the answer goes now, not a promise. It sends the answer once, to `POST /interactions/{id}/resolve`, and never as a message besides.
+- When a chat of the bot is opened or closed, its session's `status` and `folded_under` and the row's `waiting[].closed` follow within a few seconds, each by its own event. The first list that has a chat already says whether somebody named it, and whether it folds (#50482). The open Home Chat is never folded.
+- Orca answers a new chat with one nobody has written in yet when the bot has one, so two requests can lead to the same empty chat.
+- Errors carry `code`: `bot_chat_conflict` (409, the `clientId` or the row is another bot's), `bot_chat_unresolved` (409, an earlier try may have made the chat and it cannot be told which; the client shows the list again), `bot_chat_unsupported` (404), `bot_chat_unavailable` (502, may be tried again as it is). 400 is a malformed request, 403 a device that may not.
+
+`spec/fixtures/agent-bots/chats.json` has cases.
 
 ## Personal Agent list preferences
 
@@ -11387,12 +11432,17 @@ uses a 5-minute fallback interval. If native rollout facts do not already settle
 update can trigger an immediate recheck when it drops a queued card or changes its native source status or
 terminal-only flag. For a missing non-native card, the delivery loop uses the node's reply to settle the delivery.
 
-With `native_evidence: true`, the optional `archived_sessions` list identifies native archives on the sending machine
-for which the node previously published a Codex question (#50234). The manager withdraws only unlisted native
-questions in those sessions. An answer receipt or a delivery already in progress takes precedence. The node tracks
-session IDs in memory until the question deadlines, across resident reconnects. It sends a new snapshot when the
-archive evidence changes, even when both question lists are empty. Older nodes omit this field and older managers
-ignore it. A missing session alone is inconclusive.
+With `native_evidence: true`, the optional `archived_sessions` list reports confirmed native archives on the sending
+machine (#50234). The node checks sessions whose questions it published and the manager's current
+`node.configure.pending_interaction_sessions` snapshot. This recovers questions after a cold restart, including when
+the manager restores them after the first inventory (#50470). A pending ID or a missing session alone proves nothing.
+
+The optional `archived_through` map bounds each listed archive by a timestamp on the node. Evidence can come from
+a moved rollout's last write, a dated SQLite archive (last thread update on older schemas), or an app-server archive
+event. A whole-second database timestamp does not cover a later fractional timestamp in that second. The manager
+withdraws only unlisted native questions in the matching session at or before its bound. A reported answer or
+in-flight delivery takes precedence. Both fields participate in snapshot change detection even when there are no
+open cards. Older nodes can omit the bounds and older managers ignore them.
 
 For a queued occurrence advertising `can_interrupt_answer`, resolve with `action: "interrupt_and_deliver"` signals its
 existing worker to try delivery immediately and reset the backoff. The manager retains the first accepted answers

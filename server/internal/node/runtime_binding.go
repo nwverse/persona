@@ -49,7 +49,7 @@ type runtimeEndpoint interface {
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeConn, []proto.Session, map[string]bool) []proto.Session
-	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimeWatchAttempt, []string)
+	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimereg.Attempt, []string)
 	runtimeEvent(*runtimeConn, string, json.RawMessage)
 }
 
@@ -279,7 +279,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	return res, err
 }
 
-func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimeWatchAttempt, live []string) {
+func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimereg.Attempt, live []string) {
 	if n.peer != nil {
 		observedModes := runtimeextras.ObservedModes(params)
 		for _, s := range list {
@@ -313,17 +313,14 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 	}
 	n.state.noteVisitorProcesses(n.runtimes.runsIn)
 	n.observeAgySessions(h, list)
-	n.agyResumeObserve(h, list)
+	h.runs().listed(n, h, list)
 	n.quotaWindows().NoteProfileTurns(h, list)
 	for _, id := range moved {
-		n.transcriptMoved(h, id)
+		n.transcriptMoved(h, id, rewatch[id])
+		delete(rewatch, id)
 	}
 	for id, attempt := range rewatch {
-		go func() {
-			if err := n.runtimeWatch(h, id, attempt.since); err != nil {
-				n.runtimes.watchFailed(h, id, attempt.token)
-			}
-		}()
+		go n.runtimeWatch(h, id, attempt)
 	}
 	n.publishSessionsSoon()
 }
@@ -543,7 +540,7 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			_, stored := n.state.get(sid)
 			if revoked || !stored || !reg.originEpochMatches(sid, rec.Epoch()) {
 				if stored && !revoked && proofKind != guestVisitor {
-					n.state.revokeGuest(sid, proofKind)
+					n.state.RevokeGuest(sid, proofKind, "")
 				}
 				if proofKind != guestVisitor {
 					n.state.discardGuestRoom(sid)
@@ -555,24 +552,10 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 	}
 	if !reg.recordGuestAttested(rec, sid) {
 		if requireFresh && n.state != nil && rec.Kind() != guestVisitor {
-			n.state.revokeGuest(sid, rec.Kind())
+			n.state.RevokeGuest(sid, rec.Kind(), "")
 		}
 		reg.clearAttestedWorkerPID(h, sid, workerPID)
 		return nil, &rpc.Error{Code: "invalid_guest_token", Message: "guest attestation token was aborted"}
 	}
 	return map[string]any{"ok": true}, nil
-}
-
-// pkgHash is the start of a package hash for the log; "none" for a runtime that has no package hash.
-
-func (n *Node) agyResumeObserve(h *runtimeConn, l []proto.Session) {
-	if h.agent() != agyAgent || h.isDaemon() {
-		return
-	}
-	owned := slices.DeleteFunc(slices.Clone(l), func(s proto.Session) bool { return n.runtimes.ownerOf(s.SessionID) != h })
-	n.agyResume.Observe(h.serial, owned, n.stopCause, func(id string) error {
-		p, _ := json.Marshal(map[string]any{"session_id": id, "source": "agy_resume_observe", "reason": "resume_queued"})
-		_, e, _ := n.runtimeHandle(context.Background(), h, "session.queue.send_now", p)
-		return e
-	})
 }

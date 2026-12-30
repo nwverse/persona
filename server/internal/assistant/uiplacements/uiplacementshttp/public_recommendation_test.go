@@ -94,7 +94,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/conversation.compact=more core/conversation.new-segment=more core/conversation.clear=more core/conversation.new-main=more core/conversation.pin=more core/conversation.group=hidden
 			core/conversation.mute=more core/conversation.git=more core/conversation.review-changes=more
 			core/conversation.copy-session-id=more core/conversation.delete=more
-			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden core/conversation.rewind-list=hidden`},
+			core/conversation.move-direction=more core/conversation.background-activity=more core/conversation.direction-handoff=hidden core/conversation.rewind-list=hidden
+			core/conversation.bot-chats=hidden`},
 		{"core/conversation.rewind", "core/conversation.rewind-turn=hidden"},
 		{"core/conversation.compact-window", "core/conversation.compact-window-override=hidden core/conversation.compact-window-apply-global=hidden"},
 		{"core/conversation.chrome", `
@@ -313,12 +314,14 @@ func TestPublicRecommendationPreservesNativeHeaderDefaults(t *testing.T) {
 			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
 			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
 			core/conversation.topics=pinned core/conversation.terminal=more
-			core/conversation.git=hidden core/conversation.background-activity=hidden core/conversation.context-details=hidden`},
+			core/conversation.git=hidden core/conversation.background-activity=hidden
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"android:regular", `
 			core/conversation.session-overview=more core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more
 			core/conversation.find=more core/conversation.knowledge=more core/conversation.rename=more
 			core/conversation.topics=pinned core/conversation.terminal=more
-			core/conversation.git=hidden core/conversation.background-activity=hidden core/conversation.context-details=hidden`},
+			core/conversation.git=hidden core/conversation.background-activity=hidden
+			core/conversation.bot-chats=hidden core/conversation.context-details=hidden`},
 		{"harmony:compact", `
 			core/conversation.files=more core/conversation.new-chat=pinned core/conversation.share=more core/conversation.ask-on-side=more
 			core/conversation.export=more core/conversation.topics=more core/conversation.terminal=more

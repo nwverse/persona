@@ -9,14 +9,15 @@ import { decisionLaterKey, directUserInteraction, entryStatus, isInternalPrerequ
 import type { ConversationTray } from "./conversation-tray-wire";
 import type { LeaderCounts } from "./direction-names";
 import { directionTreeReadState, hasConversationHomes, leaderDirections, secretaryDirection, taskAgents, type Direction, type DirectionAgent, type DirectionTask, type DirectionTree } from "./direction-tree";
-import { hasDeferredPlanTasks, startFailure, startInFlight, type TaskPlan } from "./feed";
+import { hasDeferredPlanTasks, startFailure, startInFlight, type FeedItem, type TaskPlan } from "./feed";
+import { taskCardSlots, taskInConversation, type TaskCardMetadata } from "./task-cards";
 import { foldedState, homeSessionKey, requestHome, sessionKey } from "./child-sessions";
 import { needsAnswer } from "./format";
 import { sameManager } from "./manager-choice";
 import type { AnsweredCard } from "./store";
 import { decisionDismissed, reviewState } from "./supervision";
 import { hubNeedsYou, hubNeedsYouSection, openByView, ownerDeliveryApproval, ownerRequestElsewhere, quietOwnerRequestSupervisor, recheckDecision, supersededFailedStarts, todoBucket } from "./todo-triage";
-import { activeDecisionLater, activeSubtaskStatus, failedToStart, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
+import { activeDecisionLater, activeSubtaskStatus, failedToStart, heldForBriefing, isCancelled, isClosedForHistory, isSupersededFailedStart, makeSessionLookup, openAsk, readableTodoView, todoStatus, withInteractionLookup, type SessionLookup, type Todo, type TodoStatus } from "./todos";
 import { rolePipelineDockOwnsCount, rolePipelineNeedsOwner } from "./role-pipeline-attention";
 import { CORE_TASK_PHASES } from "./task-core-wire";
 import type { AgentState, Interaction, Session } from "./types";
@@ -46,6 +47,10 @@ export interface ConversationSubtaskStatus {
   userCheck: number;
   /** The tree's verification count includes these tasks with a distinct delivery approval. */
   deliveryChecks?: number;
+  /** Open owner decisions held for the briefing (Can wait): listed low-emphasis, never counted in needsYou (U8). */
+  deferred: number;
+  /** The deferred decisions, for the low-emphasis badge's hover/focus preview. */
+  deferredItems: readonly { key: string; title: string }[];
   /** Active subtask breakdown ordered by priority (needs_you -> running -> starting) for hover/focus details. */
   items: readonly ConversationSubtaskItem[];
 }
@@ -637,6 +642,67 @@ function classifyTask(
   return taskResult(null, false);
 }
 
+/** Whether a to-do is an open owner decision held for the briefing (Can wait) in this conversation: canceled,
+ * closed, quiet, carried elsewhere, delivery approval, dismissed, Later, locally deferred, and parent-carried steps are
+ * excluded; listed low-emphasis and never counted in Needs you (U8). */
+export function deferredTodo(todo: Todo | undefined, convId: string, deferred: Record<string, unknown> = {}, carried = false): boolean {
+  if (!todo || carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
+    decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return false;
+  const v = todo.view;
+  return v?.can_wait === true || v?.reason === "can_wait" || v?.section === "can_wait" || heldForBriefing(todo);
+}
+
+/** Whether a loaded to-do locally settles a hub deferred row: `deferred` (still held for the briefing), `excluded`
+ *  (closed, dismissed, deferred, carried or explicitly no longer held) or `unknown` (no projection signal yet). */
+function localDeferredState(todo: Todo, convId: string, deferred: Record<string, unknown>, carried: boolean): "deferred" | "excluded" | "unknown" {
+  if (deferredTodo(todo, convId, deferred, carried)) return "deferred";
+  if (carried || isClosedTodo(todo) || todo.quiet || ownerRequestElsewhere(todo, convId) || ownerDeliveryApproval(todo) ||
+    decisionDismissed(todo) || activeDecisionLater(todo) || deferred[decisionLaterKey(todo)]) return "excluded";
+  if (readableTodoView(todo.view)) return "excluded";
+  const ask = openAsk(todo);
+  if (ask && !(ask.outcome === "decide" && ask.for_briefing === true)) return "excluded";
+  if (todo.supervision?.state && todo.supervision.state !== "needs_user") return "excluded";
+  if (todo.phase && todo.phase !== "needs_you") return "excluded";
+  if (todo.needs?.kind && todo.needs.kind !== "decision") return "excluded";
+  return "unknown";
+}
+
+export interface ConversationCanWaitInput {
+  conversation: string;
+  main?: string;
+  manager?: string;
+  todos: readonly Todo[];
+  deferred?: Record<string, unknown>;
+  cards?: readonly TaskCardMetadata[];
+  feed?: readonly FeedItem[];
+  plans?: Record<string, TaskPlan>;
+}
+
+/** Open owner decisions held for the briefing (Can wait) that belong to this conversation: scoped to the shown manager
+ *  and attributed by the tray's conversation membership (`taskInConversation`, effective direction included), excluding
+ *  steps an open parent carries (the server's carried rule). */
+export function conversationCanWaitTodos(input: ConversationCanWaitInput): Todo[] {
+  const { conversation, main, manager, deferred = {} } = input;
+  const owns = (owner: string | undefined) => !manager || sameManager(owner, manager);
+  const todos = manager ? input.todos.filter((todo) => owns(todo.manager)) : [...input.todos];
+  const plans = manager
+    ? Object.fromEntries(Object.entries(input.plans ?? {}).filter(([, plan]) => owns(plan.manager)))
+    : input.plans ?? {};
+  const isMain = Boolean(main && main === conversation);
+  const byTodo = new Map(todos.map((todo) => [todo.id, todo]));
+  const openOf = openByView(todos);
+  const slots = taskCardSlots(conversation, [...(input.cards ?? [])], [...(input.feed ?? [])], plans, todos, isMain);
+  const slotIds = new Set(slots.map((card) => card.todo_id));
+  const canCarry = (todo: Todo) => !ownerRequestElsewhere(todo, conversation, isMain) &&
+    (!heldForBriefing(todo) || ownerDeliveryApproval(todo));
+  const held = todos.filter((todo) => {
+    if (!isMain && !taskInConversation(todo, conversation)) return false;
+    if (!deferredTodo(todo, conversation, deferred)) return false;
+    return !visibleWaitingParent(todo, slotIds, byTodo, openOf, canCarry);
+  });
+  return held.filter((todo) => !visibleWaitingParent(todo, slotIds, byTodo, openOf, canCarry, { includeCanWait: true }));
+}
+
 /** Pure, deterministic rollup of every non-main conversation's active subtask status. */
 export function computeConversationSubtaskStatuses(input: ConversationSubtaskInput): Map<string, ConversationSubtaskStatus> {
   const {
@@ -780,6 +846,8 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     const candidateIds = new Set(candidates.map((cand) => cand.id));
     const trayCanCarry = (parent: Todo) => !ownerRequestElsewhere(parent, convId, convId === input.mainId) &&
       (!heldForBriefing(parent) || ownerDeliveryApproval(parent));
+    const carriedByParent = (todo: Todo | undefined): boolean =>
+      Boolean(todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry, { includeCanWait: true }));
     const parentCarries = (parentId: string): boolean => {
       const parent = todosById.get(parentId);
       return Boolean(parent && openOf(parent.id) && trayCanCarry(parent) &&
@@ -815,6 +883,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
         Boolean(activeDecisionLater(todo) || deferred[decisionLaterKey(todo)])) && !ownerDeliveryApproval(todo));
     let userCheckCount = 0;
     const suppressedTreeRows: string[] = [];
+    const deferredRows = new Map<string, { key: string; title: string }>();
 
     for (const cand of candidates) {
       const treeAgentRequest = treeTaskAgentRequest(cand.treeTask, directAgents, input.settledTreeAgents, foldedElsewhere, homeOf);
@@ -854,7 +923,29 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
           detail: res.detail,
           todo: cand.todo,
         });
+      } else if (deferredTodo(todo, convId, deferred, carriedByParent(todo))) {
+        // Briefing-held owner decisions (Can wait) are listed low-emphasis and never folded into needsYou (U8).
+        deferredRows.set(cand.id, { key: `task:${cand.id}`, title: cand.title });
       }
+    }
+    // Reconcile the hub's deferred rows with local state: a loaded to-do the client already closed, dismissed, put
+    // on Later, locally deferred, settled or carries under an open parent is filtered out and deducted from the hub
+    // count instead of being restored by a stale tree snapshot.
+    const hubDeferredIds = new Set<string>();
+    let excludedHubRows = 0;
+    for (const row of node?.deferred_tasks ?? []) {
+      if (!row.id || hubDeferredIds.has(row.id)) continue;
+      hubDeferredIds.add(row.id);
+      const local = todosById.get(row.id);
+      if (local) {
+        if (localDeferredState(local, convId, deferred, carriedByParent(local)) === "excluded") {
+          excludedHubRows++;
+          continue;
+        }
+        if (!deferredRows.has(row.id)) deferredRows.set(row.id, { key: `task:${row.id}`, title: local.title || row.title });
+        continue;
+      }
+      if (!deferredRows.has(row.id)) deferredRows.set(row.id, { key: `task:${row.id}`, title: row.title });
     }
 
     // Reconcile freshly dispatched tray running rows whose todo has not arrived in store.todos yet.
@@ -906,7 +997,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       const rootId = rootOf(item.id);
       const todo = item.todo;
       if (item.id === rootId && todo && isPlaceholderIdle(todo)) continue;
-      if (todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry)) continue;
+      if (todo && visibleWaitingParent(todo, candidateIds, todosById, openOf, trayCanCarry, { includeCanWait: true })) continue;
       groupedRequestCounts.set(rootId, (groupedRequestCounts.get(rootId) ?? 0) + 1);
     }
 
@@ -1036,6 +1127,14 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
 
     const deliveryChecks = treeDeliveryChecks(node?.tasks ?? [], todosById);
     const userCheck = Math.max(userCheckCount, (node?.counts.user_check ?? 0) - deliveryChecks);
+    // The hub's additive counts.can_wait is authoritative when present, minus the hub rows local state suppressed;
+    // an older hub without the count falls back to local rows.
+    const localOnlyDeferred = [...deferredRows.keys()].filter((id) => !hubDeferredIds.has(id)).length;
+    const hubCanWait = node?.counts.can_wait;
+    const deferredCount = hubCanWait === undefined
+      ? deferredRows.size
+      : Math.max(deferredRows.size, Math.max(0, hubCanWait - excludedHubRows) + localOnlyDeferred);
+    const deferredItems = [...deferredRows.values()].sort((a, b) => a.key.localeCompare(b.key));
 
     // Determine overall phase with strict priority: needs_you > running > starting > idle.
     let phase: ConversationSubtaskPhase = "idle";
@@ -1045,10 +1144,10 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
 
     const activeCount = phase === "idle" ? 0 : phase === "needs_you" ? needsYou : running + starting;
 
-    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds) continue;
+    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds && deferredCount === 0) continue;
 
     items.sort((a, b) => PHASE_RANK[a.phase] - PHASE_RANK[b.phase] || a.key.localeCompare(b.key));
-    out.set(convId, { phase, needsYou, running, starting, activeCount, userCheck, items, ...(deliveryChecks > 0 && { deliveryChecks }) });
+    out.set(convId, { phase, needsYou, running, starting, activeCount, userCheck, deferred: deferredCount, deferredItems, items, ...(deliveryChecks > 0 && { deliveryChecks }) });
   }
 
   return out;
@@ -1080,9 +1179,11 @@ export function mergeLeaderCountsWithSubtasks(
 export function sameSubtaskStatus(a: ConversationSubtaskStatus | undefined, b: ConversationSubtaskStatus | undefined): boolean {
   if (a === b) return true;
   if (!a || !b) return false;
-  for (const k of ["phase", "needsYou", "running", "starting", "activeCount", "userCheck", "deliveryChecks"] as const) {
+  for (const k of ["phase", "needsYou", "running", "starting", "activeCount", "userCheck", "deliveryChecks", "deferred"] as const) {
     if (a[k] !== b[k]) return false;
   }
+  if (a.deferredItems.length !== b.deferredItems.length ||
+    a.deferredItems.some((x, i) => x.key !== b.deferredItems[i].key || x.title !== b.deferredItems[i].title)) return false;
   if (a.items.length !== b.items.length) return false;
   for (let i = 0; i < a.items.length; i++) {
     const x = a.items[i];

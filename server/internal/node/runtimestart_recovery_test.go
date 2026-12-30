@@ -88,7 +88,7 @@ func TestRuntimeRowsSayWhichSessionsPersonaStarted(t *testing.T) {
 	if got := listed(t, n); !got["paseo-mine"].StartedByPersona || got["paseo-theirs"].StartedByPersona {
 		t.Fatalf("started_by_persona: mine %v, theirs %v", got["paseo-mine"].StartedByPersona, got["paseo-theirs"].StartedByPersona)
 	}
-	daemon := &runtimeConn{daemon: "dmn", hello: runtimeHello{Runtime: "dmn"}}
+	daemon := saidHello(&runtimeConn{daemon: "dmn", hello: runtimeHello{Runtime: "dmn"}})
 	if rows := normalizeRuntimeSessions(daemon, []proto.Session{{SessionID: "dmn.s1", StartedByPersona: true}}); rows[0].StartedByPersona {
 		t.Fatal("a daemon's session said Persona started it")
 	}
@@ -237,8 +237,8 @@ func TestEngineRuntimeWatchesASessionItTookOverWhileOpen(t *testing.T) {
 	n.mu.Lock()
 	before := n.watches[sdkSession]
 	n.mu.Unlock()
-	if h == nil || !n.runtimes.watchedOn(h, sdkSession) || before == nil {
-		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.watchedOn(h, sdkSession), before != nil)
+	if h == nil || !n.runtimes.watches.Load().On(h.serial, sdkSession) || before == nil {
+		t.Fatalf("before the list: the runtime watches it %v, the transcript followed %v", h != nil && n.runtimes.watches.Load().On(h.serial, sdkSession), before != nil)
 	}
 	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{row}})
 	// The node takes a runtime's events in order, each before the request that follows it: once this request is

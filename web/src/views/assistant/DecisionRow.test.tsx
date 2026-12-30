@@ -4,7 +4,7 @@
 // input under the options, and the answers that are no option in the ⋯ menu. An ask without options keeps the row it had.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { getFeedState, loadFeed, setRoute, type FeedItem, type TaskPlan } from "../../lib/feed";
@@ -140,6 +140,10 @@ async function mount() {
     }, { timeout: 5000, interval: 20 });
   }
 }
+
+beforeAll(async () => {
+  await Promise.all([import("./TaskDecision"), import("../shell/overlays/AssistantTrayContents")]);
+}, 30_000);
 
 beforeEach(() => {
   resetSignedURLCache();
@@ -846,7 +850,8 @@ describe("a decision in the Needs you tray", () => {
     await flush();
     expect(posts).toEqual([{ path: expect.stringContaining(`/tasks/decision-task/asks/${encodeURIComponent(`todo:decision@${at}`)}/answer`), body: { outcome: "decline" } }]);
     expect(row()).toBeNull();
-    expect(host.querySelector('[data-tray-entry="needs"]')?.textContent).toBe(t("lib-state-labels.needs_you"));
+    // With nothing left waiting, the Needs you capsule is not drawn (zero counts hide it).
+    expect(host.querySelector('[data-tray-entry="needs"]')).toBeNull();
     expect(toast).toHaveBeenCalledWith(t("assistant-brief.recorded_not_delivered"), "ok");
     toast.mockRestore();
   });

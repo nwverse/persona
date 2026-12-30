@@ -70,7 +70,7 @@ func (h *host) went() []string {
 
 func admit(t *testing.T, b *Book, id, thread string) *Admission {
 	t.Helper()
-	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "")
+	a, err := b.Admit(t.Context(), im, channel.Message{ID: id, Text: id, Thread: thread}, "", 0)
 	if err != nil || a == nil {
 		t.Fatalf("admit %s: %v, %v", id, a, err)
 	}
@@ -79,7 +79,7 @@ func admit(t *testing.T, b *Book, id, thread string) *Admission {
 
 func admitMessage(t *testing.T, b *Book, m channel.Message) *Admission {
 	t.Helper()
-	a, err := b.Admit(t.Context(), im, m, "")
+	a, err := b.Admit(t.Context(), im, m, "", 0)
 	if err != nil || a == nil {
 		t.Fatalf("admit %s: %v, %v", m.ID, a, err)
 	}
@@ -428,7 +428,7 @@ func TestAWorkReceiptIsKeptUntilItsWorkIsOver(t *testing.T) {
 		t.Helper()
 		b.Report() // reads the state
 		if err := b.SendPieces(t.Context(), work, call, im, channel.SendParams{Ref: ref, Text: "On it.", Kind: channel.OutAnswer, ReplyTo: ref},
-			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob) { return text, nil }, nil, nil); err != nil {
+			"s", proto.ToneCardRef{}, func(_ channel.View, text string) (string, []channel.Blob, []channel.Blob) { return text, nil, nil }, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 	}

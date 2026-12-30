@@ -20,34 +20,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (n *Node) setCursorACP(on bool) {
-	cursor.SwitchACP(&n.cursorACPOff, on, n.runtimePeer())
-}
-
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
-	mode = cursor.NormalizeDefaultMode(mode)
-	v := mode
-	n.cursorDefaultMode.Store(&v)
-	if n.runtimeHost != nil {
+	mode = n.cursorStarts.SetDefaultMode(mode)
+	if n.runtimeHost != nil { // outlives this connection: its bridge starts with the mode while no hub is connected
 		n.runtimeHost.setCursorACPDefaultMode(mode)
 	}
 }
 
-func (n *Node) cursorDefaultPermissionMode() string {
-	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ACPPermissionModes.Has(*p) {
-		return *p
-	}
-	return proto.ModeBypass
-}
+// cursorDefaultPermissionMode is what a bridge that starts during this connection takes (runtimeEndpoint).
+func (n *Node) cursorDefaultPermissionMode() string { return n.cursorStarts.DefaultMode() }
 
 func (n *Node) cursorACPEnabled() bool {
-	if n == nil {
-		return false
-	}
-	if n.cursorACPOff.Load() {
-		return false
-	}
-	return cursor.ACPEnabled(n.dir)
+	return n != nil && n.cursorStarts.ACP() && cursor.ACPEnabled(n.dir)
 }
 
 func (n *Node) isCursorACPSession(id string) bool {
@@ -218,7 +202,7 @@ func (n *Node) cursorAssistantLauncher(launcher string) bool {
 	if launcher == cursorAgent {
 		return true
 	}
-	l, managed := n.managedLauncher(launcher)
+	l, managed := n.managed.Launcher(launcher)
 	return managed && l.AgentType() == cursorAgent
 }
 
@@ -351,7 +335,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if strings.EqualFold(model, "default") {
 		model = ""
 	}
-	mode = cursor.NormalizeAssistantMode(mode, id == "", n.cursorDefaultPermissionMode)
+	mode = cursor.NormalizeAssistantMode(mode, id == "", n.cursorStarts.DefaultMode)
 	resolvedModel := model
 	if resolvedModel != "" {
 		if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), resolvedModel, eff); err == nil && concrete != "" {
@@ -382,9 +366,8 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		}
 		startedNew = true
 		defer n.execution().Writes().Take(id)()
-		st = sessionState{Launcher: cmp.Or(launcher, cursorAgent), Cwd: cwd, Model: model, ModelEffort: eff, ModelSource: execution.Source, AppMode: mode, AppModeExplicit: callerModeExplicit, IsMain: isMain, RuntimeAssistant: true, Origin: origin, OriginKnown: originKnown, AwaitingFirstMessage: true, FollowsSetting: execution.FollowsSetting, Opening: nextOpening}
 		if n.state != nil {
-			n.state.put(id, st)
+			n.state.startCursor(id, cmp.Or(launcher, cursorAgent), cwd, model, eff, mode, callerModeExplicit, isMain, sendOrigin{origin: origin, known: originKnown}, execution, nextOpening)
 		}
 		if mode != "" || eff != "" {
 			n.noteModes(id, mode, eff)
@@ -411,27 +394,15 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		live = strings.TrimSpace(live + "\n" + selectedSkillInstructions(selected))
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-	wireText := n.attachOriginalImageNotes(text, images)
-	res, err := h.sender().Send(cctx, agentexec.SessionBinding(id), cursor.AssistantSend(ctx, id, wireText, live, images, callerModeExplicit, mode, resolvedModel, eff))
+	wireText, deliveryImages := n.ensureOriginalImageNotes(text, true, images)
+	res, err := h.sender().Send(cctx, agentexec.SessionBinding(id), cursor.AssistantSend(ctx, id, wireText, live, deliveryImages, callerModeExplicit, mode, resolvedModel, eff))
 	cancel()
 	if err != nil {
 		return "", cursor.AssistantError(ctx, err)
 	}
 	commit()
 	if n.state != nil {
-		n.state.update(id, func(v *sessionState) bool {
-			v.RuntimeAssistant, v.Launcher, v.Cwd, v.AwaitingFirstMessage = true, cmp.Or(v.Launcher, launcher, cursorAgent), cmp.Or(v.Cwd, cwd), false
-			if nextOpening != nil {
-				v.Opening = record.MergeOpening(v.Opening, nextOpening)
-			}
-			if isMain {
-				v.IsMain = true
-			}
-			if callerModeExplicit && mode != "" {
-				v.AppMode, v.AppModeExplicit = mode, true
-			}
-			return true
-		})
+		n.state.cursorDelivered(id, cmp.Or(launcher, cursorAgent), cwd, mode, callerModeExplicit, isMain, nextOpening)
 	}
 	if res.Queued() {
 		markSendQueued(ctx)

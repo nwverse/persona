@@ -5,6 +5,7 @@ import (
 	"context"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"time"
@@ -360,7 +361,7 @@ func (s *Service) recheckReconnectedTaskTurns(machine string, unsure []proto.Ses
 	for _, t := range s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil && t.Supervision != nil }) {
 		hasOnMachine, hasHandled := false, false
 		for _, a := range t.Agents {
-			if a.active() && a.MachineID == machine {
+			if a.Active() && a.MachineID == machine {
 				hasOnMachine = true
 				if handled[a.SessionID] {
 					hasHandled = true
@@ -474,6 +475,9 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	justFinishedDur := justFinishedFor(s.triageCfg(context.Background()))
 	due := fleetinventory.EarliestDue(fleetstate.FinishedDue(list, justFinishedDur), settleDue)
 	s.noteFinishedDue(machine, due)
+	if len(f.cards.Renamed(machine, s.followRow)) > 0 {
+		defer func() { go s.refreshPendingCards(machine) }() // after the rows
+	}
 	f.shownMu.Lock()
 	if f.shown == nil {
 		f.shown = map[string][]proto.Session{}
@@ -501,10 +505,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 		}
 		return list, true, !tagsKnownBefore && f.rep.tagsKnown()
 	}
-	if s.directionTreeMachine(machine) && !s.todoRunsOn(machine) {
+	if !todoRunsChangedForSessions(s, "fleet", machine, list, true) &&
+		s.directionTreeMachine(machine) &&
+		fleetinventory.TreeSessionsChanged(&f.shownMu, machine, list) {
 		s.refreshDirectionTree(false)
 	}
-	s.todoRunsChanged(machine, true) // a card, a seen turn: a to-do's view may file it elsewhere (todo_view_push.go)
 	delivered := s.hub.Tell(event, payload) == nil && archivedOK
 	delivery.Finish(delivered)
 	if delivered && tagsKnownBefore {
@@ -952,7 +957,7 @@ func todoWorkSource(todos map[string]*Todo, held func(string) (bool, time.Time))
 				continue
 			}
 			h, until := held(t.ID)
-			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.state(*t), h, until)
+			yield(supervisorOf(*t), t.Origin, t.DoneAt, t.StartError, t.WaitState, t.DoneBy, t.CancelledAt, t.Phase, t.Supervision.StateOf(*t), h, until)
 		}
 	}
 }
@@ -973,7 +978,7 @@ func (s *Service) buildTodoIndexSnapshotLocked() fleetinventory.TodoIndexSnapsho
 		openOrFailed := t.DoneAt == nil || t.StartError != ""
 		b.AddTodo(t.ID, t.Origin, openOrFailed)
 		for _, a := range t.Agents {
-			b.AddAgent(t.ID, a.MachineID, a.SessionID, a.Source == sourceReview, a.Source == sourceLeader, !openOrFailed)
+			b.AddAgent(t.ID, a.MachineID, a.SessionID, a.Source == todobook.SourceReview, a.Source == sourceLeader, !openOrFailed)
 		}
 	}
 	return b.Build()

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"log"
 	"strings"
 	"time"
 
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 // AwaitStart waits for a fresh process to signal ready, classifying an
@@ -78,7 +78,7 @@ func (p *Process) StartFailure() error {
 	if id == "" {
 		id = "\x00"
 	}
-	tail = strings.ReplaceAll(nodekit.RedactSecrets(strings.ReplaceAll(tail, id, "\x00")), "\x00", id)
+	tail = strings.ReplaceAll(secretref.MaskFreeText(strings.ReplaceAll(tail, id, "\x00")), "\x00", id)
 	return fmt.Errorf("%s \u6ca1\u6709\u542f\u52a8\u8d77\u6765\uff08%s \u540e\u9000\u51fa\uff09\uff0c\u6d88\u606f\u6ca1\u6709\u9001\u8fbe\uff1a%s",
 		p.start.Launcher, time.Since(p.start.Born).Round(100*time.Millisecond), tail)
 }
@@ -143,7 +143,7 @@ func (p *Process) StartRefusal(err error) error {
 // lines and keeping the sanitized tail on the process for startup failure
 // reporting. The node adapter closes the process stderr-done channel when the
 // pipe ends.
-func (p *Process) WatchStderr(logger *log.Logger, stderr io.ReadCloser) {
+func (p *Process) WatchStderr(logf func(string, ...any), stderr io.ReadCloser) {
 	id, launcher, born := p.ID(), p.start.Launcher, p.start.Born
 	if p.stderrDone != nil {
 		defer close(p.stderrDone)
@@ -160,7 +160,7 @@ func (p *Process) WatchStderr(logger *log.Logger, stderr io.ReadCloser) {
 			}
 		}
 		if strings.Contains(l, "rror") {
-			logger.Printf("assistant %s: %s", firstN(id, 8), nodekit.RedactSecrets(l))
+			logf("assistant %s: %s", firstN(id, 8), secretref.MaskFreeText(l))
 		}
 		if clean := strings.TrimSpace(stripANSI(l)); clean != "" {
 			tail = append(tail, clean)
@@ -171,16 +171,16 @@ func (p *Process) WatchStderr(logger *log.Logger, stderr io.ReadCloser) {
 		}
 	}
 	if err := sc.Err(); err != nil {
-		logger.Printf("assistant %s: stderr read: %v", firstN(id, 8), err)
+		logf("assistant %s: stderr read: %v", firstN(id, 8), err)
 		_, _ = io.Copy(io.Discard, stderr)
 	}
 	stopReason := p.LastState().StopReason
 	if stopReason != "" {
-		logger.Printf("assistant %s: stopped by node after %s: %s", shortID(p.ID()), time.Since(born).Round(time.Millisecond), stopReason)
+		logf("assistant %s: stopped by node after %s: %s", shortID(p.ID()), time.Since(born).Round(time.Millisecond), stopReason)
 		return
 	}
 	if lived := time.Since(born); lived < assistantEarlyExit && len(tail) > 0 {
-		logger.Printf("assistant %s: %s exited %s after it started: %s",
+		logf("assistant %s: %s exited %s after it started: %s",
 			firstN(id, 8), launcher, lived.Round(time.Millisecond), strings.Join(tail, " | "))
 	}
 }

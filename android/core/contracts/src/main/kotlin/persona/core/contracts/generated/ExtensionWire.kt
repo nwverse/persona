@@ -269,8 +269,10 @@ data class ExtensionDependency(
 )
 
 /**
- * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"] and depend
- * on it.
+ * Extension points it opens to other extensions: they contribute under contributes["<this id>.<point id>"].
+ * Contributing is optional and does not require depends: when the owner is absent, disabled, unready, lacks the point
+ * or rejects an item's schema, the contributor stays ready and the registration is simply not delivered. If the owner
+ * is listed in depends, those same cases block the contributor with needs_setup as before.
  */
 @Serializable
 data class ExtensionExports(
@@ -2662,6 +2664,11 @@ data class ExtensionChannelCapabilities(
      */
     @SerialName("images_out") val imagesOut: Boolean? = null,
     @SerialName("files_in") val filesIn: Boolean? = null,
+    /**
+     * It can send files: the hub puts an answer's local files in channel.send's files instead of leaving them as
+     * text.
+     */
+    @SerialName("files_out") val filesOut: Boolean? = null,
     @SerialName("voice_in") val voiceIn: Boolean? = null,
     val format: String? = null,
     @SerialName("max_text") val maxText: Int? = null,

@@ -1309,7 +1309,7 @@ then the whole chat. Any earlier byte change prevents reading the later history 
 - What really breaks post-restart cache reads is **changed tool definitions**: copy a real 275k-token assistant chat (new session id, temporary directory, same exported Persona definitions),
   then restart; results below. Schema key order doesn't matter; removing one MCP tool rewrites everything. Persona definitions come from prompt files (deployment changes them)
   and phone-reported `phone_*` (the last connected device and its permissions), so node now compares tool lists at each start, logging
-  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `readAssistant`).
+  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `AssistantLine`).
 - Idle over an hour (cache lifetime) always rewrites; only smaller context helps then, see "Compaction" below.
 
 | Main-chat copy (275k tokens) | First token | cache_read | cache_creation |
@@ -2246,8 +2246,11 @@ execution, the scheduler also requires the owner's exact answer relay, paired ac
 and the usual checks for that run. A recurring task only needs to save its note when the note changes. The scheduler
 records an unchanged close of the original draft separately from a saved revision. A missing draft or a placeholder
 rebuilt after a restart cannot establish that nothing changed (#49805). Reconnect uses the same bounded history read.
-A later input can supersede the session status, so only a native end tied to the earlier answer can settle it then.
-Missing or ambiguous evidence leaves the result unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
+When a later input or compaction overtakes the reply, the scheduler can use the exact answer relay's completed
+execution record in place of a missing native end (#50350). Committing that record triggers another receipt check
+if the earlier observation ran first. A pending or cancelled answer cannot be counted as successful. The original
+scheduled input can itself have been superseded by the answer. Missing or ambiguous evidence leaves the result
+unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
 
 A user edit takes precedence over updates from a run that started before that edit. The editor sends the note's
 revision when changing its text. If a run already saved a newer note, the hub rejects the stale edit so the user can

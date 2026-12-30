@@ -16,6 +16,7 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -62,7 +63,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if err := c.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managedLauncher, managedEnv, c.Call)
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, managedEnv, c.Call)
 	if err != nil {
 		return err
 	}
@@ -221,7 +222,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return nodekit.ErrVisitorMismatch
 		}
 		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
-			return missingSegmentGeneration(ctx)
+			return nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
 		}
 		if link.ResumeHome != "" {
 			return errors.New("Codex returned a different thread on resume")
@@ -323,7 +324,7 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 	if err != nil {
 		return err
 	}
-	wireText := n.attachOriginalImageNotes(text, images)
+	wireText := n.attachSavedOriginalImageNotes(text, paths, images, !c.Process().StartedWith().Guest && !c.Process().StartedWith().Visitor)
 	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {
@@ -360,15 +361,14 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 	}
 	if turn != "" {
 		// Older Assistant sends omit the choice and merge into the live turn.
-		if explicitQueue(ctx) || waiting || c.Process().CompactionInProgress() || n.steerBlocked(sessionID) {
-			clientID, _ := ctx.Value(sendTraceKey{}).(string)
-			if err := c.QueueInput(ctx, thread, clientID, input); err != nil {
+		if sessionassistant.QueuesExplicitly(ctx) || waiting || c.Process().CompactionInProgress() || n.steerBlocked(sessionID) {
+			if err := c.QueueInput(ctx, thread, sessionexec.SendTrace(ctx), input); err != nil {
 				return err
 			}
 			// Optimistic projection until the thread/queue/changed refresh lands: the list must
 			// show the queued message immediately (#40262). Keep the full wire text (context
 			// included) so Send-now planning matches; projection strips the context block.
-			n.appendCodexQueueText(thread, nodeassistant.CodexInputTextRaw(inputRaw))
+			n.appendCodexQueueText(sessionID, nodeassistant.CodexInputTextRaw(inputRaw))
 			n.refreshAssistantCodexQueue(c, thread)
 			return nil
 		}

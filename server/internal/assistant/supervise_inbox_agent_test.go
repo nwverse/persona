@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -22,7 +23,7 @@ func TestInboxGitHubCommentGoesToTheTaskAgent(t *testing.T) {
 	todo := agentTask(t, s, f)
 	before := len(sentToAgent(f))
 	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main into this branch and push again.")
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	waitFor(t, "the note to the agent", func() bool { return len(sentToAgent(f)) == before+1 })
 	sent := sentToAgent(f)[before:]
 	if len(sent) != 1 {
@@ -35,7 +36,7 @@ func TestInboxGitHubCommentGoesToTheTaskAgent(t *testing.T) {
 		}
 	}
 	// The same comment taken again is not sent again.
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, nil)
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), nil)
 	time.Sleep(50 * time.Millisecond) // sleep-ok: a deduplicated comment starts no send, so there is no event to wait for
 	if got := len(sentToAgent(f)) - before; got != 1 {
 		t.Fatalf("the same comment went to the agent %d times", got)
@@ -52,7 +53,7 @@ func TestInboxGitHubCommentStoppedAgentLeavesItToTheSupervisor(t *testing.T) {
 		Capabilities: &proto.SessionCapabilities{Read: true, Terminal: true}, ReadOnlyReason: "stopped"})
 	before := len(sentToAgent(f))
 	it := linkedPRItem(s, todo.ID, "c1", "LGTM after one more fix")
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	waitFor(t, "the signal", func() bool { return len(f.notices()) == 1 })
 	if got := len(sentToAgent(f)) - before; got != 0 {
 		t.Fatalf("sent %d notes to a stopped agent", got)
@@ -69,7 +70,7 @@ func TestInboxLarkMessageStaysWithTheSupervisor(t *testing.T) {
 	todo := agentTask(t, s, f)
 	before := len(sentToAgent(f))
 	it := linkedItem(s, "lark:f1:12", todo.ID, "12", "登录那个崩溃今天能修好吗？", 1)
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	waitFor(t, "the signal", func() bool { return len(f.notices()) == 1 })
 	if got := len(sentToAgent(f)) - before; got != 0 || strings.Contains(f.notices()[0], "这里是副本") {
 		t.Fatalf("a Lark message went to the agent (%d) or was marked a copy:\n%s", got, f.notices()[0])
@@ -87,7 +88,7 @@ func TestInboxGitHubCommentReachesAParkedTasksAgent(t *testing.T) {
 	}
 	before := len(sentToAgent(f))
 	it := linkedPRItem(s, todo.ID, "c1", "Please merge current main")
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	waitFor(t, "the copy to the supervisor", func() bool { return len(f.notices()) == 1 })
 	if sent := sentToAgent(f)[before:]; len(sent) != 1 || !strings.Contains(sent[0], linkedPRURL) {
 		t.Fatalf("a parked task's agent got %q", sent)
@@ -102,7 +103,7 @@ func TestInboxGitHubCIItemStaysWithTheSupervisor(t *testing.T) {
 	before := len(sentToAgent(f))
 	it := linkedPRItem(s, todo.ID, "c1", "CI failed: server")
 	it.Connector.URL = "https://github.com/example/repo/actions?query=branch%3Afix"
-	s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 	waitFor(t, "the signal", func() bool { return len(f.notices()) == 1 })
 	if got := len(sentToAgent(f)) - before; got != 0 || strings.Contains(f.notices()[0], "这里是副本") {
 		t.Fatalf("a CI item went to the agent (%d) or was marked a copy:\n%s", got, f.notices()[0])
@@ -124,7 +125,7 @@ func TestInboxGitHubCommentToAClosedAgent(t *testing.T) {
 			f.mu.Unlock()
 		}
 		it := linkedPRItem(s, todo.ID, "c1", "Please merge current main")
-		s.superviseInbox(context.Background(), []*record.InboxItem{it}, map[*record.InboxItem]bool{it: true})
+		s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{it}), inboxRefMap(map[*record.InboxItem]bool{it: true}, &s.inbox))
 		waitFor(t, "the signal", func() bool { return len(f.notices()) == 1 })
 		if marked := strings.Contains(f.notices()[0], "这里是副本"); marked || len(sentToAgent(f)) != before {
 			t.Fatalf("unknown stop was sent to or marked as delivered (send failure=%v)", fail)
@@ -141,7 +142,7 @@ func TestInboxDeliveredCommentDoesNotHideFailedAgentDelivery(t *testing.T) {
 	f.failSend = errors.New("send failed")
 	f.mu.Unlock()
 	first := linkedPRItem(s, todo.ID, "c1", "the first comment was not delivered")
-	s.superviseInbox(context.Background(), []*record.InboxItem{first}, map[*record.InboxItem]bool{first: true})
+	s.superviseInbox(context.Background(), s.inbox.inboxRefs([]*record.InboxItem{first}), inboxRefMap(map[*record.InboxItem]bool{first: true}, &s.inbox))
 	waitFor(t, "the failed comment to remain unmarked", func() bool {
 		s.supervise.mu.Lock()
 		defer s.supervise.mu.Unlock()
@@ -182,8 +183,8 @@ func TestInboxReviewsKeepReachingSupervisorAfterAcceptance(t *testing.T) {
 	s.todos.mu.Lock()
 	current := s.todos.todos[task.ID]
 	current.DoneAt = &now
-	current.Supervision.State = reviewAccepted
-	current.Supervision.Reviews = []TaskReview{{Verdict: reviewAccepted, At: now}}
+	current.Supervision.State = todobook.ReviewAccepted
+	current.Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
 	s.todos.mu.Unlock()
 
 	it := linkedPRItem(s, "", "review:1", "Add a regression case for an expired request.")
@@ -238,8 +239,8 @@ func TestAcceptedTaskFeedbackDoesNotFollowClosedOrUnrelatedPRs(t *testing.T) {
 			s.todos.mu.Lock()
 			current := s.todos.todos[task.ID]
 			current.DoneAt = &now
-			current.Supervision.State = reviewAccepted
-			current.Supervision.Reviews = []TaskReview{{Verdict: reviewAccepted, At: now}}
+			current.Supervision.State = todobook.ReviewAccepted
+			current.Supervision.Reviews = []TaskReview{{Verdict: todobook.ReviewAccepted, At: now}}
 			if state == "cancelled" {
 				current.CancelledAt = &now
 			}
@@ -254,7 +255,7 @@ func TestAcceptedTaskFeedbackDoesNotFollowClosedOrUnrelatedPRs(t *testing.T) {
 			case "cancelled":
 				it.Connector.ThreadState = "open"
 			}
-			s.superviseInbox(ctx, []*record.InboxItem{it}, nil)
+			s.superviseInbox(ctx, s.inbox.inboxRefs([]*record.InboxItem{it}), nil)
 			_, last := it.Agent.Signaled()
 			if _, ok := pendingInbox(s, task.ID); ok || last != "" {
 				t.Fatal("this feedback was treated as routable")

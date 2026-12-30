@@ -107,8 +107,8 @@ func (n *Node) contextCompacted(id string) {
 	if p != nil {
 		p.SupervisionForgotten()
 	}
-	n.forgetFallback(id)     // the refused turns are summarized away: its own model again (#3788)
-	n.clearModelRecovery(id) // the temporary switch ended with the refused turns (#7824)
+	n.processes.ForgetHold(id) // the refused turns are summarized away: its own model again (#3788)
+	n.clearModelRecovery(id)   // the temporary switch ended with the refused turns (#7824)
 }
 
 // toolsAtStart notes the tools a conversation's process started with (claude's init) and says so when they differ
@@ -165,8 +165,8 @@ func (n *Node) assistantContextForCwd(turn context.Context, id, cwd, query, clie
 	if cid != "" {
 		params["client_msg_id"] = cid
 	}
-	kind, _ := turn.Value(messageSourceKindKey{}).(string)
-	if turn.Value(supervisionDeliveryKey{}) == true {
+	kind := assistant.SourceKind(turn)
+	if assistant.IsSupervision(turn) {
 		kind = proto.SourceSupervision // Includes recovered supervision deliveries.
 	}
 	if kind != "" {

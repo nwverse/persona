@@ -59,8 +59,9 @@ import type { MODULES } from "../modules/index";
 
 import { MODULES_FEATURE } from "./module-flags";
 
-// The hub flag names (the rule above) live in module-flags.ts, so a descriptor can name its flag without the host.
-export { MODULES_FEATURE, moduleFeature } from "./module-flags";
+// The hub flag names and descriptor helper live in module-flags.ts so standalone descriptors can reach them without
+// the host; the host re-exports both for the rest of the app.
+export { MODULES_FEATURE, moduleFeature, defineModule } from "./module-flags";
 
 /** The typed chat slots a module may fill (#13430 `composer_actions`, `chat_accessories`), each drawn by the chat page
  *  where the comment on ChatSlotComponents says. */
@@ -556,15 +557,6 @@ export interface ModuleDescriptor<Id extends string = string> {
   load: () => Promise<ModuleCode>;
 }
 
-/**
- * Define a module descriptor while preserving its literal `id` in the type: the returned type is the full
- * `ModuleDescriptor<Id>` (so optional fields stay visible on the manifest's union) and the manifest derives
- * `ModuleId` from the ids without a hand-written second list. The identity function adds no runtime behaviour.
- */
-export function defineModule<const Id extends string>(descriptor: ModuleDescriptor<Id>): ModuleDescriptor<Id> {
-  return descriptor;
-}
-
 /** Whether a module is there now: "on", or "off" (switched off here, or a hub that publishes module flags lacks its
  *  flag). */
 export type ModuleState = "on" | "off";
@@ -582,6 +574,32 @@ let hubState: () => HubState = () => NO_HUB;
 let managerModules: ManagerModules | undefined;
 let offHubConn: (() => void) | undefined;
 
+// Feature checks for ids with no registered descriptor still read the hub flag (Health after the built-in module's
+// retirement, #41609), so their readers subscribe here instead of the registry key `enabledKey()` keeps.
+const hubStateListeners = new Set<() => void>();
+let lastHubStateKey = "";
+function hubStateKey(s: HubState): string {
+  return [
+    s.conn ?? "",
+    s.loaded ? 1 : 0,
+    s.features.join(","),
+    managerModules?.read(undefined)?.join(",") ?? "",
+  ].join("|");
+}
+function notifyHubState(): void {
+  const key = hubStateKey(hubState());
+  if (key === lastHubStateKey) return;
+  lastHubStateKey = key;
+  hubStateListeners.forEach((l) => l());
+}
+
+/** Notifies when the hub hello/connection or the selected manager's module flags change, including flags for ids the
+ *  registry does not hold. Snapshot readers compare the value they derive themselves. */
+export function subscribeHubState(l: () => void): () => void {
+  hubStateListeners.add(l);
+  return () => { hubStateListeners.delete(l); };
+}
+
 const hasLiveHello = (s: Pick<State, "features"> & Partial<Pick<State, "loaded" | "conn">>) =>
   Boolean(s.features.length || s.loaded || s.conn === "online");
 
@@ -596,10 +614,12 @@ export function connectModuleHub(get: () => HubState, subscribe: (l: () => void)
     const s = get();
     if (s.features !== lastFeatures) rememberHubModules((lastFeatures = s.features));
     if (enabledKey() !== lastEnabled) changed();
+    notifyHubState();
   });
-  const offManager = manager?.subscribe(changed);
+  const offManager = manager?.subscribe(() => { changed(); notifyHubState(); });
   offHubConn = () => { offHello(); offManager?.(); };
   changed();
+  notifyHubState();
 }
 
 const MODULE_ID = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
