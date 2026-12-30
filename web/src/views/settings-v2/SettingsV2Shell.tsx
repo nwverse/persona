@@ -33,7 +33,7 @@ import { href, navigate, subscribeRoute } from "../../lib/router";
 import { navStateForInPage } from "../../lib/nav-stack";
 import { useScrollMemory } from "../../lib/scroll-memory";
 import { composing } from "../../lib/send-history";
-import { isShortcutsHeld } from "../../lib/shortcuts";
+import { getShortcutPrefs, isShortcutsHeld, subscribeShortcuts } from "../../lib/shortcuts";
 import { resolveSettingsV2Route } from "../../lib/settings/compat-routes";
 import {
   readSettingsFocusMode,
@@ -56,6 +56,7 @@ import {
   type IntegrationsRoute,
 } from "../../lib/settings-href";
 import { useStore } from "../../lib/store";
+import type { FeatureDecision } from "../../lib/types";
 import { useManagerTaskContractsReadOnly } from "../../lib/todos-split";
 import { watchRoster } from "../../lib/managers";
 import { useInboxSourcesShown } from "../../lib/subscriptions";
@@ -148,6 +149,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const picked = useChosenManager();
   const targetManager = useShownManager();
   const assistantStore = useStore((s) => s.assistant);
+  const hubFeatures = useStore((s) => s.features);
   const [verifiedProfile, setVerifiedProfile] = useState<{
     manager: string;
     owner: string;
@@ -558,15 +560,19 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       ? (assistantStore as unknown as Record<string, unknown> | null)
       : null;
   const hasDirectionDecisionsWait = typeof shownAssistant?.direction_decisions_wait === "boolean";
+  const shownFeatures = Array.isArray(shownAssistant?.features)
+    ? (shownAssistant.features as FeatureDecision[])
+    : null;
   const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait],
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, shownFeatures, hasDirectionDecisionsWait, { hubFeatures }),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, shownFeatures, hasDirectionDecisionsWait, hubFeatures],
   );
 
-  // When "Modified only" is active on an explicit ?manager= that differs from the global assistant store
-  // and the current page has not reported its verified profile yet, fetch and verify that target assistant lazily.
+  // When "Modified only" or Settings search is active on an explicit ?manager= that differs from the global
+  // assistant store and the current page has not reported its verified profile yet, fetch that target assistant lazily.
+  const hasSearchQuery = query.trim().length > 0;
   useEffect(() => {
-    if (!modifiedOnly || !explicitManager || storeMatchesExplicit || verifiedForExplicit) return;
+    if ((!modifiedOnly && !hasSearchQuery) || !explicitManager || storeMatchesExplicit || verifiedForExplicit) return;
     const controller = new AbortController();
     const fetchOwner = owner;
     const fetchRoute = routeCategory;
@@ -581,7 +587,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       })
       .catch(() => {});
     return () => controller.abort();
-  }, [modifiedOnly, explicitManager, storeMatchesExplicit, verifiedForExplicit, owner, routeCategory]);
+  }, [modifiedOnly, hasSearchQuery, explicitManager, storeMatchesExplicit, verifiedForExplicit, owner, routeCategory]);
 
   // Lazy computation: only scan localStorage / assistant fields when the "Modified only" filter is turned ON.
   const hasHiddenModules = useSyncExternalStore(subscribeModuleSwitches, () => modifiedOnly && readModuleSwitches().some(Boolean));
@@ -590,11 +596,12 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     () => (modifiedOnly ? localUILabChoice("sidebar_keep_place") : null),
     () => null,
   );
+  const shortcutPrefs = useSyncExternalStore(subscribeShortcuts, () => modifiedOnly ? getShortcutPrefs() : null);
   const modifiedSet = useMemo(
     () => (modifiedOnly
       ? detectModifiedCategories(modifiedAssistant, hasHiddenModules)
       : null),
-    [modifiedOnly, modifiedAssistant, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode, keepPanelOpen],
+    [modifiedOnly, modifiedAssistant, shortcutPrefs, hasHiddenModules, sidebarKeepPlaceLocal, loc.search, scrollMode, keepPanelOpen],
   );
   const inSidebarNav = (id: V2CategoryId) =>
     (!modifiedOnly || (modifiedSet?.has(id) ?? false)) &&
@@ -611,7 +618,10 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
   // Integrations owns its detail routes and keeps their shared host mounted as the address changes.
   const page = routeCategory === "integrations" ? routeCategory : `${routeCategory}/${sub ?? ""}`;
-  const pageKey = effectiveAssistantScoped ? `${page}@${explicitManager ?? targetManager}` : page;
+  const pageKey =
+    effectiveAssistantScoped || routeCategory === "labs" || (routeCategory === "appearance" && Boolean(explicitManager))
+      ? `${page}@${explicitManager ?? targetManager}`
+      : page;
   const widePage = routeCategory === "integrations" || routeCategory === "interface-layout";
   const useTocLayout = !listed && !widePage && !streamActive;
   // An anchor scroll must measure the page without the entrance transform.
@@ -790,10 +800,14 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
 
   const handleSearchPick = (item: V2SearchResult) => {
     setQuery("");
+    const carriesManager =
+      categoryMeta(item.category).assistantScoped
+      || item.category === "labs"
+      || (item.category === "appearance" && item.anchor === "sidebar-keep-place");
     navigateCategory(item.category, {
       sub: item.integrationSub,
       anchor: item.anchor,
-      manager: categoryMeta(item.category).assistantScoped ? explicitManager : undefined,
+      manager: carriesManager ? explicitManager : undefined,
     });
   };
   const search: SearchProps = {
@@ -1080,8 +1094,13 @@ function SettingsSearchBox({
             onQuery("");
           } else if (e.key === "Enter" && query.trim() && !composing(e.nativeEvent)) {
             e.preventDefault();
-            if (results.categories.length) onPick(results.categories[0].id);
-            else if (results.items.length) onSearchItem(results.items[0]);
+            const topItem = results.items[0];
+            const topCat = results.categories[0];
+            if (topItem && (!topCat || (topItem.score ?? 0) > (results.topCategoryScore ?? 0))) {
+              onSearchItem(topItem);
+            } else if (topCat) {
+              onPick(topCat.id);
+            }
           }
         }}
         placeholder={t("settings.search_placeholder_settings")}

@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
@@ -31,11 +30,11 @@ func TestAgyProfileLauncherAndUsage(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("fixture is a Unix shell script")
 	}
-	now := time.Now().UTC()
 	original := []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
-	cacheAgyUsageLaunchers(t, original, nil, now)
+	cacheAgyUsageLaunchers(t, original, nil, true)
 	home := t.TempDir()
-	n := &Node{home: home, dir: t.TempDir(), cdirs: newClaudeDirs()}
+	n := &Node{home: home, dir: t.TempDir()}
+	n.claudeDirs = newTestClaudeDirs(n)
 	if got := n.withAgyProfileLaunchers(original); !reflect.DeepEqual(got, original) {
 		t.Fatalf("zero-profile launcher discovery changed: %+v", got)
 	}

@@ -15,6 +15,7 @@ import (
 	herdr "github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -58,11 +59,9 @@ func windowsRestoreShells(home string) []string {
 // Keep alias credentials out of herdr's persisted command: a restore re-reads the launcher words via the same resolver
 // as a file-based start.
 func (n *Node) herdrCodexLauncher(name string, q func(string) string) string {
-	launcherCache.Lock()
-	words := launcherCache.codex[name]
-	launcherCache.Unlock()
+	words, _ := mprobe.DefaultDiscovery.CodexArgv(name)
 	managed := ""
-	if _, ok := n.managedLauncher(name); ok {
+	if _, ok := n.managed.Launcher(name); ok {
 		managed = q(n.bin) + " launch " + q(name)
 	}
 	return codexstart.RestoreLauncher(name, words, managed, q)
@@ -92,7 +91,7 @@ func herdrCodexRestore(args []string) (codexStartFile, error) {
 			return readonlyreport.RequestHerdrReissue(context.Background(), nodeclient.Dial, key, session, pane)
 		},
 		func() string { exe, _ := os.Executable(); return exe },
-		func(format string, a ...any) { codexStartNotef(os.Stderr, format, a...) },
+		func(format string, a ...any) { codexstart.StartNotef(os.Stderr, format, a...) },
 	))
 	if err != nil {
 		return codexStartFile{}, err
@@ -302,7 +301,7 @@ func (d resumeBuildDeps) RefuseBareResumeArgv() []string {
 	return launchhook.RefuseBareResumeArgv()
 }
 func (d resumeBuildDeps) IsManagedLauncher(name string) bool {
-	_, ok := d.n.managedLauncher(name)
+	_, ok := d.n.managed.Launcher(name)
 	return ok
 }
 

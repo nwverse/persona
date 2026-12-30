@@ -30,40 +30,60 @@ type RunDigest struct {
 }
 
 type sessionDigest struct {
-	st           string
-	sts          string
-	archived     bool
-	deleted      bool
-	starting     bool
-	assistant    bool
-	bgWorking    bool
-	bgRunning    bool
-	awaitsReply  bool
-	pendingCount int
-	startErr     string
-	stateSince   time.Time
-	updatedAt    time.Time
-	turnErr      string
-	turnErrCode  string
-	turnErrReset time.Time
-	asks         string
-	todoRef      string
-	hasWork      bool
-	workSeg      string
-	workOn       string
-	workWait     string
-	workHasAgent bool
-	workDeferred bool
-	workIx       string
-	workCloseout proto.CloseoutStatus
-	workTurnAt   time.Time
-	workResetsAt time.Time
-	workWakeAt   time.Time
-	// Legacy /todos line fields; omitted for Core task list reads.
+	st                  string
+	sts                 string
+	archived            bool
+	deleted             bool
+	starting            bool
+	assistant           bool
+	bgWorking           bool
+	bgRunning           bool
+	awaitsReply         bool
+	awaitingFirst       bool
+	hasTerminal         bool
+	pendingCount        int
+	startErr            string
+	stateSince          time.Time
+	updatedAt           time.Time
+	turnErr             string
+	turnErrCode         string
+	turnErrReset        time.Time
+	asks                string
+	todoRef             string
+	hasWork             bool
+	workSeg             string
+	workOn              string
+	workWait            string
+	workHasAgent        bool
+	workDeferred        bool
+	workIx              string
+	workCloseout        proto.CloseoutStatus
+	workCloseoutWaiting string
+	workCloseoutMissing string
+	workTurnAt          time.Time
+	workResetsAt        time.Time
+	workWakeAt          time.Time
+	// Legacy /todos line fields; omitted for Core task list reads (except non-working attentionReason).
 	title           string
 	activity        string
 	lastText        string
 	attentionReason string
+}
+
+// ObserveRunInputs builds and records a narrowed RunDigest check only when ctx has an active,
+// non-validating cache observer, skipping digest construction and re-check closure setup otherwise.
+func ObserveRunInputs[R any](
+	ctx context.Context,
+	sessions map[[2]string]proto.Session,
+	failed map[string]bool,
+	cards map[[2]string][]proto.Interaction,
+	read func(context.Context) R,
+	parts func(R) (map[[2]string]proto.Session, map[string]bool, map[[2]string][]proto.Interaction),
+) {
+	if !ObservingInputs(ctx) {
+		return
+	}
+	ObserveInput(ctx, RunInputsDigest(ctx, sessions, failed, cards), RunInputsDigestOf(read, parts))
 }
 
 // RunInputsDigestOf adapts a reader returning a caller-defined struct into a RunDigest re-check closure.
@@ -89,21 +109,23 @@ func RunInputsDigest(ctx context.Context, sessions map[[2]string]proto.Session, 
 
 func digestSession(s proto.Session, taskOnly bool) sessionDigest {
 	d := sessionDigest{
-		st:           s.State,
-		sts:          s.Status,
-		archived:     s.Archived,
-		deleted:      s.IsDeleted(),
-		starting:     s.Starting,
-		assistant:    s.Assistant,
-		bgWorking:    s.BackgroundWorking,
-		bgRunning:    sessionHasRunningBackground(s),
-		awaitsReply:  s.AwaitsReply,
-		pendingCount: s.PendingInteractions,
-		startErr:     s.StartError,
-		stateSince:   s.StateSince.UTC(),
-		turnErr:      s.TurnError,
-		turnErrCode:  s.TurnErrorKind,
-		asks:         s.Asks,
+		st:            s.State,
+		sts:           s.Status,
+		archived:      s.Archived,
+		deleted:       s.IsDeleted(),
+		starting:      s.Starting,
+		assistant:     s.Assistant,
+		bgWorking:     s.BackgroundWorking,
+		bgRunning:     sessionHasRunningBackground(s),
+		awaitsReply:   s.AwaitsReply,
+		awaitingFirst: s.AwaitingFirstMessage,
+		hasTerminal:   s.PaneID != "" && (s.Capabilities == nil || s.Capabilities.Terminal),
+		pendingCount:  s.PendingInteractions,
+		startErr:      s.StartError,
+		stateSince:    s.StateSince.UTC(),
+		turnErr:       s.TurnError,
+		turnErrCode:   s.TurnErrorKind,
+		asks:          s.Asks,
 	}
 	if s.TurnErrorResetsAt != nil {
 		d.turnErrReset = s.TurnErrorResetsAt.UTC()
@@ -121,6 +143,8 @@ func digestSession(s proto.Session, taskOnly bool) sessionDigest {
 		d.workIx = string(w.InteractionID)
 		if w.Closeout != nil {
 			d.workCloseout = w.Closeout.Status
+			d.workCloseoutWaiting = w.Closeout.Waiting
+			d.workCloseoutMissing = w.Closeout.Missing
 		}
 		d.workTurnAt = w.TurnAt.UTC()
 		d.workResetsAt = w.ResetsAt.UTC()
@@ -134,8 +158,14 @@ func digestSession(s proto.Session, taskOnly bool) sessionDigest {
 		d.activity = s.Activity
 		d.lastText = s.LastText
 		d.attentionReason = s.AttentionReason
-	} else if !activelyWorking {
-		d.updatedAt = s.UpdatedAt.UTC()
+	} else {
+		if !activelyWorking || s.StateSince.IsZero() {
+			d.updatedAt = s.UpdatedAt.UTC()
+		}
+		if !activelyWorking {
+			d.title = s.Title
+			d.attentionReason = s.AttentionReason
+		}
 	}
 	return d
 }

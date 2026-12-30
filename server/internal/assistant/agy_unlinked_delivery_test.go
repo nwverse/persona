@@ -4,6 +4,7 @@ package assistant
 
 import (
 	"context"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"strings"
 	"testing"
@@ -36,8 +37,8 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 				t.Fatalf("judge: %+v, %v", check, err)
 			}
 			if kind == sigNeedsUserExternalInfo {
-				todo.Supervision = todo.Supervision.clone()
-				todo.Supervision.State = reviewNeedsUser
+				todo.Supervision = todo.Supervision.Clone()
+				todo.Supervision.State = todobook.ReviewNeedsUser
 				pane.MachineID = "box"
 				s.tasks.turns.Take(ctx, todo.ID, todo.ReopenedAt, pane, nil, turns.TurnClose{}, false, todo.CreatedAt, turns.Done, "", "", nil)
 			}
@@ -79,7 +80,7 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 				t.Fatalf("redelivery kept the old candidate: %s", got)
 			}
 			f.setSessions("box", pane, candidate)
-			todo.Supervision = todo.Supervision.clone()
+			todo.Supervision = todo.Supervision.Clone()
 			todo.Supervision.Supervisor = "health-lead"
 			todo.Supervision.SupervisorSource = "explicit"
 			putTodo(s, todo)
@@ -90,14 +91,14 @@ func TestAgyUnlinkedRelayUsesFinalRecipientAndCurrentInventory(t *testing.T) {
 				t.Fatalf("queue depth %d", n)
 			}
 			s.relays.mu.Lock()
-			head := s.relays.st.Queue["conv1"][0]
+			head := queueIn(s.relays.st.Queue, "conv1")[0]
 			s.relays.mu.Unlock()
 			_, stale, keep := s.recheckQueuedDigest(ctx, "conv1", head)
 			if !stale || keep {
 				t.Fatal("the queued signal did not move away from its previous recipient")
 			}
 			s.relays.mu.Lock()
-			moved := s.relays.st.Queue["health-lead"]
+			moved := queueIn(s.relays.st.Queue, "health-lead")
 			s.relays.mu.Unlock()
 			if len(moved) != 1 || strings.Contains(moved[0].Text+moved[0].Signals, candidate.SessionID) {
 				t.Fatalf("unexpected retargeted queue: %+v", moved)

@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/turns"
@@ -105,8 +106,8 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 	foreign, unread, hidden := make([]bool, len(items)), make([]bool, len(items)), make([]bool, len(items))
 	for i, g := range news { // the PR roles and visibility of the task that can hear an item's new content, read once
 		r, in := tasks[todos[i]], g.Inbox()
-		if in != nil && r.needsUser && s.inboxLinks().ClaimedCI(items[i], s.claimedCIPRs(ctx, r.task)) {
-			unread[i] = true // the PR status claim tells the supervisor; uncounted, it is news again once the task goes on
+		if in != nil && (r.active || r.needsUser) && s.ciToldElsewhere(ctx, r.task, items[i]) {
+			unread[i] = true // uncounted, it is news again once the PR status no longer tells of it
 		} else if in != nil && (r.active || r.accepted || r.needsUser) {
 			f, err := s.inboxForeignPRChecked(ctx, r.task, in.Item, in.PRs)
 			foreign[i], unread[i] = f, err != nil
@@ -193,7 +194,7 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 			return
 		}
 		v := t.Supervision
-		active := v != nil && (v.state(t) == "" || v.state(t) == reviewRework) && v.Waits == nil
+		active := v != nil && (v.StateOf(t) == "" || v.StateOf(t) == todobook.ReviewRework) && v.Waits == nil
 		e := turns.TaskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
 		e.Prompt = prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: in.Sender,
 			Preview: in.Preview, URL: in.URL, Count: in.Count, Event: e.ID})
@@ -207,7 +208,7 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 			s.logf("task %s: inbox %s sent to its agent", t.ID, in.Item)
 			// Delivery already recorded the routed feed. A wait before or during the send still needs supervision.
 			if cur, ok := s.todoNow(t.ID); active && ok && taskOpen(cur) {
-				if v := cur.Supervision; v != nil && (v.state(cur) == "" || v.state(cur) == reviewRework) && v.Waits == nil {
+				if v := cur.Supervision; v != nil && (v.StateOf(cur) == "" || v.StateOf(cur) == todobook.ReviewRework) && v.Waits == nil {
 					return
 				}
 			}
@@ -259,7 +260,7 @@ func taskOpen(t Todo) bool { return t.DoneAt == nil && !t.Cancelled() }
 // does not wait for the owner's decision.
 func (s *Service) inboxSignalHolds(t Todo) bool {
 	v := t.Supervision
-	return v != nil && t.DoneAt == nil && v.state(t) != reviewNeedsUser && !s.agentSupervised(t)
+	return v != nil && t.DoneAt == nil && v.StateOf(t) != todobook.ReviewNeedsUser && !s.agentSupervised(t)
 }
 
 func inboxSignal(n inboxlink.News) superviseSignal {

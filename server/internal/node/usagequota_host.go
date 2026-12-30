@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -29,20 +30,11 @@ import (
 // the process/file effects through quotaPorts; it never reads or writes the
 // owner's fields directly.
 func (n *Node) quotaWindows() *orchestrator.Windows {
-	if n.usageWindows == nil {
-		n.usageWindows = orchestrator.NewWindows(
-			n.quotaSources(),
-			n.quotaPorts(),
-			n.home,
-			n.dir,
-			writeFileAtomic,
-			n.quotaLogf,
-			nil,
-		)
-	}
-	// Tests and the local-services swap can change n.dir after construction;
-	// production fixes the data directory at New. Sync only on change so
-	// concurrent callers never rebuild the store under a running round.
+	n.usageWindowsOnce.Do(func() {
+		if n.usageWindows == nil {
+			n.usageWindows = orchestrator.NewWindows(n.quotaSources(), n.quotaPorts(), n.home, n.dir, writeNodePluginFile, n.quotaLogf, nil)
+		}
+	})
 	if n.usageWindows.Dir() != n.dir {
 		n.usageWindows.SyncPaths(n.home, n.dir)
 	}
@@ -202,10 +194,10 @@ func (s *usageCodexScan) Rollouts(home string) []orchestrator.CodexRolloutFile {
 // usageClaudeDirs lists existing Claude Code config directories to poll,
 // deduplicated by real path.
 func (n *Node) usageClaudeDirs() []string {
-	resolve := n.claudeDirResolver()
+	resolve := n.claudeDirsOwner().DirResolver()
 	seen := map[string]bool{}
 	var out []string
-	for _, dir := range n.claudeConfigDirs() {
+	for _, dir := range n.claudeDirsOwner().ConfigDirs() {
 		if dir == "" {
 			continue
 		}
@@ -218,19 +210,7 @@ func (n *Node) usageClaudeDirs() []string {
 }
 
 func (n *Node) usageClaudeProcessDirs() []string {
-	d := n.cdirs
-	if d == nil {
-		return nil
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	var out []string
-	for _, pidDir := range d.byPID {
-		if pidDir != "" {
-			out = append(out, pidDir)
-		}
-	}
-	return out
+	return n.claudeDirsOwner().PIDDirs()
 }
 
 // claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory when enriching a
@@ -300,37 +280,19 @@ func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
 			}
 		}
 	}
-	if d := n.cdirs; d != nil {
-		d.mu.Lock()
-		for _, dir := range d.explicit {
-			if matchesDefault(dir) {
-				d.mu.Unlock()
-				return true
-			}
+	explicit, pids := n.claudeDirsOwner().DefaultProfileDirs()
+	for _, dir := range append(append([]string(nil), explicit...), pids...) {
+		if matchesDefault(dir) {
+			return true
 		}
-		for _, dir := range d.byPID {
-			if matchesDefault(dir) {
-				d.mu.Unlock()
-				return true
-			}
-		}
-		d.mu.Unlock()
 	}
-	n.managed.mu.Lock()
-	for id, l := range n.managed.byID {
-		if l.Withheld {
-			if pulled, ok := n.managed.full[id]; ok && pulled.Rev == l.Rev {
-				l = pulled
-			}
-		}
+	for _, l := range n.managed.Entries() {
 		for _, kv := range launcherEnvVars(l.Env) {
 			if kv[0] == "CLAUDE_CONFIG_DIR" && matchesDefault(kv[1]) {
-				n.managed.mu.Unlock()
 				return true
 			}
 		}
 	}
-	n.managed.mu.Unlock()
 	return false
 }
 
@@ -360,14 +322,12 @@ func (n *Node) claudeStreamLocalPlan(launcher, configDir string) orchestrator.Cl
 
 // usageAgyLaunchers uses the existing launcher discovery. A cached list without wrappers needs no background shell scan.
 func (n *Node) usageAgyLaunchers(ctx context.Context) ([]proto.Launcher, map[string]string) {
-	launcherCache.Lock()
-	cached := launcherCache.list
-	scripts := maps.Clone(launcherCache.scripts)
-	launcherCache.Unlock()
+	_, _, _, cached, scripts, _ := mprobe.DefaultDiscovery.AgySnapshot() // the list and the scripts of one scan
 	if cached == nil {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()
 		list, _ := n.launchers(ctx)
+		_, _, _, _, scripts, _ = mprobe.DefaultDiscovery.AgySnapshot()
 		return list, scripts
 	}
 	for _, l := range cached {
@@ -459,10 +419,7 @@ func (n *Node) startCodexAppSession(ctx context.Context, cli, home, tempDir stri
 // WithUsageWindowClock replaces the clock used by one refresh's scans and stored sample time.
 func WithUsageWindowClock(now func() time.Time) NodeOption {
 	return func(n *Node) {
-		n.usageWindows = orchestrator.NewWindows(
-			n.quotaSources(), n.quotaPorts(), n.home, n.dir,
-			writeFileAtomic, n.quotaLogf, now,
-		)
+		n.usageWindows = orchestrator.NewWindows(n.quotaSources(), n.quotaPorts(), n.home, n.dir, writeNodePluginFile, n.quotaLogf, now)
 	}
 }
 
@@ -478,13 +435,10 @@ func (n *Node) usageWindowsRefresh(ctx context.Context, _ struct{}) (proto.Usage
 	return snapshot, err
 }
 
-// usageRuntimeReport reads the runtime-connection facts the quota report needs under the connection lock.
 func (n *Node) usageRuntimeReport(h *runtimeConn) orchestrator.RuntimeReport {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	pids := maps.Clone(h.agyACPPIDs)
-	return orchestrator.NewRuntimeReport(
-		h.hello.Runtime, h.daemon != "", h.builtinAgy, h.localAgy, h.pid, pids)
+	return orchestrator.NewRuntimeReport(h.hello.Runtime, h.daemon != "", h.builtinAgy, h.localAgy, h.pid, maps.Clone(h.agyACPPIDs))
 }
 
 // SystemCodexUsageCLI prefers the machine's Codex CLI and falls back to the Desktop bundle.

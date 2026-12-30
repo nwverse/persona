@@ -1121,6 +1121,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         formFactors: ["regular"],
       },
       {
+        id: "core/conversation.bot-chats",
+        titleKey: "settings-ui-layout.item_header_bot_chats",
+        descKey: "settings-ui-layout.item_header_bot_chats_desc",
+        icon: "chat",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.extension-panels",
         titleKey: "settings-ui-layout.item_header_extension_panels",
         descKey: "settings-ui-layout.item_header_extension_panels_desc",

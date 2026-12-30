@@ -281,10 +281,9 @@ type WorkoutReceipt struct {
 	TaskID      string      `json:"task_id"`
 	TrainingDay TrainingDay `json:"training_day"`
 	AcceptedAt  time.Time   `json:"accepted_at"`
-	// CompatRaw preserves the first legacy scheduled-workout JSON value,
-	// including heart-rate series, splits and fields this typed projection does
-	// not know. It is persisted by the record DTO but omitted from ordinary UI
-	// JSON.
+	// CompatRaw supplies the saved measurements to scheduled reports. The
+	// legacy upload keeps its first original JSON value, including unknown
+	// fields. The record DTO persists the data outside ordinary UI JSON.
 	CompatRaw json.RawMessage `json:"-"`
 }
 
@@ -367,6 +366,7 @@ type Workouts struct {
 	tasks    WorkoutTaskPort
 	clock    healthapi.Clock
 	userZone string
+	changed  func()
 
 	// submitMu serializes submissions inside one extension process. The task
 	// port's deterministic ID remains the cross-process dedupe guard.
@@ -465,12 +465,9 @@ func (w *Workouts) Submit(ctx context.Context, report WorkoutReport) (WorkoutRes
 		TaskID:      taskID,
 		TrainingDay: day,
 		AcceptedAt:  now,
+		CompatRaw:   document,
 	}
-	stored, created, err := w.store.SaveWorkoutReceipt(ctx, receipt)
-	if err != nil {
-		return WorkoutResult{}, err
-	}
-	return WorkoutResult{Receipt: stored, Duplicate: !created, TaskCreated: confirmation.Created && created}, nil
+	return w.saveReceipt(ctx, receipt, confirmation.Created)
 }
 
 // CommitScheduled persists a legacy scheduled-workout receipt after the
@@ -504,11 +501,18 @@ func (w *Workouts) CommitScheduled(ctx context.Context, report WorkoutReport, ta
 		Key: key, WorkoutID: report.ID, TaskID: taskID, TrainingDay: day,
 		AcceptedAt: now, CompatRaw: append(json.RawMessage(nil), raw...),
 	}
+	return w.saveReceipt(ctx, receipt, false)
+}
+
+func (w *Workouts) saveReceipt(ctx context.Context, receipt WorkoutReceipt, taskCreated bool) (WorkoutResult, error) {
 	stored, created, err := w.store.SaveWorkoutReceipt(ctx, receipt)
 	if err != nil {
 		return WorkoutResult{}, err
 	}
-	return WorkoutResult{Receipt: stored, Duplicate: !created}, nil
+	if created && w.changed != nil {
+		w.changed()
+	}
+	return WorkoutResult{Receipt: stored, Duplicate: !created, TaskCreated: taskCreated && created}, nil
 }
 
 // Reconcile looks up the original receipt before any explicit retry. It never

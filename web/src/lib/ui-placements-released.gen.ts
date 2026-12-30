@@ -66,6 +66,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/conversation.direction-handoff", visibility: "hidden" },
         { id: "core/conversation.rewind-list", visibility: "hidden" },
         { id: "core/conversation.extension-panels", visibility: "hidden" },
+        { id: "core/conversation.bot-chats", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -104,6 +105,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/conversation.rewind-list", visibility: "hidden" },
         { id: "core/conversation.extension-panels", visibility: "hidden" },
         { id: "core/conversation.chat-width", visibility: "hidden" },
+        { id: "core/conversation.bot-chats", visibility: "hidden" },
       ],
     },
   },
