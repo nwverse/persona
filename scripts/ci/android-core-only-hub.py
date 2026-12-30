@@ -188,10 +188,21 @@ def run_phase(parent, android, edition, run_id, keep, gradle_timeout):
             expected_modules = []
             check(not loaded, f"{edition}: core-only hub loaded modules: {loaded}")
 
-        # A read-only health check proves the generated fixture names this sandbox before Android makes its auth write.
-        status, body = smoke.http(base + "/api/v1/health")
-        check(status == 200, f"{edition}: health returned {status}")
-        health = json.loads(body)
+        # Wait briefly for the hub to finish projecting the newly-connected manager's module flags onto /api/v1/health
+        # before asserting them; logging `modules: loaded ...` happens just before the manager completes hub registration.
+        health_state = {}
+
+        def health_has_modules():
+            check(hub.poll() is None, f"{edition}: the hub exited ({hub.returncode}) before reporting module flags")
+            status, body = smoke.http(base + "/api/v1/health")
+            if status != 200:
+                return False
+            parsed = json.loads(body)
+            health_state["health"] = parsed
+            return parsed.get("ok") is True and "modules" in (parsed.get("features") or [])
+
+        smoke.wait_for(f"{edition} hub modules marker", 30, health_has_modules)
+        health = health_state["health"]
         hub_id = health.get("hub_id")
         check(health.get("ok") is True and isinstance(hub_id, str) and hub_id,
               f"{edition}: the sandbox health response has no hub id")

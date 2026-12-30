@@ -181,6 +181,9 @@ class AndroidHubEditionOracleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             android_hub.selected_editions("unknown")
 
+    def test_hub_script_waits_for_health_modules_marker_projection(self):
+        self.assertIn('smoke.wait_for(f"{edition} hub modules marker"', ANDROID_HUB_SOURCE)
+
 
 if __name__ == "__main__":
     unittest.main()
