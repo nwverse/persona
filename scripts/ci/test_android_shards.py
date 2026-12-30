@@ -172,21 +172,21 @@ class ShardTests(unittest.TestCase):
         self.assertIn("id: terminal-vt-cache", workflow)
         self.assertIn("path: ~/.cache/persona/terminal-vt/artifacts", workflow)
         self.assertIn("id: hub-go-cache", workflow)
-        # Preinstalled Robolectric check verifies API 30, 31, 35, 36, & 37 instrumented jars + nativeruntime without requiring legacy android-all.
+        # Preinstalled Robolectric check verifies exact Robolectric 4.17 API 30, 31, 35, 36, & 37 instrumented jars + nativeruntime without requiring legacy android-all.
         preinstalled = workflow.split("id: preinstalled", 1)[1].split("uses: actions/setup-java", 1)[0]
         self.assertNotIn('org/robolectric/android-all"', preinstalled)
-        self.assertIn("android-all-instrumented-11-robolectric-*.jar", preinstalled)
-        self.assertIn("android-all-instrumented-12-robolectric-*.jar", preinstalled)
-        self.assertIn("android-all-instrumented-15-robolectric-*.jar", preinstalled)
-        self.assertIn("android-all-instrumented-16-robolectric-*.jar", preinstalled)
-        self.assertIn("android-all-instrumented-17-robolectric-*.jar", preinstalled)
+        self.assertIn("android-all-instrumented-11-robolectric-6757853-i7.jar", preinstalled)
+        self.assertIn("android-all-instrumented-12-robolectric-7732740-i7.jar", preinstalled)
+        self.assertIn("android-all-instrumented-15-robolectric-13954326-i7.jar", preinstalled)
+        self.assertIn("android-all-instrumented-16-robolectric-13921718-i7.jar", preinstalled)
+        self.assertIn("android-all-instrumented-17-robolectric-15733970-i7.jar", preinstalled)
         self.assertIn("nativeruntime-dist-compat-*.jar", preinstalled)
         restore = workflow.split("- name: Restore public Robolectric runtime dependencies", 1)[1].split("- name:", 1)[0]
         save = workflow.split("- name: Save public Robolectric runtime dependencies", 1)[1].split("- name: Upload", 1)[0]
         self.assertNotIn("matrix.lane !=", restore + save)
         self.assertIn("steps.preinstalled.outputs.robolectric != 'true'", restore)
         self.assertIn("steps.preinstalled.outputs.robolectric != 'true'", save)
-        self.assertIn("${{ runner.os }}-robolectric-v1-${{ matrix.lane }}-\n            ${{ runner.os }}-robolectric-v1-\n", restore)
+        self.assertIn("${{ runner.os }}-robolectric-v2-${{ matrix.lane }}-\n            ${{ runner.os }}-robolectric-v2-\n", restore)
         self.assertIn("(github.event_name == 'workflow_dispatch' || github.event_name == 'push') && github.ref == 'refs/heads/main'", save)
         self.assertIn("actions/cache/save@v4", save)
         cached_paths = re.findall(r"^\s+(~/.m2/\S+)$", workflow, re.M)

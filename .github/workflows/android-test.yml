@@ -99,8 +99,8 @@ jobs:
           printf 'rust=%s\n' "$has_rust" >> "$GITHUB_OUTPUT"
 
           # Only unit-test lanes execute Robolectric. Robolectric 4.17 resolves android-all-instrumented
-          # and nativeruntime-dist-compat (not legacy android-all); require verified jars for API 30, 31, 35, 36, and 37
-          # so tests without @Config(sdk = ...) (targetSdk 37) and legacy-API tests never hit Maven Central 429s.
+          # and nativeruntime-dist-compat (not legacy android-all); require exact pinned Robolectric 4.17 jars
+          # for API 30, 31, 35, 36, and 37 (a runner image may preinstall another API 37 revision).
           needs_robolectric=false
           case "$LANE" in
             test-*|core-alone-test|hub-edition-*) needs_robolectric=true ;;
@@ -110,11 +110,11 @@ jobs:
             has_robolectric=true
           elif [[ -d "$HOME/.m2/repository/org/robolectric/android-all-instrumented" &&
                   -d "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" ]] &&
-               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-11-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
-               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-12-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
-               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-15-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
-               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-16-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
-               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-17-robolectric-*.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-11-robolectric-6757853-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-12-robolectric-7732740-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-15-robolectric-13954326-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-16-robolectric-13921718-i7.jar' -size +1M -print -quit | grep -q . &&
+               find "$HOME/.m2/repository/org/robolectric/android-all-instrumented" -name 'android-all-instrumented-17-robolectric-15733970-i7.jar' -size +1M -print -quit | grep -q . &&
                find "$HOME/.m2/repository/org/robolectric/nativeruntime-dist-compat" -name 'nativeruntime-dist-compat-*.jar' -size +1M -print -quit | grep -q .; then
             has_robolectric=true
           fi
@@ -194,11 +194,31 @@ jobs:
             ~/.m2/repository/org/robolectric/android-all
             ~/.m2/repository/org/robolectric/android-all-instrumented
             ~/.m2/repository/org/robolectric/nativeruntime-dist-compat
-          key: ${{ runner.os }}-robolectric-v1-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          key: ${{ runner.os }}-robolectric-v2-${{ matrix.lane }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
           # Another lane's entry, or one saved under an old lane name, holds the same public jars: better than a download.
           restore-keys: |
-            ${{ runner.os }}-robolectric-v1-${{ matrix.lane }}-
-            ${{ runner.os }}-robolectric-v1-
+            ${{ runner.os }}-robolectric-v2-${{ matrix.lane }}-
+            ${{ runner.os }}-robolectric-v2-
+      - name: Prefetch pinned Robolectric API 37 jar from Google Maven Central mirror when missing
+        if: steps.preinstalled.outputs.robolectric != 'true'
+        run: |
+          set -euo pipefail
+          ver='17-robolectric-15733970-i7'
+          dir="$HOME/.m2/repository/org/robolectric/android-all-instrumented/$ver"
+          jar="$dir/android-all-instrumented-$ver.jar"
+          if [[ -s "$jar" ]]; then
+            exit 0
+          fi
+          mkdir -p "$dir"
+          base="https://maven-central.storage-download.googleapis.com/maven2/org/robolectric/android-all-instrumented/$ver"
+          for ext in pom pom.sha512 jar jar.sha512; do
+            curl -fsSL --retry 3 --connect-timeout 20 --max-time 180 \
+              -o "$dir/android-all-instrumented-$ver.$ext" \
+              "$base/android-all-instrumented-$ver.$ext"
+          done
+          expected=$(tr -d ' \r\n' < "$dir/android-all-instrumented-$ver.jar.sha512")
+          actual=$(sha512sum "$jar" | awk '{print $1}')
+          [[ "$actual" == "$expected" ]]
       - name: Restore Terminal VT artifact cache
         id: terminal-vt-cache
         if: steps.preinstalled.outputs.needs_terminal_vt == 'true'
@@ -221,7 +241,7 @@ jobs:
           restore-keys: |
             android-hub-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-${{ hashFiles('server/go.sum', 'sdk/go/go.sum') }}-
             android-hub-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.lane }}-
-            server-go-build-v1-${{ runner.os }}-${{ runner.arch }}-
+            android-hub-go-v1-${{ runner.os }}-${{ runner.arch }}-
       - name: Android checks
         id: checks
         run: scripts/ci/android.sh --lane '${{ matrix.lane }}' --profile
