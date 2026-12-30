@@ -122,6 +122,9 @@ func (a *app) correctionListTool(raw json.RawMessage) (string, error) {
 	}
 	st, ls := a.dispositionSnapshot(), a.ledgerSnapshot()
 	if len(in.RuleIDs) > 0 {
+		if ls == nil {
+			return "", errors.New("ledger unavailable")
+		}
 		var rules []map[string]any
 		for _, id := range in.RuleIDs {
 			r := ls.Rules[correctionEntryID(id)]
@@ -502,6 +505,9 @@ func (a *app) dispositionWriteTool(ctx context.Context, raw json.RawMessage) (st
 				r.Revision++
 			}
 			r = ls.Resolve(r.ID)
+			if previous := before.Resolve(r.ID); previous != nil && r.Revision <= previous.Revision {
+				r.Revision = previous.Revision + 1
+			}
 			if rid != "" {
 				r.SupervisorDecidedAt = now
 			}

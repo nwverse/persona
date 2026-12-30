@@ -347,7 +347,13 @@ func (s *State) UndoDisposition(id, at string, st *store.State) ([]string, error
 		if obj.Before == nil {
 			delete(trial.Rules, obj.ID)
 		} else {
-			trial.Rules[obj.ID] = cloneDispositionRule(obj.Before)
+			restoredRule := cloneDispositionRule(obj.Before)
+			if current := s.Rules[obj.ID]; current != nil && current.Revision > restoredRule.Revision {
+				restoredRule.Revision = current.Revision
+			}
+			// Revision is optimistic concurrency metadata, not part of dispositionContent.
+			restoredRule.Revision++
+			trial.Rules[obj.ID] = restoredRule
 		}
 		restored = append(restored, obj.ID)
 	}
