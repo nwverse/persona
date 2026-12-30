@@ -50,13 +50,13 @@ export class PageBoundary extends Component<{
   }
 
   render() {
-    if (!this.state.error) return this.props.children;
+    if (!this.state.error) return <>{null}<div className="relative h-full min-h-0">{this.props.children}</div></>;
     const recovery = this.state.error;
     const stalled = recovery instanceof FirstScreenStallRecovery;
     const error = stalled ? null : recovery;
     const chunk = isChunkError(error);
     return (
-      <div className="flex h-full min-h-0 flex-col">
+      <>
         <div
           role={error ? "alert" : "status"}
           data-first-screen-stall={stalled ? "" : undefined}
@@ -74,8 +74,8 @@ export class PageBoundary extends Component<{
           {stalled && <span className="min-w-0">{t("app.first_screen_stall_detail")}</span>}
           <Button tone="secondary" size="sm" icon="retry" onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>
         </div>
-        {stalled && this.props.children}
-      </div>
+        {stalled && <div className="relative h-full min-h-0">{this.props.children}</div>}
+      </>
     );
   }
 }
