@@ -602,6 +602,15 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 		return Entry{}, false
 	}
 
+	// Curated standing path: nucleus4k only admits confirmed ledger hard rules and
+	// general ov:profile: extras (neither passes through buildStandingItems' curated
+	// sourceRef precomputation), so curated standing entries are verified under
+	// StandingProfileApplicability with a scene parameter to emit Contract 2 metadata.
+	pStand := p
+	pStand.StandingProfile = StandingProfileApplicability
+	pStand.ResidentBytes = MaxResidentBytes
+	pStand.Domain = WireDomainGeneral
+
 	// Part 1: Small in-place State mutations (no ClearPagePoolCache between reads).
 	st := &store.State{Entries: buildSourceRefSyntheticEntries(16, asOfDay)}
 	eBase := st.Entries["sr-00002"]
@@ -612,7 +621,7 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 	if !ok || ent.SourceRef != "chats/c-003@2026-11-15#n42" {
 		t.Fatalf("initial sr-00002 ok=%v SourceRef=%q", ok, ent.SourceRef)
 	}
-	entS, ok := findEntry(t, st, "sr-00000", p)
+	entS, ok := findEntry(t, st, "sr-00000", pStand)
 	if !ok || !entS.Standing || entS.SourceRef != "chats/c-standing-auth@2026-12-20#n12" {
 		t.Fatalf("initial sr-00000 ok=%v standing=%v SourceRef=%q", ok, entS.Standing, entS.SourceRef)
 	}
@@ -630,8 +639,8 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 	if ent, ok := findEntry(t, st, "sr-00002", p); !ok || ent.SourceRef != "chats/c-added@2026-12-24#n55" {
 		t.Fatalf("after add: sr-00002 ok=%v SourceRef=%q", ok, ent.SourceRef)
 	}
-	if entS, ok := findEntry(t, st, "sr-00000", p); !ok || entS.SourceRef != "chats/c-standing-new@2026-12-24#n66" {
-		t.Fatalf("after add: sr-00000 ok=%v SourceRef=%q", ok, entS.SourceRef)
+	if entS, ok := findEntry(t, st, "sr-00000", pStand); !ok || !entS.Standing || entS.SourceRef != "chats/c-standing-new@2026-12-24#n66" {
+		t.Fatalf("after add: sr-00000 ok=%v standing=%v SourceRef=%q", ok, entS.Standing, entS.SourceRef)
 	}
 
 	// 2. Modify existing winning evidence row (N-only, then Ref+Day).
@@ -696,6 +705,10 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 		lazy1.Close()
 		t.Fatalf("lazy1 sr-00001 ok=%v SourceRef=%q", ok, ent.SourceRef)
 	}
+	if entS, ok := findEntry(t, lazy1.S, "sr-00000", pStand); !ok || !entS.Standing || entS.SourceRef != "chats/c-standing-auth@2026-12-20#n12" {
+		lazy1.Close()
+		t.Fatalf("lazy1 standing sr-00000 ok=%v standing=%v SourceRef=%q", ok, entS.Standing, entS.SourceRef)
+	}
 	lazy1.Close()
 
 	// Mutate evidence on disk, save, reopen lazy, verify new SourceRef immediately without ClearPagePoolCache.
@@ -708,6 +721,12 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 	eDisk.Evidence = append(rw.S.EntryEvidence(eDisk), entry.Evidence{
 		Source: entry.SrcChat, Ref: "chats/c-disk-updated", Day: "2026-12-25", N: 123,
 		Who: entry.WhoSelf, Role: voice.RoleUser, Authority: entry.AuthDirectSelfCorrection,
+	})
+	eStandDisk := rw.S.Entries["sr-00000"]
+	eStandDisk.Evidence = append(rw.S.EntryEvidence(eStandDisk), entry.Evidence{
+		Source: entry.SrcChat, Ref: "chats/c-standing-disk", Day: "2026-12-25", N: 124,
+		Who: entry.WhoSelf, Role: voice.RoleUser, Authority: entry.AuthDirectSelfCorrection,
+		Quote: "Updated standing instruction on disk.",
 	})
 	if _, err := rw.SaveHotStateOnly(); err != nil {
 		rw.Unlock()
@@ -726,6 +745,9 @@ func TestSourceRefUpdatesImmediatelyOnAllMutations(t *testing.T) {
 	defer lazy2.Close()
 	if ent, ok := findEntry(t, lazy2.S, "sr-00001", p); !ok || ent.SourceRef != "chats/c-disk-updated@2026-12-25#n123" {
 		t.Fatalf("lazy2 after disk update: sr-00001 ok=%v SourceRef=%q", ok, ent.SourceRef)
+	}
+	if entS, ok := findEntry(t, lazy2.S, "sr-00000", pStand); !ok || !entS.Standing || entS.SourceRef != "chats/c-standing-disk@2026-12-25#n124" {
+		t.Fatalf("lazy2 after disk update: standing sr-00000 ok=%v standing=%v SourceRef=%q", ok, entS.Standing, entS.SourceRef)
 	}
 }
 
