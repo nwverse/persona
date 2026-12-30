@@ -585,8 +585,9 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   computer. It holds across restarts, paired hubs and a hub that lists them in no order; a pin that cannot be read keeps the
   last known ones. The computer filter, the hub group and the current assistant apply; the search
   matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
-  that wait for the user and its number counts their waiting chats, each once, so it is the tab badge's: a side chat has its
-  own row under Needs you, and a main chat none (`waitingBotsBeside`). Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
+  that wait for the user and its number is the tab badge's: a side chat has its own row under Needs you, and to these are
+  added the rows the badge counts and the list leaves to the section (`waitingBotsBeside`). A folded side chat waits in the row it is
+  folded into, and a chat the badge leaves out (muted, quiet, held, archived) is not added, though its line under the bot stays. Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
   those filtered lists and counts), as History and the Agent console's Running do.
   The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
   this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
@@ -1817,8 +1818,8 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 `:core:*` project depends on no `:feature:*`, `:platform:*` or `:app` project. Today's violations
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
-on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `lint-build` lane's tasks and its tests on their own, while the `test-core-module` lane runs
-the `:module:*` tests, the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the real-hub client check.
+on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-checks` lane's tasks and its tests on their own, the `test-core-module` lane runs
+the `:module:*` tests, and the `core-only-hub` lane runs the app's unit tests and lint with an empty module list (`-Ppersona.modules=`) and the real-hub client check.
 
 **Adding a module:**
 
