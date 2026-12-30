@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -400,7 +399,7 @@ func (h *Hub) auth(next http.Handler) http.Handler {
 			return
 		}
 		// Only the user's own device may send messaging writes.
-		if refuseMessagingWrite(w, r, p) {
+		if httpauth.RefuseMessagingWrite(w, r, userDeviceWrite(p), h.spoken(p, r, nil)) {
 			return
 		}
 		if r = h.admitClient(w, r, p); r == nil {
@@ -1925,14 +1924,11 @@ func (h *Hub) broadcastToApprovalMirror(typ string, b []byte, elicitation, appro
 	h.bus.audience.broadcast.Lock()
 	defer h.bus.audience.broadcast.Unlock()
 	h.mu.Lock()
-	if h.deletedConversationEventLocked(typ, b) {
+	b, accepted := h.replay.Append(typ, b, elicitation, approvalMirror, time.Now(), randomHex)
+	if !accepted {
 		h.mu.Unlock()
 		return
 	}
-	if h.events == nil {
-		h.events = newEventLog()
-	}
-	b = h.events.addApprovalMirror(b, elicitation, approvalMirror, time.Now())
 	targets := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
 		targets = append(targets, c)
@@ -2372,7 +2368,7 @@ func (h *Hub) phoneClient(tool ...string) *client {
 }
 
 func (h *Hub) socketUnavailableLocked(c *client) bool {
-	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.isDeviceRevoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
+	return h.wsStopping || h.stopping.Load() || h.quiesce.switching.Load() || h.devtok.devices.Revoked(c.device) || c.role == roleReadOnly && !h.readOnlyPrincipalAllowed(c.kind)
 }
 
 func (h *Hub) serveWS(w http.ResponseWriter, r *http.Request) {
@@ -2754,11 +2750,15 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		if cli && len(tools) == 0 {
 			// Only a script-driven simulator gets runtime CLI access.
 			h.mu.Lock()
+			wasPhone := c.phone
 			c.runtimeCLI, c.sim, c.name, c.since = true, simulator, msg.DeviceName, time.Now()
 			c.phone, c.phonePhysical, c.phoneToolNames = false, false, nil
 			h.ext.phoneReady.Drop(c, c.device, c.since)
 			h.mu.Unlock()
 			h.noteClientAppSimulator(c, simulator)
+			if wasPhone {
+				h.devicesChanged()
+			}
 			return
 		}
 		deviceID := cmp.Or(msg.DeviceID, c.device, "legacy")
@@ -2773,6 +2773,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 		h.phoneReadyLocked(c, msg.Platform)
 		h.mu.Unlock()
 		h.noteClientAppSimulator(c, simulator)
+		h.devicesChanged()
 		if strings.HasPrefix(c.device, "pair_") {
 			// Pairing registrations are transient. The device re-registers after exchanging its token.
 			return
@@ -2789,14 +2790,21 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			h.markSeen(m.cfg.ID, msg.SessionID, msg.Manual, msg.ObservedAt)
 		}
 	case "interaction_seen":
+		if c.isHeadset() {
+			h.reported.headsets.Seen(c, c.device, data)
+		}
 		if c.role == roleFull && !c.runtimeCLI && msg.InteractionID != "" {
 			h.markInteractionSeen(msg.InteractionID)
+		}
+	case "wearing_state":
+		if c.isHeadset() && (c.role == roleFull || c.role == "") && !c.runtimeCLI {
+			h.reported.headsets.Wearing(c, c.device, data)
 		}
 	case "tool_result":
 		if c.role != roleFull {
 			return
 		}
-		h.toolResult(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
+		h.phoneReplies.Deliver(msg.CallID, proto.ToolResult{Content: msg.Content, IsError: msg.IsError})
 	case "device_relay_register":
 		h.onDeviceRelayRegister(c, data)
 	case "device_relay_unregister":
@@ -2880,48 +2888,10 @@ type itemSpan struct {
 	CommittedToSeq *int   `json:"committed_to_seq,omitempty"`
 }
 
-// The outward write gate of the messaging routes: what goes out to other people through a messaging source (a message,
-// a reply, an attachment, a reaction, a pin, a document comment, a message action) is the user's own hand. The apps
-// send them with their own device credential, and an agent's write goes through its connector gate, which asks the
-// user on the phone (connector.Confirm, node/larkgate.go) before it runs. Neither comes here with anything else, so a
-// write under /api/v1/messaging/<source>/ or the old /api/v1/lark/ is refused to every credential that is not a
-// signed-in device of the user's: the hub's own token (on loopback too: any process that read hub.json has it), an
-// extension's token whatever its scopes, a pairing code not yet traded, and any other role.
-
-// codeMessagingWriteNeedsDevice is the 403 such a write gets.
-const codeMessagingWriteNeedsDevice = "messaging_write_needs_device"
-
-// errMessagingWriteNeedsDevice is what the 403 says.
-var errMessagingWriteNeedsDevice = errors.New("sending through a messaging source needs one of your own signed-in devices; agents send through their connector, which you confirm on the phone")
-
-// messagingOutwardWrite says whether a request is a write under a messaging source or the old Lark API. Every method
-// other than GET, HEAD and OPTIONS is one: the routes are the extension's, and a write it adds later is gated from the
-// start instead of open until someone lists it.
-func messagingOutwardWrite(method, p string) bool {
-	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
-		return false
-	}
-	// The path as the mux will route it: "//", "." and ".." do not take a write past the gate.
-	if p = path.Clean("/" + p); p == "/api/v1/messaging" {
-		return false // the list of sources; nothing to write there
-	}
-	return strings.HasPrefix(p, "/api/v1/messaging/") || p == "/api/v1/lark" || strings.HasPrefix(p, "/api/v1/lark/")
-}
-
 // userDeviceWrite says whether p is one of the user's own signed-in devices with a full credential: a device token the
 // store holds, never the hub's token, a pairing code, an extension's token or a scoped, read-only or answer-only one.
 func userDeviceWrite(p principal) bool {
 	return p.registeredDevice && p.Role == roleFull && p.ID != "" && p.PairHash == "" && p.Extension == ""
-}
-
-// refuseMessagingWrite answers 403 when r is an outward messaging write p may not make, and says whether it did.
-func refuseMessagingWrite(w http.ResponseWriter, r *http.Request, p principal) bool {
-	if !messagingOutwardWrite(r.Method, r.URL.Path) || userDeviceWrite(p) {
-		return false
-	}
-	writeErrCode(w, http.StatusForbidden, codeMessagingWriteNeedsDevice, errMessagingWriteNeedsDevice)
-	return true
 }
 
 // An authenticated URL supplies the entire declaration, even when a legacy signature carries none.

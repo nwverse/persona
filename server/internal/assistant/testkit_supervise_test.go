@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
@@ -183,7 +184,7 @@ func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap
 	t.Helper()
 	f = newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	var opts Options
 	if wrap != nil {
 		opts.Hub = wrap(f)
@@ -289,13 +290,11 @@ func judgeConcluded(t *testing.T, s *Service, todo string) {
 	s.todos.mu.Lock()
 	s.todos.todos[todo].Priority = "high"
 	s.todos.mu.Unlock()
-	if _, _, err := s.updateSupervision(ctx, todo, func(v *Supervision) bool {
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(ctx, todo, func(v *Supervision) bool {
 		v.State = reviewAccepted
 		v.Reviews = append(v.Reviews, TaskReview{At: time.Now().UTC(), Verdict: reviewAccepted, By: reviewerJudge})
 		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})))
 	if ok, err := s.reviewDoneTodo(ctx, todo, "判官核对通过", true); err != nil || !ok {
 		t.Fatalf("close: %v %v", ok, err)
 	}
@@ -363,9 +362,7 @@ func reportFindings(t *testing.T, s *Service, todo Todo, findings []investigatio
 	raw, err := json.Marshal(map[string]any{"kind": "done", "text": "Investigation report is ready.", "findings": findings})
 	requireSupervisionOK(t, err)
 	worker := todo.Agents[0]
-	if _, err := s.reportToSupervisor(context.Background(), worker.MachineID, worker.SessionID, raw, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.reportToSupervisor(context.Background(), worker.MachineID, worker.SessionID, raw, time.Now())))
 	return todoNow(s, todo.ID).Supervision.Investigation
 }
 
@@ -630,12 +627,10 @@ func startCount(f *fakeHub) int {
 // assignSupervisor makes conversation to the task's explicitly assigned supervisor, apart from the main one.
 func assignSupervisor(t *testing.T, s *Service, id, to string) {
 	t.Helper()
-	if _, _, err := s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
 		v.Supervisor, v.SupervisorSource = to, "explicit"
 		return true
-	}); err != nil {
-		t.Fatal(err)
-	}
+	})))
 }
 
 func stuckLedgerTask(now time.Time) Todo {
@@ -1480,9 +1475,7 @@ func startReviewPlanTask(t *testing.T, s *Service, self string, task PlanTask) T
 	failSupervisionIf(t, index < 0, "missing task plan")
 	plan := plans[index]
 	if plan.State == planOpen {
-		if _, err := s.startPlan(ctx, plan.ID, nil, false); err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, supervisionEditError(s.startPlan(ctx, plan.ID, nil, false)))
 	}
 	var todo Todo
 	waitFor(t, "task Agent", func() bool {
@@ -1504,9 +1497,7 @@ func planAndStart(t *testing.T, s *Service, conv string, raw json.RawMessage) st
 	receipt, err := s.toolTaskPlan(t.Context(), conv, raw)
 	requireSupervisionOK(t, err)
 	if strings.Contains(receipt, "needs the user's Start") {
-		if _, err := s.startPlan(t.Context(), planIDRe.FindString(receipt), nil, false); err != nil {
-			t.Fatal(err)
-		}
+		requireSupervisionOK(t, supervisionEditError(s.startPlan(t.Context(), planIDRe.FindString(receipt), nil, false)))
 	}
 	return receipt
 }
@@ -1584,15 +1575,13 @@ func ownerDeliveryReply(input proto.Item, at time.Time, middle ...proto.Item) []
 // seedParkUntil records a current parked review with the given Until on id.
 func (e *todoEventEnv) seedParkUntil(id string, until time.Time) {
 	e.t.Helper()
-	if _, _, err := e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
+	requireSupervisionOK(e.t, supervisionChangeError(e.s.updateSupervision(context.Background(), id, func(v *Supervision) bool {
 		v.State = reviewParked
 		v.Reviews = append(v.Reviews, TaskReview{
 			At: time.Now().UTC(), Verdict: reviewParked, Until: until, WaitingOn: parkSomeoneElse, Parks: 1,
 		})
 		return true
-	}); err != nil {
-		e.t.Fatal(err)
-	}
+	})))
 }
 
 // storedSupervisePending reads the durable outbox without depending on its in-memory representation.
@@ -1601,9 +1590,7 @@ func storedSupervisePending(t *testing.T, s *Service) map[string]superviseSignal
 	var state struct {
 		Pending map[string]superviseSignal `json:"supervise_pending"`
 	}
-	if _, err := s.store().Setting(context.Background(), relayKey, &state); err != nil {
-		t.Fatal(err)
-	}
+	requireSupervisionOK(t, supervisionEditError(s.store().Setting(context.Background(), relayKey, &state)))
 	return state.Pending
 }
 
@@ -1699,8 +1686,7 @@ func deliveryReviewServiceOn(t *testing.T, forge *fakeForge, hub *runningHub, of
 func setDeliveryGate(t *testing.T, s *Service, gate string) {
 	t.Helper()
 	if _, err := s.updateSettings(context.Background(), func(v *Settings) error {
-		v.DeliveryGate = &gate
-		v.DoneNeedsDelivery = nil
+		v.Delivery.SetGate(gate)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -2007,7 +1993,7 @@ func stopSupervisionTimers(s *Service) {
 func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub()
-		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
 		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
 		// Runs ahead of the fixture's stopSuperviseTimers, which waits on digestMu: a digest still confirming its send
 		// holds it, and a mutex wait never counts as blocked, so the clock would stand still. Stopped, no timer starts one.
@@ -2372,3 +2358,17 @@ func installStaleTestTodo(s *Service, task Todo) {
 	s.todos.todos[task.ID] = &task
 	s.todos.loaded = true
 }
+
+func requireSupervisionEqual[T comparable](t testing.TB, got, want T, format string) {
+	t.Helper()
+	failSupervisionIf(t, got != want, format, got)
+}
+
+func requireSupervisionText(t testing.TB, text, part string, want bool, format string) {
+	t.Helper()
+	failSupervisionIf(t, strings.Contains(text, part) != want, format, text)
+}
+
+// Only the error matters when a fixture sets the initial supervisor or review state.
+func supervisionEditError[T any](_ T, err error) error              { return err }
+func supervisionChangeError(_ Supervision, _ bool, err error) error { return err }

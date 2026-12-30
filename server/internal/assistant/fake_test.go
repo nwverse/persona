@@ -11,7 +11,6 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
@@ -1011,8 +1010,8 @@ func (f *fakeHub) NotifyRequest(_ context.Context, p NotifyRequest) (NotifyResul
 }
 func (f *fakeHub) Broadcast(_ context.Context, b Broadcast) {
 	var ev struct {
-		Type string   `json:"type"`
-		Item FeedItem `json:"item"`
+		Type string                 `json:"type"`
+		Item assistantwire.FeedItem `json:"item"`
 	}
 	_ = json.Unmarshal(b.Message, &ev)
 	f.mu.Lock()
@@ -1231,7 +1230,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	meetingbooktest.ChannelStore
+	platformtest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1565,7 +1564,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 
 func setCollaborationRoles(t testing.TB, s *Service, on bool) {
 	t.Helper()
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.CollaborationRoles = &on; return nil }); err != nil {
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Features.Try("collaboration_roles", &on); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2013,4 +2012,18 @@ func tellStuck(t testing.TB, s *Service, at time.Time, tasks ...string) {
 			t.Fatalf("tell %s stuck: %v %v", id, told, err)
 		}
 	}
+}
+
+func loadedQueue(t *testing.T, s *Service, id string) *TaskQueue {
+	t.Helper()
+	loaded, err := s.loadPlan(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return loaded.Tasks[0].Queue
+}
+
+func busyStale(d *resourceDevs) {
+	busyOverloaded(d)
+	d.samples["busy"].T = time.Now().Add(-admissionSampleFresh - time.Minute).Unix()
 }

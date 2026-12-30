@@ -1,7 +1,13 @@
 package persona.feature.inbox
 
+import persona.core.contracts.api.LarkMention
 import persona.core.domain.inbox.InboxItem
+import persona.core.hub.HubError
+import persona.core.hub.HubFailure
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.*
@@ -109,5 +115,282 @@ class InboxDraftTest {
         assertEquals("回复邮件「无主题」，发给 示例联系人 <contact@example.com>", reply.destination)
         assertNotNull(reply.warning)
         assertNull(mailSendConfirmation(res, "周报", "", "收到", targetChanged = false).warning)
+    }
+
+    private class FaultyDraftRepository(
+        val base: FakeInboxRepository = FakeInboxRepository(),
+        var onReadDraft: (suspend (ReplyTarget) -> ReplyDraft?)? = null,
+        var onSaveDraft: (suspend (ReplyTarget, ReplyDraft) -> Unit)? = null,
+        var onReplyStatus: (suspend (ReplyTarget, String) -> ReplyDelivery)? = null,
+        var onReply: (suspend (ReplyTarget, ReplyRequest) -> Unit)? = null,
+    ) : InboxRepository by base {
+        val sentRequests = mutableListOf<ReplyRequest>()
+
+        override suspend fun readDraft(target: ReplyTarget): ReplyDraft? =
+            onReadDraft?.invoke(target) ?: base.readDraft(target)
+
+        override suspend fun saveDraft(target: ReplyTarget, draft: ReplyDraft) {
+            onSaveDraft?.let { it(target, draft); return }
+            base.saveDraft(target, draft)
+        }
+
+        override suspend fun replyStatus(target: ReplyTarget, clientId: String): ReplyDelivery =
+            onReplyStatus?.invoke(target, clientId) ?: base.replyStatus(target, clientId)
+
+        override suspend fun reply(target: ReplyTarget, request: ReplyRequest) {
+            onReply?.let { it(target, request); return }
+            sentRequests += request
+            if (base.draft?.clientId == request.clientId) base.draft = null
+        }
+    }
+
+    @Test fun draftReadFailureClearsLoadingAndAllowsTypingAndSending() = runTest {
+        val repository = FaultyDraftRepository(
+            onReadDraft = { throw IllegalStateException("disk read failed") },
+        )
+        val composer = ReplyComposer(repository, ReplyTarget.Inbox("item-read-fail"), backgroundScope)
+        runCurrent()
+
+        assertFalse(composer.state.value.loading)
+        assertTrue(composer.state.value.canEdit)
+        assertEquals(ReplyError.DraftRead, composer.state.value.error)
+        assertEquals(ReplyDelivery.Ready, composer.state.value.delivery)
+
+        // Late AI offer must not clobber the failed draft load or erase the DraftRead notice.
+        composer.offerAiDraft("late ai draft")
+        assertEquals("", composer.state.value.draft.text)
+        assertEquals(ReplyError.DraftRead, composer.state.value.error)
+
+        // Typing clears DraftRead and persists the new draft, and send succeeds normally.
+        composer.update("fresh reply")
+        runCurrent()
+        assertEquals("fresh reply", composer.state.value.draft.text)
+        assertNull(composer.state.value.error)
+        assertEquals("fresh reply", repository.base.draft?.text)
+
+        composer.send()
+        runCurrent()
+        assertTrue(composer.state.value.sent)
+        assertFalse(composer.state.value.loading)
+        assertFalse(composer.state.value.sending)
+        assertNull(composer.state.value.error)
+        assertEquals("", composer.state.value.draft.text)
+        assertEquals("fresh reply", repository.sentRequests.single().text)
+    }
+
+    @Test fun replyStatusFailureClearsLoadingAndPreservesCachedReopen() = runTest {
+        val repository = FaultyDraftRepository(
+            onReplyStatus = { _, _ -> throw IllegalStateException("status query failed") },
+        )
+        val composers = ReplyComposers(repository, backgroundScope)
+        val target = ReplyTarget.Inbox("item-status-fail")
+
+        val first = composers.get(target)
+        runCurrent()
+        assertFalse(first.state.value.loading)
+        assertTrue(first.state.value.canEdit)
+        assertEquals(ReplyError.CheckFailed, first.state.value.error)
+
+        // Closing and reopening returns the cached composer instance, which must stay usable.
+        val reopened = composers.get(target)
+        assertSame(first, reopened)
+        assertFalse(reopened.state.value.loading)
+        assertTrue(reopened.state.value.canEdit)
+        assertEquals(ReplyError.CheckFailed, reopened.state.value.error)
+
+        reopened.update("retry after reopen")
+        runCurrent()
+        assertNull(reopened.state.value.error)
+        reopened.send()
+        runCurrent()
+        assertTrue(reopened.state.value.sent)
+        assertFalse(reopened.state.value.loading)
+        assertFalse(reopened.state.value.sending)
+        assertEquals("retry after reopen", repository.sentRequests.single().text)
+    }
+
+    @Test fun replyStatusFailurePreservesLoadedDraftAndSubsequentEditDoesNotOverwriteFromEmpty() = runTest {
+        val mention = LarkMention(userId = "ou_1", name = "Alice")
+        val persisted = ReplyDraft(
+            text = "@Alice Saved reply",
+            clientId = "saved-client-id",
+            ai = true,
+            mentions = listOf(mention),
+        )
+        val base = FakeInboxRepository().apply { draft = persisted }
+        val savedDrafts = mutableListOf<ReplyDraft>()
+        val repository = FaultyDraftRepository(
+            base = base,
+            onSaveDraft = { target, draft ->
+                savedDrafts += draft
+                base.saveDraft(target, draft)
+            },
+            onReplyStatus = { _, _ -> throw IllegalStateException("status query failed") },
+        )
+
+        val composer = ReplyComposer(repository, ReplyTarget.Lark("feed-saved-status-fail"), backgroundScope)
+        runCurrent()
+
+        assertFalse(composer.state.value.loading)
+        assertTrue(composer.state.value.canEdit)
+        assertEquals(ReplyDelivery.Ready, composer.state.value.delivery)
+        assertEquals(ReplyError.CheckFailed, composer.state.value.error)
+        assertEquals(persisted, composer.state.value.draft)
+        assertTrue(savedDrafts.isEmpty())
+
+        // Late AI offer must not overwrite the loaded draft or dismiss the status error notice.
+        composer.offerAiDraft("late ai draft")
+        assertEquals(persisted, composer.state.value.draft)
+        assertEquals(ReplyError.CheckFailed, composer.state.value.error)
+
+        // First edit builds on the preserved loaded draft instead of overwriting persisted storage from empty text.
+        composer.update("${composer.state.value.draft.text} + follow-up")
+        runCurrent()
+        assertEquals("@Alice Saved reply + follow-up", composer.state.value.draft.text)
+        assertTrue(composer.state.value.draft.ai)
+        assertEquals(listOf(mention), composer.state.value.draft.mentions)
+        assertNull(composer.state.value.error)
+        assertEquals(1, savedDrafts.size)
+        assertEquals("@Alice Saved reply + follow-up", savedDrafts.single().text)
+        assertEquals("@Alice Saved reply + follow-up", base.draft?.text)
+        assertTrue(base.draft!!.ai)
+        assertEquals(listOf(mention), base.draft?.mentions)
+
+        composer.send()
+        runCurrent()
+        assertTrue(composer.state.value.sent)
+        assertEquals("@Alice Saved reply + follow-up", repository.sentRequests.single().text)
+        assertEquals(listOf(mention), repository.sentRequests.single().mentions)
+    }
+
+    @Test fun replyStatusFailurePreservesInitialDraftAndSuccessRestoresPersistedDraft() = runTest {
+        val statusFailRepo = FaultyDraftRepository(
+            onReplyStatus = { _, _ -> throw IllegalStateException("status query failed") },
+        )
+        val initialComposer = ReplyComposer(
+            statusFailRepo,
+            ReplyTarget.Inbox("item-initial-status-fail"),
+            backgroundScope,
+            initialText = "AI initial draft",
+            initialAi = true,
+        )
+        runCurrent()
+        assertFalse(initialComposer.state.value.loading)
+        assertTrue(initialComposer.state.value.canEdit)
+        assertEquals(ReplyError.CheckFailed, initialComposer.state.value.error)
+        assertEquals("AI initial draft", initialComposer.state.value.draft.text)
+        assertTrue(initialComposer.state.value.draft.ai)
+
+        val persisted = ReplyDraft(text = "Persisted draft", clientId = "persisted-id")
+        val okBase = FakeInboxRepository().apply { draft = persisted }
+        val okRepo = FaultyDraftRepository(
+            base = okBase,
+            onReplyStatus = { _, clientId ->
+                assertEquals("persisted-id", clientId)
+                ReplyDelivery.Ready
+            },
+        )
+        val okComposer = ReplyComposer(okRepo, ReplyTarget.Inbox("item-both-ok"), backgroundScope)
+        runCurrent()
+        assertFalse(okComposer.state.value.loading)
+        assertTrue(okComposer.state.value.canEdit)
+        assertNull(okComposer.state.value.error)
+        assertEquals(ReplyDelivery.Ready, okComposer.state.value.delivery)
+        assertEquals(persisted, okComposer.state.value.draft)
+    }
+
+    @Test fun initialLoadRethrowsCancellationWithoutPollutingState() = runTest {
+        var readJob: Job? = null
+        val readCancelRepo = FaultyDraftRepository(
+            onReadDraft = {
+                readJob = currentCoroutineContext()[Job]
+                throw CancellationException("read cancelled")
+            },
+        )
+        val readCancelled = ReplyComposer(readCancelRepo, ReplyTarget.Inbox("item-cancel-read"), backgroundScope)
+        runCurrent()
+        assertNotNull(readJob)
+        assertTrue(readJob!!.isCancelled)
+        assertTrue(readCancelled.state.value.loading)
+        assertNull(readCancelled.state.value.error)
+
+        var statusJob: Job? = null
+        val statusCancelBase = FakeInboxRepository().apply { draft = ReplyDraft("Saved before cancel", clientId = "cancel-id") }
+        val statusCancelRepo = FaultyDraftRepository(
+            base = statusCancelBase,
+            onReplyStatus = { _, _ ->
+                statusJob = currentCoroutineContext()[Job]
+                throw CancellationException("status cancelled")
+            },
+        )
+        val statusCancelled = ReplyComposer(statusCancelRepo, ReplyTarget.Inbox("item-cancel-status"), backgroundScope)
+        runCurrent()
+        assertNotNull(statusJob)
+        assertTrue(statusJob!!.isCancelled)
+        assertTrue(statusCancelled.state.value.loading)
+        assertNull(statusCancelled.state.value.error)
+    }
+
+    @Test fun sendRecoveryCancellationClearsSendingState() = runTest {
+        var statusCancelJob: Job? = null
+        var statusCalls = 0
+        val statusCancelRepo = FaultyDraftRepository(
+            onReply = { _, _ -> throw IllegalStateException("transport timeout") },
+            onReplyStatus = { _, _ ->
+                statusCalls += 1
+                if (statusCalls == 1) {
+                    ReplyDelivery.Ready
+                } else {
+                    statusCancelJob = currentCoroutineContext()[Job]
+                    throw CancellationException("recovery status cancelled")
+                }
+            },
+        )
+        val composer = ReplyComposer(statusCancelRepo, ReplyTarget.Inbox("item-send-status-cancel"), backgroundScope)
+        runCurrent()
+        composer.update("message one")
+        runCurrent()
+        composer.send()
+        runCurrent()
+        assertNotNull(statusCancelJob)
+        assertTrue(statusCancelJob!!.isCancelled)
+        assertFalse(composer.state.value.sending)
+        assertEquals(ReplyDelivery.Unknown, composer.state.value.delivery)
+        assertEquals(ReplyError.UnconfirmedShort, composer.state.value.error)
+
+        var saveCancelJob: Job? = null
+        var saveCalls = 0
+        val senderBase = FakeInboxRepository()
+        val senderCancelRepo = FaultyDraftRepository(
+            base = senderBase,
+            onSaveDraft = { target, draft ->
+                saveCalls += 1
+                if (saveCalls >= 3) {
+                    saveCancelJob = currentCoroutineContext()[Job]
+                    throw CancellationException("sender refresh draft save cancelled")
+                }
+                senderBase.saveDraft(target, draft)
+            },
+            onReply = { _, _ ->
+                throw HubFailure(
+                    HubError.Server,
+                    "invalid sender",
+                    status = 400,
+                    code = "invalid_sender_selection",
+                    delivered = "none",
+                )
+            },
+        )
+        val senderComposer = ReplyComposer(senderCancelRepo, ReplyTarget.Inbox("item-send-sender-cancel"), backgroundScope)
+        runCurrent()
+        senderComposer.update("message two")
+        runCurrent()
+        senderComposer.send(selectedSender = "bot:stale")
+        runCurrent()
+        assertNotNull(saveCancelJob)
+        assertTrue(saveCancelJob!!.isCancelled)
+        assertFalse(senderComposer.state.value.sending)
+        assertEquals(ReplyDelivery.Ready, senderComposer.state.value.delivery)
+        assertEquals(ReplyError.SenderChanged, senderComposer.state.value.error)
     }
 }

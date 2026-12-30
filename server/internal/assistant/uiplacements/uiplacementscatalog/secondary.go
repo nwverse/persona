@@ -135,6 +135,7 @@ func secondaryPageRegionDecls() []regionDecl {
 					recAt("harmony:regular", hidden, "harmony").
 					hostPreAdoption("harmony", pinned),
 				webEntry("module/task-workspace/board-mode", hidden).webPreAdoptionMount(pinned),
+				webEntry("module/task-workspace/panorama", hidden),
 			},
 		},
 		{
@@ -214,6 +215,7 @@ func secondaryPageRegionDecls() []regionDecl {
 				webEntry("core/tasks.story-journey-body", hidden),
 				webEntry("core/tasks.story-scene-journey", hidden),
 				webEntry("core/tasks.story-shared-journey", hidden),
+				webEntry("core/tasks.agent-steps", hidden),
 			},
 		},
 		{

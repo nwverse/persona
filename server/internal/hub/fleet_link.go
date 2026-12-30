@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
+	"github.com/nwverse/persona/server/internal/hub/push/headsetalert"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,6 +36,7 @@ type fleetCache struct {
 	told        extsocket.ToldBook // the to-dos extensions may be told of by name, with a lock of its own (extension_private.go)
 	mu          sync.Mutex
 	cards       sessioncache.PendingCards
+	headsets    headsetalert.Arbiter[*client]       // the cards leased to a worn headset; has a lock of its own
 	muted       map[string][]string                 // machine → its sessions whose pushes are off, as the manager said
 	live        *assistantwire.FleetLive            // the assistant's
 	lives       map[string]*assistantwire.FleetLive // the other managers' (manager_state.go)
@@ -55,6 +57,7 @@ type fleetCache struct {
 // classifier to inspect. Pass their display-only identity explicitly so both
 // live delivery and event-log replay retain the approval_mirrors capability fence.
 func (h *Hub) broadcastInteractionResolved(ix proto.Interaction, event proto.InteractionResolvedEvent) {
+	h.reported.headsets.End(ix.ID, ix.CreatedAt)
 	b, err := json.Marshal(event)
 	if err != nil {
 		return
@@ -543,6 +546,28 @@ func (h *Hub) markInteractionSeen(id string) {
 		assistantwire.FleetInteractionSeen{InteractionID: wireids.InteractionID(id)})
 }
 
+// phoneToolsChanged tells connected managers that the hub's phone tool catalog changed so their
+// event-invalidated phonetools caches drop any stale entry immediately.
+func (h *Hub) phoneToolsChanged() {
+	if h == nil {
+		return
+	}
+	go func() {
+		_ = h.notifyManagers(assistantwire.EventPhoneToolsChanged, struct{}{})
+	}()
+}
+
+// devicesChanged tells connected managers that the hub's device inventory (machines, phone_online,
+// or client apps) changed so their event-invalidated devicelist caches drop any stale entry immediately.
+func (h *Hub) devicesChanged() {
+	if h == nil {
+		return
+	}
+	go func() {
+		_ = h.notifyManagers(assistantwire.EventDevicesChanged, struct{}{})
+	}()
+}
+
 // mutesChanged tells every manager the muted spaces / agents (the hub's settings mutes) after a change and after a
 // machine moved; each also gets them in its hello's answer (assistant_link.go). They are the hub's: a manager never
 // reads them from a database. Each manager's fleet.mutes has its own machines' only (mutesFor). Mutes that could not
@@ -825,6 +850,7 @@ func (h *Hub) fleetRoutesRelayed(api *http.ServeMux) {
 			p := principalOf(r.Context())
 			return httpauth.Principal{ID: p.ID, Role: p.Role}
 		},
+		Spoken:                          func(r *http.Request, body []byte) bool { return h.spoken(principalOf(r.Context()), r, body) },
 		HandoffGate:                     h.handoffGate,
 		ArtifactInteractionGate:         h.artifactInteractionGate,
 		AnswerOnly:                      answerOnly,
@@ -1058,7 +1084,7 @@ func (h *Hub) deliverPushFrom(from string, n assistantwire.Notification) (out *p
 		if assistantwire.PushLinkOK(n.Link) {
 			policy.link = n.Link // anything else is dropped: the push opens what it would without one
 		}
-		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, managerPushCollapseID(from, n.ID),
+		o := h.notifyDoneUnder(from, "assistant", n.DeviceID, n.Subtitle, n.SessionID, n.Title, n.Body, wants, pushburst.ManagerCollapseID(from, n.ID),
 			pushburst.RecordingID(n.RecordingID), policy)
 		out = &o
 	case assistantwire.NotifyDone:

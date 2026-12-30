@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/promptprofile"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -44,7 +45,7 @@ type stubTodoWrites interface {
 	UpdateTodoAgentSnapshot(context.Context, string, string, string, string) error
 	ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error)
 	CommitTodoAnswer(context.Context, string, []db.TodoDecisionRow, map[string]any, time.Time) (*db.TodoRow, []db.TodoDecisionRow, error)
-	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, error)
+	SetTodoDecisionSupersedes(context.Context, string, string, string, time.Time) (*db.TodoDecisionRow, time.Time, error)
 	ReportConcern(context.Context, db.TodoDecisionRow, string) (*db.TodoRow, bool, error)
 	SetTodoThread(context.Context, string, db.TodoThread, time.Time) error
 	ClearTodoThread(context.Context, string, time.Time) (bool, error)
@@ -171,13 +172,9 @@ func newExpiryFixture(t *testing.T, policy string, todos []db.TodoRow, sups []db
 	t.Helper()
 	ctx := context.Background()
 	mem := &platformtest.MemStore{}
-	off := false
-	if err := mem.PutSetting(ctx, "assistant", assistant.Settings{
-		MachineID:           "server",
-		Main:                "conv1",
-		OrchestrationPolicy: policy,
-		PromptDirect:        &off,
-	}); err != nil {
+	cfg := assistant.Settings{MachineID: "server", Main: "conv1", OrchestrationPolicy: policy}
+	cfg.Prompt.Turn(promptprofile.DirectKey, false)
+	if err := mem.PutSetting(ctx, "assistant", cfg); err != nil {
 		t.Fatal(err)
 	}
 	rawAsks, err := json.Marshal(asks)

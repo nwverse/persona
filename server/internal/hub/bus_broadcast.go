@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/hubhealth"
@@ -67,7 +68,7 @@ var managerMessageTypes = map[string]bool{
 // hubMessageTypes reserves hub-owned events even when an extension declares the same name.
 var hubMessageTypes = map[string]bool{
 	"hello": true, "client_hello_ack": true, "pong": true, "notify": true, "push_grading": true, "lock_test": true, "error": true,
-	"interaction": true, "interaction_resolved": true,
+	"interaction": true, "interaction_resolved": true, "alert_lease": true,
 	"counts":   true, // a manager's counts view as it told it (counts_view.go): only the hub relays it
 	"machines": true, "sessions": true, "sessions_delta": true, "sessions_list": true, "items": true, "revs": true,
 	"conversation_deleted": true,
@@ -162,7 +163,7 @@ func (h *Hub) deliverBroadcastGap(parent context.Context, from string, dropped i
 	var toClose []*client
 	h.bus.audience.broadcast.Lock()
 	h.mu.Lock()
-	h.events = newEventLog()
+	h.replay.Rotate(socketflow.NewStream(randomHex(8)))
 	targets := make([]*client, 0, len(h.clients))
 	for c := range h.clients {
 		targets = append(targets, c)

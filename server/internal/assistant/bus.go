@@ -255,6 +255,7 @@ func NewBusHub(o BusOptions) *BusHub {
 			b.sourceMu.Unlock()
 			if svc := b.service(); svc != nil {
 				svc.phoneKept.Reconnected() // the phones may have changed while the hub was away (#40169)
+				svc.invalidateDevicesList()
 			}
 			return func(event string, params json.RawMessage) {
 				// Credential revocation goes to both managers and can write to their stores.
@@ -294,7 +295,7 @@ func NewBusHub(o BusOptions) *BusHub {
 		OnWake: o.OnWake,
 	}
 	capabilities := []string{assistantwire.CapabilityConfigOwn, assistantwire.CapabilitySettingsCopy, assistantwire.CapabilityAgentSessionArchives,
-		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
+		assistantwire.CapabilityAgentSessionArchiveClose, assistantwire.CapabilityAgentSessionIdleArchive, assistantwire.CapabilityAgentSessionVisibility, assistantwire.CapabilityAgentNaming, assistantwire.CapabilityAgentAutoname, assistantwire.CapabilityMachinesOwn,
 		assistantwire.CapabilityMeetingAttendance, assistantwire.CapabilityMeetingConversation, assistantwire.CapabilityMeetingPhotos, assistantwire.CapabilityMeetingLiveView,
 		assistantwire.CapabilityMeetingHighlights, assistantwire.CapabilityMeetingNotes, assistantwire.CapabilityMeetingEcho, assistantwire.CapabilityMeetingTranscription, assistantwire.CapabilityMeetingSpeakers,
 		assistantwire.CapabilityExecutionPools, assistantwire.CapabilityEntityLinks, assistantwire.CapabilityExecutionPoolReserve, assistantwire.CapabilityAgentStartPlan,
@@ -668,13 +669,15 @@ func (b *BusHub) mergeHello(ctx context.Context, s *Service, h Hello, reconnect 
 		keep()
 		return h, changes
 	}
+	s.phoneKept.SetEventDriven(h.CacheInvalidationEvents)
+	s.devicesList.SetEventDriven(h.CacheInvalidationEvents)
 	if reconnect && b.keptConn == 0 {
 		s.prefs.profile.Invalidate(nil)
 	} else {
 		changes = s.prefs.profile.RefreshSources(ctx, oldInputs, newInputs, s.store, withProfileDigest, s.logf, func(record storedSettings) settings.SavedDefaults {
 			v := record.Value()
-			return settings.Saved(v.MachineID, v.Launcher, v.Notes, v.OutboundVoiceGate).
-				WithMain(v.Main, v.MainMachineID, v.Timezone).WithPreferences(v.MemoryDreaming, v.SupervisionBatchMinutes)
+			return settings.Saved(v.MachineID, v.Launcher, v.Notes, v.OutboundVoice).
+				WithMain(v.Main, v.MainMachineID, v.Zone.Name()).WithPreferences(v.MemoryDreaming, v.SupervisionBatchMinutes)
 		})
 	}
 	s.refreshToolVisibility(ctx, reconnect, changes.MCP(), keep)
@@ -767,6 +770,10 @@ func (b *BusHub) helloNow() Hello {
 	return h
 }
 
+func (b *BusHub) DefersNodeParams() bool {
+	return b != nil && (b.opts.Devices == nil || devicewire.DefersNodeParams(b.opts.Devices, nil))
+}
+
 func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if out, ok, err := b.localDeviceCall(ctx, p); ok { // the manager's own machines (devices.go)
 		return out, err
@@ -781,6 +788,10 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	method := assistantwire.DeviceMethod
 	if nodeproto.SupportsRetireCancel(p.Method) {
 		method = assistantwire.DeviceRetireMethod
+	}
+	var err error
+	if p.Params, err = devicewire.ResolveNodeParams(ctx, p.Method, p.Params); err != nil {
+		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
 	out, err := buswire.Call(ctx, b.client, method, p)
 	var re *rpc.Error
@@ -1129,6 +1140,8 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		return map[string]any{}, s.FeishuMenu(ctx, p)
+	case assistantwire.MethodFleetSessionLookup:
+		return handleBusRequest(ctx, assistantwire.FleetSessionLookupMethod, decode, s.fleetSessionLookup)
 	case assistantwire.MethodFleetAsk:
 		return handleBusRequest(ctx, assistantwire.FleetAskMethod, decode, func(ctx context.Context, p assistantwire.FleetAskParams) (proto.Resolution, error) {
 			return s.askHub(ctx, p.Interaction)
@@ -1199,6 +1212,9 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 	}
 	if d := b.opts.Devices; d != nil {
 		var commitEffort func()
+		projectTurnMemory := func(c context.Context, callMethod string, req, raw json.RawMessage) json.RawMessage {
+			return memoryapp.ProjectSessionReadTurnMemory(c, s.store(), func(cc context.Context) bool { return settings.BoolOn(s.settings(cc).MemoryTurnDisplay) }, s.logicalSessionRoot, callMethod, req, raw)
+		}
 		if method == devicewire.MethodCall || method == devicewire.MethodReadCall || method == devicewire.MethodRetireCall {
 			var p devicewire.NodeCall
 			if err := json.Unmarshal(params, &p); err != nil {
@@ -1279,35 +1295,28 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 					}
 				}
 			}
-			if out, handled, err := s.logicalCall(withLogicalTransport(pre, method, p), machine, p.Method, p.Params); handled {
+			finishRead := func(out json.RawMessage, err error, wrap func(context.Context, error) error) (json.RawMessage, error) {
 				if err != nil && p.Method == assistantwire.DeviceSessionItem {
 					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
-						return archived, nil
+						return projectTurnMemory(pre, p.Method, p.Params, archived), nil
 					}
 				}
-				if err == nil && highlightOn {
-					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+				if err == nil {
+					if highlightOn {
+						out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
+					}
+					if p.Method == DeviceSessionItems {
+						out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
+					}
+					out = projectTurnMemory(pre, p.Method, p.Params, out)
 				}
-				if err == nil && p.Method == DeviceSessionItems {
-					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
-				}
-				return out, managerhost.DispatchError(pre, err)
+				return out, wrap(pre, err)
+			}
+			if out, handled, err := s.logicalCall(withLogicalTransport(pre, method, p), machine, p.Method, p.Params); handled {
+				return finishRead(out, err, managerhost.DispatchError)
 			}
 			if out, handled, err := s.historyCall(pre, machine, p.Method, p.Params); handled {
-				if err != nil && p.Method == assistantwire.DeviceSessionItem {
-					if archived, ok := s.logicalHistory().ArchivedItem(pre, machine, p.Params, err); ok {
-						return archived, nil
-					}
-				}
-				if err == nil && highlightOn {
-					out = s.viewsComp().OverlayTimelineHighlights(pre, machine, highlightReq.SessionID, out)
-				}
-				if err == nil && p.Method == DeviceSessionItems {
-					out = s.logicalHistory().OverlayBranches(pre, machine, p.Params, out)
-					out = memoryapp.OverlayTurnMemoryInjections(pre, s.store(), settings.BoolOn(s.settings(pre).MemoryTurnDisplay), s.logicalSessionRoot(pre, memoryapp.SessionItemsID(p.Params)), p.Params, out)
-				}
-				return out, entryDeadline(pre, err)
+				return finishRead(out, err, entryDeadline)
 			}
 		}
 		if out, ok, err := d.Request(ctx, method, params); ok { // devices.* (devices.go)
@@ -1324,7 +1333,7 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 				var p devicewire.NodeCall
 				if json.Unmarshal(params, &p) == nil && p.Method == assistantwire.DeviceSessionItem {
 					if archived, found := s.logicalHistory().ArchivedItem(ctx, d.Canonical(p.MachineID), p.Params, err); found {
-						return archived, nil
+						return projectTurnMemory(ctx, p.Method, p.Params, archived), nil
 					}
 				}
 			}
@@ -1339,13 +1348,15 @@ func (b *BusHub) request(ctx context.Context, method string, params json.RawMess
 			}
 			if err == nil && (method == devicewire.MethodCall || method == devicewire.MethodReadCall) {
 				var p devicewire.NodeCall
-				if json.Unmarshal(params, &p) == nil && p.Method == DeviceSessionItems {
+				if json.Unmarshal(params, &p) == nil {
 					if raw, ok := out.(json.RawMessage); ok {
-						if hp, ok := views.ParseHighlightRequest(p.Params); ok {
-							raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+						if p.Method == DeviceSessionItems {
+							if hp, ok := views.ParseHighlightRequest(p.Params); ok {
+								raw = s.viewsComp().OverlayTimelineHighlights(ctx, d.Canonical(p.MachineID), hp.SessionID, raw)
+							}
+							raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
 						}
-						raw = s.logicalHistory().OverlayBranches(ctx, d.Canonical(p.MachineID), p.Params, raw)
-						out = memoryapp.OverlayTurnMemoryInjections(ctx, s.store(), settings.BoolOn(s.settings(ctx).MemoryTurnDisplay), s.logicalSessionRoot(ctx, memoryapp.SessionItemsID(p.Params)), p.Params, raw)
+						out = projectTurnMemory(ctx, p.Method, p.Params, raw)
 					}
 				}
 				out = s.logicalHistory().PlainRewindPreview(ctx, d.Canonical(p.MachineID), p, out)
@@ -1415,6 +1426,8 @@ func (b *BusHub) event(ctx context.Context, ev busEvent) error {
 			return err
 		}
 		if p.ID != "" {
+			s.phoneKept.Invalidate()
+			s.invalidateDevicesList()
 			s.keptMessages().CredentialRevoked(ctx, p.ID)
 			if b.opts.Devices != nil {
 				b.opts.Devices.Event(ev.name, ev.params)

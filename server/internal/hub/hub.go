@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/extterminal/socketflow"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/hubttft"
@@ -160,7 +161,7 @@ type Hub struct {
 
 	mu      sync.Mutex
 	clients map[*client]struct{}
-	events  *eventLog // what was broadcast lately, numbered (eventlog.go); guarded by mu
+	replay  socketflow.Replay // numbered broadcast log and deletion tombstones (eventlog.go); guarded by mu
 	// rings: the notify events kept for the devices without a push route while they have no ws_notify socket
 	// (notifyring.go); guarded by mu.
 	rings notifyRings
@@ -181,7 +182,7 @@ type Hub struct {
 	sessionCache        sessioncache.Cache
 	phoneTools          map[string]db.PhoneToolRegistration
 	clientOS            map[string]string // credential -> latest client_hello.os.name ("iOS", "iPadOS", …); guarded by mu
-	calls               map[string]chan proto.ToolResult
+	phoneReplies        socketflow.PhoneReplies
 	deviceRelayCalls    map[string]*deviceRelayPending
 	deviceRelaySeen     map[wireids.DeviceID]bool
 	deviceRelayByExt    map[string]int
@@ -221,8 +222,6 @@ type Hub struct {
 	langs      userLangs
 	apps       clientApps  // the apps' versions as they last said (client_apps.go)
 	deleted    deletedBook // conversations taken out of the apps' lists (deleted_sessions.go)
-
-	deletedConversationContent map[[2]string]bool // Manager/conversation transport tombstones; guarded by mu.
 
 	secret         secretState                         // secretkey.go
 	devtok         devTokens                           // device token lookups (devicetokens.go)
@@ -362,7 +361,7 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h := &Hub{
 		deployCtx: ctx,
 		shutdown:  budget, cfg: cfg, version: b.Version, build: b, logger: slot.Logger(),
-		byID: map[string]*Machine{}, clients: map[*client]struct{}{}, calls: map[string]chan proto.ToolResult{},
+		byID: map[string]*Machine{}, clients: map[*client]struct{}{},
 		slot: slot,
 	}
 	defer func() { h.flushTraffic(time.Now(), true) }()
@@ -454,10 +453,10 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push = newPusher(cfg.dir, h.store, h.logf)
 	h.push.quiesce = &h.quiesce
 	h.push.cardWrites = pushapp.NewCardWriter(database, h.push.writeGate(), h.logf)
-	h.push.revoked = h.isDeviceRevoked
+	h.push.revoked = h.devtok.devices.Revoked
 	h.push.web = newWebPusher(h.store, h.logf) // browsers' subscriptions and the VAPID key, in the hub's settings (#7459)
 	h.push.web.quiesce = &h.quiesce
-	h.push.web.revoked = h.isDeviceRevoked
+	h.push.web.revoked = h.devtok.devices.Revoked
 	h.push.web.drQuarantined = h.drQuarantined
 	h.push.traffic = h.recordTraffic
 	h.push.desktopOnline = h.desktopOnline
@@ -467,9 +466,12 @@ func runHub(ctx context.Context, b update.Build, cfg *Config, budget *shutdownBu
 	h.push.userLoc = h.userLocation
 	h.defaultOwnerForBroadcast(ctx) // whose time zone that is: read once now, for two seconds at most, afterwards only in the background (lastDefaultOwner)
 	h.push.attention = h.attentionMode
-	h.push.privateOnly = cfg.Security.PrivateNetworkOnly          // own APNs key only, sealed (push.go relayed, push_send.go)
-	h.push.devicesChanged = func() { go h.fleetClientsChanged() } // a phone that takes MCP forms by push (fleet_link.go)
-	h.push.onZeroAccepted = h.pushZeroAccepted                    // zero-acceptance alert push report to originating manager
+	h.push.privateOnly = cfg.Security.PrivateNetworkOnly // own APNs key only, sealed (push.go relayed, push_send.go)
+	h.push.devicesChanged = func() {
+		go h.fleetClientsChanged()
+		h.phoneToolsChanged()
+	} // a phone that takes MCP forms by push (fleet_link.go)
+	h.push.onZeroAccepted = h.pushZeroAccepted // zero-acceptance alert push report to originating manager
 	h.push.drQuarantined = h.drQuarantined
 	go h.projectReviewOwnerLoop(ctx)
 	go h.push.maintenanceLoop(ctx)
@@ -566,6 +568,7 @@ func (h *Hub) broadcastMachines() {
 	h.machineEventsMu.Unlock()
 	h.peerComponent().MeshTouch() // a member's record says which of its computers the center can reach through it
 	h.assistantUpdated()
+	h.devicesChanged()
 }
 
 // sessionsChanged sends the apps the machine's list as the hub has it (the manager's last, fleet_link.go).
@@ -675,14 +678,16 @@ func (h *Hub) writePhoneTools(registration db.PhoneToolRegistration) {
 		}
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	// Revoked while the rows were written: revoked() already cleared this device under h.mu, so it must not come back.
-	if registration.CredentialID != "" && h.isDeviceRevoked(registration.CredentialID) {
+	if registration.CredentialID != "" && h.devtok.devices.Revoked(registration.CredentialID) {
+		h.mu.Unlock()
 		return
 	}
 	registration.UpdatedAt = time.Now()
 	putEntry(&h.phoneTools, registration.DeviceID, registration)
 	taskcaps.DropReplacedRegistrations(h.phoneTools, registration)
+	h.mu.Unlock()
+	h.phoneToolsChanged()
 }
 
 // phoneToolList is the phones' tools, one of each name (the longest description wins): what the manager lists
@@ -755,7 +760,7 @@ func (h *Hub) activeIOSFallbackCreds(ctx context.Context, hints phoneDeviceHints
 		))
 	}
 	h.mu.Unlock()
-	records := phonefallback.CollectDeviceRecords(tokens, hasStore, time.Now(), h.isDeviceRevoked, clientOS, hints.appsOS, hints.pushPad, regs, connected)
+	records := phonefallback.CollectDeviceRecords(tokens, hasStore, time.Now(), h.devtok.devices.Revoked, clientOS, hints.appsOS, hints.pushPad, regs, connected)
 	return phonefallback.ActiveIOSFallbackCreds(records), true
 }
 
@@ -835,15 +840,8 @@ func (h *Hub) callPhoneWithWaitAutonomousV2(ctx context.Context, name string, ar
 	}
 	standIn := primary != "" && c.device != primary
 	id := randomHex(8)
-	ch := make(chan proto.ToolResult, 1)
-	h.mu.Lock()
-	h.calls[id] = ch
-	h.mu.Unlock()
-	defer func() {
-		h.mu.Lock()
-		delete(h.calls, id)
-		h.mu.Unlock()
-	}()
+	ch, finish := h.phoneReplies.Begin(id)
+	defer finish()
 	autoEligible := autonomous && phoneToolAutonomousEligible(name, args)
 	wireCall := map[string]any{"type": "tool_call", "call_id": id, "name": name, "args": args}
 	if autoEligible {
@@ -1036,18 +1034,6 @@ func (h *Hub) wakePhone(ctx context.Context, name, primary string) (*client, boo
 			h.logf("phone did not wake up for a tool call within 20 s")
 			return nil, true
 		case <-t.C:
-		}
-	}
-}
-
-func (h *Hub) toolResult(id string, r proto.ToolResult) {
-	h.mu.Lock()
-	ch := h.calls[id]
-	h.mu.Unlock()
-	if ch != nil {
-		select {
-		case ch <- r:
-		default:
 		}
 	}
 }
