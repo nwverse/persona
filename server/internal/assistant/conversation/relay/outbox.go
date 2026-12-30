@@ -13,15 +13,16 @@ import (
 //
 // The feature decides which entries still hold, how two become one and what may be taken back. An operation never lets it
 // change a message that is being sent, or one that may have arrived.
-type Outbox[M, R any] struct {
+type Outbox[M comparable, R any] struct {
 	mu     sync.Locker
 	queues Queues[M]
+	tries  *Attempts[M]
 	record Record[R]
 }
 
-// NewOutbox is the outbox of the feature that keeps record, in the state mu locks.
-func NewOutbox[M, R any](mu sync.Locker, queues Queues[M], record Record[R]) Outbox[M, R] {
-	return Outbox[M, R]{mu: mu, queues: queues, record: record}
+// NewOutbox is the outbox of the feature that keeps record, in the state mu locks with tries.
+func NewOutbox[M comparable, R any](mu sync.Locker, queues Queues[M], tries *Attempts[M], record Record[R]) Outbox[M, R] {
+	return Outbox[M, R]{mu: mu, queues: queues, tries: tries, record: record}
 }
 
 // Record lends the feature's saved record to an operation that needs it directly (EnqueueNoted).
@@ -50,13 +51,16 @@ type Queues[M any] interface {
 	Left(to string, gone ...M)
 }
 
-// locked runs do under the lock once the state is in memory.
+// locked runs do under the lock once the state is in memory. What is stuck and waits no more is forgotten before it, as another
+// writer may have taken it out, and after it.
 func (o Outbox[M, R]) locked(ctx context.Context, do func() error) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if !o.queues.Load(ctx) {
 		return ErrUnreadable
 	}
+	o.tries.forgetGone(o.queues.Lines())
+	defer func() { o.tries.forgetGone(o.queues.Lines()) }()
 	return do()
 }
 
@@ -130,6 +134,7 @@ func (o Outbox[M, R]) within(ctx context.Context, apply func() error) error {
 		if !o.queues.Load(ctx) {
 			return ErrUnreadable
 		}
+		o.tries.forgetGone(o.queues.Lines())
 		return apply()
 	}
 	return o.locked(ctx, apply)
@@ -284,7 +289,7 @@ func (o Outbox[M, R]) Reassign(ctx context.Context, w Taking[M, R]) (saved map[s
 // WithRecord stages an additional record in the same save as an outbox
 // change. The stage sees the final revision, including filtered moves.
 // On failure exchange restores the original queue and primary record.
-func WithRecord[M, R, T any](o Outbox[M, R], record Record[T], stage func(map[string]T)) Outbox[M, R] {
+func WithRecord[M comparable, R, T any](o Outbox[M, R], record Record[T], stage func(map[string]T)) Outbox[M, R] {
 	o.queues = notedQueues[M, T]{queueOps: o.queues, record: record, stage: stage}
 	return o
 }

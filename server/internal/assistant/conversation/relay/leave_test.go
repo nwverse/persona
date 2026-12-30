@@ -187,7 +187,7 @@ func TestTake(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			p := newPost(&mail{queues: filled(map[string][]note{"to": {{id: "a"}, {id: "b"}, {id: "c"}}})})
 			p.sending["to"], p.fault = tc.sending, tc.fault
-			if got := ids(tc.take(p.delivery(nil, nil), context.Background(), "to", picks)); got != tc.taken {
+			if got := ids(tc.take(p.delivery(&Attempts[note]{}, nil), context.Background(), "to", picks)); got != tc.taken {
 				t.Errorf("took %q, want %q", got, tc.taken)
 			}
 			if got, stored := ids(p.now.queues["to"].queue), ids(p.disk.queues["to"].queue); got != tc.memory || stored != tc.stored || p.later != tc.later {
@@ -196,7 +196,7 @@ func TestTake(t *testing.T) {
 		})
 	}
 	p := newPost(two())
-	if p.unread = true; p.delivery(nil, nil).Take(context.Background(), "a", picks) != nil {
+	if p.unread = true; p.delivery(&Attempts[note]{}, nil).Take(context.Background(), "a", picks) != nil {
 		t.Error("took from a queue nobody could read")
 	}
 }
@@ -204,10 +204,10 @@ func TestTake(t *testing.T) {
 func TestPutBack(t *testing.T) {
 	p := newPost(&mail{queues: filled(map[string][]note{"to": {{id: "b"}}})})
 	same := func(a, b note) bool { return a.id == b.id }
-	if !p.delivery(nil, nil).PutBack(context.Background(), "to", []note{{id: "a"}, {id: "b"}, {id: "a"}}, same) || ids(p.disk.queues["to"].queue) != "b a" {
+	if !p.delivery(&Attempts[note]{}, nil).PutBack(context.Background(), "to", []note{{id: "a"}, {id: "b"}, {id: "a"}}, same) || ids(p.disk.queues["to"].queue) != "b a" {
 		t.Fatalf("stored %q", p.disk)
 	}
-	if p.delivery(nil, nil).PutBack(context.Background(), "to", []note{{id: "a"}}, same) || p.saves != 1 {
+	if p.delivery(&Attempts[note]{}, nil).PutBack(context.Background(), "to", []note{{id: "a"}}, same) || p.saves != 1 {
 		t.Fatalf("put back twice: %q, %d saves", p.disk, p.saves)
 	}
 }

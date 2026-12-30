@@ -106,7 +106,7 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 	to := w.To()
 	ctx, cancel := context.WithTimeout(context.Background(), reloadWithin)
 	defer cancel()
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		d.sending.GiveUp(to, d.clock())
 		h.Again(d.gap)
 		return Settled{}, false
@@ -135,7 +135,7 @@ func (d Delivery[M, S]) Settle(o Outcome[M], w Waiting[M], shelf Shelf[M, S], fr
 		if left {
 			h.Retired(d.clock())
 		} else if o.told && hasID(queueOf(shelf), id, from.ID) {
-			setIn(&d.tries.stuck, to, id, true)
+			setIn(&d.tries.stuck, to, id, from.ID)
 		}
 		again, look = ResaveAfter, err != nil || s.moved
 	} else {

@@ -46,7 +46,7 @@ func CommitRoute[M any](ctx context.Context, mu sync.Locker, queues Queues[M], c
 // Drop removes every message match selects from one receiver's queue and saves the queue best effort: the removal
 // holds in this process when the save fails and is saved later. Unlike Outbox.Withdraw it does not mark a message that
 // is being sent; a feature that drops a head the sender already read rechecks that head under the lock before sending.
-func Drop[M any](ctx context.Context, mu sync.Locker, queues Queues[M], to string, match func(M) bool) {
+func Drop[M comparable](ctx context.Context, mu sync.Locker, queues Queues[M], tries *Attempts[M], to string, match func(M) bool) {
 	mu.Lock()
 	defer mu.Unlock()
 	if !queues.Load(ctx) {
@@ -60,5 +60,6 @@ func Drop[M any](ctx context.Context, mu sync.Locker, queues Queues[M], to strin
 	next := maps.Clone(all)
 	Put(&next, to, kept)
 	setAll(queues, next)
+	tries.forgetGone(queues.Lines())
 	queues.SaveSoon()
 }

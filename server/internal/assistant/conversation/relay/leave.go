@@ -80,7 +80,7 @@ func Note[M any](queue []M, was, now M, same func(a, b M) bool) bool {
 // this process also when the save fails, which is saved later.
 func (d Delivery[M, S]) Take(ctx context.Context, to string, pick func(M) bool) []M {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	defer d.unlock()
 	before, taken, next := d.pick(ctx, to, false, pick)
 	if len(taken) > 0 {
 		install(d.queues, before, to, next)
@@ -93,7 +93,7 @@ func (d Delivery[M, S]) Take(ctx context.Context, to string, pick func(M) bool) 
 // goes while the head is being sent: together they would overtake it.
 func (d Delivery[M, S]) TakeSaved(ctx context.Context, to string, pick func(M) bool) []M {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	defer d.unlock()
 	before, taken, next := d.pick(ctx, to, true, pick)
 	if len(taken) == 0 {
 		return nil
@@ -115,7 +115,7 @@ func (d Delivery[M, S]) Look(ctx context.Context, to string, pick func(M) bool) 
 }
 
 func (d Delivery[M, S]) pick(ctx context.Context, to string, together bool, pick func(M) bool) (queues map[string][]M, taken, kept []M) {
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		return nil, nil, nil
 	}
 	queues = all(d.queues)
@@ -144,7 +144,7 @@ func install[M any](to Queues[M], queues map[string][]M, receiver string, queue 
 func (d Delivery[M, S]) PutBack(ctx context.Context, to string, msgs []M, same func(a, b M) bool) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		return false
 	}
 	added := appendNew(d.queues, to, msgs, same)

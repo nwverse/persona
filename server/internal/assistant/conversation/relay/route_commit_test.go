@@ -85,7 +85,7 @@ func TestCommitRouteUnreadable(t *testing.T) {
 
 func TestDropRemovesMatchesBestEffort(t *testing.T) {
 	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "keep"}, {id: "gone"}, {id: "also"}}})})
-	Drop(context.Background(), p, p, "a", func(n note) bool { return n.id == "gone" })
+	Drop(context.Background(), p, p, &Attempts[note]{}, "a", func(n note) bool { return n.id == "gone" })
 	p.want(t, "a:keep() a:also()", "a:keep() a:also()")
 	if p.later != 0 {
 		t.Fatal("a successful best-effort save scheduled a later write")
@@ -95,7 +95,7 @@ func TestDropRemovesMatchesBestEffort(t *testing.T) {
 func TestDropSaveFailureKeepsInMemoryAndSchedulesLater(t *testing.T) {
 	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "gone"}, {id: "keep"}}})})
 	p.fault = refused
-	Drop(context.Background(), p, p, "a", func(n note) bool { return n.id == "gone" })
+	Drop(context.Background(), p, p, &Attempts[note]{}, "a", func(n note) bool { return n.id == "gone" })
 	if got := p.now.String(); got != "a:keep()" {
 		t.Fatalf("in memory %q", got)
 	}
@@ -120,7 +120,7 @@ func TestCommitRouteLeavesSendingHeadUntouched(t *testing.T) {
 
 func TestDropNoMatchWritesNothing(t *testing.T) {
 	p := newPost(&mail{queues: filled(map[string][]note{"a": {{id: "keep"}}})})
-	Drop(context.Background(), p, p, "a", func(n note) bool { return false })
+	Drop(context.Background(), p, p, &Attempts[note]{}, "a", func(n note) bool { return false })
 	if p.saves != 0 || p.later != 0 {
 		t.Fatalf("saves=%d later=%d", p.saves, p.later)
 	}

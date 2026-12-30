@@ -92,7 +92,7 @@
 (*Service).reportRelayRefused: mu setup # held: when the owner is told of a refusal again
 (*Service).reserveBackgroundRetirement: mu # supervision: reserves a background supervisor that is being replaced
 (*Service).resumeUpdates: refusals # held: the owner resumes after a refusal
-(*Service).retireInlineApprovalResult: mu # state: the grant book's lock is held around the relay's
+(*Service).retireInlineApprovalResult: mu tries # state: the grant book's lock is held around the relay's
 (*Service).saveRelayLaterSendLocked: LaterSends loaded st # quiet: saves a reservation
 (*Service).scheduleQueuedRetry: mu tries # held: the timer after a receiver was missed
 (*Service).scheduleRelayRetryLocked: loaded mu retry # state: the later save after a failed one
@@ -178,4 +178,4 @@ mergeRelayStateDelta: CardWakes ConsumedConclusions DeploymentFailures Fanout Ha
 newA2AHopPorts: Hops Queue a2aSent external mu ownerTurns roundsFrom st # limits: answers a2ahop's questions about hops, windows and turns
 normalizeRelayStateMaps: Hops LegacyBackground Queue Spawned SupervisePending # state: makes the maps of a state just loaded
 registerHandoverParticipants: a2aSent mu ownerNoticeAnnounced ownerTurns quoted roundsFrom sent tries woke # process: hands the windows, turns and tries to the next manager
-relayOutbox: mu st # state: lends the state and its lock to relay.Outbox
+relayOutbox: mu st tries # state: lends the state and its lock to relay.Outbox

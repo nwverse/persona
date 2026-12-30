@@ -123,7 +123,9 @@ func (p *post) SaveSoon() error {
 	return err
 }
 
-func (p *post) outbox() Outbox[note, string] { return NewOutbox(p, Queues[note](p), Record[string](p)) }
+func (p *post) outbox() Outbox[note, string] {
+	return NewOutbox(p, Queues[note](p), &Attempts[note]{}, Record[string](p))
+}
 
 // box is one receiver of post, as Book and Stock.
 type box struct {

@@ -261,7 +261,7 @@ func TestStuck(t *testing.T) {
 	if s.settle(c, leaves.Told()); s.out().Stuck("a", "one") {
 		t.Fatal("remembers a message that is not in the queue")
 	}
-	set(&s.tries.stuck, "a", map[string]bool{"one": true})
+	setIn(&s.tries.stuck, "a", "one", c.ID)
 	if s.tries.Cleared("a", false); !s.out().Stuck("a", "one") {
 		t.Fatal("forgot it while the queue has messages")
 	}

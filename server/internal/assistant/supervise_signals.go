@@ -700,7 +700,7 @@ func relayOutbox[R any](s *Service, in func(*relayState) *map[string]R, candidat
 	if len(candidate) > 0 {
 		st = candidate[0]
 	}
-	return relay.NewOutbox(&s.relays.mu, relayQueues{s}, relayRecord[R]{st, in})
+	return relay.NewOutbox(&s.relays.mu, relayQueues{s}, &s.relays.tries, relayRecord[R]{st, in})
 }
 
 // relayRecord is what one feature has saved in st beside the queues (relay.Record).

@@ -19,7 +19,8 @@
 //
 // Whoever is told what came of a message that leaves is told at the try that decided so, also when its removal could not be
 // saved. Attempts knows a message that was told of or delivered and could not leave (Stuck), so that the next try does not
-// tell it again. One that was to leave without a word is not among them.
+// tell it again. One that was to leave without a word is not among them. It forgets the message once it is out of the queue by
+// any way: one put back, or queued again under its ID, is told of like a new one.
 //
 // Two operations move quiet messages, kept for a receiver without waking it, into its queue, and they fail differently:
 //

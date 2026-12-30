@@ -265,3 +265,61 @@ func TestRefusalNobodyHeard(t *testing.T) {
 		}
 	})
 }
+
+// A chat reply was delivered and only its removal was not saved. The owner turns chat replies off, which takes it out, and
+// on again. The same message waits once more and is refused: the owner is told, as nobody heard of this one.
+func TestSameMessageAgainIsNews(t *testing.T) {
+	needsRunner(t)
+	layouts(t, func(t *testing.T) {
+		r := newRig(t)
+		at := r.clock.Now().UTC().Add(-time.Minute)
+		reply := map[string]any{"due": at, "tool": "chat_reply", "from": mark, "text": mark, "at": at, "queued_at": at}
+		other := map[string]any{"due": at.Add(12 * time.Hour), "tool": "conversation_send", "from": "conv_main", "text": "later", "at": at, "queued_at": at}
+		if key := queueKey("side"); key != relayKey {
+			r.seed(key, map[string]any{"queue": []any{reply, other}})
+		} else {
+			r.seed(key, map[string]any{"queue": map[string]any{"side": []any{reply, other}}})
+		}
+		replies := func(on bool) {
+			r.seed("assistant", map[string]any{"machine_id": "server", "main": "conv_main", "chat_reply_relay": on})
+		}
+		replies(true)
+		waits := func(value any) bool { raw, _ := json.Marshal(value); return strings.Contains(string(raw), mark) }
+		var off atomic.Bool
+		r.hook = r.failSave(kind{to: "side"}, saveRefused, func(value any) bool { return !off.Load() && r.node.arrived("side", mark) > 0 && !waits(value) })
+		r.start().run()
+		r.free("side")
+		r.waitFor("the removal to be refused", func() bool { return r.failed.Load() > 0 })
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			res := r.p.svc.Tool(t.Context(), assistant.ToolCall{MachineID: "server", SessionID: "side", Name: "persona_settings",
+				Arguments: json.RawMessage(`{"action":"set","key":"assistant.chat_reply_relay","value":false}`)})
+			t.Logf("UNLEFT off: %.200s", res.Content[0].Text)
+		}()
+		if _, err := r.p.svc.Action(t.Context(), assistant.Action{Op: "answer", InteractionID: r.pending("persona_settings").ID, Answer: json.RawMessage(`{"allow":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+		<-done
+		off.Store(true)
+		r.waitFor("the chat reply to be taken out", func() bool { r.pass(3 * time.Second); return !waits(r.queued("side")) })
+		if len(r.queued("side")) != 1 {
+			t.Fatalf("%d wait, want the other one", len(r.queued("side")))
+		}
+		replies(true)
+		r.p.svc.ProfileChanged(t.Context())
+		var sends atomic.Int64
+		r.refuses("side", "archived", &sends)
+		r.quiet()
+		before := r.pushed() // of the card for the setting
+		if _, err := r.p.svc.QueueWake(t.Context(), "side", mark, "", "chat_reply", "", mark, at); err != nil {
+			t.Fatal(err)
+		}
+		r.free("side")
+		r.waitFor("the message to be refused and gone", func() bool { r.pass(3 * time.Second); return sends.Load() > 0 && !waits(r.queued("side")) })
+		r.quiet()
+		if told := r.pushed() - before; told != 1 {
+			t.Fatalf("the owner was told %d times that it was refused, want once", told)
+		}
+	})
+}

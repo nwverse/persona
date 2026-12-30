@@ -14,8 +14,8 @@ import (
 // when the save fails, which is saved later. ok is false when the state cannot be read.
 func (d Delivery[M, S]) Discard(ctx context.Context, pick func(to string, msg M) bool) (changed, ok bool) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	defer d.unlock()
+	if !d.load(ctx) {
 		return false, false
 	}
 	next := maps.Clone(all(d.queues))
@@ -60,8 +60,8 @@ func (d Delivery[M, S]) Amend(ctx context.Context, to string, over func(at int, 
 
 func (d Delivery[M, S]) rewrite(ctx context.Context, to string, over func(at int, msg M) (next M, found, changed bool)) (found, known bool) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	defer d.unlock()
+	if !d.load(ctx) {
 		return false, false
 	}
 	for i, msg := range d.queues.Lines().of(to) {
@@ -102,7 +102,7 @@ func (d Delivery[M, S]) Going(to string) (msg M, ok bool) {
 func (d Delivery[M, S]) Mark(ctx context.Context, mark func(to string, msg M, at, of int) (M, bool)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		return false
 	}
 	before, marked := all(d.queues), false
@@ -187,8 +187,8 @@ type Placing[M any] interface {
 // Place puts a message where p says in to's queue, which is saved soon.
 func (d Delivery[M, S]) Place(ctx context.Context, to string, p Placing[M]) error {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	defer d.unlock()
+	if !d.load(ctx) {
 		return ErrUnreadable
 	}
 	msg, instead, err := p.Place(d.queues.Lines().Of(to), d.queues.Sending(to))
@@ -222,7 +222,7 @@ func MovedTo[M any](to string, msg M) Moved[M] { return Moved[M]{to: to, msg: ms
 func (d Delivery[M, S]) Vacate(ctx context.Context, to string, refs RefCounts, look func(queue []M, sending bool)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	if !d.load(ctx) {
 		return false
 	}
 	refs.AddLocked(to)
@@ -235,7 +235,7 @@ func (d Delivery[M, S]) Vacate(ctx context.Context, to string, refs RefCounts, l
 // being sent. The change holds in this process also when the save fails, and is saved later. done hears the end of it.
 func (d Delivery[M, S]) Clear(from string, ready func() bool, where func(queue []M, sending bool) (stays []M, moved []Moved[M]), done func()) bool {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	defer d.unlock()
 	if !ready() {
 		return false
 	}
@@ -258,7 +258,7 @@ func (d Delivery[M, S]) Clear(from string, ready func() bool, where func(queue [
 func (d Delivery[M, S]) Listed(ctx context.Context, seen func() (changed bool)) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	loaded := d.queues.Load(ctx)
+	loaded := d.load(ctx)
 	waits := loaded && len(*d.queues.Lines()) > 0
 	if seen() {
 		d.queues.SaveSoon()
@@ -284,7 +284,7 @@ type Holds[M any] interface {
 func (d Delivery[M, S]) Resume(ctx context.Context, to string, h Holds[M]) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	loaded := (to != "" || d.queues.Loaded()) && d.queues.Load(ctx)
+	loaded := (to != "" || d.queues.Loaded()) && d.load(ctx)
 	next, due := map[string][]M{}, []string(nil)
 	if loaded {
 		next = maps.Clone(all(d.queues))

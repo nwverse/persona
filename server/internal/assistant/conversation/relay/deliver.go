@@ -29,6 +29,22 @@ func (d Delivery[M, S]) Every(gap time.Duration) Delivery[M, S] { d.gap = gap; r
 // Within has a message that waited for most go in before any newer one but the owner's, or one somebody waits for.
 func (d Delivery[M, S]) Within(most time.Duration) Delivery[M, S] { d.max = most; return d }
 
+// load is Queues.Load, and takes in what another writer took out (Attempts.forgetGone).
+func (d Delivery[M, S]) load(ctx context.Context) bool {
+	if !d.queues.Load(ctx) {
+		return false
+	}
+	d.tries.forgetGone(d.queues.Lines())
+	return true
+}
+
+// unlock ends an operation that can take a message out. The queues are by now as they stay: a save that failed has put back
+// what it is to put back.
+func (d Delivery[M, S]) unlock() {
+	d.tries.forgetGone(d.queues.Lines())
+	d.mu.Unlock()
+}
+
 // Waiting is what a feature knows of the messages that wait for one receiver.
 type Waiting[M any] interface {
 	To() string
@@ -93,7 +109,7 @@ func (t Turn) Wait() time.Duration { return t.wait }
 func (d Delivery[M, S]) Round(ctx context.Context, seen func(now time.Time), rows []Row[M]) []Turn {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) || len(*d.queues.Lines()) == 0 {
+	if !d.load(ctx) || len(*d.queues.Lines()) == 0 {
 		return nil
 	}
 	now := d.clock()
@@ -196,11 +212,13 @@ func (d Delivery[M, S]) Gone(id string, most int) bool {
 }
 
 // Stuck reports whether an earlier try of message id was told of or delivered it (Outcome.Told), and it is still in to's queue
-// because its removal was not saved. One that was to leave without a word is not stuck: what comes of it next is news.
+// because its removal was not saved. One that was to leave without a word is not stuck: what comes of it next is news. So is
+// one that left another way and waits again under its ID. When another writer took it out, that is seen the next time a
+// Delivery or an Outbox reads the queues; a Receiver that puts it back before that finds it stuck still.
 func (d Delivery[M, S]) Stuck(to, id string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return d.tries.stuck[to][id]
+	return d.tries.stuck[to][id] != nil
 }
 
 // NoteDoubt, Doubted and Settled are those of Attempts for a sender, which does not hold the lock.
@@ -224,7 +242,7 @@ func (d Delivery[M, S]) Settled(id string) {
 func (d Delivery[M, S]) Woken(ctx context.Context, to string) bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) || len(d.queues.Lines().of(to)) == 0 {
+	if !d.load(ctx) || len(d.queues.Lines().of(to)) == 0 {
 		return false
 	}
 	d.tries.Woken(to)
@@ -255,8 +273,8 @@ type Sweeping[M any] interface {
 // were taken out or moved, which is saved soon, and false when the state could not be read.
 func (d Delivery[M, S]) Sweep(ctx context.Context, now time.Time, s Sweeping[M]) (due []string, changed, ok bool) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	if !d.queues.Load(ctx) {
+	defer d.unlock()
+	if !d.load(ctx) {
 		return nil, false, false
 	}
 	moved, changed := sift(d.queues, s.Stays)
