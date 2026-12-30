@@ -4,6 +4,7 @@ import persona.core.designsystem.dense
 import persona.core.designsystem.text
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -721,35 +722,15 @@ internal fun InteractionForm(
                 CardToReadNote(interaction, onStop = onStop, stopping = stopping)
             }
         } else {
-            // Footer first: the action buttons are measured at their full height before the body takes what is left, so
-            // they are never sliced below their touch height on a narrow or short card; past that the footer scrolls.
-            // A focused field in the body (a question's other answer) keeps its room instead: only the constraints change,
-            // never the slots, so the field stays attached and focused while the keyboard resizes the card.
-            var bodyFocused by remember { mutableStateOf(false) }
-            InteractionSplitLayout(
+            InteractionFormSplitContent(
                 full = full,
-                minBodyHeight = if (scrollableOptionActions) Tokens.Size.box80 else Tokens.Space.xl,
-                // One full 48dp button row under the pinned divider (its gap scrolls with the actions), or #23179's
-                // 150dp for inline input, whenever the card has that much room at all.
-                footerFloor = if (inputActions) Tokens.Size.box150 else Tokens.MinTouch.android + Tokens.Space.xs,
-                // Squeezed past that (a raised keyboard over a short card), the request still shows a line of its body
-                // while the buttons scroll in place; inline input keeps #23179's footer-first floor untouched.
-                minVisibleBody = if (inputActions) Tokens.Space.flush else Tokens.Space.l,
-                bodyFirst = bodyFocused,
+                scrollableOptionActions = scrollableOptionActions,
+                inputActions = inputActions,
+                scroll = scroll,
+                actionsScroll = actionsScroll,
                 modifier = Modifier.weight(1f, fill = full),
-                body = {
-                    Column(Modifier.fillMaxWidth().onFocusChanged { bodyFocused = it.hasFocus }.verticalScroll(scroll)
-                        .testTag("interaction-card-body")) { content() }
-                },
-                footer = {
-                    Column(Modifier.fillMaxWidth().testTag("interaction-card-actions")) {
-                        JDivider()
-                        Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
-                            Spacer(Modifier.height(Tokens.Space.xs))
-                            actions()
-                        }
-                    }
-                },
+                content = content,
+                actions = actions,
             )
         }
         val interruptAction = onInterrupt?.takeIf {
@@ -763,6 +744,49 @@ internal fun InteractionForm(
         )
     }
     if (terminalHelp) TerminalHelpDialog { terminalHelp = false }
+}
+
+@Composable
+private fun InteractionFormSplitContent(
+    full: Boolean,
+    scrollableOptionActions: Boolean,
+    inputActions: Boolean,
+    scroll: ScrollState,
+    actionsScroll: ScrollState,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+    actions: @Composable () -> Unit,
+) {
+    // Footer first: the action buttons are measured at their full height before the body takes what is left, so
+    // they are never sliced below their touch height on a narrow or short card; past that the footer scrolls.
+    // A focused field in the body (a question's other answer) keeps its room instead: only the constraints change,
+    // never the slots, so the field stays attached and focused while the keyboard resizes the card.
+    var bodyFocused by remember { mutableStateOf(false) }
+    InteractionSplitLayout(
+        full = full,
+        minBodyHeight = if (scrollableOptionActions) Tokens.Size.box80 else Tokens.Space.xl,
+        // One full 48dp button row under the pinned divider (its gap scrolls with the actions), or #23179's
+        // 150dp for inline input, whenever the card has that much room at all.
+        footerFloor = if (inputActions) Tokens.Size.box150 else Tokens.MinTouch.android + Tokens.Space.xs,
+        // Squeezed past that (a raised keyboard over a short card), the request still shows a line of its body
+        // while the buttons scroll in place; inline input keeps #23179's footer-first floor untouched.
+        minVisibleBody = if (inputActions) Tokens.Space.flush else Tokens.Space.l,
+        bodyFirst = bodyFocused,
+        modifier = modifier,
+        body = {
+            Column(Modifier.fillMaxWidth().onFocusChanged { bodyFocused = it.hasFocus }.verticalScroll(scroll)
+                .testTag("interaction-card-body")) { content() }
+        },
+        footer = {
+            Column(Modifier.fillMaxWidth().testTag("interaction-card-actions")) {
+                JDivider()
+                Column(Modifier.fillMaxWidth().verticalScroll(actionsScroll)) {
+                    Spacer(Modifier.height(Tokens.Space.xs))
+                    actions()
+                }
+            }
+        },
+    )
 }
 
 @Composable
