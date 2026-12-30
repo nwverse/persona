@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, writeFile, rename } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, rename, readdir, rm } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -17,21 +17,48 @@ export function transcript(messages) {
   }).join('\n') + '\n'
 }
 
-// A private home per project keeps official cursors and hook caches out of real agents.
-export async function official({ data, endpoint, project, conversation, trial, model }) {
-  const bankId = 'persona-trial-' + trial + '-' + hash(project)
-  const cwd = join(data, bankId)
+const bank = trial => 'persona-trial-' + trial
+const tag = project => project ? 'project:' + hash(project) : 'owner:main'
+
+// A missing inventory row can mean an offline machine. Only explicit revocations
+// or an empty verified snapshot authorize deletion of our own trial documents.
+export async function prune({ data, trial, endpoint }, projects, forgotten, conversations = []) {
+  const root = join(data, bank(trial), 'writes')
+  const keep = projects.map(hash)
+  const ids = forgotten.map(hash)
+  const bindings = new Map(Array.from(conversations, ([id, c]) => [hash(id), hash(c.project || '')]))
+  const folders = await readdir(root, { withFileTypes: true }).catch(err => {
+    if (err.code === 'ENOENT') return []
+    throw err
+  })
+  for (const folder of folders) {
+    const [scope, id] = folder.name.split('-')
+    if (!folder.isDirectory() || !/^[a-f0-9]{24}-[a-f0-9]{24}$/.test(folder.name) ||
+        (keep.includes(scope) && !ids.includes(id) && (!bindings.has(id) || bindings.get(id) === scope))) continue
+    const doc = encodeURIComponent('conversation:' + id)
+    const res = await fetch(endpoint + '/v1/default/banks/' + bank(trial) + '/documents/' + doc,
+      { method: 'DELETE', redirect: 'error', signal: AbortSignal.timeout(5000) })
+    if (!res.ok && res.status !== 404) throw Error('Document removal failed')
+    await rm(join(root, folder.name), { recursive: true, force: true })
+  }
+}
+
+export async function official({ data, endpoint, project, conversation, trial, model, read }) {
+  const bankId = bank(trial)
   const session_id = hash(conversation)
+  const writing = project !== undefined
+  const cwd = writing ? join(data, bankId, 'writes', hash(project) + '-' + session_id)
+    : join(data, bankId, 'reads', hash(JSON.stringify(read)))
   const transcript_path = join(cwd, session_id + '.jsonl')
   const env = {
     HOME: cwd, TMPDIR: cwd, PATH: '/usr/local/bin:/usr/bin:/bin',
     HINDSIGHT_CONFIG: join(cwd, 'config.json'),
   }
-  const tags = ['project:' + hash(project)]
   await mkdir(cwd, { recursive: true, mode: 0o700 })
   await writeFile(env.HINDSIGHT_CONFIG, JSON.stringify({
-    serverMode: 'self-hosted', apiUrl: endpoint, bankId, retainTags: tags,
-    sessionContext: model ? ['mental_model:' + model] : [], autoInject: 'recall', autoInjectEveryTurns: 1,
+    serverMode: 'self-hosted', apiUrl: endpoint, bankId, retainTags: writing ? [tag(project)] : [],
+    recallTags: read.map(tag), recallTagsMatch: 'any_strict',
+    sessionContext: model && read.includes('') ? ['mental_model:' + model] : [], autoInject: 'recall', autoInjectEveryTurns: 1,
     recallOptions: { types: ['world', 'experience', 'observation'] },
     manageBankConfig: false, sessionsApi: false, gitIngest: 'none', autoSeed: false,
     autoUpdate: false, codebaseSurvey: false, writeTools: false, reflectBudget: 'low',

@@ -11,32 +11,30 @@ The harness must grant the declared permissions. The default configuration does 
 
 For one trial, set `enabled` to true, `endpoint` to an HTTP origin on numeric IPv4
 loopback with an explicit port, and `trial` to 14 fresh lowercase hex digits.
-Bind `shared_project` and `owner_conversation` to a verified non-personal project
-and its single-owner leader conversation. Set `since` to the RFC 3339 start of the
-authorized history. Use a fresh trial and directory if the authorization changes.
-The bank name is `persona-trial-<trial>-<project digest>`. The project digest is
-the first 24 hexadecimal characters of the SHA-256 hash of the UTF-8 slug.
-Keep each bank exclusive to its authorized project. Reads cover all sources in
-that bank, including separately retained rule documents. For a primary engine,
-use the trial ID as the dataset and allow scoped query sharing.
-The optional `model` names an existing mental model for official session context.
+Set `since` to the RFC 3339 start of authorized history. Put only approved
+non-personal project slugs in `allowed_projects`. An empty list selects only the
+owner's main conversation. Keep the trial bank (`persona-trial-<trial>`) and
+data directory exclusive to one installation. The trial ID is the v2 dataset.
+Use a fresh trial when moving from the previous single-conversation prototype.
 
-- Every minute, check the bound conversation including archived history. On change,
-  read all pages and pass the transcript to the official Stop hook. Only user messages
-  verified by the host as direct owner input are included, alongside assistant replies.
-  If the host clips text, the available text is retained. The hook owns append,
-  retries on replay and deduplication. The stable ID follows the logical conversation.
-  A hook acknowledgement only confirms submission. Server-side failures after
-  submission can require another snapshot or restart.
-- Scoped owner-leader calls to `memory.entries` use the prompt hook with a query
-  and the session-start hook without one. The host decides when to request and
-  display entries. Static prompt sections cannot load dynamic content.
-- The read tool `hindsightmemory_reflect` forwards the bound conversation's query
-  to the official MCP server. No agent runtime installation is needed.
-
-The host list omits participant counts and personal-project flags. The explicit
-binding is a trusted input. It cannot detect a subsequent audience change with
-unchanged identifiers. Revoke access before sharing a conversation. The message
-API excludes tool-result answers and notices. The adapter cannot recover them.
-Transcripts and official caches remain in the private trial directory.
-This experiment does not replace standing instructions or migrate existing memory.
+- Every minute the extension scans user-origin conversations, including archives.
+  It skips spaces and unlisted projects. For updated conversations it reads every
+  page of `assistant.messages`. Only verified direct owner messages and assistant
+  replies are sent. Available text passes through unchanged, including any clipped
+  text. The host does not expose participant counts. Replies may quote other people.
+- The official Stop hook tracks each logical conversation. It appends new turns or
+  replaces the same document when an updated snapshot loses or changes a turn.
+  Submission is asynchronous. An unchanged host timestamp can delay a correction.
+- The prompt hook and the MCP reflect tool use strict project tags in one bank.
+  Owner reads include the main conversation and all approved projects. Only the
+  owner can load the optional opening mental model (`model`). Worker lookups
+  require a v2 shared request for one authenticated project. The host separately
+  verifies source grants and can reject results without a verified source.
+- Removing a project from the list revokes reads and schedules its local trial
+  documents for deletion on sync. Add a removed conversation ID to
+  `forget_conversations` to delete and exclude it. Missing list rows can indicate
+  an offline machine, so disappearance alone never triggers deletion. Keep the
+  private data directory until cleanup finishes. The extension uses the official
+  document deletion API and removes its local write directory. Check outstanding
+  asynchronous writes before assuming erasure. Separate caches and backups are
+  outside this operation.

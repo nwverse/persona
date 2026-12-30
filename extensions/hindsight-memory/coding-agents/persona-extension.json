@@ -3,7 +3,7 @@
   "id": "hindsight-memory",
   "name": "Hindsight Coding Agents",
   "version": "0.1.0",
-  "description": "Try official Hindsight hooks for one explicitly selected project conversation.",
+  "description": "Try official Hindsight hooks for your main conversation and selected projects.",
   "publisher": "nwverse",
   "engines": {"extension_protocol": 1},
   "runtime": {"command": "main.mjs"},
@@ -15,8 +15,8 @@
       "enabled": {"type": "boolean", "default": false, "title": "Enable isolated replay"},
       "endpoint": {"type": "string", "format": "uri", "title": "Local Hindsight endpoint"},
       "trial": {"type": "string", "title": "Isolated trial ID"},
-      "shared_project": {"type": "string", "title": "Shared project slug"},
-      "owner_conversation": {"type": "string", "title": "Single-owner conversation ID"},
+      "allowed_projects": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "default": [], "title": "Allowed project IDs", "description": "Include only these projects and your main conversation."},
+      "forget_conversations": {"type": "array", "items": {"type": "string"}, "uniqueItems": true, "default": [], "title": "Conversation IDs to remove and exclude"},
       "since": {"type": "string", "title": "Start time for authorized history"},
       "model": {"type": "string", "title": "Opening mental model ID"}
     }

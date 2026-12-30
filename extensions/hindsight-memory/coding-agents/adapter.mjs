@@ -1,74 +1,97 @@
-import { official } from './official.mjs'
+import { official, prune } from './official.mjs'
 
-export function adapter(config, hub, data, open = official) {
-  const { enabled, trial, endpoint, shared_project: project, owner_conversation: conversation, since } = config
-  if (enabled !== true || !data || !project || !conversation || !Number.isFinite(Date.parse(since)) ||
+export function adapter(config, hub, data, open = official, cleanup = prune) {
+  const { enabled, trial, endpoint, allowed_projects, since, forget_conversations = [] } = config
+  if (enabled !== true || !data || !Array.isArray(allowed_projects) || !Number.isFinite(Date.parse(since)) ||
       !/^[a-f0-9]{14}$/.test(trial) || !/^http:\/\/127\.0\.0\.1:\d+$/.test(endpoint)) return
 
-  // One explicitly bound owner conversation per trial. Never infer ownership from a title.
-  async function allowed() {
+  const projects = allowed_projects.filter(p => p.trim())
+  const owner = ['', ...projects] // Empty project denotes the private main conversation.
+  const options = { ...config, data }
+  const engine = (conversation, project, read = owner) => open({ ...options, project, conversation, read })
+
+  async function inventory() {
+    const rows = new Map()
     let offset = 0
     do {
       const page = await hub.call('assistant.conversations', { since, include_archived: true, offset })
-      const row = page.items.find(c => c.id === conversation)
-      if (row) return row.origin === 'user' && row.project === project && !row.main && !row.space && row
-      if (page.next_offset && page.next_offset <= offset) return false
+      for (const c of page.items) {
+        if (c.origin !== 'user' || c.space || forget_conversations.includes(c.id)) continue
+        if (c.main ? !c.project : projects.includes(c.project)) rows.set(c.id, c)
+      }
+      if (page.next_offset && page.next_offset <= offset) throw Error('Invalid cursor')
       offset = page.next_offset
     } while (offset)
-    return false
+    return rows
   }
 
-  let client
-  async function engine() {
-    client ??= open({ ...config, data, project, conversation }).catch(err => { client = undefined; throw err })
-    return client
-  }
-
-  let lastUpdate
+  const synced = new Map()
   async function sync() {
-    const current = await allowed()
-    if (!current || !current.updated || current.updated === lastUpdate) return
+    const conversations = await inventory()
+    await cleanup(options, owner, forget_conversations, conversations)
+    let failed = false
+    for (const [id, row] of conversations) {
+      if (!row.updated || (synced.get(id)?.updated === row.updated && synced.get(id).project === row.project)) continue
+      try {
+        await send(row)
+      } catch { failed = true }
+    }
+    if (failed) throw Error('Conversation sync failed')
+  }
+
+  async function send(row) {
     const rows = []
     let after_seq
     do {
-      const page = await hub.call('assistant.messages', { id: conversation, since, after_seq })
+      const page = await hub.call('assistant.messages', { id: row.id, since, after_seq })
       if (page.next_seq != null && page.next_seq <= (after_seq ?? -1)) throw Error('Invalid cursor')
       rows.push(...page.messages.filter(m => m.role === 'assistant'
-        ? !m.origin && m.sender_kind !== 'system'
+        ? !m.origin && m.sender_kind === 'agent'
         : m.role === 'user' && m.origin === 'human_direct' && m.sender_kind === 'human'))
       after_seq = page.next_seq
     } while (after_seq != null)
-    if (!rows.some(m => m.role === 'user')) return
-    if ((await allowed())?.updated !== current.updated) return
-    await (await engine()).retain(rows)
-    lastUpdate = current.updated
+    const current = (await inventory()).get(row.id)
+    if (current?.updated !== row.updated || current.project !== row.project) return
+    if (!rows.some(m => m.role === 'user')) {
+      await cleanup(options, owner, [row.id])
+    } else {
+      await (await engine(row.id, row.project || '')).retain(rows)
+    }
+    synced.set(row.id, { updated: row.updated, project: row.project })
   }
 
   async function memory(method, p) {
-    const entries = []
-    const page = { entries, tagged: true, has_more: false }
+    const page = { entries: [], tagged: true, has_more: false }
     if (p.contract_version != null) {
       if (p.contract_version !== 2 || p.dataset_id !== trial) return page
       Object.assign(page, { contract_version: 2, dataset_id: trial })
-      if (p.scope !== 'owner' || p.visibility !== 'private' || p.project !== project) return page
     }
-    if (method === 'entries' && p.contribution === 'hindsight-memory' && !p.after && p.caller_scene === 'owner_leader' &&
-        (!p.space || p.space === 'main') && !p.all_shared_projects && p.projects?.length === 1 && p.projects[0] === project && await allowed()) {
-      const api = await engine()
-      const text = await api.context(p.query)
-      if (text) entries.push({
-        id: p.query ? 'recall' : 'opening', text: text.replaceAll('hindsight_reflect', 'hindsightmemory_reflect'),
-        standing: !p.query, status: 'active', where: { mode: 'limited', places: [{ kind: 'task', id: conversation }] },
-      })
+    if (method !== 'entries' || p.contribution !== 'hindsight-memory' || p.after ||
+        (p.space && p.space !== 'main') || p.all_shared_projects) return page
+    const project = p.projects?.length === 1 ? p.projects[0] : undefined
+    const worker = p.contract_version === 2 && p.scope === 'worker' && p.visibility === 'shared' &&
+      (!p.caller_scene || p.caller_scene === 'dev_agent_handoff') && p.project === project &&
+      projects.includes(project) && p.query
+    if (!worker) {
+      if (p.contract_version && (p.scope !== 'owner' || p.visibility !== 'private')) return page
+      if (p.caller_scene !== 'owner_main' && !(p.caller_scene === 'owner_leader' &&
+          projects.includes(project) && (!p.contract_version || p.project === project))) return page
     }
+    const api = await engine('lookup', undefined, worker ? [project] : owner)
+    const text = await api.context(p.query)
+    if (text) page.entries.push({
+      id: p.query ? 'recall' : 'opening', text: text.replaceAll('hindsight_reflect', 'hindsightmemory_reflect'),
+      standing: !p.query, status: 'active',
+      who: { mode: 'limited', executors: worker ? ['worker'] : ['main', 'leader'] },
+      ...(worker && { where: { mode: 'limited', places: [{ kind: 'project', id: project }] } }),
+    })
     return page
   }
 
   async function tool(method, p) {
-    if (method === 'call' && p.conversation_id === conversation && p.contribution === 'hindsightmemory_reflect' &&
-        p.args?.query?.trim() && await allowed()) {
-      const api = await engine()
-      return { text: await api.reflect(p.args.query) }
+    if (method === 'call' && p.contribution === 'hindsightmemory_reflect' && p.args?.query?.trim() &&
+        (await inventory()).has(p.conversation_id)) {
+      return { text: await (await engine(p.conversation_id)).reflect(p.args.query) }
     }
     return { text: '' }
   }
