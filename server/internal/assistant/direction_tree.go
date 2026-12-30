@@ -886,14 +886,14 @@ func (s *Service) directionTreeTodos() []listedTodo {
 func (b *todoBook) directionTreeRows(canonical func(string) string) []Todo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	useIndex := b.gen.Load() != 0
+	gen := b.gen.Load()
 	var snap fleetinventory.TodoIndexSnapshot
-	if useIndex {
-		snap = b.indexCache.SnapshotLocked(b.gen.Load(), func() fleetinventory.TodoIndexSnapshot {
+	if gen != 0 {
+		snap = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
 			return todobook.TodoIndexSnapshot(b.todos)
 		})
 	}
-	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, snap, useIndex, canonical)
+	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, snap, gen != 0, canonical)
 }
 
 // treeTodos are every to-do as the tree reads them, by id.

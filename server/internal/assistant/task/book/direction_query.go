@@ -8,14 +8,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
-	"github.com/nwverse/persona/server/internal/assistant/task/records"
-	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 const (
-	sourceLeader = "leader"
-	sourceWorker = "worker"
+	sourceLeader  = "leader"
+	sourceWorker  = "worker"
+	sourceSpawned = "spawned"
 )
 
 // OpenSupervisedTask reports whether row is an open supervised task that holds its Agents.
@@ -80,16 +79,6 @@ func LeaderProjects(rows map[string]*Todo) map[string]string {
 	})
 }
 
-// SpaceAgent records one active agent membership relevant to a task workspace.
-type SpaceAgent struct {
-	MachineID string
-	SessionID string
-	Source    string
-	TaskID    string
-	Via       string
-	Done      bool
-}
-
 // SpaceRoots builds the task-space placement index from all rows.
 func SpaceRoots(rows map[string]*Todo, machine, only string) *fleetinventory.TaskSpaceRoots {
 	roots := fleetinventory.NewTaskSpaceRoots(machine, only)
@@ -116,7 +105,7 @@ func SpaceMachines(rows map[string]*Todo, root string, canonical func(string) st
 		for _, agent := range todo.Agents {
 			belongs := agent.Source == sourceLeader && todo.ID == root ||
 				agent.Source == sourceWorker && agent.Via == root
-			if belongs && agent.ReleasedAt == nil && agent.DismissedAt == nil {
+			if belongs && agent.Active() {
 				out[canonical(agent.MachineID)] = true
 			}
 		}
@@ -124,21 +113,16 @@ func SpaceMachines(rows map[string]*Todo, root string, canonical func(string) st
 	return out
 }
 
-// SpaceActivitySeen is the session activity snapshot supplied by the workspace owner.
-type SpaceActivitySeen struct {
-	Stopped  bool
-	LastStop time.Time
-}
-
-// SpaceActivity reports whether root's agents or the supplied workspace sessions are still active.
-func SpaceActivity(rows map[string]*Todo, root, workspace string, lists map[string][]proto.Session, seen map[[2]string]SpaceActivitySeen, canonical func(string) string) (busy bool, retired map[[2]string]bool) {
+// SpaceBusy reports whether root's agents or the supplied workspace sessions are still active. stoppedAt is when each
+// agent the caller saw stopped did so: a row with newer activity is a resumed agent.
+func SpaceBusy(rows map[string]*Todo, root, workspace string, lists map[string][]proto.Session, stoppedAt map[[2]string]time.Time, canonical func(string) string) bool {
 	rowByKey := map[[2]string]proto.Session{}
 	for machine, sessions := range lists {
 		for _, row := range sessions {
 			rowByKey[[2]string{machine, row.SessionID}] = row
 		}
 	}
-	retired = map[[2]string]bool{}
+	busy, retired := false, map[[2]string]bool{}
 	for _, todo := range rows {
 		if todo == nil {
 			continue
@@ -146,7 +130,7 @@ func SpaceActivity(rows map[string]*Todo, root, workspace string, lists map[stri
 		for _, agent := range todo.Agents {
 			belongs := agent.Source == sourceLeader && todo.ID == root ||
 				agent.Source == sourceWorker && agent.Via == root
-			if !belongs || agent.ReleasedAt != nil || agent.DismissedAt != nil {
+			if !belongs || !agent.Active() {
 				continue
 			}
 			key := [2]string{canonical(agent.MachineID), agent.SessionID}
@@ -159,7 +143,7 @@ func SpaceActivity(rows map[string]*Todo, root, workspace string, lists map[stri
 				retired[key] = true
 				continue
 			}
-			if watched := seen[key]; watched.Stopped && !watched.LastStop.IsZero() && !row.UpdatedAt.After(watched.LastStop) {
+			if at := stoppedAt[key]; !at.IsZero() && !row.UpdatedAt.After(at) {
 				retired[key] = true
 				continue
 			}
@@ -167,15 +151,15 @@ func SpaceActivity(rows map[string]*Todo, root, workspace string, lists map[stri
 		}
 	}
 	if busy {
-		return true, retired
+		return true
 	}
 	for key, row := range rowByKey {
 		if workspace != "" && row.WorkspaceID == workspace && row.PaneID != "" &&
 			row.Status != proto.StatusOffline && !retired[key] {
-			return true, retired
+			return true
 		}
 	}
-	return false, retired
+	return false
 }
 
 // AfterCycleReachable reports whether the supplied todo's After edges can reach a cycle in rows.
@@ -246,7 +230,7 @@ func UniqueLeaderSupervisor(rows map[string]*Todo, machine, session string) (str
 				continue
 			}
 			supervisor := lead.Supervision.Supervisor
-			if _, _, ok := strings.Cut(supervisor, "/"); ok {
+			if _, _, ref := parseLeaderRef(supervisor); ref {
 				return "", false
 			}
 			if candidate != "" && candidate != supervisor {
@@ -281,15 +265,7 @@ func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]str
 				}
 			}
 			if row.StartError != "" && !row.Cancelled() {
-				added := map[string]bool{id: true}
-				records.Related(rows, byWork, id, row, func(r *Todo) []string {
-					return projection.WorkIdentityKeys(projection.Facts{Title: r.Title, PRURL: r.PRURL})
-				}, added, func(rel *Todo) { add(rel.ID) })
-				if row.DoneAt != nil {
-					records.Related(rows, closedBy, id, row, func(r *Todo) []string {
-						return projection.RelatedKeys(projection.Facts{Title: r.Title, PlanID: r.PlanID, PRURL: r.PRURL})
-					}, added, func(rel *Todo) { add(rel.ID) })
-				}
+				visitRelated(rows, byWork, closedBy, row, func(rel *Todo) { add(rel.ID) })
 			}
 			if HasParkInteractionLink(row.Supervision) {
 				for _, agent := range row.Agents {

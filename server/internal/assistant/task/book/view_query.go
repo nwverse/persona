@@ -71,12 +71,12 @@ func DetailNeighborhood(rows map[string]*Todo, children map[string]map[string]st
 	return ids, out
 }
 
-// OpenTodoLike returns the first matching open row.
+// OpenTodoLike returns an open row with this title, kind, project and due date, at the same due time or both without one.
 func OpenTodoLike(rows map[string]*Todo, title, kind, dueDate, project string, dueAt *time.Time) (Todo, bool) {
 	for _, row := range rows {
 		if row == nil || row.DoneAt != nil || row.Kind != kind || strings.TrimSpace(row.Title) != title ||
 			row.DueDate != dueDate || row.Project != project ||
-			(row.DueAt == nil) != (dueAt == nil) || (row.DueAt == nil || row.DueAt.Equal(*dueAt)) {
+			(row.DueAt == nil) != (dueAt == nil) || row.DueAt != nil && !row.DueAt.Equal(*dueAt) {
 			continue
 		}
 		return CopyTodo(row), true

@@ -88,38 +88,27 @@ func UnattendedHandedOut(rows map[string]*Todo) []Todo {
 	return out
 }
 
-// CardCancellation is the matching task's open/cancellation state for card routing.
-type CardCancellation struct {
-	HasOpen      bool
-	CancelledID  string
-	CancelledAt  time.Time
-	LatestClosed time.Time
-}
-
-// ReadCardCancellation reads the task matching a machine/session pair and its latest closed match.
-func ReadCardCancellation(rows map[string]*Todo, machine, dispatch, interactionSession string, canonical func(string) string) CardCancellation {
-	result := CardCancellation{}
+// CardCancellation reads the to-dos a card's session works for: whether one is open, otherwise the latest closed one
+// when it was cancelled ("" when it was finished).
+func CardCancellation(rows map[string]*Todo, machine, dispatch, interactionSession string, canonical func(string) string) (hasOpen bool, cancelledID string, cancelledAt time.Time) {
+	var latestClosed time.Time
 	for _, row := range rows {
 		if row == nil || !slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
-			return agent.ReleasedAt == nil && agent.DismissedAt == nil &&
+			return agent.Active() &&
 				canonical(agent.MachineID) == machine &&
 				(agent.SessionID == dispatch || agent.SessionID == interactionSession)
 		}) {
 			continue
 		}
 		if row.DoneAt == nil && !row.Cancelled() {
-			result.HasOpen = true
-			break
+			return true, cancelledID, cancelledAt
 		}
-		if row.DoneAt != nil && row.DoneAt.After(result.LatestClosed) {
-			result.LatestClosed = *row.DoneAt
-			result.CancelledID = ""
-			result.CancelledAt = time.Time{}
+		if row.DoneAt != nil && row.DoneAt.After(latestClosed) {
+			latestClosed, cancelledID, cancelledAt = *row.DoneAt, "", time.Time{}
 			if row.Cancelled() {
-				result.CancelledID = row.ID
-				result.CancelledAt = *row.DoneAt
+				cancelledID, cancelledAt = row.ID, *row.DoneAt
 			}
 		}
 	}
-	return result
+	return false, cancelledID, cancelledAt
 }

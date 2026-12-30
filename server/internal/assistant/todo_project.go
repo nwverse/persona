@@ -3,10 +3,10 @@ package assistant
 import (
 	"context"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"

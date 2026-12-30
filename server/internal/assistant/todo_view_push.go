@@ -2,10 +2,10 @@ package assistant
 
 import (
 	"context"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"

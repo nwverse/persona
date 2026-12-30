@@ -1022,6 +1022,6 @@ func (s *Service) rolePipelineTaskFacts(ctx context.Context, t Todo, now time.Ti
 func (s *Service) rolePipelineRowFacts(ctx context.Context, row listedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
 	t := row.Todo
 	state := assistantwire.ReconcileReviewState(t.Supervision.StateOf(t))
-	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: ownerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
+	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: todobook.OwnerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
 	return task
 }

@@ -134,3 +134,50 @@ func TestTodoReopenReleasesWritersWhileWaitingForIdleClose(t *testing.T) {
 		t.Fatal("reopen did not finish after the idle-close fence was released")
 	}
 }
+
+// Every write below moves one session from a to-do to another and closes the first. A read that takes the bindings and
+// the rows, or the rows twice, in two lock sections sees half of it.
+func TestMergedTodoReadsSeeOneState(t *testing.T) {
+	now, ref := time.Now(), [2]string{"box", "s1"}
+	b := &todoBook{todos: map[string]*Todo{"p1": {ID: "p1", Origin: "c"}, "p2": {ID: "p2", Origin: "c"}}, activeBySession: map[[2]string]string{}}
+	assign := func(open, done string) {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.todos["t"+open] = &Todo{ID: "t" + open, Title: "open", Origin: "c", PartOf: "p" + open, Supervision: &Supervision{Supervisor: "lead" + open}}
+		b.todos["t"+done] = &Todo{ID: "t" + done, Title: "done", Origin: "c", PartOf: "p" + done, DoneAt: &now, Supervision: &Supervision{State: todobook.ReviewAccepted}}
+		b.activeBySession[ref] = "t" + open
+	}
+	assign("1", "2")
+	stop, stopped := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(stopped)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				assign("2", "1")
+				assign("1", "2")
+			}
+		}
+	}()
+	defer func() { close(stop); <-stopped }()
+	same := func(a, b string) bool { return a == b }
+	for range 3000 {
+		if id, parent, bound := b.sessionWork(ref[0], ref[1]); !bound || parent != "lead"+id[1:] {
+			t.Fatalf("session work: %s reports to %q", id, parent)
+		}
+		if !b.sessionProtection(ref[0], []string{ref[1]}, "", same).HasActiveOrUnknownTask() {
+			t.Fatal("session protection: a working session counts as free to close")
+		}
+		if _, _, _, openAgents, _ := b.planParentCandidates("", "c", false, now); !openAgents[ref] {
+			t.Fatal("plan parents: a working session is offered as finished")
+		}
+		accepted, open := b.orphanInputs()
+		for _, row := range open {
+			if row.PartOf != "" && len(accepted[row.PartOf]) != 0 {
+				t.Fatalf("orphan inputs: %s is both open and accepted", row.ID)
+			}
+		}
+	}
+}

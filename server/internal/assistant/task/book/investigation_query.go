@@ -1,6 +1,7 @@
 package book
 
 import (
+	"encoding/json"
 	"slices"
 	"time"
 
@@ -53,9 +54,20 @@ func FindingDoneCovered(rows map[string]*Todo, parent Todo, supervision *Supervi
 
 // ReceivedFinding is a recorded finding that follows a todo.
 type ReceivedFinding struct {
-	ParentID  string          `json:"parent_todo_id"`
-	FindingID string          `json:"finding_id"`
-	Finding   RecordedFinding `json:"finding"`
+	parentID string
+	finding  RecordedFinding
+}
+
+func (r ReceivedFinding) ParentID() string         { return r.parentID }
+func (r ReceivedFinding) Finding() RecordedFinding { return r.finding }
+
+// MarshalJSON writes the finding as todo_get shows it to a model.
+func (r ReceivedFinding) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		ParentID  string          `json:"parent_todo_id"`
+		FindingID string          `json:"finding_id"`
+		Finding   RecordedFinding `json:"finding"`
+	}{r.parentID, r.finding.ID, r.finding})
 }
 
 // HandoffHistory visits closed rows retained in history.
@@ -80,11 +92,11 @@ func visitInvestigationFindings(rows map[string]*Todo, history HandoffHistory, v
 
 // ReceivedFindings returns findings whose follow-up ids include id.
 func ReceivedFindings(rows map[string]*Todo, history HandoffHistory, id string) []ReceivedFinding {
-	out := make([]ReceivedFinding, 0)
+	var out []ReceivedFinding
 	visitInvestigationFindings(rows, history, func(parentID string, items []RecordedFinding) {
 		for _, finding := range items {
 			if slices.Contains(finding.Disposition.FollowUpIDs(), id) {
-				out = append(out, ReceivedFinding{ParentID: parentID, FindingID: finding.ID, Finding: finding})
+				out = append(out, ReceivedFinding{parentID: parentID, finding: finding.clone()})
 			}
 		}
 	})

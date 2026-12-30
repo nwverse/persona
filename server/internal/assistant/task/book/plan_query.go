@@ -1,6 +1,7 @@
 package book
 
 import (
+	"slices"
 	"time"
 
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -9,27 +10,21 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// PlanTaskCleanState reports whether a plan task's stored error is clean for display.
-type PlanTaskCleanState struct {
-	ClosedClean bool
-	OpenClean   bool
-}
-
-// PlanTaskCleanStates projects error-clearing eligibility for the given todo ids.
-func PlanTaskCleanStates(rows map[string]*Todo, ids []string) map[string]PlanTaskCleanState {
-	out := make(map[string]PlanTaskCleanState, len(ids))
+// RecoveredStarts tells which of ids no longer have the start error their plan task recorded: done without a failed
+// start, or open and started, parked or with the owner.
+func RecoveredStarts(rows map[string]*Todo, ids []string) map[string]bool {
+	out := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		row := rows[id]
 		if row == nil {
 			continue
 		}
-		state := PlanTaskCleanState{ClosedClean: row.DoneAt != nil && !row.FailedStart()}
-		if row.DoneAt == nil && row.StartError == "" &&
-			(todoHasStartedAgent(*row) || row.Supervision != nil &&
-				(row.Supervision.StateOf(*row) == ReviewParked || row.Supervision.StateOf(*row) == ReviewNeedsUser)) {
-			state.OpenClean = true
+		if row.DoneAt != nil {
+			out[id] = !row.FailedStart()
+			continue
 		}
-		out[id] = state
+		state := row.Supervision.StateOf(*row)
+		out[id] = row.StartError == "" && (HasStartedAgent(*row) || state == ReviewParked || state == ReviewNeedsUser)
 	}
 	return out
 }
@@ -94,56 +89,49 @@ func ResolveBlockerTargets(rows map[string]*Todo, targets map[wireids.TodoID]tod
 	})
 }
 
-// PrerequisiteTaskInput is the plan-task data needed to collect prerequisite ids.
-type PrerequisiteTaskInput struct {
-	ID               string
-	TodoID           string
-	Title            string
-	ReservedTodoID   string
-	After            []string
-	QueueKey         string
-	QueueBlockers    []string
-	AllowAllQueue    bool
-	RequestGateQueue bool
+// PrerequisiteTask is what the prerequisite collection reads of one plan task.
+type PrerequisiteTask struct {
+	todoID, reuseTodo, title, reservedTodoID string
+	after, queueBlockers                     []string
+	requestGate                              bool
 }
 
-// PrerequisiteInputs collects prerequisite ids and row snapshots.
-type PrerequisiteInputs struct {
-	IDsByTask    [][]wireids.TodoID
-	TodoIDs      []string
-	Targets      map[wireids.TodoID]todoproj.BlockerTodo
-	Siblings     map[wireids.TodoID]string
-	TodosByIndex []Todo
+// NewPrerequisiteTask names the task's to-dos: its own, the one it reuses and the one reserved for its start.
+func NewPrerequisiteTask(todoID, reuseTodo, title, reservedTodoID string) PrerequisiteTask {
+	return PrerequisiteTask{todoID: todoID, reuseTodo: reuseTodo, title: title, reservedTodoID: reservedTodoID}
 }
 
-// CollectPrerequisiteInputs gathers task prerequisite facts and current rows.
-func CollectPrerequisiteInputs(rows map[string]*Todo, tasks []PrerequisiteTaskInput) PrerequisiteInputs {
-	todosByIndex := make([]Todo, len(tasks))
-	result := PrerequisiteInputs{TodosByIndex: todosByIndex}
-	idsByTask, todoIDs, targets, siblings := taskview.CollectPlanPrerequisiteIDs(len(tasks),
+// WithAfter adds the prerequisites the task lists.
+func (t PrerequisiteTask) WithAfter(after []string) PrerequisiteTask {
+	t.after = after
+	return t
+}
+
+// WithQueue adds the blockers its queue entry waits for; requestGate tells that they come from its request's gate.
+func (t PrerequisiteTask) WithQueue(blockers []string, requestGate bool) PrerequisiteTask {
+	t.queueBlockers, t.requestGate = blockers, requestGate
+	return t
+}
+
+// PlanPrerequisites returns each task's own row (zero when it has none) and prerequisite ids, with the to-dos whose
+// edges to read, the prerequisites to label and the titles of siblings not started yet.
+func PlanPrerequisites(rows map[string]*Todo, tasks []PrerequisiteTask) (todos []Todo, idsByTask [][]wireids.TodoID, todoIDs []string, targets map[wireids.TodoID]todoproj.BlockerTodo, siblings map[wireids.TodoID]string) {
+	todos = make([]Todo, len(tasks))
+	idsByTask, todoIDs, targets, siblings = taskview.CollectPlanPrerequisiteIDs(len(tasks),
 		func(i int) (string, string, string, string, []string, []string, bool, []string) {
 			task := tasks[i]
-			selfID := firstNonEmpty(task.ID, task.TodoID)
-			if selfID != "" {
-				if row := rows[selfID]; row != nil {
-					todosByIndex[i] = CopyTodo(row)
-				}
+			selfID := firstNonEmpty(task.todoID, task.reuseTodo)
+			if row := rows[selfID]; row != nil {
+				todos[i] = CopyTodo(row)
 			}
-			return selfID, task.TodoID, task.Title, task.ReservedTodoID, task.After,
-				todosByIndex[i].After, task.RequestGateQueue, task.QueueBlockers
+			return selfID, task.todoID, task.title, task.reservedTodoID, task.after, todos[i].After, task.requestGate, task.queueBlockers
 		}, func(id string) bool { return rows[id] != nil })
-	result.IDsByTask = idsByTask
-	result.TodoIDs = todoIDs
-	result.Targets = targets
-	result.Siblings = siblings
-	return result
+	return todos, idsByTask, todoIDs, targets, siblings
 }
 
-func todoHasStartedAgent(row Todo) bool {
-	for _, agent := range row.Agents {
-		if agent.StartError == "" && agent.SessionID != "" {
-			return true
-		}
-	}
-	return false
+// HasStartedAgent reports whether an agent of row has a session and no start error.
+func HasStartedAgent(row Todo) bool {
+	return slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
+		return agent.StartError == "" && agent.SessionID != ""
+	})
 }

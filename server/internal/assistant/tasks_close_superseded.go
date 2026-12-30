@@ -30,15 +30,12 @@ func (s *Service) supersededTaskAgents() []doneTaskAgent {
 	facts := s.todos.supersededAgents()
 	out := make([]doneTaskAgent, 0, len(facts))
 	for _, fact := range facts {
-		out = append(out, doneTaskAgent{
-			todo: fact.TodoID, machine: fact.MachineID, session: fact.SessionID,
-			doneAt: fact.DoneAt, superseded: fact.Superseded,
-		})
+		out = append(out, doneTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID(), doneAt: fact.DoneAt(), superseded: true})
 	}
 	return out
 }
 
-func (b *todoBook) supersededAgents() []todobook.SupersededAgent {
+func (b *todoBook) supersededAgents() []todobook.AgentLink {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.DoneSupersededAgents(b.todos, b.activeBySession)
@@ -47,15 +44,13 @@ func (b *todoBook) supersededAgents() []todobook.SupersededAgent {
 // supersededStillLinked rechecks a after its row was read: its task is still done at the same time and the link
 // still counts as superseded.
 func (s *Service) supersededStillLinked(a doneTaskAgent) bool {
-	return s.todos.supersededLinkCurrent(todobook.CompletedAgent{
-		TodoID: a.todo, MachineID: a.machine, SessionID: a.session, DoneAt: a.doneAt,
-	})
+	return s.todos.supersededLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
 }
 
-func (b *todoBook) supersededLinkCurrent(agent todobook.CompletedAgent) bool {
+func (b *todoBook) supersededLinkCurrent(link todobook.AgentLink) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.SupersededLinkCurrent(b.todos, b.activeBySession, agent)
+	return todobook.SupersededLinkCurrent(b.todos, b.activeBySession, link)
 }
 
 // supersededArchivable says whether c, a superseded agent of a task done at doneAt, may be archived now.

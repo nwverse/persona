@@ -42,7 +42,7 @@ func (s *Service) hasRequestGate(rootID string) bool {
 func (b *todoBook) hasRequestGate(rootID string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.HasRequestGate(b.todos[rootID], &b.deleted, rootID)
+	return todobook.HasRequestGate(b.todos, &b.deleted, rootID)
 }
 
 // requestBlockers checks the review policy of an explicit legacy request.

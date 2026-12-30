@@ -74,7 +74,7 @@ func (s *Service) taskWaitsAfter(t PlanTask, targetID string) bool {
 func (b *todoBook) waitsAfter(todoID string, after []string, targetID string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.WaitsAfter(b.todos, "", todoID, after, targetID)
+	return todobook.WaitsAfter(b.todos, todoID, after, targetID)
 }
 
 func (s *Service) workspaceWaitReason(ctx context.Context, machine, cwd, ownerID, ownerTitle string) string {
@@ -516,7 +516,7 @@ func (s *Service) sweepWorkspaceQueues(ctx context.Context) {
 	}
 }
 
-func (b *todoBook) stoppedHolders(machine string, sessions []proto.Session) []todobook.StoppedHolder {
+func (b *todoBook) stoppedHolders(machine string, sessions []proto.Session) []TodoAgent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.StoppedHolders(b.todos, machine, sessions)

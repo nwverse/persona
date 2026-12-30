@@ -124,12 +124,12 @@ func (s *Service) doneTaskAgents() []doneTaskAgent {
 	facts := s.todos.completedAgents()
 	out := make([]doneTaskAgent, 0, len(facts))
 	for _, fact := range facts {
-		out = append(out, doneTaskAgent{todo: fact.TodoID, machine: fact.MachineID, session: fact.SessionID, doneAt: fact.DoneAt})
+		out = append(out, doneTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID(), doneAt: fact.DoneAt()})
 	}
 	return out
 }
 
-func (b *todoBook) completedAgents() []todobook.CompletedAgent {
+func (b *todoBook) completedAgents() []todobook.AgentLink {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.CompletedAgents(b.todos, b.activeBySession)
@@ -279,15 +279,13 @@ func (s *Service) autoRetireBlocked(ctx context.Context, refused taskCloseRefuse
 
 // doneTaskAgentStillLinked rechecks ownership after fetching the agent's row.
 func (s *Service) doneTaskAgentStillLinked(a doneTaskAgent) bool {
-	return s.todos.completedLinkCurrent(todobook.CompletedAgent{
-		TodoID: a.todo, MachineID: a.machine, SessionID: a.session, DoneAt: a.doneAt,
-	})
+	return s.todos.completedLinkCurrent(todobook.NewAgentLink(a.todo, a.machine, a.session, a.doneAt))
 }
 
-func (b *todoBook) completedLinkCurrent(agent todobook.CompletedAgent) bool {
+func (b *todoBook) completedLinkCurrent(link todobook.AgentLink) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.CompletedLinkCurrent(b.todos, b.activeBySession, agent)
+	return todobook.CompletedLinkCurrent(b.todos, b.activeBySession, link)
 }
 
 // taskStartupScreenCards requires positive evidence of a startup screen and preserves work or sensitive cards.

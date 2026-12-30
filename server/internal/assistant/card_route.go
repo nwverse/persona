@@ -352,8 +352,7 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 		return false
 	}
 	machine := s.canonical(ix.MachineID)
-	cancellation := s.todos.cardCancellation(machine, dispatch, ix.SessionID, s.canonical)
-	hasOpen, cancelledID, cancelledAt := cancellation.HasOpen, cancellation.CancelledID, cancellation.CancelledAt
+	hasOpen, cancelledID, cancelledAt := s.todos.cardCancellation(machine, dispatch, ix.SessionID, s.canonical)
 	lastMsg := s.fleet.list.LatestUserMessage([][2]string{
 		{machine, ix.SessionID}, {ix.MachineID, ix.SessionID}, {machine, dispatch}, {ix.MachineID, dispatch},
 	})
@@ -368,10 +367,10 @@ func suppressCancelledTaskCard(ctx context.Context, s *Service, ix proto.Interac
 	return false
 }
 
-func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string, canonical func(string) string) todobook.CardCancellation {
+func (b *todoBook) cardCancellation(machine, dispatch, interactionSession string, canonical func(string) string) (bool, string, time.Time) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.ReadCardCancellation(b.todos, machine, dispatch, interactionSession, canonical)
+	return todobook.CardCancellation(b.todos, machine, dispatch, interactionSession, canonical)
 }
 
 func (s *Service) showPrivateCard(ix proto.Interaction) bool {

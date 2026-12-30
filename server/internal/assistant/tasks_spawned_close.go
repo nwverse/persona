@@ -41,12 +41,12 @@ func (s *Service) openSpawnedAgents() []spawnedTaskAgent {
 	facts := s.todos.openSpawnedAgents()
 	out := make([]spawnedTaskAgent, 0, len(facts))
 	for _, fact := range facts {
-		out = append(out, spawnedTaskAgent{todo: fact.TodoID, machine: fact.MachineID, session: fact.SessionID})
+		out = append(out, spawnedTaskAgent{todo: fact.TodoID(), machine: fact.MachineID(), session: fact.SessionID()})
 	}
 	return out
 }
 
-func (b *todoBook) openSpawnedAgents() []todobook.SpawnedAgent {
+func (b *todoBook) openSpawnedAgents() []todobook.AgentLink {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.OpenSpawnedAgents(b.todos)
@@ -60,15 +60,13 @@ func (s *Service) spawnedTaskAgentStillEligible(a spawnedTaskAgent, doneAt time.
 			return false
 		}
 	}
-	return s.todos.spawnedAgentEligible(todobook.SpawnedAgent{
-		TodoID: a.todo, MachineID: a.machine, SessionID: a.session,
-	})
+	return s.todos.spawnedAgentEligible(todobook.NewAgentLink(a.todo, a.machine, a.session, time.Time{}))
 }
 
-func (b *todoBook) spawnedAgentEligible(agent todobook.SpawnedAgent) bool {
+func (b *todoBook) spawnedAgentEligible(link todobook.AgentLink) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.SpawnedAgentEligible(b.todos, agent)
+	return todobook.SpawnedAgentEligible(b.todos, link)
 }
 
 // closeDoneSpawnedAgents retires completed, idle task_spawn sessions while their shared to-do stays open.

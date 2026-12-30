@@ -12,24 +12,17 @@ import (
 
 const OwnerResponseNotAsked = "not_what_i_asked"
 
-// SessionBinding is the active session-to-task binding and the parent conversation to report.
-type SessionBinding struct {
-	ID     string
-	Parent string
-	Active bool
-}
-
-// NewSessionBinding projects one session binding and its row-derived parent.
-func NewSessionBinding(id string, active bool, row *Todo) SessionBinding {
-	out := SessionBinding{ID: id, Active: active}
-	if row != nil {
-		supervisor := ""
+// SessionWork returns the to-do session works for and the conversation or agent it reports to: the row's supervisor,
+// else its origin. bound tells that the session has a binding at all.
+func SessionWork(rows map[string]*Todo, active map[[2]string]string, machine, session string) (todoID, parent string, bound bool) {
+	todoID, bound = active[[2]string{machine, session}]
+	if row := rows[todoID]; row != nil {
+		parent = row.Origin
 		if row.Supervision != nil {
-			supervisor = row.Supervision.Supervisor
+			parent = cmp.Or(row.Supervision.Supervisor, row.Origin)
 		}
-		out.Parent = cmp.Or(supervisor, row.Origin)
 	}
-	return out
+	return todoID, parent, bound
 }
 
 // OpenTask reports whether row exists and has not completed.
@@ -57,6 +50,7 @@ func CopyTodo(t *Todo) Todo {
 		return Todo{}
 	}
 	out := *t
+	out.ApplyCompletion(OwnCopy(t.DoneAt), t.DoneBy, t.DoneReason, t.StartError)
 	out.WaitState = OwnCopy(t.WaitState)
 	if t.Phase.Valid() {
 		switch {
@@ -67,9 +61,8 @@ func CopyTodo(t *Todo) Todo {
 		}
 	}
 	if t.PlanPending && t.DoneAt == nil && !t.StageVerified && taskview.StageIndex(t.Stage) <= taskview.StageIndex("develop") {
-		out.Stage = "plan"
+		out.Stage = "plan" // approval is current, not a rollback of the stored forward-only stage
 	}
-	out.DoneAt = OwnCopy(t.DoneAt)
 	out.ReopenedAt = OwnCopy(t.ReopenedAt)
 	out.CancelledAt = OwnCopy(t.CancelledAt)
 	out.RestoredAt = OwnCopy(t.RestoredAt)
@@ -78,14 +71,9 @@ func CopyTodo(t *Todo) Todo {
 	copy(out.Spaces, t.Spaces)
 	out.After = slices.Clone(t.After)
 	out.Images = slices.Clone(t.Images)
-	out.Agents = make([]TodoAgent, len(t.Agents))
-	for i, a := range t.Agents {
-		out.Agents[i] = a
-		out.Agents[i].ReleasedAt = OwnCopy(a.ReleasedAt)
-		out.Agents[i].DismissedAt = OwnCopy(a.DismissedAt)
-	}
+	out.Agents = copyAgents(t.Agents)
 	out.CriterionObservations = slices.Clone(t.CriterionObservations)
-	out.Supervision = t.Supervision.Clone()
+	out.Supervision = t.Supervision.Clone() // callers may edit their copy; never the book's ledger (#36374)
 	if t.RolePipeline != nil {
 		summary := *t.RolePipeline
 		summary.Stages = slices.Clone(t.RolePipeline.Stages)
@@ -96,5 +84,14 @@ func CopyTodo(t *Todo) Todo {
 	out.Source = OwnCopy(t.Source)
 	out.ExternalRun = freshness.CloneExternalRun(t.ExternalRun)
 	out.Responsible = todolist.CloneResponsible(t.Responsible)
+	return out
+}
+
+func copyAgents(agents []TodoAgent) []TodoAgent {
+	out := make([]TodoAgent, len(agents)) // never nil: an app reads [] for no agents
+	copy(out, agents)
+	for i := range out {
+		out[i].ReleasedAt, out[i].DismissedAt = OwnCopy(out[i].ReleasedAt), OwnCopy(out[i].DismissedAt)
+	}
 	return out
 }

@@ -22,7 +22,8 @@ func DispatchCandidates(rows map[string]*Todo, self, excludePlanID string) []Tod
 	return out
 }
 
-func duplicateTodo(row *Todo) duphints.Todo {
+// DuplicateTodo is a to-do as package duphints reads it.
+func DuplicateTodo(row *Todo) duphints.Todo {
 	agents := make([]duphints.Agent, 0, len(row.Agents))
 	for _, agent := range row.Agents {
 		agents = append(agents, duphints.NewAgent(agent.MachineID, agent.SessionID, agent.Cwd, agent.Active()))
@@ -47,7 +48,7 @@ func MachineDuplicates(rows map[string]*Todo, machine string) []duphints.Todo {
 		if slices.ContainsFunc(row.Agents, func(agent TodoAgent) bool {
 			return agent.Active() && agent.MachineID == machine
 		}) {
-			out = append(out, duplicateTodo(row))
+			out = append(out, DuplicateTodo(row))
 		}
 	}
 	return out
@@ -60,22 +61,26 @@ func OpenDuplicates(rows map[string]*Todo, own map[string]bool) []duphints.Todo 
 		if row == nil || row.DoneAt != nil || own[row.ID] {
 			continue
 		}
-		out = append(out, duplicateTodo(row))
+		out = append(out, DuplicateTodo(row))
 	}
 	return out
 }
 
 // ReuseCandidate is an active agent session on a row the caller opened or supervises.
 type ReuseCandidate struct {
-	TodoID    string
-	TodoTitle string
-	MachineID string
-	SessionID string
-	Cwd       string
+	todoID, todoTitle, machineID, sessionID, cwd string
 }
 
-func reuseCandidates(rows map[string]*Todo, self, cwd string, requireOverlap bool) []ReuseCandidate {
-	out := make([]ReuseCandidate, 0)
+func (c ReuseCandidate) TodoID() string    { return c.todoID }
+func (c ReuseCandidate) TodoTitle() string { return c.todoTitle }
+func (c ReuseCandidate) MachineID() string { return c.machineID }
+func (c ReuseCandidate) SessionID() string { return c.sessionID }
+func (c ReuseCandidate) Cwd() string       { return c.cwd }
+
+// ReuseCandidates returns the active agents of open rows self opened or supervises, each session once: those whose
+// working directory overlaps cwd, or all of them when cwd is "".
+func ReuseCandidates(rows map[string]*Todo, self, cwd string) []ReuseCandidate {
+	var out []ReuseCandidate
 	seen := map[string]bool{}
 	for _, row := range rows {
 		if row == nil || row.DoneAt != nil ||
@@ -83,10 +88,7 @@ func reuseCandidates(rows map[string]*Todo, self, cwd string, requireOverlap boo
 			continue
 		}
 		for _, agent := range row.Agents {
-			if !agent.Active() {
-				continue
-			}
-			if requireOverlap && !dispatchmatch.DirsOverlap(agent.Cwd, cwd) {
+			if !agent.Active() || cwd != "" && !dispatchmatch.DirsOverlap(agent.Cwd, cwd) {
 				continue
 			}
 			key := agent.MachineID + "/" + agent.SessionID
@@ -94,23 +96,10 @@ func reuseCandidates(rows map[string]*Todo, self, cwd string, requireOverlap boo
 				continue
 			}
 			seen[key] = true
-			out = append(out, ReuseCandidate{
-				TodoID: row.ID, TodoTitle: row.Title, MachineID: agent.MachineID,
-				SessionID: agent.SessionID, Cwd: agent.Cwd,
-			})
+			out = append(out, ReuseCandidate{row.ID, row.Title, agent.MachineID, agent.SessionID, agent.Cwd})
 		}
 	}
 	return out
-}
-
-// ActiveReuseCandidates returns active agents on caller-owned open rows.
-func ActiveReuseCandidates(rows map[string]*Todo, self string) []ReuseCandidate {
-	return reuseCandidates(rows, self, "", false)
-}
-
-// CwdReuseCandidates returns active agents whose working directory overlaps cwd.
-func CwdReuseCandidates(rows map[string]*Todo, self, cwd string) []ReuseCandidate {
-	return reuseCandidates(rows, self, cwd, true)
 }
 
 // SessionTodoID finds the active binding, including an alias machine key.
@@ -133,9 +122,10 @@ type RequestGateIndex interface {
 	Gate(rootID string) bool
 }
 
-// HasRequestGate reports a live request root or a deleted root's gate.
-func HasRequestGate(row *Todo, deleted RequestGateIndex, rootID string) bool {
-	return row != nil && row.RequireAcceptedAfter || row == nil && deleted.Gate(rootID)
+// HasRequestGate reports whether request rootID, kept or deleted, wants its pieces' prerequisites accepted.
+func HasRequestGate(rows map[string]*Todo, deleted RequestGateIndex, rootID string) bool {
+	root := rows[rootID]
+	return root != nil && root.RequireAcceptedAfter || root == nil && deleted.Gate(rootID)
 }
 
 // PlanRequestGate resolves the request root for a task's current or proposed edges.
@@ -144,7 +134,7 @@ func PlanRequestGate(rows map[string]*Todo, deleted RequestGateIndex, todoID, re
 	var currentAfter []string
 	if todoID := firstNonEmpty(todoID, reuseTodo); todoID != "" {
 		if row := rows[todoID]; row != nil {
-			if len(row.After) != 0 && HasRequestGate(row, deleted, row.PartOf) {
+			if len(row.After) != 0 && HasRequestGate(rows, deleted, row.PartOf) {
 				return row.PartOf
 			}
 			root, currentAfter = row.PartOf, row.After
@@ -159,7 +149,7 @@ func PlanRequestGate(rows map[string]*Todo, deleted RequestGateIndex, todoID, re
 	if len(after) != 0 {
 		currentAfter = after
 	}
-	if len(currentAfter) != 0 && HasRequestGate(rows[root], deleted, root) {
+	if len(currentAfter) != 0 && HasRequestGate(rows, deleted, root) {
 		return root
 	}
 	return ""

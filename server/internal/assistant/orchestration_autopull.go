@@ -687,17 +687,17 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 	if m.Empty() {
 		return 0
 	}
-	open := s.todos.activeGroupTasks()
+	open := s.todos.activeGroupAgents()
 
 	// As in groupCountLocked, a pool group leaves out work another pool started (pool_owners.go).
 	var tasks [][]autopull.LinkedAgent
-	for _, t := range open {
+	for id, linked := range open {
 		owner := ""
 		if g.Pool() != "" {
-			owner = s.todoPool(t.ID)
+			owner = s.todoPool(id)
 		}
 		var agents []autopull.LinkedAgent
-		for _, a := range t.Agents {
+		for _, a := range linked {
 			if g.Pool() != "" && !m.AllowsOwner(cmp.Or(owner, s.sessionOwnerPool(s.canonical(a.MachineID), a.SessionID))) {
 				continue
 			}
@@ -878,16 +878,13 @@ func (s *Service) classifyAutopullDirectionTodos(ctx context.Context, cfg Settin
 		return out
 	}
 
-	set := s.todos.pullCandidates(dir.id, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
-	out.openCount = set.OpenCount
-	out.hasPendingDecision = set.HasPendingDecision
-	candidates, nonReadyIDs := set.Ready, set.NonReady
-	out.restOrExternalCount = set.RestOrExternal
+	candidates, notReady, resting, pendingDecision := s.todos.pullCandidates(dir.id, cfg.Leaders, cfg.Permissions.SavedPolicy(), now)
+	out.openCount, out.restOrExternalCount, out.hasPendingDecision = len(candidates)+len(notReady), resting, pendingDecision
 
 	if out.openCount == 0 {
 		return out
 	}
-	for _, todo := range nonReadyIDs {
+	for _, todo := range notReady {
 		if autopullPendingHasTodoCard(pending, todo) {
 			out.hasPendingDecision = true
 			break
@@ -926,13 +923,13 @@ func (b *todoBook) hasBoostedReady(dirID string, leaders []string, policy string
 	return todobook.HasBoostedReady(b.todos, dirID, leaders, policy, now)
 }
 
-func (b *todoBook) pullCandidates(dirID string, leaders []string, policy string, now time.Time) todobook.PullCandidateSet {
+func (b *todoBook) pullCandidates(dirID string, leaders []string, policy string, now time.Time) (ready, notReady []Todo, resting int, pendingDecision bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.PullCandidates(b.todos, dirID, leaders, policy, now)
 }
 
-func (b *todoBook) activeGroupTasks() []todobook.ActiveGroupTask {
+func (b *todoBook) activeGroupAgents() map[string][]TodoAgent {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.ActiveGroupAgents(b.todos)
@@ -948,35 +945,6 @@ func (b *todoBook) qualityRecords(dirID string, leaders []string, now time.Time)
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.QualityRecords(b.todos, dirID, leaders, now)
-}
-
-func autopullTodoStructurallyReady(t Todo, policy string, now time.Time) bool {
-	if t.DoneAt != nil || t.Cancelled() || t.StartError != "" ||
-		t.IsConcern() || isAskTodo(t.ID) || strings.TrimSpace(t.MergedInto) != "" ||
-		strings.TrimSpace(string(t.Phase)) != "" || todobook.TodoHasActiveAgent(t) || t.PlanPending ||
-		(t.SomedayUntil != nil && t.SomedayUntil.After(now)) || t.ItemType == db.ItemTypePersonal ||
-		strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != "" ||
-		(t.WaitState != nil && (t.WaitState.WaitingOn != "" || strings.TrimSpace(t.WaitState.Reason) != "" || (!t.WaitState.Until.IsZero() && t.WaitState.Until.After(now)))) ||
-		(t.Supervision != nil && (t.Supervision.Parking() != nil || t.Supervision.Waits != nil || strings.TrimSpace(t.Supervision.State) != "")) ||
-		(t.Delivery != nil && t.Delivery.Held()) || t.ExternalRun != nil ||
-		t.Responsible != nil || t.Audience == db.AudienceHuman || t.Thread != nil || t.Source != nil || strings.TrimSpace(t.InboxItem) != "" {
-		return false
-	}
-	return !autopullTodoCategoryOrTextBlocked(t, policy)
-}
-
-func autopullTodoCategoryOrTextBlocked(t Todo, policy string) bool {
-	texts := []string{t.Title, t.Notes}
-	if t.Brief != nil {
-		texts = append(append(texts, t.Brief.Goal, t.Brief.Reason), t.Brief.Criteria...)
-	}
-	if t.Supervision != nil {
-		texts = append(texts, t.Supervision.DoneWhen...)
-		for _, c := range t.Supervision.Criteria {
-			texts = append(texts, c.Criterion)
-		}
-	}
-	return autopull.CategoryBlocked(string(t.CategoryID)) || autopull.MatchesRiskPhrase(policy, texts...)
 }
 
 func (s *Service) autopullTodoPolicyOrSpacesBlocked(ctx context.Context, machine string, todo Todo) bool {
@@ -1023,7 +991,7 @@ func (s *Service) autopullAncestorsBlocked(ctx context.Context, machine string, 
 			(anc.WaitState != nil && (anc.WaitState.WaitingOn != "" || strings.TrimSpace(anc.WaitState.Reason) != "" || (!anc.WaitState.Until.IsZero() && anc.WaitState.Until.After(now)))) ||
 			(anc.Supervision != nil && (anc.Supervision.Parking() != nil || anc.Supervision.Waits != nil || strings.TrimSpace(anc.Supervision.State) != "")) ||
 			(anc.Delivery != nil && anc.Delivery.Held()) ||
-			autopullPendingHasTodoCard(pending, anc) || autopullTodoCategoryOrTextBlocked(anc, s.settings(ctx).Permissions.SavedPolicy()) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, anc) {
+			autopullPendingHasTodoCard(pending, anc) || todobook.AutopullTextBlocked(anc, s.settings(ctx).Permissions.SavedPolicy()) || s.autopullTodoPolicyOrSpacesBlocked(ctx, machine, anc) {
 			return true
 		}
 		parentID = strings.TrimSpace(anc.PartOf)

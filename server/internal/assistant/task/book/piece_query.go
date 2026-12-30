@@ -11,14 +11,9 @@ import (
 // ErrPieceTargetUntold means an extension verdict is not known yet.
 var ErrPieceTargetUntold = errors.New("piece target verdict untold")
 
-// PieceEdit is the part_of/after edit input.
-type PieceEdit struct {
-	PartOf *string
-	After  *[]string
-}
-
-// CheckPiecesNow validates the edit against current rows.
-func CheckPiecesNow(rows map[string]*Todo, id string, edit PieceEdit, extVerdicts map[string]uint8) (db.TodoEdit, error) {
+// CheckPiecesNow validates an edit of id's part_of and after (nil leaves that part as it is) against current rows and
+// returns the change to write. A row deleted since the caller read it is db.ErrTodoNotFound.
+func CheckPiecesNow(rows map[string]*Todo, id string, partOfEdit *string, afterEdit *[]string, extVerdicts map[string]uint8) (db.TodoEdit, error) {
 	var out db.TodoEdit
 	var current Todo
 	if id != "" {
@@ -29,12 +24,12 @@ func CheckPiecesNow(rows map[string]*Todo, id string, edit PieceEdit, extVerdict
 		current = *row
 	}
 	partOf := current.PartOf
-	if edit.PartOf != nil {
-		partOf = strings.TrimSpace(*edit.PartOf)
+	if partOfEdit != nil {
+		partOf = strings.TrimSpace(*partOfEdit)
 	}
-	after, afterGiven := current.After, edit.After != nil
+	after, afterGiven := current.After, afterEdit != nil
 	if afterGiven {
-		after = cleanIDs(*edit.After)
+		after = cleanIDs(*afterEdit)
 	}
 
 	extHidden := func(ref string) bool {
@@ -48,7 +43,7 @@ func CheckPiecesNow(rows map[string]*Todo, id string, edit PieceEdit, extVerdict
 		return extVerdicts != nil && extVerdicts[ref] == 1
 	}
 
-	if edit.PartOf != nil && partOf != "" {
+	if partOfEdit != nil && partOf != "" {
 		root, ok := rows[partOf]
 		if partOf != id && extUntold(partOf) {
 			return out, ErrPieceTargetUntold
@@ -106,7 +101,7 @@ func CheckPiecesNow(rows map[string]*Todo, id string, edit PieceEdit, extVerdict
 			}
 		}
 	}
-	if edit.PartOf != nil {
+	if partOfEdit != nil {
 		out.PartOf = &partOf
 	}
 	if afterGiven {
@@ -115,6 +110,8 @@ func CheckPiecesNow(rows map[string]*Todo, id string, edit PieceEdit, extVerdict
 	return out, nil
 }
 
+// afterCycle is the prerequisite in after from which the after links lead back to id ("" when none does): id waiting
+// for it would close a cycle.
 func afterCycle(rows map[string]*Todo, id string, after []string) string {
 	for _, start := range after {
 		seen := map[string]bool{}

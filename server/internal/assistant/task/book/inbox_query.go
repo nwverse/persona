@@ -14,21 +14,6 @@ import (
 
 func isAskTodo(id string) bool { return askround.IsAskTodo(id) }
 
-// InboxTargets returns open non-ask task snapshots for inbox forwarding.
-func InboxTargets(rows map[string]*Todo) ([]Todo, []string) {
-	out := make([]Todo, 0)
-	ids := make([]string, 0)
-	for _, row := range rows {
-		if row == nil || row.DoneAt != nil || row.Cancelled() || isAskTodo(row.ID) {
-			continue
-		}
-		copy := CopyTodo(row)
-		out = append(out, copy)
-		ids = append(ids, copy.ID)
-	}
-	return out, ids
-}
-
 // PromiseCovered reports whether an open task's inbox item or source message covers an owner promise.
 func PromiseCovered(rows map[string]*Todo, requestID string, requestItems map[string]bool, message, itemID, chatID string) bool {
 	for _, row := range rows {
@@ -86,25 +71,18 @@ func UnresolvedTaskIndex(rows map[string]*Todo, excludeTaskID string) (func(stri
 	})
 }
 
-// TerminalRow is a copied row and its terminal inbox event.
-type TerminalRow struct {
-	Todo  Todo
-	Event taskapp.TerminalEvent
-}
-
-// TerminalRows returns terminal rows with copied snapshots and terminal events.
-func TerminalRows(rows map[string]*Todo) []TerminalRow {
-	out := make([]TerminalRow, 0)
+// TerminalRows returns, by id, the closed rows an inbox item can hear about, each with its terminal event.
+func TerminalRows(rows map[string]*Todo) (map[string]Todo, map[string]taskapp.TerminalEvent) {
+	closed, events := map[string]Todo{}, map[string]taskapp.TerminalEvent{}
 	for _, row := range rows {
 		if row == nil {
 			continue
 		}
-		event := TerminalEvent(*row)
-		if event.Valid() {
-			out = append(out, TerminalRow{Todo: CopyTodo(row), Event: event})
+		if event := TerminalEvent(*row); event.Valid() {
+			closed[row.ID], events[row.ID] = CopyTodo(row), event
 		}
 	}
-	return out
+	return closed, events
 }
 
 // TerminalEvent projects a row into the terminal inbox event.

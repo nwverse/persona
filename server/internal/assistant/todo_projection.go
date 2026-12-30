@@ -507,27 +507,15 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 	if cp == nil || len(cp.Tasks) == 0 {
 		return
 	}
-	inputs := make([]todobook.PrerequisiteTaskInput, len(cp.Tasks))
+	tasks := make([]todobook.PrerequisiteTask, len(cp.Tasks))
 	for i := range cp.Tasks {
 		task := &cp.Tasks[i]
-		var queueBlockers []string
-		if task.Queue != nil && (task.Queue.Key == blockerWaitQueueKey || task.Queue.Key == requestGateKey) {
-			queueBlockers = task.Queue.Blockers
-		}
-		inputs[i] = todobook.PrerequisiteTaskInput{
-			ID:               firstNonEmpty(task.TodoID, task.ReuseTodo),
-			TodoID:           task.TodoID,
-			Title:            task.Title,
-			ReservedTodoID:   task.ReservedTodoID,
-			After:            task.After,
-			QueueBlockers:    queueBlockers,
-			AllowAllQueue:    task.Queue != nil && (task.Queue.Key == blockerWaitQueueKey || task.Queue.Key == requestGateKey),
-			RequestGateQueue: task.Queue != nil && task.Queue.Key == requestGateKey,
+		tasks[i] = todobook.NewPrerequisiteTask(task.TodoID, task.ReuseTodo, task.Title, task.ReservedTodoID).WithAfter(task.After)
+		if q := task.Queue; q != nil && (q.Key == blockerWaitQueueKey || q.Key == requestGateKey) {
+			tasks[i] = tasks[i].WithQueue(q.Blockers, q.Key == requestGateKey)
 		}
 	}
-	collected := s.todos.prerequisiteInputs(inputs)
-	todosByIndex := collected.TodosByIndex
-	idsByTask, todoIDs, targets, siblings := collected.IDsByTask, collected.TodoIDs, collected.Targets, collected.Siblings
+	todosByIndex, idsByTask, todoIDs, targets, siblings := s.todos.planPrerequisites(tasks)
 	if len(targets) == 0 {
 		return
 	}
@@ -561,10 +549,10 @@ func (s *Service) populatePlanPrerequisites(ctx context.Context, cp *TaskPlan, c
 	}
 }
 
-func (b *todoBook) prerequisiteInputs(tasks []todobook.PrerequisiteTaskInput) todobook.PrerequisiteInputs {
+func (b *todoBook) planPrerequisites(tasks []todobook.PrerequisiteTask) (todos []Todo, idsByTask [][]wireids.TodoID, todoIDs []string, targets map[wireids.TodoID]projection.BlockerTodo, siblings map[wireids.TodoID]string) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.CollectPrerequisiteInputs(b.todos, tasks)
+	return todobook.PlanPrerequisites(b.todos, tasks)
 }
 
 func (b *todoBook) resolveBlockerTargets(targets map[wireids.TodoID]projection.BlockerTodo, fallback string) {

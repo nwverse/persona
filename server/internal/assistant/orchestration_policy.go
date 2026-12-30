@@ -535,10 +535,10 @@ func (b *todoBook) backlogCandidates(self, excludeTodoID, taskDir string, leader
 	return todobook.BacklogCandidates(b.todos, self, excludeTodoID, taskDir, leaders, now)
 }
 
-func (b *todoBook) busyWorkItems() []todobook.BusyWorkItem {
+func (b *todoBook) busyTasks() []Todo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.BusyWorkItems(b.todos)
+	return todobook.BusyTasks(b.todos)
 }
 
 func (b *todoBook) patrolTasks() []Todo {
@@ -621,10 +621,9 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 		return ""
 	}
 	_ = s.ensureTodosLoaded(ctx)
-	activeRows := s.todos.busyWorkItems()
-	active := make([]autonomy.WorkQueueItem, 0, len(activeRows))
-	for _, item := range activeRows {
-		active = append(active, autonomy.NewWorkQueueItem(item.ID, item.Title, "", "", 48).WithTimestamp(item.CreatedAt))
+	var active []autonomy.WorkQueueItem
+	for _, t := range s.todos.busyTasks() {
+		active = append(active, autonomy.NewWorkQueueItem(t.ID, t.Title, "", "", 48).WithTimestamp(t.CreatedAt))
 	}
 	autonomy.SortWorkQueueItems(active)
 	var queued []autonomy.WorkQueueItem

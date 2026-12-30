@@ -1,6 +1,7 @@
 package book
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -17,11 +18,6 @@ func KnownRow(rows map[string]*Todo, id string) bool {
 	return rows[id] != nil
 }
 
-// ActiveSessionID returns the active todo binding for a session.
-func ActiveSessionID(active map[[2]string]string, machine, session string) string {
-	return active[[2]string{machine, session}]
-}
-
 // SpaceHolder returns the todo holding a space key.
 func SpaceHolder(spaces map[string]string, key string) string {
 	return spaces[key]
@@ -33,7 +29,7 @@ func SpaceLinkSessions(rows map[string]*Todo, id, machine, key string) []string 
 	if row == nil {
 		return nil
 	}
-	out := make([]string, 0)
+	var out []string
 	for _, agent := range row.Agents {
 		if agent.Source == "space" && agent.Via == key && agent.MachineID == machine && identity.InSpace(agent.Cwd) {
 			out = append(out, agent.SessionID)
@@ -42,39 +38,53 @@ func SpaceLinkSessions(rows map[string]*Todo, id, machine, key string) []string 
 	return out
 }
 
-// BlockerPRFact is the local PR observation used by blocker reconciliation.
+// BlockerPRFact is one observation of the pull request a blocker waits for; the zero value is none.
 type BlockerPRFact struct {
-	URL       string    `json:"url"`
-	State     string    `json:"state"`
-	Merged    bool      `json:"merged,omitempty"`
-	CheckedAt time.Time `json:"checked_at,omitzero"`
+	url, state string
+	checkedAt  time.Time
+}
+
+// NewBlockerPRFact is what was seen of the pull request at url at checkedAt.
+func NewBlockerPRFact(url, state string, checkedAt time.Time) BlockerPRFact {
+	return BlockerPRFact{url: url, state: state, checkedAt: checkedAt}
+}
+
+func (f BlockerPRFact) State() string        { return f.state }
+func (f BlockerPRFact) CheckedAt() time.Time { return f.checkedAt }
+func (f BlockerPRFact) Known() bool          { return f.url != "" }
+
+func (f BlockerPRFact) IsMerged() bool {
+	return strings.EqualFold(strings.TrimSpace(f.state), "merged")
+}
+
+// At is the same observation filed under url.
+func (f BlockerPRFact) At(url string) BlockerPRFact {
+	f.url = url
+	return f
+}
+
+// WithoutState keeps only when the pull request was seen, a watermark against older observations.
+func (f BlockerPRFact) WithoutState() BlockerPRFact {
+	f.state = ""
+	return f
+}
+
+// Supersedes reports whether f replaces previous: a merge is final, otherwise the later one does. If two sources give
+// different states at the same instant, waiting is preferred.
+func (f BlockerPRFact) Supersedes(previous BlockerPRFact) bool {
+	if f.IsMerged() != previous.IsMerged() {
+		return f.IsMerged()
+	}
+	if !previous.Known() || f.checkedAt.After(previous.checkedAt) {
+		return true
+	}
+	return f.checkedAt.Equal(previous.checkedAt) &&
+		strings.EqualFold(previous.state, "closed") && !strings.EqualFold(f.state, "closed")
 }
 
 // BlockerKey normalizes a PR reference for fact de-duplication.
 func BlockerKey(ref string) string {
 	return strings.ToLower(gates.NormalizePRRef(ref))
-}
-
-func blockerPRFact(status stages.TodoPRStatus) BlockerPRFact {
-	return BlockerPRFact{
-		URL: status.URL, State: status.State,
-		Merged: strings.EqualFold(status.State, "merged"), CheckedAt: status.CheckedAt,
-	}
-}
-
-func PreferBlockerPRFact(fact, previous BlockerPRFact) bool {
-	if fact.IsMerged() != previous.IsMerged() {
-		return fact.IsMerged()
-	}
-	if previous.URL == "" || fact.CheckedAt.After(previous.CheckedAt) {
-		return true
-	}
-	return fact.CheckedAt.Equal(previous.CheckedAt) &&
-		strings.EqualFold(previous.State, "closed") && !strings.EqualFold(fact.State, "closed")
-}
-
-func (f BlockerPRFact) IsMerged() bool {
-	return f.Merged || strings.EqualFold(strings.TrimSpace(f.State), "merged")
 }
 
 // LocalBlockerFacts returns the preferred local PR observation per normalized key.
@@ -89,8 +99,7 @@ func LocalBlockerFacts(rows map[string]*Todo) map[string]BlockerPRFact {
 			if key == "" {
 				return
 			}
-			fact := blockerPRFact(status)
-			if PreferBlockerPRFact(fact, out[key]) {
+			if fact := NewBlockerPRFact(status.URL, status.State, status.CheckedAt); fact.Supersedes(out[key]) {
 				out[key] = fact
 			}
 		}
@@ -104,31 +113,26 @@ func LocalBlockerFacts(rows map[string]*Todo) map[string]BlockerPRFact {
 	return out
 }
 
-// PieceRefs collects current/request/child/after references for an edit.
+// PieceRefs collects the to-dos an edit of id's part_of and after names or could name in an error: the new parent and
+// its own parent, id's pieces, and the prerequisites.
 func PieceRefs(rows map[string]*Todo, id string, partOf *string, after *[]string) []string {
-	refs := make([]string, 0)
+	var refs []string
 	add := func(ref string) {
-		if ref != "" && ref != id && !containsString(refs, ref) {
+		if ref != "" && ref != id && !slices.Contains(refs, ref) {
 			refs = append(refs, ref)
 		}
 	}
-	currentPart := ""
-	if row := rows[id]; row != nil {
-		currentPart = row.PartOf
-	}
-	resolvedPart := currentPart
 	if partOf != nil {
-		resolvedPart = strings.TrimSpace(*partOf)
-	}
-	if partOf != nil && resolvedPart != "" {
-		add(resolvedPart)
-		if root := rows[resolvedPart]; root != nil && root.PartOf != "" {
-			add(root.PartOf)
-		}
-		if id != "" {
-			for _, row := range rows {
-				if row != nil && row.PartOf == id {
-					add(row.ID)
+		if parent := strings.TrimSpace(*partOf); parent != "" {
+			add(parent)
+			if root := rows[parent]; root != nil {
+				add(root.PartOf)
+			}
+			if id != "" {
+				for _, row := range rows {
+					if row != nil && row.PartOf == id {
+						add(row.ID)
+					}
 				}
 			}
 		}
@@ -139,15 +143,6 @@ func PieceRefs(rows map[string]*Todo, id string, partOf *string, after *[]string
 		}
 	}
 	return refs
-}
-
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
 }
 
 // EvidenceSteps returns part-of steps for evidence traversal.
@@ -168,32 +163,28 @@ type MembershipIndex map[string]map[string]struct{}
 
 // SupersededRelatedGroups returns each failed-start candidate followed by its related rows.
 func SupersededRelatedGroups(rows map[string]*Todo, byWork, closedBy map[string]map[string]struct{}, candidates []Todo) [][]Todo {
-	out := make([][]Todo, 0)
+	var out [][]Todo
 	for _, candidate := range candidates {
 		if candidate.StartError == "" || candidate.Cancelled() {
 			continue
 		}
 		group := []Todo{CopyTodo(&candidate)}
-		added := map[string]bool{candidate.ID: true}
-		visit := func(row *Todo) {
-			if row != nil {
-				group = append(group, CopyTodo(row))
-			}
-		}
-		live := rows[candidate.ID]
-		if live != nil {
-			keysOf := func(row *Todo) []string {
-				return projection.WorkIdentityKeys(projection.Facts{Title: row.Title, PRURL: row.PRURL})
-			}
-			records.Related(rows, byWork, candidate.ID, &candidate, keysOf, added, visit)
-			if candidate.DoneAt != nil {
-				relatedKeys := func(row *Todo) []string {
-					return projection.RelatedKeys(projection.Facts{Title: row.Title, PlanID: row.PlanID, PRURL: row.PRURL})
-				}
-				records.Related(rows, closedBy, candidate.ID, &candidate, relatedKeys, added, visit)
-			}
-		}
+		visitRelated(rows, byWork, closedBy, &candidate, func(row *Todo) { group = append(group, CopyTodo(row)) })
 		out = append(out, group)
 	}
 	return out
+}
+
+// visitRelated visits the rows that share row's work identity, and for a closed one also those it is related to by
+// plan. row itself need not be among rows: a closed one can come from history.
+func visitRelated(rows map[string]*Todo, byWork, closedBy map[string]map[string]struct{}, row *Todo, visit func(*Todo)) {
+	added := map[string]bool{row.ID: true}
+	records.Related(rows, byWork, row.ID, row, func(r *Todo) []string {
+		return projection.WorkIdentityKeys(projection.Facts{Title: r.Title, PRURL: r.PRURL})
+	}, added, visit)
+	if row.DoneAt != nil {
+		records.Related(rows, closedBy, row.ID, row, func(r *Todo) []string {
+			return projection.RelatedKeys(projection.Facts{Title: r.Title, PlanID: r.PlanID, PRURL: r.PRURL})
+		}, added, visit)
+	}
 }

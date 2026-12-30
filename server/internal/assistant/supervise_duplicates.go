@@ -1,14 +1,13 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -26,25 +25,15 @@ func (s *Service) startDuplicates(ctx context.Context, self string, t PlanTask, 
 	return duphints.StartNote(self, dupTask(t), w, &s.tasks.starting, func(id string) string { return s.conversationWords(ctx, id) })
 }
 
-type reuseCandidate = todobook.ReuseCandidate
-
 func (b *todoBook) machineDuplicates(machine string) []duphints.Todo {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.MachineDuplicates(b.todos, machine)
 }
 
-// dupTask and dupTodo are a task and a to-do as package duphints reads them.
+// dupTask is a task as package duphints reads it.
 func dupTask(t PlanTask) duphints.Task {
 	return duphints.NewTask(t.Machine, t.Cwd, t.Title, t.Prompt, distinctReasonMap(t))
-}
-
-func dupTodo(o *Todo) duphints.Todo {
-	agents := make([]duphints.Agent, 0, len(o.Agents))
-	for _, a := range o.Agents {
-		agents = append(agents, duphints.NewAgent(a.MachineID, a.SessionID, a.Cwd, a.Active()))
-	}
-	return duphints.NewTodo(o.ID, o.Title, o.Notes, o.PRURL, cmp.Or(supervisorOf(*o), o.Origin), o.DoneAt != nil, agents...)
 }
 
 // reuseHint is an active agent on an open to-do the caller opened or supervises, working in the same directory as new
@@ -69,14 +58,14 @@ func (s *Service) reuseHints(ctx context.Context, self, machine, cwd string, lim
 	if isHost(machine, cwd) {
 		return nil
 	}
-	candidates := s.todos.cwdReuseCandidates(self, cwd)
+	candidates := s.todos.reuseCandidates(self, cwd)
 	// Machines and their homes are read outside the to-do lock.
 	var out []reuseHint
 	for _, c := range candidates {
-		if machine != "" && !s.samePlanScopeMachine(ctx, c.MachineID, machine) || isHost(c.MachineID, c.Cwd) {
+		if machine != "" && !s.samePlanScopeMachine(ctx, c.MachineID(), machine) || isHost(c.MachineID(), c.Cwd()) {
 			continue
 		}
-		out = append(out, reuseHint{todoID: c.TodoID, todoTitle: c.TodoTitle, machineID: c.MachineID, sessionID: c.SessionID})
+		out = append(out, reuseHintOf(c))
 	}
 	return s.liveReuseHints(ctx, out, limit)
 }
@@ -105,20 +94,13 @@ func reuseHintText(kind string, hints []reuseHint) string {
 
 // activeReuseHints lists active agents on open to-dos conversation self opened or supervises, regardless of
 // directory: todo_create carries no cwd, so the conversation's own active agents are the signal there (#13192).
-func (b *todoBook) cwdReuseCandidates(self, cwd string) []todobook.ReuseCandidate {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
-	return todobook.CwdReuseCandidates(b.todos, self, cwd)
-}
-
 func (s *Service) activeReuseHints(ctx context.Context, self string, limit int) []reuseHint {
 	if self == "" || limit <= 0 || s.ensureTodosLoaded(ctx) != nil {
 		return nil
 	}
-	candidates := s.todos.activeReuseCandidates(self)
-	out := make([]reuseHint, 0, len(candidates))
-	for _, c := range candidates {
-		out = append(out, reuseHint{todoID: c.TodoID, todoTitle: c.TodoTitle, machineID: c.MachineID, sessionID: c.SessionID})
+	var out []reuseHint
+	for _, c := range s.todos.reuseCandidates(self, "") {
+		out = append(out, reuseHintOf(c))
 	}
 	return s.liveReuseHints(ctx, out, limit)
 }
@@ -129,10 +111,15 @@ func (b *todoBook) openDuplicates(own map[string]bool) []duphints.Todo {
 	return todobook.OpenDuplicates(b.todos, own)
 }
 
-func (b *todoBook) activeReuseCandidates(self string) []todobook.ReuseCandidate {
+// reuseCandidates are the active agents on self's open to-dos: near cwd, or all of them when cwd is "".
+func (b *todoBook) reuseCandidates(self, cwd string) []todobook.ReuseCandidate {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.ActiveReuseCandidates(b.todos, self)
+	return todobook.ReuseCandidates(b.todos, self, cwd)
+}
+
+func reuseHintOf(c todobook.ReuseCandidate) reuseHint {
+	return reuseHint{todoID: c.TodoID(), todoTitle: c.TodoTitle(), machineID: c.MachineID(), sessionID: c.SessionID()}
 }
 
 // liveReuseHints excludes stale task links: only the reached session list can

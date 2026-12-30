@@ -49,19 +49,13 @@ func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string
 	for i := range rows {
 		candidates[i] = rows[i].Todo
 	}
-	groups := s.todos.supersededRelatedGroups(candidates)
-	var factGroups [][]projection.Facts
-	for _, group := range groups {
-		facts := make([]projection.Facts, 0, len(group))
-		for _, row := range group {
-			facts = append(facts, supersededFacts(row))
-		}
-		factGroups = append(factGroups, facts)
-	}
 	out := make(map[string][2]string)
-	for _, facts := range factGroups {
-		targets := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)
-		if target, ok := targets[facts[0].ID]; ok {
+	for _, group := range s.todos.supersededRelatedGroups(candidates) {
+		facts := make([]projection.Facts, len(group))
+		for i, row := range group {
+			facts[i] = supersededFacts(row)
+		}
+		if target, ok := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)[facts[0].ID]; ok {
 			out[facts[0].ID] = target
 		}
 	}
@@ -78,12 +72,4 @@ func (b *todoBook) supersededRelatedGroups(candidates []Todo) [][]Todo {
 func (s *Service) todoSuperseded(t Todo) bool {
 	_, ok := s.todoSupersededFor([]listedTodo{{Todo: t}}, s.viewBook.Now())[t.ID]
 	return ok
-}
-
-func (b *todoBook) collectRelatedLocked(t *Todo, visit func(*Todo)) {
-	added := map[string]bool{t.ID: true}
-	records.Related(b.todos, b.byWorkIdentity, t.ID, t, todoWorkIdentityKeys, added, visit)
-	if t.DoneAt != nil {
-		records.Related(b.todos, b.closedByRelation, t.ID, t, todoRelatedKeys, added, visit)
-	}
 }

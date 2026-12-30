@@ -306,11 +306,11 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 		fmt.Fprintf(&b, "unconfirmed_owner_instructions: %d\n", n)
 	}
 	if received := s.investigationReceivedFindings(t.ID); len(received) > 0 {
-		slices.SortFunc(received, func(a, b receivedFinding) int {
-			if order := strings.Compare(a.ParentID, b.ParentID); order != 0 {
+		slices.SortFunc(received, func(a, b todobook.ReceivedFinding) int {
+			if order := strings.Compare(a.ParentID(), b.ParentID()); order != 0 {
 				return order
 			}
-			return strings.Compare(a.Finding.ID, b.Finding.ID)
+			return strings.Compare(a.Finding().ID, b.Finding().ID)
 		})
 		body, err := json.Marshal(received)
 		if err != nil {

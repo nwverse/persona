@@ -497,8 +497,8 @@ func TestSpawnedAgentListAndEligibilityRecheckStaySeparate(t *testing.T) {
 	}
 
 	s.todos.mu.Lock()
-	agents0 := &s.todos.todos["spawn-task"].Agents[0]
-	agents0.DismissedAt = timePtr(time.Now())
+	dismissed := time.Now()
+	s.todos.todos["spawn-task"].Agents[0].DismissedAt = &dismissed
 	s.todos.mu.Unlock()
 	if s.spawnedTaskAgentStillEligible(agents[0], time.Now(), true) {
 		t.Fatal("eligibility recheck used the stale list after the link was dismissed")

@@ -38,8 +38,7 @@ func (s *Service) openTaskOf(key [2]string) (open bool, touched time.Time, userC
 
 // sessionTodoProtection collects pure facts for every open to-do linked to c (SessionID or alias), optionally excluding one to-do ID.
 func (s *Service) sessionTodoProtection(machine string, c proto.Session, excludeTodo ...string) idleclose.TaskProtection {
-	ids := idleclose.SessionIDs(c)
-	exclude := ""
+	ids, exclude := idleclose.SessionIDs(c), ""
 	if len(excludeTodo) > 0 {
 		exclude = excludeTodo[0]
 	}
@@ -84,11 +83,11 @@ func rolePipelineSummaryHoldsSession(p *assistantwire.RolePipelineSummary, machi
 // completed-tier schedule instead of remaining resident for IdleCloseHours.
 func (s *Service) sessionReleasedFromTasks(machine string, c proto.Session) bool {
 	ids := idleclose.SessionIDs(c)
-	state := s.todos.releasedFromTasks(machine, ids, s.sameMachine)
-	if state.RoleSummaryHold || !state.Released {
+	openIDs, released := s.todos.releasedFromTasks(machine, ids, s.sameMachine)
+	if !released {
 		return false
 	}
-	for _, id := range state.OpenTodoIDs {
+	for _, id := range openIDs {
 		if rolePipelineHoldsSession(s.rolePipelines.Cached(id), machine, ids, s.sameMachine) {
 			return false
 		}
@@ -96,7 +95,7 @@ func (s *Service) sessionReleasedFromTasks(machine string, c proto.Session) bool
 	return true
 }
 
-func (b *todoBook) releasedFromTasks(machine string, sessionIDs []string, sameMachine func(string, string) bool) todobook.ReleasedTaskState {
+func (b *todoBook) releasedFromTasks(machine string, sessionIDs []string, sameMachine func(string, string) bool) ([]string, bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.ReleasedFromTasks(b.todos, machine, sessionIDs, sameMachine)

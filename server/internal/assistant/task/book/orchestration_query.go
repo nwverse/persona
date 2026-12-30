@@ -1,6 +1,7 @@
 package book
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -32,18 +33,26 @@ func DirectionIdle(row *Todo) bool {
 	return row.Delivery != nil && row.Delivery.Held()
 }
 
-// EffectiveItemType returns explicit or inferred personal/task classification.
+// EffectiveItemType is row's "personal" or "task" classification (#15758): the explicit one when it is set, else task
+// when it has task work. Internal Kind values such as "concern" are left alone.
 func EffectiveItemType(row Todo, linkedWork bool) string {
 	if explicit := strings.TrimSpace(row.ItemType); explicit == db.ItemTypePersonal || explicit == db.ItemTypeTask {
 		return explicit
 	}
-	if len(row.Agents) > 0 || row.PlanID != "" || row.PartOf != "" || len(row.After) > 0 ||
-		row.WaitingKind != "" || row.Origin != "" || linkedWork || row.Kind == db.ItemTypeTask ||
-		(row.Supervision != nil && (len(row.Supervision.DoneWhen) > 0 || row.Supervision.HasDoneWhen || strings.TrimSpace(row.Supervision.Supervisor) != "")) ||
-		(row.Brief != nil && len(row.Brief.DoneWhen) > 0) {
+	if HasTaskWork(row, linkedWork) {
 		return db.ItemTypeTask
 	}
 	return db.ItemTypePersonal
+}
+
+// HasTaskWork reports whether row carries a sign of task work: bound agents, a plan, done_when criteria, a part_of
+// parent, prerequisites or a waiting_kind, which the personal checklist cannot show (#26743), a task origin
+// conversation, bound repositories, task kind, or a supervisor.
+func HasTaskWork(row Todo, linkedWork bool) bool {
+	return len(row.Agents) > 0 || row.PlanID != "" || row.PartOf != "" || len(row.After) > 0 ||
+		row.WaitingKind != "" || row.Origin != "" || linkedWork || row.Kind == db.ItemTypeTask ||
+		(row.Supervision != nil && (len(row.Supervision.DoneWhen) > 0 || row.Supervision.HasDoneWhen || strings.TrimSpace(row.Supervision.Supervisor) != "")) ||
+		(row.Brief != nil && len(row.Brief.DoneWhen) > 0)
 }
 
 // RepoTaskIDs returns direction-bound non-cancelled concern/personal rows.
@@ -61,27 +70,17 @@ func RepoTaskIDs(rows map[string]*Todo, dirID string, leaders []string) []string
 	return out
 }
 
-// ActiveGroupTask is one open task with its active agent references.
-type ActiveGroupTask struct {
-	ID     string
-	Agents []TodoAgent
-}
-
-// ActiveGroupAgents returns open non-idle tasks with active agents.
-func ActiveGroupAgents(rows map[string]*Todo) []ActiveGroupTask {
-	out := make([]ActiveGroupTask, 0)
+// ActiveGroupAgents returns, by to-do id, the active agents of the open tasks that take a direction slot.
+func ActiveGroupAgents(rows map[string]*Todo) map[string][]TodoAgent {
+	out := map[string][]TodoAgent{}
 	for _, row := range rows {
 		if row == nil || row.DoneAt != nil || row.Cancelled() || DirectionIdle(row) {
 			continue
 		}
-		agents := make([]TodoAgent, 0)
 		for _, agent := range row.Agents {
 			if agent.Active() {
-				agents = append(agents, agent)
+				out[row.ID] = append(out[row.ID], agent)
 			}
-		}
-		if len(agents) > 0 {
-			out = append(out, ActiveGroupTask{ID: row.ID, Agents: agents})
 		}
 	}
 	return out
@@ -105,24 +104,16 @@ func QualityRecords(rows map[string]*Todo, dirID string, leaders []string, now t
 			row.Cancelled() || row.CancelledAt != nil || row.DoneBy == db.DoneByCancelled || row.StartError != "" ||
 				(row.Supervision != nil && (row.Supervision.State == ReviewCancelled || row.Supervision.State == ReviewParked)) ||
 				(row.SomedayUntil != nil && row.SomedayUntil.After(now)),
-			row.CancelledAt, row.DoneAt, supervisorUpdated, row.UpdatedAt, row.CreatedAt,
+			OwnCopy(row.CancelledAt), OwnCopy(row.DoneAt), supervisorUpdated, row.UpdatedAt, row.CreatedAt,
 		))
 	}
 	return records
 }
 
-// PullCandidateSet is the row-level autopull classification before session eligibility.
-type PullCandidateSet struct {
-	OpenCount          int
-	HasPendingDecision bool
-	Ready              []Todo
-	NonReady           []Todo
-	RestOrExternal     int
-}
-
-// PullCandidates classifies direction rows for autopull.
-func PullCandidates(rows map[string]*Todo, dirID string, leaders []string, policy string, now time.Time) PullCandidateSet {
-	var out PullCandidateSet
+// PullCandidates classifies a direction's open rows for autopull before session eligibility: every one is ready or
+// not. resting counts those not ready that nobody works on, and pendingDecision tells that one waits for the owner.
+// Rows not ready carry only the ids and agents a pending card is matched by.
+func PullCandidates(rows map[string]*Todo, dirID string, leaders []string, policy string, now time.Time) (ready, notReady []Todo, resting int, pendingDecision bool) {
 	for _, row := range rows {
 		if row == nil || !MatchesSupervisorDirection(*row, dirID, dirID, leaders) {
 			continue
@@ -130,28 +121,23 @@ func PullCandidates(rows map[string]*Todo, dirID string, leaders []string, polic
 		if row.DoneAt != nil || row.Cancelled() || row.IsConcern() || isAskTodo(row.ID) || strings.TrimSpace(row.MergedInto) != "" {
 			continue
 		}
-		out.OpenCount++
 		if (row.Supervision != nil && (row.Supervision.State == ReviewNeedsUser || row.Supervision.Waits != nil)) ||
 			(row.WaitState != nil && row.WaitState.WaitingOn == assistantwire.WaitUser) {
-			out.HasPendingDecision = true
+			pendingDecision = true
 		}
+		// Judged on the row, not on its copy: Supervision.Clone aligns the criteria with done_when, which would hide a
+		// criterion that no longer matches it.
 		if AutopullStructurallyReady(*row, policy, now) {
-			out.Ready = append(out.Ready, CopyTodo(row))
+			ready = append(ready, CopyTodo(row))
 			continue
 		}
-		out.NonReady = append(out.NonReady, Todo{ID: row.ID, PlanID: row.PlanID, Agents: slicesCloneAgents(row.Agents)})
+		notReady = append(notReady, Todo{ID: row.ID, PlanID: row.PlanID, Agents: copyAgents(row.Agents)})
 		phase := strings.TrimSpace(string(row.Phase))
 		if !TodoHasActiveAgent(*row) && !row.PlanPending && (phase == "" || row.Phase == assistantwire.TaskPhaseWaiting) {
-			out.RestOrExternal++
+			resting++
 		}
 	}
-	return out
-}
-
-func slicesCloneAgents(agents []TodoAgent) []TodoAgent {
-	out := make([]TodoAgent, len(agents))
-	copy(out, agents)
-	return out
+	return ready, notReady, resting, pendingDecision
 }
 
 // HasBoostedReady reports whether a direction has an owner-requested ready row.
@@ -196,21 +182,14 @@ func PatrolTasks(rows map[string]*Todo) []Todo {
 	return out
 }
 
-// BusyWorkItem is an active-agent open row for the scheduled work queue.
-type BusyWorkItem struct {
-	ID        string
-	Title     string
-	CreatedAt time.Time
-}
-
-// BusyWorkItems returns active open non-idle rows.
-func BusyWorkItems(rows map[string]*Todo) []BusyWorkItem {
-	out := make([]BusyWorkItem, 0)
+// BusyTasks returns the open tasks an agent works on now, with only their id, title and creation time.
+func BusyTasks(rows map[string]*Todo) []Todo {
+	var out []Todo
 	for _, row := range rows {
 		if row == nil || row.DoneAt != nil || row.Cancelled() || DirectionIdle(row) || !TodoHasActiveAgent(*row) {
 			continue
 		}
-		out = append(out, BusyWorkItem{ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt})
+		out = append(out, Todo{ID: row.ID, Title: row.Title, CreatedAt: row.CreatedAt})
 	}
 	return out
 }
@@ -224,14 +203,26 @@ func PipelineScanIDs(rows map[string]*Todo) []string {
 	return out
 }
 
-// OpenTodoSnapshots copies every open row.
-func OpenTodoSnapshots(rows map[string]*Todo) []Todo {
-	out := make([]Todo, 0)
+// OpenTodos copies every row that is not done.
+func OpenTodos(rows map[string]*Todo) []Todo {
+	var out []Todo
 	for _, row := range rows {
 		if row != nil && row.DoneAt == nil {
 			out = append(out, CopyTodo(row))
 		}
 	}
+	return out
+}
+
+// OpenWork copies the rows neither done nor cancelled, by id; the owner's ask rows only when withAsks is set.
+func OpenWork(rows map[string]*Todo, withAsks bool) []Todo {
+	var out []Todo
+	for _, row := range rows {
+		if row != nil && row.DoneAt == nil && !row.Cancelled() && (withAsks || !isAskTodo(row.ID)) {
+			out = append(out, CopyTodo(row))
+		}
+	}
+	slices.SortFunc(out, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 
@@ -250,10 +241,11 @@ func AutopullStructurallyReady(row Todo, policy string, now time.Time) bool {
 		row.Audience == db.AudienceHuman || row.Thread != nil || row.Source != nil || strings.TrimSpace(row.InboxItem) != "" {
 		return false
 	}
-	return !autopullTodoCategoryOrTextBlocked(row, policy)
+	return !AutopullTextBlocked(row, policy)
 }
 
-func autopullTodoCategoryOrTextBlocked(row Todo, policy string) bool {
+// AutopullTextBlocked reports whether the row's category or wording keeps it from being pulled without the owner.
+func AutopullTextBlocked(row Todo, policy string) bool {
 	texts := []string{row.Title, row.Notes}
 	if row.Brief != nil {
 		texts = append(append(texts, row.Brief.Goal, row.Brief.Reason), row.Brief.Criteria...)

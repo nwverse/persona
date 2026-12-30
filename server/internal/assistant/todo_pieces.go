@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"net/http"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -46,8 +46,6 @@ func (p pieceEdit) set() bool {
 // pieceError is a change to part_of or after the manager refuses (checkPieces): the caller's to fix, not the store's.
 type pieceError struct{ error }
 
-var errPieceTargetUntold = todobook.ErrPieceTargetUntold
-
 // checkPieces checks edit p of to-do id (id "" for a to-do not made yet, which nothing can name yet) against the to-dos
 // as they are, and returns the change to write: trimmed, without repeats, nil fields left as they are. The error, a
 // *pieceError, says what is wrong in words a model and a person can act on.
@@ -82,14 +80,7 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 	if err := s.todos.window.EnsureLinks(ctx, id, p.PartOf, p.After); err != nil {
 		return links, err, false
 	}
-	var refs []string
-	addRef := func(ref string) {
-		if ref != "" && ref != id && !slices.Contains(refs, ref) {
-			refs = append(refs, ref)
-		}
-	}
-	_ = addRef
-	refs = s.todos.pieceRefs(id, p)
+	refs := s.todos.pieceRefs(id, p)
 
 	var verdicts map[string]todoVerdict
 	var storeErr error
@@ -97,7 +88,7 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 		verdicts, storeErr = s.todoVerdictsReadFor(ctx, refs, nil, nil, func(tp sceneuse.TrackPolicy) bool { return tp.HidesFromExtensions() })
 	}
 	out, err := s.checkPiecesNow(id, p, verdicts)
-	if errors.Is(err, errPieceTargetUntold) {
+	if errors.Is(err, todobook.ErrPieceTargetUntold) {
 		todoRefusal().Refuse(w, false, true, storeErr)
 		return db.TodoEdit{}, nil, true
 	}
@@ -128,7 +119,7 @@ func (s *Service) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]
 func (b *todoBook) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]uint8) (db.TodoEdit, error) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.CheckPiecesNow(b.todos, id, todobook.PieceEdit{PartOf: p.PartOf, After: p.After}, extVerdicts)
+	return todobook.CheckPiecesNow(b.todos, id, p.PartOf, p.After, extVerdicts)
 }
 
 // cleanIDs is ids trimmed, without empty ones or repeats, in their order; never nil.

@@ -534,14 +534,14 @@ type taskFollowers map[[2]string]bool
 func (b *todoBook) taskFollowers(canonical func(string) string) taskFollowers {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	useIndex := b.gen.Load() != 0
+	gen := b.gen.Load()
 	var indexedIDs []string
-	if useIndex {
-		indexedIDs = b.indexCache.SnapshotLocked(b.gen.Load(), func() fleetinventory.TodoIndexSnapshot {
+	if gen != 0 {
+		indexedIDs = b.indexCache.SnapshotLocked(gen, func() fleetinventory.TodoIndexSnapshot {
 			return todobook.TodoIndexSnapshot(b.todos)
 		}).OpenOrFailedIDs()
 	}
-	return todobook.FollowerLinks(b.todos, indexedIDs, useIndex, canonical)
+	return todobook.FollowerLinks(b.todos, indexedIDs, gen != 0, canonical)
 }
 
 const directionParentDepth = 8

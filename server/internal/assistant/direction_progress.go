@@ -236,19 +236,15 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	if len(ids) == 0 {
 		return nil
 	}
-	todos := make(map[string][]Todo, len(ids))
-	for _, id := range ids {
-		todos[id] = nil
-	}
 	l, loc := s.lang(ctx), s.location(ctx)
 	var out []prompts.BriefLeader
 	stuck, progress := s.directions().Reported(ctx)
 
-	supIds := make(map[string]bool, len(ids))
+	supervisors := make(map[string]bool, len(ids))
 	for _, id := range ids {
-		supIds[id] = true
+		supervisors[id] = true
 	}
-	todos = s.todos.supervisorGroups(supIds)
+	todos := s.todos.supervisorGroups(supervisors)
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
 		seat, hasSeat := s.activeSupervisor(ctx, id)

@@ -7,15 +7,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 )
 
-// AgentLinkMatch is one todo matched by an agent session.
-type AgentLinkMatch struct {
-	Todo       Todo
-	ActiveLink bool
-}
-
-// AgentLinkMatches returns todos linked to session/machine.
-func AgentLinkMatches(rows map[string]*Todo, machine, session string, sameMachine func(string, string) bool) []AgentLinkMatch {
-	matched := map[string]AgentLinkMatch{}
+// LinkedTodos returns, by id, the to-dos an agent session is or was linked to, and which of them it still works for.
+func LinkedTodos(rows map[string]*Todo, machine, session string, sameMachine func(string, string) bool) (todos map[string]Todo, active map[string]bool) {
+	todos, active = map[string]Todo{}, map[string]bool{}
 	for _, row := range rows {
 		if row == nil {
 			continue
@@ -24,51 +18,23 @@ func AgentLinkMatches(rows map[string]*Todo, machine, session string, sameMachin
 			if agent.SessionID != session || (machine != "" && agent.MachineID != "" && !sameMachine(agent.MachineID, machine)) {
 				continue
 			}
-			active := agent.ReleasedAt == nil && agent.DismissedAt == nil
-			current := matched[row.ID]
-			if !current.ActiveLink || current.Todo.ID == "" {
-				matched[row.ID] = AgentLinkMatch{Todo: CopyTodo(row), ActiveLink: active}
+			if _, seen := todos[row.ID]; !seen {
+				todos[row.ID] = CopyTodo(row)
 			}
+			active[row.ID] = active[row.ID] || agent.Active()
 		}
 	}
-	out := make([]AgentLinkMatch, 0, len(matched))
-	for _, match := range matched {
-		out = append(out, match)
-	}
-	return out
+	return todos, active
 }
 
-// OpenUncancelledTodos returns copied open, uncancelled rows sorted by ID.
-func OpenUncancelledTodos(rows map[string]*Todo) []Todo {
-	out := make([]Todo, 0)
-	for _, row := range rows {
-		if row != nil && row.DoneAt == nil && !row.Cancelled() {
-			out = append(out, CopyTodo(row))
-		}
-	}
-	slices.SortFunc(out, func(a, b Todo) int { return compareStrings(a.ID, b.ID) })
-	return out
-}
-
-// ParentCandidates is the row-derived input for plan parent matching.
-type ParentCandidates struct {
-	Book       map[string]Todo
-	Parents    map[string]string
-	MatchIDs   []string
-	Recent     []Todo
-	OpenAgents map[[2]string]bool
-	LatestDone map[[2]string]time.Time
-}
-
-// PlanParentCandidates projects dispatch candidates for a conversation/self.
-func PlanParentCandidates(rows map[string]*Todo, active map[[2]string]string, currentID, self string, isLeader bool, now time.Time) ParentCandidates {
-	result := ParentCandidates{
-		Book: map[string]Todo{}, Parents: map[string]string{},
-		OpenAgents: map[[2]string]bool{}, LatestDone: map[[2]string]time.Time{},
-	}
+// PlanParentCandidates projects the rows a dispatch from self can file a task under: the candidates by id, the ids of
+// those self owns, the ones accepted since recentSince, the sessions an open to-do holds, and when each session last had a
+// to-do done.
+func PlanParentCandidates(rows map[string]*Todo, active map[[2]string]string, currentID, self string, isLeader bool, recentSince time.Time) (book map[string]Todo, owned []string, recent []Todo, openAgents map[[2]string]bool, latestDone map[[2]string]time.Time) {
+	book, openAgents, latestDone = map[string]Todo{}, map[[2]string]bool{}, map[[2]string]time.Time{}
 	for key, id := range active {
 		if row := rows[id]; row != nil && (row.DoneAt == nil || row.FollowUpStartFailed()) {
-			result.OpenAgents[key] = true
+			openAgents[key] = true
 		}
 	}
 	for id, row := range rows {
@@ -79,8 +45,8 @@ func PlanParentCandidates(rows map[string]*Todo, active map[[2]string]string, cu
 			for _, agent := range row.Agents {
 				if agent.DismissedAt == nil && agent.StartError == "" && agent.MachineID != "" && agent.SessionID != "" {
 					key := [2]string{agent.MachineID, agent.SessionID}
-					if row.DoneAt.After(result.LatestDone[key]) {
-						result.LatestDone[key] = *row.DoneAt
+					if row.DoneAt.After(latestDone[key]) {
+						latestDone[key] = *row.DoneAt
 					}
 				}
 			}
@@ -92,23 +58,21 @@ func PlanParentCandidates(rows map[string]*Todo, active map[[2]string]string, cu
 		if row.Supervision != nil {
 			supervisor = row.Supervision.Supervisor
 		}
-		owned := id == currentID || row.Origin == self || supervisor == self ||
+		mine := id == currentID || row.Origin == self || supervisor == self ||
 			(supervisor == "" && row.DirectionID == self && isLeader)
-		if owned || (row.Origin == "" && supervisor == "" && row.DirectionID == "") {
-			copy := CopyTodo(row)
-			result.Book[id] = copy
-			result.Parents[id] = row.PartOf
+		if mine || (row.Origin == "" && supervisor == "" && row.DirectionID == "") {
+			book[id] = CopyTodo(row)
 		}
-		if owned {
-			result.MatchIDs = append(result.MatchIDs, id)
-			if row.DoneAt != nil && !row.FailedStart() && row.Supervision != nil &&
-				row.Supervision.StateOf(*row) == ReviewAccepted && now.Sub(*row.DoneAt) <= 15*time.Minute {
-				result.Recent = append(result.Recent, result.Book[id])
+		if mine {
+			owned = append(owned, id)
+			if row.DoneAt != nil && !row.FailedStart() && row.Supervision.StateOf(*row) == ReviewAccepted &&
+				!row.DoneAt.Before(recentSince) {
+				recent = append(recent, book[id])
 			}
 		}
 	}
-	slices.Sort(result.MatchIDs)
-	return result
+	slices.Sort(owned)
+	return book, owned, recent, openAgents, latestDone
 }
 
 // DecisionEntityOwned verifies ownership against the current row and all other rows.
@@ -133,14 +97,4 @@ func DecisionEntityOwned(rows map[string]*Todo, todoID, machine, session string,
 
 func linkMeta(agent TodoAgent) (string, string, time.Time, *time.Time, *time.Time) {
 	return agent.MachineID, agent.SessionID, agent.LinkedAt, agent.ReleasedAt, agent.DismissedAt
-}
-
-func compareStrings(a, b string) int {
-	if a < b {
-		return -1
-	}
-	if a > b {
-		return 1
-	}
-	return 0
 }

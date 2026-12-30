@@ -1772,7 +1772,7 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, disposition ac
 	if !ok {
 		return db.ErrTodoNotFound
 	}
-	if root.DoneAt != nil || root.Cancelled() || root.IsConcern() || isAskTodo(root.ID) || isOutsideDecisionTodo(root.ID) || effectiveTodoItemType(root, false) == db.ItemTypePersonal {
+	if root.DoneAt != nil || root.Cancelled() || root.IsConcern() || isAskTodo(root.ID) || isOutsideDecisionTodo(root.ID) || todobook.EffectiveItemType(root, false) == db.ItemTypePersonal {
 		return nil
 	}
 	open := func(t Todo) bool {

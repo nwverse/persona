@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"time"
 
@@ -26,6 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
@@ -679,19 +679,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	matches := h.s.todos.agentLinkMatches(machine, session, h.s.sameMachine)
-	matched := make(map[string]todobook.AgentLinkMatch, len(matches))
-	for _, match := range matches {
-		matched[match.Todo.ID] = match
-	}
+	todos, active := h.s.todos.linkedTodos(machine, session, h.s.sameMachine)
 	if cwd != "" && machine != "" {
-		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && matched[td.ID].Todo.ID == "" {
-			matched[td.ID] = todobook.AgentLinkMatch{Todo: td, ActiveLink: td.DoneAt == nil}
+		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && todos[td.ID].ID == "" {
+			todos[td.ID], active[td.ID] = td, td.DoneAt == nil
 		}
 	}
-	out := make([]webpublishadapt.TodoOriginInfo, 0, len(matched))
-	for _, m := range matched {
-		t, sup, planConv := m.Todo, "", ""
+	out := make([]webpublishadapt.TodoOriginInfo, 0, len(todos))
+	for id, t := range todos {
+		sup, planConv := "", ""
 		if t.Supervision != nil {
 			sup = t.Supervision.Supervisor
 		}
@@ -704,15 +700,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 				planConv = plan.Conversation
 			}
 		}
-		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, m.ActiveLink, t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
+		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, active[id], t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
 }
 
-func (b *todoBook) agentLinkMatches(machine, session string, sameMachine func(string, string) bool) []todobook.AgentLinkMatch {
+func (b *todoBook) linkedTodos(machine, session string, sameMachine func(string, string) bool) (map[string]Todo, map[string]bool) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.AgentLinkMatches(b.todos, machine, session, sameMachine)
+	return todobook.LinkedTodos(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {

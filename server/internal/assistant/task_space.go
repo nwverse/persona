@@ -5,13 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -243,9 +243,8 @@ func taskSpaceRootFromContext(ctx context.Context) (string, bool) {
 // sessionTaskSpaceRoot finds the leader task whose agent this is. Done tasks remain eligible so an explicit resume
 // reopens their recorded workspace; released or dismissed links no longer confer placement.
 func (s *Service) sessionTaskSpaceRoot(machine, only string) *fleetinventory.TaskSpaceRoots {
-	roots := fleetinventory.NewTaskSpaceRoots(s.canonical(machine), only)
 	if !s.todosLoaded() {
-		return roots
+		return fleetinventory.NewTaskSpaceRoots(s.canonical(machine), only)
 	}
 	return s.todos.spaceRoots(s.canonical(machine), only)
 }
@@ -384,18 +383,19 @@ func (b *todoBook) spaceMachines(root string, canonical func(string) string) map
 // or confirmed stopped. Every agent's own machine must have answered a session list; a missing machine is never
 // proof of retirement. lastStop distinguishes a stale idle row from a genuinely resumed Agent with newer activity.
 func (s *Service) taskSpaceBusy(root, workspace string, lists map[string][]proto.Session, seen doneSeen) bool {
-	seenFacts := make(map[[2]string]todobook.SpaceActivitySeen, len(seen))
-	for key, fact := range seen {
-		seenFacts[key] = todobook.SpaceActivitySeen{Stopped: fact.stopped, LastStop: fact.lastStop}
+	stoppedAt := make(map[[2]string]time.Time, len(seen))
+	for key, agent := range seen {
+		if agent.stopped {
+			stoppedAt[key] = agent.lastStop
+		}
 	}
-	busy, _ := s.todos.spaceActivity(root, workspace, lists, seenFacts, s.canonical)
-	return busy
+	return s.todos.spaceBusy(root, workspace, lists, stoppedAt, s.canonical)
 }
 
-func (b *todoBook) spaceActivity(root, workspace string, lists map[string][]proto.Session, seen map[[2]string]todobook.SpaceActivitySeen, canonical func(string) string) (bool, map[[2]string]bool) {
+func (b *todoBook) spaceBusy(root, workspace string, lists map[string][]proto.Session, stoppedAt map[[2]string]time.Time, canonical func(string) string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.SpaceActivity(b.todos, root, workspace, lists, seen, canonical)
+	return todobook.SpaceBusy(b.todos, root, workspace, lists, stoppedAt, canonical)
 }
 
 // closeDoneTaskSpaces runs in the same pass that retires done tasks' Agents, so accepted and cancelled tasks share

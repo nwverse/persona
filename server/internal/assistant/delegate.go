@@ -3,12 +3,12 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"

@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"slices"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxfollow/inboxfollowadapt"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -31,7 +31,7 @@ func (s *Service) inboxTodoLinkReader() func(context.Context, []string) ([]db.In
 	if store, ok := s.store().(inboxview.TodoLinkStore); ok {
 		return store.InboxTodoLinks
 	}
-	if hasTodos := s.todos.inboxLinkSource(s.todoDB() != nil); hasTodos {
+	if s.todos.inboxLinkSource(s.todoDB() != nil) {
 		return s.inboxTodoBacklinks
 	}
 	return nil
@@ -266,15 +266,6 @@ func (s *Service) waitInboxTaskTerminal() {
 	s.inbox.taskTerm.CloseAndWait()
 }
 
-func todoHandoffRef(t Todo) taskapp.HandoffTaskRef {
-	sup := ""
-	if t.Supervision != nil {
-		sup = t.Supervision.Supervisor
-	}
-	eligible := !t.Cancelled() && t.ItemType != db.ItemTypePersonal && !t.IsConcern() && !isAskTodo(t.ID)
-	return taskapp.NewHandoffTaskRef(t.ID, t.Title, t.DoneAt == nil, eligible, t.Origin, sup)
-}
-
 func (s *Service) resolveAndPersistHandoffTask(
 	ctx context.Context, itemID, hintedTodoID string, isAgent bool, to SessionRef, sess *proto.Session,
 	src, title, rawURL string, prov assistantwire.ExternalProvider, now time.Time,
@@ -299,13 +290,16 @@ func (s *Service) resolveAndPersistHandoffTask(
 	lookupSession := func() (taskapp.HandoffTaskRef, bool) {
 		for _, mid := range []string{to.MachineID, s.canonical(to.MachineID)} {
 			if t, ok := s.taskOf(ctx, mid, sid); ok {
-				return todoHandoffRef(t), true
+				return todobook.HandoffTaskRef(t), true
 			}
 		}
 		return taskapp.HandoffTaskRef{}, false
 	}
 	return taskapp.ResolveAndPersistHandoffTask(ctx, s.store(), s.logf, itemID, hintedTodoID, isAgent, sid, shared,
-		func(id string) (taskapp.HandoffTaskRef, bool) { t, ok := s.todoNow(id); return todoHandoffRef(t), ok },
+		func(id string) (taskapp.HandoffTaskRef, bool) {
+			t, ok := s.todoNow(id)
+			return todobook.HandoffTaskRef(t), ok
+		},
 		lookupSession, all, checkLiveShared, src, title, rawURL, prov, now)
 }
 
@@ -397,11 +391,9 @@ func (s *Service) reconcileInboxTaskTerminal(ctx context.Context, ev taskapp.Ter
 func (s *Service) fileTaskDone(ctx context.Context, items []*record.InboxItem) {
 	s.inbox.taskTerm.Wait()
 	openIDs, extraPairs := s.inboxLinks().Open(items)
-	terminalRows := s.todos.terminalRows()
-	terminal, events := map[string]Todo{}, map[string]taskapp.TerminalEvent{}
-	for _, row := range terminalRows {
-		terminal[row.Todo.ID] = formatOwnedTodo(row.Todo)
-		events[row.Todo.ID] = row.Event
+	terminal, events := s.todos.terminalRows()
+	for id, t := range terminal {
+		terminal[id] = formatOwnedTodo(t)
 	}
 	taskapp.ReconcileAllTerminalTasks(ctx, s.store(), s.inboxTodoLinkReader(), s.logf, openIDs, extraPairs, events, s.unresolvedTasksForTerminal,
 		func(ev taskapp.TerminalEvent, san inboxfollowadapt.Record, ids []string, otherOpen map[string]bool) {
@@ -513,14 +505,15 @@ func applyInboxTaskRecovery(ctx context.Context, s *Service, r inboxlink.Recover
 	s.inboxLinks().Save(ctx, s.inboxLinks().Recovered(r, sight, ids), "its linked task recovery")
 }
 
-func (b *todoBook) terminalRows() []todobook.TerminalRow {
+func (b *todoBook) terminalRows() (map[string]Todo, map[string]taskapp.TerminalEvent) {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.TerminalRows(b.todos)
 }
 
+// matchInboxTaskURL finds a unique deterministic URL/repository task match for one open item.
 func (s *Service) matchInboxTaskURL(ctx context.Context, target *record.InboxItem) string {
-	tasks, _ := s.todos.inboxTargets()
+	tasks := s.todos.openWork(false)
 	if len(tasks) == 0 {
 		return ""
 	}

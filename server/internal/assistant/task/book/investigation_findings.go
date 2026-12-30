@@ -76,11 +76,16 @@ func (r *InvestigationFindings) Clone() *InvestigationFindings {
 	copy := *r
 	copy.Items = slices.Clone(r.Items)
 	for i := range copy.Items {
-		copy.Items[i].OwnerAbandonments = maps.Clone(copy.Items[i].OwnerAbandonments)
-		copy.Items[i].DeletedAbandonments = maps.Clone(copy.Items[i].DeletedAbandonments)
+		copy.Items[i] = copy.Items[i].clone()
 	}
 	copy.Rejections = r.Rejections.Clone()
 	return &copy
+}
+
+func (f RecordedFinding) clone() RecordedFinding {
+	f.OwnerAbandonments = maps.Clone(f.OwnerAbandonments)
+	f.DeletedAbandonments = maps.Clone(f.DeletedAbandonments)
+	return f
 }
 
 func (d FindingDisposition) FollowUpIDs() []string {

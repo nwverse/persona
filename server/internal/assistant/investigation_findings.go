@@ -245,8 +245,6 @@ func staleInvestigationCancelAllowed(cur Todo, checked []TodoAgent, workersGone 
 			sameActiveAgents(activeTodoAgents(cur), checked))
 }
 
-type receivedFinding = todobook.ReceivedFinding
-
 func (b *todoBook) hasChildren(id string) bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
@@ -793,26 +791,13 @@ func (s *Service) reviewInvestigationFindings(ctx context.Context, t Todo, in *f
 	return closeoutgate.FindingsReviewReply(in.Version, current.DoneAt != nil), nil
 }
 
-func (s *Service) visitInvestigationFindingsLocked(fn func(parentID string, items []recordedFinding)) {
-	for _, t := range s.todos.todos {
-		if t != nil && t.Supervision != nil && t.Supervision.Investigation != nil {
-			fn(t.ID, t.Supervision.Investigation.Items)
-		}
-	}
-	s.todos.history.VisitHandoffs(func(parentID string, v *Supervision) {
-		if v != nil && v.Investigation != nil {
-			fn(parentID, v.Investigation.Items)
-		}
-	})
-}
-
 // A handoff remains actionable after the parent is closed. Refuse to close its
 // receiver without completion evidence so that cancellation cannot hide it.
-func (s *Service) investigationReceivedFindings(id string) []receivedFinding {
+func (s *Service) investigationReceivedFindings(id string) []todobook.ReceivedFinding {
 	return s.todos.receivedFindings(id)
 }
 
-func (b *todoBook) receivedFindings(id string) []receivedFinding {
+func (b *todoBook) receivedFindings(id string) []todobook.ReceivedFinding {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
 	return todobook.ReceivedFindings(b.todos, b.history, id)
@@ -841,13 +826,13 @@ func (s *Service) chainCancelHandoffTxCheck(prev func(context.Context, db.TodoRe
 }
 func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, checks []ReviewCheck, ownerCancel bool) error {
 	for _, received := range s.investigationReceivedFindings(t.ID) {
-		f := received.Finding
+		f := received.Finding()
 		if ownerCancel && s.ownerAbandonedFollowUp(ctx, t, f) {
 			continue
 		}
-		parentTodo, ok := s.todoNow(received.ParentID)
+		parentTodo, ok := s.todoNow(received.ParentID())
 		if !ok {
-			parentTodo = Todo{ID: received.ParentID}
+			parentTodo = Todo{ID: received.ParentID()}
 		}
 		fu := followUpFact(s, parentTodo, t)
 		if (t.Supervision != nil && taskapp.FindingActionMetSince(t.Supervision.Criteria, f.Next, t.ReopenedAt, t.Supervision.ResumedAt)) || !ownerCancel && fu.CriteriaSatisfy(f.Next) || slices.ContainsFunc(checks, func(c ReviewCheck) bool {
@@ -859,7 +844,7 @@ func (s *Service) receivedFindingsTransitionError(ctx context.Context, t Todo, c
 			(len(t.Supervision.DoneWhen) == 0 || taskapp.CompleteReviewCriteriaError(t.Supervision.DoneWhen, checks) == nil) {
 			continue
 		}
-		return i18n.ErrEnglish("assistant-tasks.investigation_handoff_open", i18n.Args{"finding": f.Summary, "parent_todo_id": received.ParentID, "finding_id": f.ID})
+		return i18n.ErrEnglish("assistant-tasks.investigation_handoff_open", i18n.Args{"finding": f.Summary, "parent_todo_id": received.ParentID(), "finding_id": f.ID})
 	}
 	return nil
 }

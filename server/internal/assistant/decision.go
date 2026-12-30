@@ -831,9 +831,6 @@ func (s *Service) releaseHold(ctx context.Context, id string) {
 	}
 }
 
-// ownerHeld: ledger v's latest review was answered not_what_i_asked and nothing released it since.
-func ownerHeld(v *Supervision) bool { return todobook.OwnerHeld(v) }
-
 // ownerDecisionReturned says the latest needs_user review is back with its supervisor, so neither its ask nor the bare review may still look like a live owner decision. Fixed responses deliberately keep their existing visibility rules.
 func ownerDecisionReturned(v *Supervision) bool {
 	if v == nil || v.State != todobook.ReviewNeedsUser || len(v.Reviews) == 0 {

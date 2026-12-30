@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -77,8 +78,8 @@ func TestTodosV2ItemTypeInferenceAndExplicit(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := effectiveTodoItemType(tc.todo, tc.hasRepoLinks); got != tc.want {
-				t.Fatalf("effectiveTodoItemType(%+v, %t) = %q, want %q", tc.todo, tc.hasRepoLinks, got, tc.want)
+			if got := todobook.EffectiveItemType(tc.todo, tc.hasRepoLinks); got != tc.want {
+				t.Fatalf("todobook.EffectiveItemType(%+v, %t) = %q, want %q", tc.todo, tc.hasRepoLinks, got, tc.want)
 			}
 		})
 	}

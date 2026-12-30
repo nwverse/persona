@@ -126,12 +126,6 @@ func (s *Service) supersededBy(ctx context.Context, p *TaskPlan, task PlanTask) 
 	return dispatchmatch.CoveredBy(s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintyConfirmed, true, t).overlap, true)
 }
 
-func todoHasStartedAgent(todo Todo) bool {
-	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
-		return a.StartError == "" && a.SessionID != ""
-	})
-}
-
 func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
 	p, _, err := s.currentPlanAssignment(ctx, todo)
 	if err != nil {
@@ -157,7 +151,7 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 			ids = append(ids, task.TodoID)
 		}
 	}
-	cleanStates := s.todos.planTaskCleanStates(ids)
+	recovered := s.todos.recoveredStarts(ids)
 	for i, task := range p.Tasks {
 		changed := false
 		if irreversible && task.Schedule != "" {
@@ -173,7 +167,7 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 			}
 		}
 		if task.TodoID != "" && (task.Error != "" || task.ErrorCode != "" || task.WorkspaceError != nil || task.Start != nil) {
-			if state, ok := cleanStates[task.TodoID]; ok && (state.ClosedClean || state.OpenClean) {
+			if recovered[task.TodoID] {
 				task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
 				task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
 				changed = true
@@ -200,10 +194,10 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 	return &cp
 }
 
-func (b *todoBook) planTaskCleanStates(ids []string) map[string]todobook.PlanTaskCleanState {
+func (b *todoBook) recoveredStarts(ids []string) map[string]bool {
 	b.mu.RLock()
 	defer b.mu.RUnlock()
-	return todobook.PlanTaskCleanStates(b.todos, ids)
+	return todobook.RecoveredStarts(b.todos, ids)
 }
 
 // planStartPresentation keeps Start These Directly tied to a rule Start can actually remember. The start authorization
