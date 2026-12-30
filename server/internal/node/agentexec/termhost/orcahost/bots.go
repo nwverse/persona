@@ -19,8 +19,9 @@ import (
 // Orca's bots in the bridge (docs/integrations/orca.md "Bots found on a computer", #16891). Every orcaBotsPoll
 // the bridge reads the computer's bots (bots.roster), each one's chats (bots.chats) and its items waiting on the owner
 // (bots.items.list), all on Orca's local socket. Two things come of it:
-//   - an item's open question becomes one question card on the session of the chat it was raised in (the bot's open
-//     Home Chat when that chat is not listed or listed closed), deduplicated by the item and the question, taken down
+//   - an item's open question becomes one question card on the session of the chat it was raised in, also while that
+//     one is listed closed (it folds under the bot's open Home Chat, whose chat shows the card too), or on the open Home
+//     Chat when no list has it (cardSession), deduplicated by the item and the question, taken down
 //     when the item no longer waits on that question, and answered back to the bot (bots_answer.go). An answer the bot
 //     did not get has the question offered again, saying why, as the prompts' are (ask);
 //   - the sessions a bot runs on its own in its home folder (Look around, Tidy-up, and its earlier Home Chats) fold under
@@ -151,6 +152,8 @@ func underFolder(dir, folder string) bool {
 // orcaItemAsk is one item question put on the phone.
 type orcaItemAsk struct {
 	bot     string             // the bot's Orca id: its cards are only taken down after its items were read
+	session string             // the Persona session its card is on; "" for one kept from before a restart
+	card    string             // the id of its card there
 	cancel  context.CancelFunc // takes its card off the phone; nil while it has none there
 	retryAt time.Time          // the node could not take it, or the bot did not get its answer: go on with it then
 	attempt int                // how many times it was put on the phone before; each time under its own card id
@@ -400,16 +403,15 @@ func (b *Bridge) readBots(ctx context.Context, chats []orcaChat, orcaOf map[stri
 				continue
 			}
 			waiting[orcaItemKey(it)] = true
-			persona := personaOf[string(it.ChatSessionID)]
-			if home := personaOf[string(bot.HomeSessionID)]; home != "" && (persona == "" || closed[persona]) {
-				persona = home // raised in a chat Persona does not list, or lists closed: the bot's open Home Chat
-			}
+			home := string(bot.HomeSessionID)
+			persona := cardSession(personaOf, string(it.ChatSessionID), home)
 			key := orcaItemKey(it)
 			live[key] = persona != ""
 			if persona == "" {
 				continue // no home in Persona's list: Orca's own panel holds it
 			}
-			b.offerItem(ctx, key, string(bot.BotID), persona, it)
+			b.offerItem(ctx, key, itemPlace{session: persona, closed: closed[persona],
+				bot: proto.BotRef{ID: proto.BotID(bot.BotID), Name: botName, Home: persona == personaOf[home]}}, it)
 		}
 	}
 	b.bots.mu.Lock()
@@ -486,13 +488,29 @@ func (b *Bridge) settleItemCards(live, read map[string]bool) {
 	b.keepItems()
 }
 
+// itemPlace is where an item's card goes: the Persona session, whether that is of a chat Orca has closed, and whose it
+// is.
+type itemPlace struct {
+	session string
+	closed  bool
+	bot     proto.BotRef
+}
+
 // offerItem puts one item question on the phone unless it is there already, or was answered, handed back or expired.
 // An answer the bot did not get is never dropped: while the item still waits on the question, the next read puts it on
-// the phone again as a new card that says why (settleItem), or first sends an answer Orca may have taken once more.
-func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it proto.OrcaBotItem) {
+// the phone again as a new card that says why (settleItem), or first sends an answer Orca may have taken once more. One
+// whose place is another session by now is taken down and put up there by the read after its end is known: opening a chat
+// no list had brings its question along.
+func (b *Bridge) offerItem(ctx context.Context, key string, place itemPlace, it proto.OrcaBotItem) {
 	b.bots.mu.Lock()
-	mine := &orcaItemAsk{bot: bot}
+	mine := &orcaItemAsk{bot: string(place.bot.ID), session: place.session}
 	if a := b.bots.asks[key]; a != nil {
+		if a.cancel != nil && a.session != place.session {
+			a.cancel()
+			a.cancel, a.attempt = nil, a.attempt+1
+			b.bots.mu.Unlock()
+			return
+		}
 		if a.done || a.retryAt.IsZero() || b.now().Before(a.retryAt) {
 			b.bots.mu.Unlock()
 			return
@@ -505,8 +523,14 @@ func (b *Bridge) offerItem(ctx context.Context, key, bot, persona string, it pro
 		b.bots.wg.Go(func() { b.sendItemMessage(ctx, key, mine, *m) })
 		return
 	}
-	ix := orcaItemInteraction(persona, it)
-	ix.ID = orcaItemCardID(key, mine.attempt)
+	ix := orcaItemInteraction(place.session, it)
+	ix.ID, ix.Bot = orcaItemCardID(key, mine.attempt), &place.bot
+	if place.closed && mine.attempt == 0 {
+		// An earlier Persona Link put such a card on the open Home Chat under the question's own id, and the hub goes on
+		// with a card it knows, where it was.
+		ix.ID = orcaItemCardID(key+"/closed", 0)
+	}
+	mine.card = ix.ID
 	ix.Questions[0].Question = joinParagraphs(mine.failed, ix.Questions[0].Question)
 	up, cancel := context.WithCancel(ctx)
 	mine.cancel = cancel
@@ -549,6 +573,7 @@ func (b *Bridge) itemCardEnded(key string, a *orcaItemAsk, answered bool) bool {
 	}
 	if a.cancel == nil && !answered {
 		a.retryAt = b.now()
+		b.bots.at = time.Time{} // it may only have moved to another session: put it up there at the next refresh
 		return false
 	}
 	a.cancel = nil

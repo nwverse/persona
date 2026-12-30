@@ -60,6 +60,17 @@ type orcaBridgeState struct {
 	tabsPoll time.Duration
 	// roster answers agentbot.roster, with or without a bridge; it has its own lock.
 	roster orcahost.BotRoster
+	// chats answers agentbot.chats, agentbot.chat.open and agentbot.chat.start, over bridge, the one that runs now; it has
+	// its own lock and outlives a bridge, so that a start asked for again after one is found.
+	chats  orcahost.BotChats
+	bridge *orcahost.Bridge
+}
+
+// running is the bridge that runs now, nil while there is none.
+func (b *orcaBridgeState) running() *orcahost.Bridge {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.bridge
 }
 
 func (b *orcaBridgeState) setTabsPoll(d time.Duration) {
@@ -142,19 +153,19 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 	}()
 	instance := newUUID()
 	local := orcaBridgeLocal{orca.OpenBook(orcaBookPath()), rh}
+	bridge := orcahost.NewBridge(c, bridgeEnd, local, rh.logger.Printf)
 	defer rh.setOrcaBotHomes(nil) // the bridge's connection ended: nothing folds until it reads the bots again
 	defer rh.setOrcaChats(nil)    // and no worker folds under a chat until it lists them again
 	rh.orca().mu.Lock()
-	rh.orca().instance = instance
+	rh.orca().instance, rh.orca().bridge = instance, bridge
 	rh.orca().mu.Unlock()
 	defer func() {
 		rh.orca().mu.Lock()
 		if rh.orca().instance == instance {
-			rh.orca().instance = ""
+			rh.orca().instance, rh.orca().bridge = "", nil
 		}
 		rh.orca().mu.Unlock()
 	}()
-	bridge := orcahost.NewBridge(c, bridgeEnd, local, rh.logger.Printf)
 	return bridge.Run(ctx, rh.version, instance, orcaBridgePoll, rh.orca().tabsPollInterval(), orcaBotsPoll)
 }
 
@@ -210,10 +221,50 @@ func (orcaBridgeLocal) StartID(requested string) string {
 }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	if rh := n.runtimeHost; rh != nil && method == "agentbot.roster" {
-		return rh.orca().roster.Read(ctx, orcaClient(), n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()))
+	var bots *orcaBridgeState
+	if rh := n.runtimeHost; rh != nil {
+		bots = rh.orca()
+	}
+	switch method {
+	case "agentbot.roster":
+		if bots == nil {
+			break
+		}
+		roster, err := bots.roster.Read(ctx, orcaClient(), n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()))
+		if err == nil {
+			roster.Chats = roster.Running && bots.running() != nil
+		}
+		return roster, err
+	case "agentbot.chats", "agentbot.chat.open", "agentbot.chat.start":
+		if bots == nil {
+			bots = new(orcaBridgeState) // it has no bridge, and says so
+		}
+		return bots.chats.Handle(ctx, method, raw, orcaClient(), bots.running(), n.publishedSessions)
 	}
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
+}
+
+// publishedSessions are the sessions the node last listed to its hub.
+func (n *Node) publishedSessions(yield func(proto.Session) bool) {
+	n.mu.Lock()
+	list := n.sessionProbeList // never written once kept
+	n.mu.Unlock()
+	for _, s := range list {
+		if !yield(s) {
+			return
+		}
+	}
+}
+
+// cardBot is the bot a runtime's card says it is from: only the built-in Orca bridge is believed.
+func (rh *RuntimeHost) cardBot(h *runtimeConn, said *proto.BotRef) *proto.BotRef {
+	h.mu.Lock()
+	instance := h.hello.Instance
+	h.mu.Unlock()
+	if said == nil || instance == "" || instance != rh.orcaBridgeInstance() {
+		return nil
+	}
+	return said.Sanitized()
 }
 
 // tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.

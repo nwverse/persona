@@ -324,6 +324,7 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	h.mu.Unlock()
 	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, hasRow, s)
 	ix = runtimeextras.SanitizeAskInteraction(ix, isAsstSession, sessionCwd, execCwd)
+	ix.Bot = n.runtimeHost.cardBot(h, ix.Bot)
 	// "Always allow for this session" kept by the hub for a runtime's permission card (#3974): what it grants is the node's word, never
 	// the runtime's. Only for a runtime that asked for it in its hello (caps.keep_always), never in a space or on a card with fields.
 	// Local assistant_environment runtimes (such as Antigravity) get scoped tool:* keys matching Claude Code hooks (directory-scoped

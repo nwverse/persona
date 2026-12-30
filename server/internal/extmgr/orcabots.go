@@ -103,7 +103,7 @@ func (h *Manager) discoverOrcaBots(ctx context.Context) {
 		if h.readsOrcaBots(m) {
 			wg.Go(func() { h.readOrcaBots(ctx, m) })
 		} else {
-			h.holdOrcaBots(m.cfg.ID, nil, true) // offline, or its node no longer says them: they cannot be reached
+			h.holdOrcaBots(m.cfg.ID, nil, false, true) // offline, or its node no longer says them: they cannot be reached
 		}
 	}
 	wg.Wait()
@@ -181,7 +181,7 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 		}
 	}
 	d.mu.Unlock()
-	h.holdOrcaBots(machine, roster.Bots, complete)
+	h.holdOrcaBots(machine, roster.Bots, roster.Chats, complete)
 	for _, name := range remove {
 		h.agents.Remove(name)
 	}

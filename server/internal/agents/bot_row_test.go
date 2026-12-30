@@ -53,7 +53,7 @@ func TestBotRowShape(t *testing.T) {
 	raw, _ := json.Marshal(list[0])
 	want := `{"id":"` + src.Name() + `:endpoint","source":"` + src.Name() + `","sessionKey":"endpoint","accountId":"` + strings.TrimPrefix(src.Name(), "bot_") +
 		`","provider":"bot","title":"Helper","kind":"bot","canSend":true,"unreadCount":0,"rankTimeMs":1795756238978,"previewText":"Done the fix is ready",` +
-		`"bot":{"machineId":"studio","machineName":"Studio","sessionId":"6f1e2d3c-4b5a-4c69-8d7e-0a1b2c3d4e5f","agent":"antigravity",` +
+		`"bot":{"botId":"bot-1","machineId":"studio","machineName":"Studio","sessionId":"6f1e2d3c-4b5a-4c69-8d7e-0a1b2c3d4e5f","agent":"antigravity",` +
 		`"agentLabel":"Antigravity","purpose":"Reviews pull requests","status":"needs_you","needsYou":1,"openItems":3,"ask":"Merge the fix today?"}}`
 	if string(raw) != want {
 		t.Errorf("row\n%s\nwant\n%s", raw, want)

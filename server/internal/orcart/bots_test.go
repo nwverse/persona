@@ -2,6 +2,7 @@ package orcart_test
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -115,10 +116,10 @@ func TestBotsAtOnce(t *testing.T) {
 	if err != nil || !counted || len(bots) != 2 || homes["bot-1"] != "folder:ws-1" || homes["bot-2"] != "folder:ws-2" {
 		t.Fatalf("bots %+v %v %v %v", bots, homes, counted, err)
 	}
-	if b := bots[0]; b != (proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-home", LastActiveMs: 1795750000000, NeedsYou: 2}) {
+	if b := bots[0]; !reflect.DeepEqual(b, proto.OrcaBot{BotID: "bot-1", Name: "Helper", Agent: "claude", HomeSessionID: "chat-home", LastActiveMs: 1795750000000, NeedsYou: 2}) {
 		t.Errorf("a bot at work %+v", b)
 	}
-	if b := bots[1]; b != (proto.OrcaBot{BotID: "bot-2", Name: "Fresh", Agent: "codex", Paused: true, LastActiveMs: 1795751000000}) {
+	if b := bots[1]; !reflect.DeepEqual(b, proto.OrcaBot{BotID: "bot-2", Name: "Fresh", Agent: "codex", Paused: true, LastActiveMs: 1795751000000}) {
 		t.Errorf("a bot never opened %+v", b)
 	}
 	counts = nil

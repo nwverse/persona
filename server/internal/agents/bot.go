@@ -78,11 +78,12 @@ func (f BotCallFunc) CallBot(ctx context.Context, machineID, method string, para
 type BotRegistry struct {
 	caller BotCaller
 	ops    *botOperationBook
+	starts *botChatStartBook
 	last   BotLookup // the bots as last read (bot_row.go); nil: every row asks the computer
 }
 
 func NewBotRegistry(kv KV, caller BotCaller) *BotRegistry {
-	return &BotRegistry{caller: caller, ops: &botOperationBook{kv: kv}}
+	return &BotRegistry{caller: caller, ops: &botOperationBook{kv: kv}, starts: &botChatStartBook{kv: kv}}
 }
 
 var botEndpointID = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,63}$`)
@@ -99,7 +100,7 @@ func (r *BotRegistry) Source(reg BotRegistration) (*BotSource, error) {
 		len(reg.SessionID) > 512 || len(reg.BotID) > 200 {
 		return nil, fail(http.StatusBadRequest, "agents: incomplete bot registration")
 	}
-	return &BotSource{reg: reg, caller: r.caller, ops: r.ops, last: r.last}, nil
+	return &BotSource{reg: reg, caller: r.caller, ops: r.ops, starts: r.starts, last: r.last}, nil
 }
 
 // DiscoveredBot is the registration of an Orca bot the manager found on a computer (agentbot.roster, #16891): bound
@@ -123,6 +124,7 @@ type BotSource struct {
 	reg    BotRegistration
 	caller BotCaller
 	ops    *botOperationBook
+	starts *botChatStartBook
 	last   BotLookup
 }
 

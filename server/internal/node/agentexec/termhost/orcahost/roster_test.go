@@ -1,6 +1,7 @@
 package orcahost
 
 import (
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,13 +126,13 @@ func TestBotRosterOfACurrentOrca(t *testing.T) {
 	want := map[string]proto.OrcaBot{
 		"asks": {BotID: "asks", Name: "asks", Agent: "claude", Specialty: "Does asks", HomeSessionID: "asks-home", SessionID: "persona-asks",
 			LastActiveMs: 90, Folder: "/home/example/.orca/bots/asks", NeedsYou: 1, Open: 3, State: proto.OrcaBotStateIdle,
-			LastSaid: "It is **ready**.", Ask: "Merge it today?"},
+			LastSaid: "It is **ready**.", Ask: "Merge it today?", Waiting: []proto.OrcaBotWaiting{{ID: "fix/e4", SessionID: "persona-asks", Ask: "Merge it today?"}}},
 		"runs": {BotID: "runs", Name: "runs", Agent: "antigravity", AgentLabel: "Antigravity", Specialty: "Does runs", HomeSessionID: "runs-home",
 			LastActiveMs: 180, Folder: "/home/example/.orca/bots/runs", Open: 1, State: proto.OrcaBotStateWorking, LastSaid: "Nothing new."},
 		"new": {BotID: "new", Name: "new", Agent: "codex", Paused: true, Specialty: "Does new", LastActiveMs: 30},
 	}
 	for id, w := range want {
-		if bots[id] != w {
+		if !reflect.DeepEqual(bots[id], w) {
 			t.Errorf("%s:\n%+v\nwant\n%+v", id, bots[id], w)
 		}
 	}

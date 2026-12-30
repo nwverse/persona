@@ -24,9 +24,10 @@ type orcaBotRef struct {
 // orcaBotHeld is a bot as last read and what its row says of it. away: at the last look its computer was offline, its
 // Orca did not run, or Orca no longer had it.
 type orcaBotHeld struct {
-	bot  proto.OrcaBot
-	away bool
-	row  agents.BotRow
+	bot   proto.OrcaBot
+	away  bool
+	chats bool // the computer lists, opens and starts its bots' chats
+	row   agents.BotRow
 }
 
 // boundOrcaBots are the bots endpoints in manager.json register by hand, by their source's name.
@@ -115,7 +116,8 @@ func (d *orcaBotDiscovery) readAgain(machine string, running bool) bool {
 
 // holdOrcaBots keeps bots as machine's last read and tells the apps of those whose rows changed; only bots that have a
 // source are kept. complete: they are all that can be reached there now, so any other kept of it is away.
-func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bool) {
+// chats: the computer's node answers the calls about their chats (proto.OrcaBotRoster.Chats).
+func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, chats, complete bool) {
 	machineName := ""
 	if m := h.localMachine(machine); m != nil {
 		machineName = m.name()
@@ -142,14 +144,14 @@ func (h *Manager) holdOrcaBots(machine string, bots []proto.OrcaBot, complete bo
 		old, known := d.held[ref]
 		now := old
 		if i := slices.IndexFunc(bots, func(b proto.OrcaBot) bool { return b.BotID == ref.bot }); i >= 0 {
-			now = orcaBotHeld{bot: bots[i]}
+			now = orcaBotHeld{bot: bots[i], chats: chats || !complete && old.chats}
 		} else if !known {
 			continue // registered by hand and never read: its source asks the computer, as before
 		} else if complete {
 			now.away = true
 		}
-		now.row = agents.RowOfBot(wireids.MachineID(machine), machineName, now.bot, !now.away)
-		if d.held[ref] = now; !known || now.row != old.row {
+		now.row = agents.RowOfBot(wireids.MachineID(machine), machineName, now.bot, !now.away).WithChats(now.chats && !now.away)
+		if d.held[ref] = now; !known || !now.row.Same(old.row) {
 			changed = append(changed, names...) // one found just now has no source yet: adding it tells the apps
 		}
 	}

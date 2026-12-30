@@ -22,6 +22,7 @@ import (
 type Error struct {
 	Status int
 	Msg    string
+	code   string // ErrorCode
 	cause  error
 }
 
@@ -254,14 +255,17 @@ func (s *Service) listNow(ctx context.Context, src Source, gen int) ([]Session, 
 }
 
 // Sessions lists sessions of every source (or one), optionally of one provider, ordered as the sources rank them,
-// less the ones the user removed (hidden.go). Of all of them, one that fails is left out (skipsFailed; its status says
+// the bots among themselves as botLead says, less the ones the user removed (hidden.go). Of all of them, one that fails is left out (skipsFailed; its status says
 // why) so it does not take the others' away; asked for by name, its error is the answer.
 func (s *Service) Sessions(ctx context.Context, source, provider string) ([]Session, error) {
 	list, err := s.listed(ctx, source, provider)
 	if err != nil {
 		return nil, err
 	}
-	return withoutHidden(list, s.hiddenNow(ctx)), nil
+	prefs := s.prefsNow(ctx)
+	list = withoutHidden(list, prefs.Hidden)
+	orderBots(list, prefs.Pins)
+	return list, nil
 }
 
 // allSessions is every source's list, removed ones included.

@@ -45,6 +45,7 @@ func (l *rpcBridgeLocal) StartID(requested string) string {
 // snapshot, launcher push, interaction card, cancel, and mode_set audit event without constructing a *Node.
 type rpcBridge struct {
 	peer      *rpc.Peer
+	bridge    *orcahost.Bridge
 	mu        sync.Mutex
 	rows      map[string]*orcawire.SessionRow
 	launchers map[string]proto.Launcher
@@ -139,6 +140,7 @@ func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, 
 	go func() { nodeDone <- h.peer.Serve(ctx, nodeEnd) }()
 	local := &rpcBridgeLocal{bookBridgeLocal: bookBridgeLocal{book: orca.OpenBook(bookPath)}}
 	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
+	h.bridge = bridge
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, tabs, bots) }()
 	t.Cleanup(func() {
 		close(release)

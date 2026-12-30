@@ -65,6 +65,10 @@ func agentsErr(w http.ResponseWriter, err error) {
 		writeErrCode(w, status, listErr.Code, i18n.Err("session-list."+listErr.Code))
 		return
 	}
+	if code := agents.ErrorCode(err); code != "" {
+		writeErrCode(w, agents.HTTPStatus(err), code, err)
+		return
+	}
 	writeErr(w, agents.HTTPStatus(err), err)
 }
 
@@ -199,6 +203,7 @@ func (h *Manager) agentRoutes(api *http.ServeMux) {
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	})
+	h.botChatRoutes(api)
 	api.HandleFunc("GET /api/v1/agents/prefs", func(w http.ResponseWriter, r *http.Request) {
 		p, err := h.agents.Prefs(r.Context())
 		if err != nil {

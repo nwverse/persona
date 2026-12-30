@@ -78,7 +78,7 @@ func TestOrcaBotRowsComeFromTheRoster(t *testing.T) {
 		if len(rows) != 2 || helper == nil || nightly == nil {
 			t.Fatalf("%s: %v", path, rows)
 		}
-		want := map[string]any{"machineId": "machine-b", "machineName": "Machine B", "sessionId": "persona-1", "agent": "claude",
+		want := map[string]any{"botId": "bot-1", "machineId": "machine-b", "machineName": "Machine B", "sessionId": "persona-1", "agent": "claude",
 			"status": "needs_you", "needsYou": 1.0, "openItems": 2.0, "ask": "Merge it?"}
 		got, _ := helper["bot"].(map[string]any)
 		if a, b := string(mustJSON(got)), string(mustJSON(want)); a != b || helper["previewText"] != "The fix is ready." || helper["canSend"] != true {
@@ -294,7 +294,7 @@ func TestOrcaBotRowsWithAnOlderNode(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Bot == nil {
 		t.Fatalf("rows %+v %v", list, err)
 	}
-	if got, want := string(mustJSON(list[0].Bot)), `{"machineId":"machine-b","machineName":"Machine B","agent":"claude","purpose":"Tidies the workspace.",`+
+	if got, want := string(mustJSON(list[0].Bot)), `{"botId":"bot-1","machineId":"machine-b","machineName":"Machine B","agent":"claude","purpose":"Tidies the workspace.",`+
 		`"status":"needs_you","needsYou":1,"openItems":1}`; got != want {
 		t.Errorf("bot %s, want %s", got, want)
 	}
