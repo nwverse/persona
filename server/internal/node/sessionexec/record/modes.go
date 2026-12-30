@@ -126,6 +126,14 @@ func AdvanceStop(cause string, nowNano, oldAt int64) (nextCause string, nextAt i
 	return cause, max(nowNano, oldAt+1)
 }
 
+// MergeStop advances (*curCause, *curAt) monotonically from (inCause, inAt), breaking equal-timestamp ties in favor of
+// an explicit user stop to match the hub store's conflict rule.
+func MergeStop(curCause *proto.StopCause, curAt *int64, inCause proto.StopCause, inAt int64) {
+	if inAt > *curAt || (inAt == *curAt && inCause == proto.StopUser && *curCause != proto.StopUser) {
+		*curCause, *curAt = inCause, inAt
+	}
+}
+
 // GatewayRunAllowed is the pure state/time comparison for a gateway run observation on pane.
 func GatewayRunAllowed(currentCause, pane, expectedPane string, stopAt, ranAt, updatedUnixNano, updatedUnix int64) bool {
 	return currentCause == "" && pane != "" && pane == expectedPane &&

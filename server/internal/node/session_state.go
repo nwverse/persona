@@ -403,6 +403,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 				cur.RevokedGuestRoomID = cmp.Or(cur.RevokedGuestRoomID, v.RevokedGuestRoomID)
 			}
 			cur.RemoteAgent = cur.RemoteAgent || v.RemoteAgent
+			record.MergeStop(&cur.StopCause, &cur.StopCauseAt, v.StopCause, v.StopCauseAt)
 			if tainted, bounded := s.pendingTaint.Reconcile(id, &cur.ContentTaint, &cur.contentTaintCleared), s.pendingBoundary.Reconcile(id, &cur.BoundaryConstraints); tainted || bounded {
 				overrides = append(overrides, pendingWrite{id: id, v: cur})
 			}
@@ -2014,9 +2015,7 @@ func (v *sessionState) mergeExisting(old sessionState) {
 	}
 	v.TodoCreationID = cmp.Or(old.TodoCreationID, v.TodoCreationID)
 	// A send can save its metadata after an interrupt recorded a newer Stop.
-	if v.StopCauseAt < old.StopCauseAt {
-		v.StopCause, v.StopCauseAt = old.StopCause, old.StopCauseAt
-	}
+	record.MergeStop(&v.StopCause, &v.StopCauseAt, old.StopCause, old.StopCauseAt)
 	if v.RanAt == 0 {
 		v.RanAt = old.RanAt // owned by recordRunning and bindPane
 	}
