@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/provenance"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 )
 
 // MinHistoryBodyRunes is the minimum cumulative trimmed visible message body
@@ -40,9 +41,13 @@ func visibleBodyRunes(messages []KBMessage) int {
 	return total
 }
 
-// groupHasOwnerTurn reports whether at least one message in a group-chat day
-// resolves to entry.WhoSelf using the caller-provided resolved owner identity.
-func groupHasOwnerTurn(it QueueItem, meta KBMeta, messages []KBMessage, owner speaker.Owner) bool {
+// groupHasOwnerOrUnknownTurn reports whether a group-chat day should be
+// admitted under owner participation rules: it returns true if any message
+// resolves to entry.WhoSelf, or if attribution is unknown/unverifiable for any
+// line (unsupported source such as WeChat groups, ambiguous speaker match, or
+// empty/"?"/unverified speaker label). It returns false only when every line's
+// attribution is resolved/known and none belongs to the owner.
+func groupHasOwnerOrUnknownTurn(it QueueItem, meta KBMeta, members []speaker.Person, messages []KBMessage, owner speaker.Owner) bool {
 	if len(messages) == 0 {
 		return false
 	}
@@ -74,10 +79,18 @@ func groupHasOwnerTurn(it QueueItem, meta KBMeta, messages []KBMessage, owner sp
 		ID:           chatID,
 		MailSourceID: strings.TrimSpace(meta.SourceID),
 		Tags:         meta.Tags,
+		Members:      members,
 		Lines:        parsed,
 	}, owner)
 	for _, l := range parsed {
 		if resolved.Who[l.N] == entry.WhoSelf {
+			return true
+		}
+	}
+	for _, l := range parsed {
+		why := resolved.Why[l.N]
+		sp := strings.TrimSpace(l.Speaker)
+		if why == speaker.WhyUnsupported || why == speaker.WhyAmbiguous || sp == "" || sp == "?" || sp == voice.UnverifiedSpeaker {
 			return true
 		}
 	}
@@ -88,9 +101,10 @@ func groupHasOwnerTurn(it QueueItem, meta KBMeta, messages []KBMessage, owner sp
 // before a fresh model call (reusing the lazily resolved meta so the planning
 // scan and zero-model archive replay perform zero extra metadata RPCs).
 //
-// Group-chat owner filtering fails open whenever chat metadata cannot be read
-// or owner identity attribution is unavailable/unconfigured.
-func checkChatStructuralAdmission(ctx context.Context, it QueueItem, messages []KBMessage, meta KBMeta, metaOK bool, speakerCtx *speakerContextCache) string {
+// Group-chat owner filtering fails open whenever chat metadata cannot be read,
+// owner identity attribution is unavailable/unconfigured, or any line has
+// unsupported/ambiguous/anonymous/unverified attribution.
+func checkChatStructuralAdmission(ctx context.Context, it QueueItem, messages []KBMessage, meta KBMeta, metaOK bool, members []speaker.Person, speakerCtx *speakerContextCache) string {
 	if !metaOK {
 		return ""
 	}
@@ -99,7 +113,7 @@ func checkChatStructuralAdmission(ctx context.Context, it QueueItem, messages []
 	}
 	if isGroupKind(meta.Kind) && speakerCtx != nil {
 		if owner, known := speakerCtx.resolveOwnerWithStatus(ctx); known {
-			if !groupHasOwnerTurn(it, meta, messages, owner) {
+			if !groupHasOwnerOrUnknownTurn(it, meta, members, messages, owner) {
 				return SkipReasonNoOwnerGroup
 			}
 		}

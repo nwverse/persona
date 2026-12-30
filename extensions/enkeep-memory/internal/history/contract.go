@@ -586,9 +586,10 @@ func (c *speakerContextCache) resolveOwner(ctx context.Context) (speaker.Owner, 
 				fetchedOK = true
 			}
 		}
+		rawOwner := speaker.OwnerOf(o, nil)
 		c.owner = speaker.OwnerOf(o, c.ownerAliases)
 		c.ownerNames = ownerNamesOf(o, c.ownerAliases)
-		c.ownerKnown = fetchedOK && (len(c.owner.Names) > 0 || len(c.owner.Handles) > 0)
+		c.ownerKnown = fetchedOK && (len(rawOwner.Names) > 0 || len(rawOwner.Handles) > 0)
 	})
 	return c.owner, c.ownerNames
 }

@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/speaker"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/voice"
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
@@ -420,4 +421,260 @@ func TestShortFragmentSkippedAndPrivacyPrecedenceIntact(t *testing.T) {
 			t.Fatalf("pending = %d, want 1 (privacy skip must remain pending)", len(pending))
 		}
 	})
+}
+
+func seedDoneArchive(t *testing.T, hs *Store, it QueueItem) {
+	t.Helper()
+	month := it.Day[:7]
+	archKey := ArchiveKeyFor(it.Chat, it.Day, it.Fingerprint)
+	arch, err := hs.RawArchive()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := arch.Append(month, RawEntry{
+		Key: archKey, Chat: it.Chat, Day: it.Day, At: "2026-12-05T01:00:00Z",
+		Step: "daily", Text: synthEduAnswer,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := hs.ExtractDone().Append(ExtractDoneRecord{
+		Key: QueueKey(it.Chat, it.Day, it.Fingerprint), Chat: it.Chat, Day: it.Day,
+		Fingerprint: it.Fingerprint, Batch: it.Batch, Mode: string(ModeShadow),
+		At: "2026-12-05T01:00:00Z", Month: month, ArchiveKey: archKey,
+		AnswerBytes: len(synthEduAnswer), Observations: 1, Entries: 1, Slots: 1, ModelCalls: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestReplayPreservedAcrossMissingDayAndShortFragment verifies P1 #1:
+// same-fingerprint archived units must still replay with zero model calls even
+// if the KB day is now missing (when no privacy filter is active) or shorter
+// than MinHistoryBodyRunes.
+func TestReplayPreservedAcrossMissingDayAndShortFragment(t *testing.T) {
+	t.Run("missing-day-replays-without-privacy", func(t *testing.T) {
+		hs, kb, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		seedDoneArchive(t, hs, it)
+		kb.dayErr[it.Chat+"/"+it.Day] = ErrDayNotFound
+
+		caller := &fakeCaller{failIfCalled: true}
+		sink := &memorySink{}
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, sink)})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.Replayed != 1 || rep.SkippedMissingDay != 0 || rep.ModelCalls != 0 || rep.Acked != 1 {
+			t.Fatalf("report = %+v, want replayed=1 skipped_missing_day=0 model_calls=0 acked=1", rep)
+		}
+	})
+
+	t.Run("short-fragment-replays-existing-archive", func(t *testing.T) {
+		hs, kb, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		kb.addDay(it.Chat, it.Day, []string{"09:00 Me: ok"}, "")
+		seedDoneArchive(t, hs, it)
+
+		caller := &fakeCaller{failIfCalled: true}
+		sink := &memorySink{}
+		rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, sink)})
+		if err != nil {
+			t.Fatalf("RunExecute: %v", err)
+		}
+		if rep.Replayed != 1 || rep.SkippedShortFragment != 0 || rep.ModelCalls != 0 || rep.Acked != 1 {
+			t.Fatalf("report = %+v, want replayed=1 skipped_short_fragment=0 model_calls=0 acked=1", rep)
+		}
+	})
+}
+
+// TestPrivacyRemovedLinesSkipIsNonTerminalAndRecoverable verifies P1 #2:
+// short fragments or zero-owner groups caused by privacy line filtering must
+// record non-terminal privacy skips (never terminal queue skips) and become
+// eligible again once the privacy keyword is removed.
+func TestPrivacyRemovedLinesSkipIsNonTerminalAndRecoverable(t *testing.T) {
+	t.Run("guard-derived-short-fragment", func(t *testing.T) {
+		hs, kb, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		kb.addDay(it.Chat, it.Day, []string{
+			"09:00 Me: needle-private long substantive milestone line.",
+			"09:01 Bob: ok",
+		}, "")
+
+		cfg := admissionTestConfig(ModePilot, &fakeCaller{failIfCalled: true}, &memorySink{})
+		cfg.PrivacyKeywords = []string{"needle-private"}
+		rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("round 1: %v", err)
+		}
+		if rep1.SkippedByPrivacy != 1 || rep1.SkippedShortFragment != 0 || rep1.ModelCalls != 0 {
+			t.Fatalf("round 1 report = %+v, want skipped_by_privacy=1 skipped_short_fragment=0", rep1)
+		}
+		if pending, _ := q.Pending(); len(pending) != 1 {
+			t.Fatalf("round 1 pending = %d, want 1 (must remain pending)", len(pending))
+		}
+		if len(readSkippedReasons(t, q)) != 0 {
+			t.Fatalf("round 1 wrote terminal skip: %+v", readSkippedReasons(t, q))
+		}
+
+		// Removing the privacy keyword restores extraction on the next round.
+		cfg.PrivacyKeywords = nil
+		cfg.Model = &fakeCaller{answer: synthEduAnswer}
+		rep2, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("round 2: %v", err)
+		}
+		if rep2.ModelCalls != 1 || rep2.Processed != 1 {
+			t.Fatalf("round 2 report = %+v, want recovery extraction", rep2)
+		}
+	})
+
+	t.Run("guard-derived-zero-owner-group", func(t *testing.T) {
+		owner := wire.KBOwner{
+			Name:    "Alex Rivera",
+			Handles: []wire.KBHandle{{Kind: "email", Value: "alex@example.com"}},
+		}
+		hs, baseKB, q, items := setupExecutorStore(t, 1)
+		it := items[0]
+		baseKB.metas[it.Chat] = KBMeta{ID: it.Chat, Name: "Ops Group", Kind: "group"}
+		baseKB.addDay(it.Chat, it.Day, []string{
+			"09:00 Alex Rivera: needle-private owner deployment note.",
+			"09:01 Bob: acknowledged the service rollout check.",
+		}, "")
+		kb := &speakerFakeKB{fakeKB: baseKB, owner: owner}
+
+		cfg := admissionTestConfig(ModePilot, &fakeCaller{failIfCalled: true}, &memorySink{})
+		cfg.PrivacyKeywords = []string{"needle-private"}
+		rep1, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("round 1: %v", err)
+		}
+		if rep1.SkippedByPrivacy != 1 || rep1.SkippedNoOwnerGroup != 0 || rep1.ModelCalls != 0 {
+			t.Fatalf("round 1 report = %+v, want skipped_by_privacy=1 skipped_no_owner_group=0", rep1)
+		}
+		if pending, _ := q.Pending(); len(pending) != 1 {
+			t.Fatalf("round 1 pending = %d, want 1 (must remain pending)", len(pending))
+		}
+		if len(readSkippedReasons(t, q)) != 0 {
+			t.Fatalf("round 1 wrote terminal skip: %+v", readSkippedReasons(t, q))
+		}
+
+		// Removing the privacy keyword restores extraction on the next round.
+		cfg.PrivacyKeywords = nil
+		cfg.Model = &fakeCaller{answer: synthEduAnswer}
+		rep2, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+		if err != nil {
+			t.Fatalf("round 2: %v", err)
+		}
+		if rep2.ModelCalls != 1 || rep2.Processed != 1 {
+			t.Fatalf("round 2 report = %+v, want recovery extraction", rep2)
+		}
+	})
+}
+
+// TestEmptyOwnerWithLocalAliasesFailsOpen verifies P1 #3: when GetOwner returns
+// an empty KBOwner, local OwnerAliases alone must not mark ownerKnown true.
+func TestEmptyOwnerWithLocalAliasesFailsOpen(t *testing.T) {
+	hs, baseKB, q, items := setupExecutorStore(t, 1)
+	it := items[0]
+	baseKB.metas[it.Chat] = KBMeta{ID: it.Chat, Name: "Ops Group", Kind: "group"}
+	baseKB.addDay(it.Chat, it.Day, []string{
+		"09:00 Bob: deployed the synthetic worker service.",
+	}, "")
+	kb := &speakerFakeKB{fakeKB: baseKB, owner: wire.KBOwner{}}
+
+	cfg := admissionTestConfig(ModePilot, &fakeCaller{answer: synthEduAnswer}, &memorySink{})
+	cfg.OwnerAliases = []string{"LocalAliasOnly"}
+	rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: cfg})
+	if err != nil {
+		t.Fatalf("RunExecute: %v", err)
+	}
+	if rep.SkippedNoOwnerGroup != 0 || rep.ModelCalls != 1 || rep.Processed != 1 {
+		t.Fatalf("report = %+v, want fail-open admission when GetOwner is empty even with local aliases", rep)
+	}
+}
+
+// TestGroupUnknownOrUnverifiedAttributionFailsOpen verifies P1 #4: group days
+// with unsupported source attribution, ambiguous speakers, or anonymous/
+// unverified speaker labels must fail open rather than skip as group_no_owner.
+func TestGroupUnknownOrUnverifiedAttributionFailsOpen(t *testing.T) {
+	owner := wire.KBOwner{
+		Name:    "Alex Rivera",
+		Handles: []wire.KBHandle{{Kind: "email", Value: "alex@example.com"}},
+	}
+	cases := []struct {
+		name    string
+		source  string
+		people  []string
+		speaker []speaker.Person
+		lines   []string
+	}{
+		{
+			name:   "wechat-unsupported-source",
+			source: "wechat",
+			lines:  []string{"09:00 Bob: deployed the synthetic worker service."},
+		},
+		{
+			name:  "empty-speaker-label",
+			lines: []string{"09:00 : deployed the synthetic worker service."},
+		},
+		{
+			name:  "question-mark-speaker-label",
+			lines: []string{"09:00 ?: deployed the synthetic worker service."},
+		},
+		{
+			name:  "unverified-speaker-label",
+			lines: []string{"09:00 " + voice.UnverifiedSpeaker + ": deployed the synthetic worker service."},
+		},
+		{
+			name:   "ambiguous-member-name",
+			people: []string{"p1", "p2"},
+			speaker: []speaker.Person{
+				{ID: "p1", Name: "Sam"},
+				{ID: "p2", Name: "Sam"},
+			},
+			lines: []string{"09:00 Sam: deployed the synthetic worker service."},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hs, baseKB, q, items := setupExecutorStore(t, 1)
+			it := items[0]
+			baseKB.metas[it.Chat] = KBMeta{
+				ID:     it.Chat,
+				Name:   "Ops Group",
+				Kind:   "group",
+				Source: tc.source,
+				People: tc.people,
+			}
+			baseKB.addDay(it.Chat, it.Day, tc.lines, "")
+			kb := &ambiguousSpeakerFakeKB{
+				speakerFakeKB: speakerFakeKB{fakeKB: baseKB, owner: owner},
+				people:        tc.speaker,
+			}
+
+			caller := &fakeCaller{answer: synthEduAnswer}
+			rep, err := RunExecute(context.Background(), ExecDeps{Store: hs, KB: kb, Queue: q, Config: admissionTestConfig(ModePilot, caller, &memorySink{})})
+			if err != nil {
+				t.Fatalf("RunExecute: %v", err)
+			}
+			if rep.SkippedNoOwnerGroup != 0 || rep.ModelCalls != 1 {
+				t.Fatalf("report = %+v, want fail-open admission for %s", rep, tc.name)
+			}
+		})
+	}
+}
+
+type ambiguousSpeakerFakeKB struct {
+	speakerFakeKB
+	people []speaker.Person
+}
+
+func (a *ambiguousSpeakerFakeKB) GetPerson(_ context.Context, id string) (speaker.Person, error) {
+	for _, p := range a.people {
+		if p.ID == id {
+			return p, nil
+		}
+	}
+	return speaker.Person{ID: id}, nil
 }

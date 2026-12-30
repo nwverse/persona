@@ -765,6 +765,20 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 		day, derr := deps.KB.ReadDay(ctx, it.Chat, it.Day)
 		if derr != nil {
 			if errors.Is(derr, ErrDayNotFound) {
+				if !inputPrivacy.contentActive() {
+					_, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint)
+					if lerr != nil {
+						addError("done lookup during missing-day scan %s: %v", key, lerr)
+						signals[key] = QueuePrioritySignal{}
+						continue
+					}
+					if has {
+						// Preserve zero-model archive replay when no privacy
+						// filter requires re-reading the day text.
+						signals[key] = QueuePrioritySignal{}
+						continue
+					}
+				}
 				recordTerminalSkip(it, SkipReasonMissingDay)
 				policySkipped[key] = true
 				scanMissingDaySkips++
@@ -775,8 +789,10 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			continue
 		}
 		messages := day.Messages
+		removedLines := 0
+		hasDoneChecked := false
+		hasDoneRecord := false
 		if inputPrivacy.contentActive() {
-			var removedLines int
 			messages, removedLines = inputPrivacy.filterMessages(messages)
 			if !dayHasVisibleText(messages) {
 				// Persist the skip before ranking so this unit stops consuming a
@@ -790,29 +806,56 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			rec, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint)
 			if lerr != nil {
 				addError("done lookup during privacy scan %s: %v", key, lerr)
-			} else if has && rec.PrivacyGuard != guardID {
-				unsafe := removedLines > 0 || chatPrivate
-				if !unsafe && rec.InputHasContext {
-					unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, rec, inputPrivacy)
-				}
-				if unsafe {
-					// A legacy/differently guarded archive may contain newly
-					// excluded lines, a private chat id, or (for metadata-bearing
-					// archives) private ChatName/Owner/Known/Who metadata. Move
-					// this decision into the scan so unsafe units cannot consume
-					// MaxUnitsPerRun slots.
-					recordSkip(it, skipReasonUnsafeArchivedAnswer)
-					policySkipped[key] = true
-					scanUnsafeArchiveSkips++
-					continue
+			} else {
+				hasDoneChecked = true
+				hasDoneRecord = has
+				if has && rec.PrivacyGuard != guardID {
+					unsafe := removedLines > 0 || chatPrivate
+					if !unsafe && rec.InputHasContext {
+						unsafe = archiveMetadataUnsafe(ctx, deps.Store, chatNames, speakerCtx, it, rec, inputPrivacy)
+					}
+					if unsafe {
+						// A legacy/differently guarded archive may contain newly
+						// excluded lines, a private chat id, or (for metadata-bearing
+						// archives) private ChatName/Owner/Known/Who metadata. Move
+						// this decision into the scan so unsafe units cannot consume
+						// MaxUnitsPerRun slots.
+						recordSkip(it, skipReasonUnsafeArchivedAnswer)
+						policySkipped[key] = true
+						scanUnsafeArchiveSkips++
+						continue
+					}
 				}
 			}
 		}
 		if visibleBodyRunes(messages) < MinHistoryBodyRunes {
-			recordTerminalSkip(it, SkipReasonShortFragment)
-			policySkipped[key] = true
-			scanShortFragmentSkips++
-			continue
+			if !hasDoneChecked {
+				_, has, lerr := done.Latest(it.Chat, it.Day, it.Fingerprint)
+				if lerr != nil {
+					addError("done lookup during short-fragment scan %s: %v", key, lerr)
+				} else {
+					hasDoneChecked = true
+					hasDoneRecord = has
+				}
+			}
+			if !hasDoneChecked {
+				// Fail open on done-lookup error so a sidecar hiccup cannot
+				// terminally skip a replayable unit.
+			} else if hasDoneRecord {
+				// Preserve zero-model archive replay for same-fingerprint done units.
+			} else if removedLines > 0 {
+				// Guard-derived short fragment: record non-terminal privacy skip
+				// so relaxing/removing the privacy filter restores this day.
+				recordSkip(it, skipReasonPrivacyNoVisibleLines)
+				policySkipped[key] = true
+				scanPrivacySkips++
+				continue
+			} else {
+				recordTerminalSkip(it, SkipReasonShortFragment)
+				policySkipped[key] = true
+				scanShortFragmentSkips++
+				continue
+			}
 		}
 		text := strings.Join(CanonicalDayLines(messages), "\n")
 		sig := ScanEventSignals(text)
@@ -1110,7 +1153,22 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			// One shared provenance value feeds BOTH the model input and the
 			// archive row below (same source as the live evidence stamping).
 			meta, metaErr := chatNames.resolveMeta(ctx, it.Chat)
-			if reason := checkChatStructuralAdmission(ctx, it, day.Messages, meta, metaErr == nil, speakerCtx); reason != "" {
+			var ictx DailyInputContext
+			ictxResolved := false
+			if metaErr == nil && !isBotKind(meta.Kind) && isGroupKind(meta.Kind) {
+				ictx = speakerCtx.resolveUnit(ctx, meta)
+				ictxResolved = true
+			}
+			if reason := checkChatStructuralAdmission(ctx, it, day.Messages, meta, metaErr == nil, ictx.Members, speakerCtx); reason != "" {
+				if reason == SkipReasonNoOwnerGroup && removedLines > 0 {
+					// Guard-derived zero-owner group: record non-terminal privacy
+					// skip so relaxing/removing the privacy filter restores this day.
+					recordSkip(it, skipReasonPrivacyNoVisibleLines)
+					oc.Status = "skipped"
+					oc.Reason = skipReasonPrivacyNoVisibleLines
+					privacySkips.Add(1)
+					return oc
+				}
 				commitMu.Lock()
 				recordTerminalSkip(it, reason)
 				commitMu.Unlock()
@@ -1127,7 +1185,9 @@ func RunExecute(ctx context.Context, deps ExecDeps) (*ExecReport, error) {
 			if len(cfg.PrivacyKeywords) > 0 {
 				privacy.DisplayName = meta.Name
 			}
-			ictx := speakerCtx.resolveUnit(ctx, meta)
+			if !ictxResolved {
+				ictx = speakerCtx.resolveUnit(ctx, meta)
+			}
 			in := BuildDailyInputWithContext(it, day, ictx, cfg.Language, prov, privacy)
 			freshLineWho = make(map[int]string, len(in.Lines))
 			freshLineSpeaker = make(map[int]string, len(in.Lines))
