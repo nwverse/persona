@@ -59,8 +59,7 @@ const (
 	SceneCatalogWarnBytes      = 12 << 10
 )
 
-// PendingCorrectionSummary reconciles the correction list with the standing
-// exit trace. Total always equals Sent+Blocked; Reasons counts blocked rows.
+// PendingCorrectionSummary reconciles list totals with exit traces.
 type PendingCorrectionSummary struct {
 	Total, Sent, Blocked int
 	Reasons              map[string]int `json:"reasons,omitempty"`
@@ -340,9 +339,8 @@ func nucleus4KResident(cands []Candidate, _ int, asOfDay string, wantTrace bool,
 		eligible = append(eligible, c)
 	}
 
-	// Qualification is decided once, before conflict arbitration. Pending
-	// corrections and explicit non-hard confirmations form their own additive
-	// segments; only eligible hard rules take part in conflict arbitration.
+	// Qualification is decided once. Pending corrections and explicit non-hard
+	// confirmations form additive segments; only hard rules enter arbitration.
 	var profilePool, hardPool, extraPool []Candidate
 	for _, c := range eligible {
 		if c.Pending {
@@ -533,8 +531,7 @@ func nucleus4KCheckPhase0Admission(c Candidate, asOfDay string, opts ResidentOpt
 	if !c.Pending && !nucleus4KWhereUniversal(c, asOfDay, opts) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KScopedRecallOnly, "", false
 	}
-	// Rule 3: non-general domain or sensitive life/health subjects. Sensitive
-	// subjects and personal details still apply to pending corrections.
+	// Rule 3: domain and sensitive-subject admission (the latter still applies to pending).
 	dom := deriveCandidateDomain(c)
 	if hasNucleus4KSensitiveSubject(c.Subjects) || (!c.Pending && dom != "" && dom != WireDomainGeneral) {
 		return entry.ExitDispRecallOnly, entry.ExitReasonNucleus4KDomainRecallOnly, "", false

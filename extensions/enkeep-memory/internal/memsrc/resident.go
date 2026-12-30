@@ -898,7 +898,6 @@ type Candidate struct {
 	// Domain ("general" | "work" | "life" | "health") carries structured
 	// Contract 2 domain metadata for StandingProfileNucleus4K. Unused by legacy/core15.
 	Domain string
-	// Pending marks an unresolved fast-path correction with its own segment.
 	Pending bool
 	// ruleExecutors is the ledger allowlist, narrowed for catalog rows.
 	ruleExecutors []string
