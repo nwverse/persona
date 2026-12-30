@@ -11,7 +11,6 @@ import (
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/meetingbook/meetingbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/readiness"
@@ -172,7 +171,7 @@ type fakeHub struct {
 	infoTag                   string
 	infoTagFails              bool
 	infoTagModelDelay         time.Duration
-	outboundPrivacyModelDelay time.Duration
+	OutboundPrivacyModelDelay time.Duration
 	infoTagAsked              []modelCall
 	// captureSort answers sorting a quick capture (captures/capture_sort.go): it fails when empty.
 	captureSort      string
@@ -229,7 +228,6 @@ type fakeHub struct {
 	onSendOnce  func(f *fakeHub, p map[string]any) // runs under the fake's lock when a once-only send is accepted
 	onStart     func(f *fakeHub, p map[string]any) // runs (under the fake's lock) when session.start arrives, before slowStart blocks
 	down        map[string]bool                    // machines listed as not connected (devices.list) while f.devices is nil
-	downLists   map[string]int                     // and for how many more devices.list answers a machine is listed so
 	onList      func(f *fakeHub, machine string)   // runs (under the fake's lock) before a sessions.list is answered, which then sends the list as it left it
 	// onAssistantSend runs (under the fake's lock) when assistant.send arrives, before it is answered
 	onAssistantSend func(f *fakeHub, p map[string]any)
@@ -274,6 +272,18 @@ func (f *fakeHub) withMachine() *fakeHub {
 	f.hello.Assistant.MachineID = "server"
 	return f
 }
+
+// setMachineDown changes reachability and emits the production devices_changed event.
+func (f *fakeHub) setMachineDown(s *Service, machine string, down bool) {
+	f.mu.Lock()
+	if f.down == nil {
+		f.down = map[string]bool{}
+	}
+	f.down[machine] = down
+	f.mu.Unlock()
+	s.FleetEvent(context.Background(), assistantwire.EventDevicesChanged, nil)
+}
+
 func (f *fakeHub) Hello(context.Context) (Hello, error) {
 	f.mu.Lock()
 	h, in := f.hello, f.inbox
@@ -500,10 +510,7 @@ func (f *fakeHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage
 		if devices == nil {
 			devices = []Device{}
 			for _, id := range slices.Sorted(maps.Keys(f.sessions)) {
-				up := !f.down[id] && f.downLists[id] == 0
-				if f.downLists[id] > 0 {
-					f.downLists[id]--
-				}
+				up := !f.down[id]
 				devices = append(devices, Device{ID: id, Name: id, Online: up, Reachable: up})
 			}
 		}
@@ -1011,8 +1018,8 @@ func (f *fakeHub) NotifyRequest(_ context.Context, p NotifyRequest) (NotifyResul
 }
 func (f *fakeHub) Broadcast(_ context.Context, b Broadcast) {
 	var ev struct {
-		Type string   `json:"type"`
-		Item FeedItem `json:"item"`
+		Type string                 `json:"type"`
+		Item assistantwire.FeedItem `json:"item"`
 	}
 	_ = json.Unmarshal(b.Message, &ev)
 	f.mu.Lock()
@@ -1231,7 +1238,7 @@ var overrideDB, overrideRepos = platformtest.OverrideDB, platformtest.OverrideRe
 
 // memStore adds the root package's outside directions to the shared in-memory settings and channel admissions.
 type memStore struct {
-	meetingbooktest.ChannelStore
+	platformtest.ChannelStore
 	noPlanHistory
 	mu      sync.Mutex
 	outside map[string]db.OutsideDirection
@@ -1565,7 +1572,7 @@ func setSettings(t testing.TB, s *Service, fn func(*Settings)) {
 
 func setCollaborationRoles(t testing.TB, s *Service, on bool) {
 	t.Helper()
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.CollaborationRoles = &on; return nil }); err != nil {
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Features.Try("collaboration_roles", &on); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1824,7 +1831,7 @@ func (f *fakeHub) fakeModel(t testing.TB) {
 			reply, fail = cmp.Or(f.infoTag, `{"categories":[]}`), f.infoTagFails
 			delay = f.infoTagModelDelay
 			if strings.Contains(in.System, "proposed for delivery outside Persona") {
-				delay = f.outboundPrivacyModelDelay
+				delay = f.OutboundPrivacyModelDelay
 			}
 		case strings.HasPrefix(in.System, "You sort a note the owner jotted down"): // quick capture (captures/capture_sort.go)
 			f.captureSortAsked = append(f.captureSortAsked, modelCall{in.System, user})
@@ -2027,4 +2034,8 @@ func loadedQueue(t *testing.T, s *Service, id string) *TaskQueue {
 func busyStale(d *resourceDevs) {
 	busyOverloaded(d)
 	d.samples["busy"].T = time.Now().Add(-admissionSampleFresh - time.Minute).Unix()
+}
+
+func visibilityTestConfig() *assistantwire.InboxVisibilityConfig {
+	return &assistantwire.InboxVisibilityConfig{Sources: []string{"lark"}, Chats: []string{"synthetic-private"}}
 }

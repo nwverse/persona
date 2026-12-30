@@ -19,6 +19,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
@@ -183,7 +186,7 @@ func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap
 	t.Helper()
 	f = newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	var opts Options
 	if wrap != nil {
 		opts.Hub = wrap(f)
@@ -595,19 +598,19 @@ func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector 
 	return out, nil
 }
 
-func saveDispatchAuthorizations(t *testing.T, database *db.DB, grants ...StandingAuthorization) {
+func saveDispatchAuthorizations(t *testing.T, database *db.DB, grants ...standing.StandingAuthorization) {
 	t.Helper()
-	requireSupervisionOK(t, database.PutSetting(t.Context(), standingAuthorizationsKey,
-		StandingAuthorizations{Revision: 1, Authorizations: grants}))
+	requireSupervisionOK(t, database.PutSetting(t.Context(), standing.Key,
+		standing.StandingAuthorizations{Revision: 1, Authorizations: grants}))
 }
 
-func routeStandingGrant() StandingAuthorization {
-	return StandingAuthorization{ID: "sa_route", MachineID: "mac", Directory: "/code/app", Actions: []string{"merge"},
+func routeStandingGrant() standing.StandingAuthorization {
+	return standing.StandingAuthorization{ID: "sa_route", MachineID: "mac", Directory: "/code/app", Actions: []string{"merge"},
 		Conditions: []string{}, Quote: "Merge changes in this repository without asking again.", Source: "Main conversation", GrantedAt: time.Now().UTC(), Reversible: true}
 }
 
-func standingRegistryGrant() StandingAuthorization {
-	return StandingAuthorization{MachineID: "box", Directory: "/code/example", Actions: []string{"merge"}, Conditions: []string{"ci_green", "no_conflicts"}, Quote: "Merge the example project when checks pass and there are no conflicts.", Source: "main conversation, user message", Reversible: true}
+func standingRegistryGrant() standing.StandingAuthorization {
+	return standing.StandingAuthorization{MachineID: "box", Directory: "/code/example", Actions: []string{"merge"}, Conditions: []string{"ci_green", "no_conflicts"}, Quote: "Merge the example project when checks pass and there are no conflicts.", Source: "main conversation, user message", Reversible: true}
 }
 
 func standingJSON(t *testing.T, v any) json.RawMessage {
@@ -1685,8 +1688,7 @@ func deliveryReviewServiceOn(t *testing.T, forge *fakeForge, hub *runningHub, of
 func setDeliveryGate(t *testing.T, s *Service, gate string) {
 	t.Helper()
 	if _, err := s.updateSettings(context.Background(), func(v *Settings) error {
-		v.DeliveryGate = &gate
-		v.DoneNeedsDelivery = nil
+		v.Delivery.SetGate(gate)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1993,7 +1995,7 @@ func stopSupervisionTimers(s *Service) {
 func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub()
-		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
 		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
 		// Runs ahead of the fixture's stopSuperviseTimers, which waits on digestMu: a digest still confirming its send
 		// holds it, and a mutex wait never counts as blocked, so the clock would stand still. Stopped, no timer starts one.
@@ -2223,8 +2225,7 @@ func ownerAppHeaders(r *http.Request) {
 func pendingSuperviseSignal(s *Service, todoID, kind string) (superviseSignal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	g, ok := s.supervise.pending[todoID+"|"+kind]
-	return g, ok
+	return supervisequeue.FindPendingSlot(s.supervise.pending, todoID+"|"+kind)
 }
 
 // A supervised task waiting for review, after its agent stopped with lastText as its last reply. The done judge says it finished, so the ledger is in pending_review.

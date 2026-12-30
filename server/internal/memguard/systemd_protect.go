@@ -22,8 +22,12 @@ import (
 // Control-plane services (hub, resident node, built-in manager) stay in the default user app.slice with
 // OOMPolicy=continue, MemoryLow, CPUWeight/IOWeight=1000 and OOMScoreAdjust=100 (upgraded to -900 by
 // `protect`). Heavy coding Agent sessions run in a dedicated user slice (`app-persona-agents.slice`, under
-// `app-persona.slice`) with low CPU/IO weights, TasksMax=25%, and dynamic MemoryHigh/MemoryMax derived from
-// host RAM and swap. Assistant runner scopes (`persona-runner-*.scope`) live in a separate sibling slice
+// `app-persona.slice`) with low CPU/IO weights and a TasksMax computed at startup as 25% of the smaller of
+// /proc/sys/kernel/pid_max and threads-max (an absolute integer passed to `systemctl set-property`; the persistent
+// protect drop-in keeps TasksMax=25%, which unit files read correctly), plus dynamic MemoryHigh/MemoryMax derived from
+// host RAM and swap. systemd 255 rewrites a runtime percentage TasksMax into a scaled 50-TasksMaxScale.conf that
+// daemon-reload reapplies with a wrong value, so after a successful runtime apply Persona removes that one legacy file.
+// Assistant runner scopes (`persona-runner-*.scope`) live in a separate sibling slice
 // (`app-persona-assistant.slice`) so a runaway build inside an Agent session cannot take down the assistant
 // conversation or control plane.
 //
@@ -75,7 +79,16 @@ const (
 	OptionalSvcMemLow    = "256M"
 	AgentSliceCPU        = "10"
 	AgentSliceIO         = "10"
-	AgentSliceTasksMax   = "25%"
+	// AgentSliceTasksMax is the share of the kernel task/thread ceiling written to the persistent
+	// protect drop-in. Unit files read the percentage correctly; runtime `set-property --runtime`
+	// must instead receive the computed absolute integer (see agentSliceTasksMaxValue).
+	AgentSliceTasksMax = "25%"
+	// agentSliceTasksMaxPercent is the share used when computing the runtime TasksMax value.
+	agentSliceTasksMaxPercent = 25
+	// agentSliceTasksMaxScaleDropin is the runtime drop-in systemd 255 writes for a percentage TasksMax.
+	// It stores a rescaled absolute value and overrides the integer drop-in on daemon-reload because its
+	// filename sorts after 50-TasksMax.conf; older Persona versions left it behind and startup removes it.
+	agentSliceTasksMaxScaleDropin = "50-TasksMaxScale.conf"
 
 	// Cgroup mode identifiers (plain strings to keep library layer free of app-named-primitive).
 	CgroupModeUnknown     = "unknown"
@@ -385,6 +398,7 @@ type hostEnv struct {
 	cgRoot       string
 	getenv       func(string) string
 	readFile     func(string) ([]byte, error)
+	removeFile   func(string) error
 	stat         func(string) (os.FileInfo, error)
 	evalSymlinks func(string) (string, error)
 	lookPath     func(string) (string, error)
@@ -402,6 +416,7 @@ func defaultHostEnv() hostEnv {
 		cgRoot:       cgroupRoot,
 		getenv:       os.Getenv,
 		readFile:     os.ReadFile,
+		removeFile:   os.Remove,
 		stat:         os.Stat,
 		evalSymlinks: filepath.EvalSymlinks,
 		lookPath:     exec.LookPath,
@@ -440,6 +455,44 @@ func (e hostEnv) userManagerAvailable() bool {
 		}
 	}
 	return false
+}
+
+// agentSliceTasksMaxValue computes the absolute task/thread ceiling for AgentSlice from the smaller of the kernel
+// pid_max and threads-max, scaled by agentSliceTasksMaxPercent. It returns "" when either sysctl is missing or
+// unparseable so callers omit TasksMax from set-property while applying the remaining properties.
+func agentSliceTasksMaxValue(readFile func(string) ([]byte, error)) string {
+	ceiling := int64(0)
+	for _, path := range []string{"/proc/sys/kernel/pid_max", "/proc/sys/kernel/threads-max"} {
+		raw, err := readFile(path)
+		if err != nil {
+			return ""
+		}
+		n, err := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64)
+		if err != nil || n <= 0 {
+			return ""
+		}
+		if ceiling == 0 || n < ceiling {
+			ceiling = n
+		}
+	}
+	value := ceiling * int64(agentSliceTasksMaxPercent) / 100
+	if value <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(value, 10)
+}
+
+// removeLegacyTasksMaxScaleDropin deletes the stale runtime 50-TasksMaxScale.conf left by older Persona versions
+// (and written by systemd 255 for percentage TasksMax). Only that single file is removed; a missing file is fine.
+// It must run after a successful integer set-property, because the stale file otherwise keeps overriding it on
+// daemon-reload thanks to its later filename sort order. The caller has already confirmed the user manager is
+// reachable, which requires a non-empty XDG_RUNTIME_DIR.
+func (e hostEnv) removeLegacyTasksMaxScaleDropin() {
+	// AgentSlice already ends in ".slice", so the runtime drop-in directory is "<AgentSlice>.d", not ".slice.d".
+	path := filepath.Join(e.xdgRt, "systemd", "user.control", AgentSlice+".d", agentSliceTasksMaxScaleDropin)
+	// Best effort: a missing file is the normal case, and any removal failure must not block startup;
+	// the next successful configure retries the cleanup. Only this one legacy file is ever touched.
+	_ = e.removeFile(path)
 }
 
 func (e hostEnv) systemdVersion(ctx context.Context) int {
@@ -710,8 +763,8 @@ func discoverOptionalSystemUnits(e hostEnv) []string {
 // ConfigureAgentSlice ensures app-persona.slice, app-persona-agents.slice, and app-persona-assistant.slice
 // have their runtime systemd properties applied when running on Linux with a reachable user systemd manager.
 //
-// On cgroup v2 with delegated memory, it applies CPUWeight, IOWeight, TasksMax, MemoryHigh, and MemoryMax
-// via `systemctl --user set-property --runtime`.
+// On cgroup v2 with delegated memory, it applies CPUWeight, IOWeight, an absolute-integer TasksMax, MemoryHigh, and
+// MemoryMax via `systemctl --user set-property --runtime`, then removes the stale runtime 50-TasksMaxScale.conf.
 // On cgroup v1 (where user-space memory limits are unavailable), it degrades gracefully without returning
 // a fatal error and relies on Agent shell oom_score_adj fallback.
 func ConfigureAgentSlice(ctx context.Context) (ProtectionStatus, error) {
@@ -728,12 +781,16 @@ func configureAgentSliceWith(ctx context.Context, e hostEnv) (ProtectionStatus, 
 		return st, nil
 	}
 
-	// Always apply low-weight CPU/IO/Tasks properties to app-persona-agents.slice when possible;
+	// Always apply low-weight CPU/IO properties to app-persona-agents.slice when possible;
 	// on cgroup v1 ignore unsupported property errors so startup is never blocked.
+	// TasksMax is an absolute integer: systemd 255 persists a percentage runtime value as a
+	// scaled 50-TasksMaxScale.conf that daemon-reload later reapplies with the wrong ceiling.
 	props := []string{
 		"CPUWeight=" + AgentSliceCPU,
 		"IOWeight=" + AgentSliceIO,
-		"TasksMax=" + AgentSliceTasksMax,
+	}
+	if tasksMax := agentSliceTasksMaxValue(e.readFile); tasksMax != "" {
+		props = append(props, "TasksMax="+tasksMax)
 	}
 	if st.cgroupMode == CgroupModeV2 && st.memoryDelegated {
 		if st.limits.memoryHigh != "" {
@@ -747,6 +804,11 @@ func configureAgentSliceWith(ctx context.Context, e hostEnv) (ProtectionStatus, 
 	out, runErr := e.run(ctx, bin, args...)
 	if runErr != nil && st.cgroupMode == CgroupModeV2 && st.memoryDelegated {
 		return st, fmt.Errorf("systemctl --user set-property %s: %w (%s)", AgentSlice, runErr, strings.TrimSpace(string(out)))
+	}
+	// Only after a successful apply remove the stale scaled drop-in; its later filename order would
+	// otherwise override the integer TasksMax on the next daemon-reload.
+	if runErr == nil {
+		e.removeLegacyTasksMaxScaleDropin()
 	}
 	// Protect the assistant runner slice so it stays separated from AgentSlice.
 	if st.cgroupMode == CgroupModeV2 && st.memoryDelegated {

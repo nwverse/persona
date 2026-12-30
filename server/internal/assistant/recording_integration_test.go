@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"net/http/httptest"
@@ -316,7 +317,7 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 	needsRecordingModule(t) // a path of the recording module's
 	f := newFakeHub()
 	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), func(string, ...any) {}) // the push's goroutines log late
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	e := kbEng(t, s)
 	ctx := context.Background()
@@ -411,7 +412,7 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 func TestKBGetImportedMeetingListsItsRecording(t *testing.T) {
 	needsRecordingModule(t) // the calendar match runs in the module's minutes round
 	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), func(string, ...any) {})
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	e := kbEng(t, s)
 	e.Model, e.ModelFor = nil, nil // the round matches, writes no minutes
@@ -821,7 +822,7 @@ func TestMeetingRoomTools(t *testing.T) {
 	r.do("POST", livePath(meetingRec), "", `{"from":0,"segments":[{"start":61,"end":64,"text":"Ada: keep the cap."},{"start":3700,"end":3705,"text":"Bo: later."}]}`, http.StatusOK)
 	rec, _ := r.engine().Store.Recording(meetingRec)
 	loc := zoneApart(t, rec.StartedAt) // the user's, neither UTC nor this machine's: the batches' zone
-	setSettings(t, r.s, func(v *Settings) { v.Timezone = loc.String() })
+	setSettings(t, r.s, func(v *Settings) { v.Zone = timezone.Named(loc.String()) })
 	tools := r.s.sessionMCPTools(context.Background(), "server", sid, true, true)
 	var names []string
 	for _, tl := range tools {
@@ -1026,12 +1027,11 @@ func TestRecordingFollowsItsModule(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFakeHub()
 			st := &memStore{}
-			mustDo(t, st.PutSetting(t.Context(), meetingbook.WriterSettingKey, meetingbook.WriterSetting{Mode: meetingbook.WriterCandidate}))
 			s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t), ModulesOff: c.off, Store: func() Store { return st }}))
 			if s.recordingModuleOn() != c.on || len(withRecording([]string{assistantwire.CapabilityRecordingDay}, s)) != 0 {
 				t.Fatalf("recording module on = %v, want %v", s.recordingModuleOn(), c.on)
 			}
-			// In Wave C7 candidate mode, routes are served by the recording extension process; without a running
+			// Routes are served by the recording extension process; without a running
 			// candidate process the audio socket fails closed (503) when enabled and 404 when disabled.
 			w := httptest.NewRecorder()
 			s.ServeSocket(w, httptest.NewRequest("GET", "/api/v1/recordings/"+meetingRec+"/audio", nil))

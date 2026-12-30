@@ -145,7 +145,7 @@ func (p archiveSeat) IsMain() bool         { return p.v.Main == p.id }
 func (p archiveSeat) IsBackground() bool   { return p.v.BackgroundSupervisor == p.id }
 func (p archiveSeat) LeadsDirection() bool { return slices.Contains(*p.leaders, p.id) }
 func (p archiveSeat) StepDown()            { convpins.End(p.leaders, p.id) }
-func (p archiveSeat) Unpin() bool          { return convpins.DropPin(&p.v.PinnedConversations, p.id) }
+func (p archiveSeat) Unpin() bool          { return p.v.Lists.Drop(p.id) }
 
 var sessionIDRe = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
 var legacySuperviseEntryIDRe = lazyre.New(`(?m)^\d+\.\s+任务「[^\n]*?」（(todo_[A-Za-z0-9]+)(，链接 [^\n]+)?）：`) // i18n-ignore: pre-signals rendered entry header, not display copy
@@ -266,17 +266,6 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 		}
 	}
 	normalizeRelayStateMaps(&rs)
-	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
-	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
-	for id, g := range rs.SupervisePending {
-		if g.Kind == sigReport && (g.DeliveryAssociationPR != "" || strings.HasPrefix(g.Key, "missing-delivery-pr:")) {
-			id = g.id()
-		}
-		if previous, found := pending[id]; !found || g.At.After(previous.At) {
-			pending[id] = g
-		}
-	}
-	rs.SupervisePending = pending
 	for to, q := range rs.Queue {
 		for i := range q {
 			if q[i].Continuation && q[i].OnceID == "" {
@@ -1982,7 +1971,7 @@ func (h taskConversationHost) Supervise(ctx context.Context, id, origin string) 
 	return h.s.superviseTodo(ctx, id, origin, nil, 0)
 }
 func (h taskConversationHost) Overview(ctx context.Context, id, origin string) {
-	if _, err := h.s.appendFeed(ctx, origin, feedTask, id, nil); err != nil {
+	if _, err := h.s.appendFeedAt(ctx, origin, feedTask, id, nil, time.Now()); err != nil {
 		h.s.logf("task %s: overview: %v", id, err)
 	}
 }

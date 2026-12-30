@@ -367,14 +367,18 @@ func TestPrecheckPathologicalInputsStayLinearTime(t *testing.T) {
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 
 	cases := []struct {
-		name string
-		doc  string
+		name        string
+		doc         string
+		forbidID    string
+		expectTrail bool
 	}{
-		{"unclosed_markdown_links", "## Background\n" + strings.Repeat("[a](", 24000) + " 73829104\n"},
-		{"repeated_parenthesized_ids", "## Background\n" + strings.Repeat("abc (1234567) ", 6500) + " 73829104\n"},
-		{"many_bare_ids_single_line", "## Background\n" + strings.Repeat("1234567 ", 12000) + "\n"},
-		{"giant_parenthesized_digit_group", "## Background\n(" + strings.Repeat("1234567 ", 11000) + ")\n"},
-		{"repeated_unmatched_backtick_runs", "## Background\n" + strings.Repeat("`a``b```c", 10000) + " 73829104\n"},
+		{"unclosed_markdown_links", "## Background\n" + strings.Repeat("[a](", 24000) + " 73829104\n", "", true},
+		{"repeated_parenthesized_ids", "## Background\n" + strings.Repeat("abc (1234567) ", 6500) + " 73829104\n", "1234567", true},
+		{"many_bare_ids_single_line", "## Background\n" + strings.Repeat("1234567 ", 12000) + "\n", "", false},
+		{"giant_parenthesized_digit_group", "## Background\n(" + strings.Repeat("1234567 ", 11000) + ")\n", "", false},
+		{"paren_long_leading_whitespace_repeated_ids", "## Background\n(" + strings.Repeat(" ", 120000) + "Billing " + strings.Repeat("1234567 ", 16000) + ") 73829104\n", "1234567", true},
+		{"paren_long_outside_whitespace_repeated_ids", "## Background\nBilling" + strings.Repeat(" ", 120000) + "(" + strings.Repeat("1234567 ", 16000) + ") 73829104\n", "1234567", true},
+		{"repeated_unmatched_backtick_runs", "## Background\n" + strings.Repeat("`a``b```c", 10000) + " 73829104\n", "", true},
 	}
 
 	for _, tc := range cases {
@@ -385,8 +389,11 @@ func TestPrecheckPathologicalInputsStayLinearTime(t *testing.T) {
 			if elapsed > time.Second {
 				t.Fatalf("pathological input %q took %v (quadratic blowup), want linear (<1s)", tc.name, elapsed)
 			}
-			if !slices.Contains(rep.FlaggedBareIDs(), "73829104") && tc.name != "many_bare_ids_single_line" && tc.name != "giant_parenthesized_digit_group" {
+			if tc.expectTrail && !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
 				t.Fatalf("pathological input %q missed trailing bare ID 73829104: %v", tc.name, rep.FlaggedBareIDs())
+			}
+			if tc.forbidID != "" && slices.Contains(rep.FlaggedBareIDs(), tc.forbidID) {
+				t.Fatalf("pathological input %q falsely flagged labeled ID %s: %v", tc.name, tc.forbidID, rep.FlaggedBareIDs())
 			}
 		})
 	}
@@ -490,5 +497,87 @@ func TestPrecheckInlineCodeSpanSeededParity(t *testing.T) {
 		if c.count == 0 {
 			t.Fatalf("anti-vacuity failure: %s never executed", c.name)
 		}
+	}
+}
+
+// TestPrecheckBusinessLabelUsesTailWindowAdjacentToID covers parenthesized
+// snippets longer than 512 bytes whose business label sits right before the ID.
+func TestPrecheckBusinessLabelUsesTailWindowAdjacentToID(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+
+	t.Run("ascii padding before billing label", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "Billing 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after long id: tag must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("multibyte padding keeps rune boundary", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat("é", 300) + " Billing 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after multibyte padding must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("han label after long numeric padding", func(t *testing.T) {
+		doc := "## Background\n(id: " + strings.Repeat("1234567 ", 80) + "结算工单 73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("labeled ID after numeric padding must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("no label still flags bare ID", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "73829104)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("unlabeled ID must still be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("label before a later ID in the same paren", func(t *testing.T) {
+		doc := "## Background\n(id:" + strings.Repeat(" ", 600) + "1234567 Billing 7654321)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "7654321") {
+			t.Fatalf("ID preceded by Billing label must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+		if !slices.Contains(rep.FlaggedBareIDs(), "1234567") {
+			t.Fatalf("first unlabeled ID must still be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+
+	t.Run("after-id parenthesized label still suppressed", func(t *testing.T) {
+		doc := "## Background\n73829104 (Billing)\n"
+		rep := PrecheckProposalDoc(doc, nil, nil, now)
+		if slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+			t.Fatalf("ID followed by parenthesized label must not be flagged: %v", rep.FlaggedBareIDs())
+		}
+	})
+}
+
+// TestPrecheckGenericTagBoundaryNotSplitByTailWindow covers a tail window
+// whose left edge lands inside a long generic tag such as "number " or
+// "code "; the partial word must not look like a business label and suppress
+// the bare ID.
+func TestPrecheckGenericTagBoundaryNotSplitByTailWindow(t *testing.T) {
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name string
+		pad  string
+	}{
+		{"number_split_at_byte_15", strings.Repeat("number ", 75) + "  "},
+		{"code_split_at_ode", strings.Repeat("code ", 104) + "   "},
+		{"code_split_at_ode_alt", strings.Repeat("code ", 104) + "        "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			doc := "## Background\n(" + tc.pad + "73829104)\n"
+			rep := PrecheckProposalDoc(doc, nil, nil, now)
+			if !slices.Contains(rep.FlaggedBareIDs(), "73829104") {
+				t.Fatalf("bare ID after generic tag padding must be flagged: %v", rep.FlaggedBareIDs())
+			}
+		})
 	}
 }
