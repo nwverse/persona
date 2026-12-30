@@ -106,7 +106,7 @@ class ConcurrencyTests(unittest.TestCase):
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
-                                              ('android-test.yml', 'android', 6, 6),
+                                              ('android-test.yml', 'android', 11, 11),
                                               ('scripts-tests.yml', 'scripts', 8, 8)]:
             with self.subTest(filename=filename):
                 strategy = workflow(filename)['jobs'][job]['strategy']
@@ -114,7 +114,7 @@ class ConcurrencyTests(unittest.TestCase):
                 self.assertEqual(strategy['fail-fast'], 'false')
                 self.assertEqual(len(next(iter(strategy['matrix'].values()))), size)
         server_build = workflow('server-test.yml')['jobs']['build']['strategy']
-        self.assertEqual(int(server_build['max-parallel']), 6)
+        self.assertEqual(int(server_build['max-parallel']), 11)
         self.assertEqual(server_build['fail-fast'], 'false')
 
     def test_core_workflow_saves_cargo_cache_on_main_push_and_dispatch(self):
