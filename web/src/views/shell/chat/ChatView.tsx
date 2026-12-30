@@ -8185,7 +8185,7 @@ export const Header = memo(function Header({
           assistant && !headBesidePage && <span data-chat-face className="mr-1.5 flex shrink-0"><AssistantFace session={session} last={last} /></span>
         )}
         {editing && session ? (
-          <TitleEditor session={session} title={primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
+          <TitleEditor session={session} title={session.bot?.untitled ? "" : primaryTab ? session.title || baseTitle : title} onDone={() => setEditing(false)} />
         ) : (
           <h1
             onDoubleClick={canEditHeaderName && !chrome?.title && !direction ? () => renamePrimaryTab ? setDialog("rename") : setEditing(true) : undefined}

@@ -28,7 +28,7 @@ import type { Interaction, ScreenDialog } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
 import { answerBlock, cardToRead, handsBackOnly, isNativeAsyncQuestion } from "../../lib/answer-target";
-import { safeWebURL, sessionCan } from "../../lib/format";
+import { cardChatName, safeWebURL, sessionCan } from "../../lib/format";
 import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
 import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
@@ -1339,7 +1339,7 @@ const FROM_MAX = 48;
  *  on its parent's page (#5120, `folded_under`), the child's title the same way, "From worker · <title>" for a lead's
  *  worker's (#5180, `folded_as`), "From side session · <title>" for a side session's (#7944) and "From <title>" for
  *  another Persona conversation's (`from_conversation`); empty otherwise. */
-export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation">>): string {
+export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" | "folded_under" | "folded_as" | "session_title"> & Partial<Pick<Interaction, "kind" | "tool_name" | "tool_use_id" | "folded_side" | "questions" | "from_conversation" | "bot">>): string {
   if (ix.kind && isConversationReplyCard({
     kind: ix.kind,
     tool_name: ix.tool_name,
@@ -1351,7 +1351,7 @@ export function permissionFrom(ix: Pick<Interaction, "agent_id" | "agent_type" |
     return "";
   }
   const oneLine = (s: string | undefined) => (s ?? "").replace(/\s+/g, " ").trim();
-  const name = ix.folded_under ? oneLine(ix.session_title) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
+  const name = ix.folded_under ? oneLine(cardChatName(ix)) || t("chat-subagentcard.untitled_task") : ix.agent_id?.trim() ? oneLine(ix.agent_type) : "";
   if (!name || (!ix.folded_under && name.toLowerCase() === "main")) return "";
   const agent = name.length > FROM_MAX ? `${name.slice(0, FROM_MAX - 1)}…` : name;
   if (ix.from_conversation) return t("lib-elicitation.from_conversation", { agent });

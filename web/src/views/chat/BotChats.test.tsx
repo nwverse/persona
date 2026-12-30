@@ -9,7 +9,9 @@ vi.hoisted(() => {
 });
 import { initI18n, t } from "../../i18n";
 import { agentsChanged, refreshAgentSessions, resetAgents, type AgentSession } from "../../lib/agents";
+import { botChatTarget, fetchBotChats } from "../../lib/bot-chats";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
+import { sessionTitle } from "../../lib/format";
 import { setSideFold } from "../../lib/side-fold";
 import { applyCompleteSessions, getState, reset } from "../../lib/store";
 import type { Interaction, Machine, Session } from "../../lib/types";
@@ -84,7 +86,7 @@ describe("BotChatsDialog", () => {
     expect(links()).toEqual(["/s/m1/home1?view=chat", "/s/m1/side1?view=chat"]);
     expect(dialog()!.querySelector("[aria-current=page]")!.textContent).toContain(t("bot-chats.home"));
     expect([...dialog()!.querySelectorAll("a")][1].textContent).toContain("Choose a color?");
-    expect(dialog()!.querySelector("[aria-disabled]")!.textContent).toBe(t("bot-chats.new") + t("bot-chats.not_listed"));
+    expect(dialog()!.querySelector("[aria-disabled]")!.textContent).toBe(t("lib-format.new_chat") + t("bot-chats.not_listed"));
     expect([...dialog()!.querySelectorAll("[aria-expanded]")].map((b) => [b.textContent, b.getAttribute("aria-expanded")])).toEqual([[`${t("bot-chats.automatic")}1`, "false"], [`${t("bot-chats.closed")}2`, "false"]]);
     await act(async () => [...dialog()!.querySelectorAll("a")][1].click());
     expect([location.pathname, closed]).toEqual(["/s/m1/side1", 1]);
@@ -260,6 +262,16 @@ describe("a bot's chat page", () => {
     expect(botChatTitle(session(true), "Helper")).toBe(t("bot-chats.home"));
     expect(botChatTitle(session(true), "War room")).toBe("War room");
     expect(botChatTitle(session(false), "Paint")).toBe("Paint");
+    // nobody named it: the words for one, or what the bot's list calls it once that was read. A name somebody gave stands
+    const unnamed = (status: string, sid = "u1") => session(false, { session_id: sid, title: "Grok Chat", status, bot: { id: "b-1", name: "Helper", home: false, untitled: true } });
+    expect([sessionTitle(unnamed("idle")), sessionTitle(unnamed("offline")), sessionTitle(session(false, { title: "Grok Chat" })), sessionTitle(session(false, { title: "Home", status: "offline" }))])
+      .toEqual([t("lib-format.new_chat"), t("lib-format.earlier_chat"), "Grok Chat", "Home"]);
+    expect(botChatTitle(unnamed("idle"), sessionTitle(unnamed("idle")))).toBe(t("lib-format.new_chat"));
+    on = (path) => (path.endsWith("/chats") ? list({ chats: [{ chatId: "u", sessionId: "u1", title: "Tidy the notes", closed: true }, { chatId: "v", sessionId: "u2" }] }) : undefined);
+    await fetchBotChats(botChatTarget(row)!);
+    expect(botChatTitle(unnamed("offline"), sessionTitle(unnamed("offline")))).toBe("Tidy the notes");
+    expect(botChatTitle(unnamed("idle", "u2"), sessionTitle(unnamed("idle", "u2")))).toBe(t("lib-format.new_chat"));
+    on = () => undefined;
     await act(async () => { await refreshAgentSessions(); });
     const draw = () => act(async () => root.render(<BotEyebrow session={session(false)} row={{ ...row, bot: { ...row.bot!, status: "paused" } }} machineName="Studio" />));
     await draw();
@@ -291,7 +303,8 @@ describe("a bot's chat page", () => {
   it("says before the answer that it goes to the Home Chat once the chat that asked is closed, and leads there", async () => {
     const card = { id: "i1", machine_id: "m1", session_id: "old1", kind: "question", bot: { id: "b-1", name: "Helper", home: false }, session_title: "Home", folded_under: "home2", folded_as: "side", created_at: "2026-01-01T00:00:00Z", questions: [{ question: "Which color?", multi_select: false, options: [{ label: "Red" }, { label: "Blue" }] }] } as unknown as Interaction;
     const bot = (over: object) => { on = (path) => (path === "/agents/sessions" ? answer({ sessions: [{ ...row, bot: { ...row.bot!, sessionId: "home2", waiting: [{ id: "q", sessionId: "old1", closed: true }], ...over } }] })
-      : path.endsWith("/chats") ? list({ chats: [{ chatId: "o", sessionId: "old1", closed: true }] }) : undefined); return act(async () => { await refreshAgentSessions(); }); };
+      : path.endsWith("/chats") ? list({ chats: [{ chatId: "o", sessionId: "old1", closed: true }] })
+      : path === "/sessions" ? answer({ sessions: [session(false, { session_id: "old1", status: "offline" })], remove: [], total: 1, has_more: false, revision: "r1" }) : undefined); return act(async () => { await refreshAgentSessions(); }); };
     const draw = async (status: string, page = "old1") => {
       const old = session(false, { session_id: "old1", title: "Home", status, capabilities: { read: true, send: true, interrupt: true, approve: true } } as Partial<Session>);
       await act(async () => applyCompleteSessions([old]));
@@ -304,10 +317,11 @@ describe("a bot's chat page", () => {
     getState().machines = [{ id: "m1", name: "Studio", online: true, engines: [{ id: "orca", name: "Orca", available: true, version: "1.4.327" }] }] as Machine[];
     try {
       storePageDraft("m1/old1", "half a sentence");
-      await bot({ waiting: [{ id: "q", sessionId: "old1" }] }); // an open branch: its answer stays, and nothing is said
+      await act(async () => { getState().interactions = [card]; });
+      await bot({}); // the bot's row calls the chat closed, its own row open: the answer stays, and nothing is said
       await draw("idle");
       expect([place(), host.querySelector("nav")]).toEqual([null, null]);
-      await bot({});
+      await bot({ waiting: [{ id: "q", sessionId: "old1" }] }); // and the other way round
       await draw("offline");
       expect(place()!.textContent).toBe(t("bot-chats.answers_home", { bot: "Helper" }));
       expect(place()!.compareDocumentPosition([...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Red"))!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy(); // read before the choices
@@ -315,9 +329,10 @@ describe("a bot's chat page", () => {
       expect(host.textContent).not.toContain(from); // it is this chat's own page
       await draw("done"); // a message opened it again: the line still says closed, the answer stays here
       expect(place()).toBeNull();
-      await draw("offline", "home2"); // on another page this chat's row is not kept current
-      expect(place()).toBeNull();
+      await draw("offline", "home2"); // on the Home Chat's page the chat's row is read by itself
+      expect(place()).not.toBeNull();
       expect(host.textContent).toContain(from);
+      await act(async () => { getState().interactions = []; });
       await bot({ waiting: [] }); // answered: the way there stays
       expect(host.querySelector("nav a")!.textContent).toBe(t("bot-chats.home"));
       expect([location.pathname, posts().length, storedPageDraft("m1/old1"), storedPageDraft("m1/home2")]).toEqual(["/s/m1/home1", 0, "half a sentence", ""]);

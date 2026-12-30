@@ -46,12 +46,13 @@ function useBotHome(session: Session): { moved?: string; home?: string } {
   const { sessions: rows } = useAgentList();
   const here = useStore((s) => s.sessions[session.machine_id] ?? NO_CONVERSATIONS);
   const machine = useStore((s) => s.machines.find((m) => m.id === session.machine_id));
+  const asks = useStore((s) => s.interactions.some((ix) => ix.kind === "question" && ix.machine_id === session.machine_id && ix.session_id === session.session_id));
   const [answered, setAnswered] = useState("");
   const own = session.bot?.home;
   useEffect(() => { if (own) noteBotHome(session); }, [own, session]);
   const moved = newBotHome(session, rows, here);
   const sid = session.session_id;
-  if (answered !== sid && answerHome(session, rows, machine)) setAnswered(sid);
+  if (asks && answered !== sid && answerHome(session, rows, machine)) setAnswered(sid);
   const home = moved ?? (answered === sid ? botRowOf(rows, session)?.bot?.sessionId : undefined);
   return { moved, home: home === sid ? undefined : home };
 }

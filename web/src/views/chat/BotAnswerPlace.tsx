@@ -1,6 +1,7 @@
 // Over the answers of a question card on a bot's chat that is closed (#50239): that the answer goes to the bot's Home Chat
-// and not to this one. Only on the chat's own page, whose row is kept current; the way there is in the bar under the
-// header (SessionRelationBar.tsx). Only words: what is picked, typed and sent stays as it is.
+// and not to that one. Wherever the card is (the chat's page, the Home Chat's, the Inbox) it goes by the chat's own row, by
+// computer and session, kept current. On the chat's page the way there is in the bar under the header
+// (SessionRelationBar.tsx). Only words: what is picked, typed and sent stays as it is.
 import { useContext, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { useAgentRows } from "../../lib/agents";
@@ -8,7 +9,8 @@ import { botChatTarget, botTargetKey, fetchBotChats, type BotChatTarget } from "
 import { answerHome, quietSince, watchBotSends } from "../../lib/bot-home";
 import { botRowOf } from "../../lib/bot-rows";
 import { isTransient } from "../../lib/ops";
-import { getSession, useStore } from "../../lib/store";
+import { useRuntimeSession } from "../../lib/runtime-session";
+import { useStore } from "../../lib/store";
 import type { Interaction } from "../../lib/types";
 import { ApprovalHostChat } from "./chat-context";
 
@@ -39,7 +41,8 @@ function useClosedInOrca(target: BotChatTarget | undefined, sid: string, since: 
 export function BotAnswerPlace({ ix }: { ix: Interaction }) {
   const { machine_id: mid, session_id: sid } = ix;
   const page = useContext(ApprovalHostChat);
-  const session = useStore(() => (page?.mid === mid && page.sid === sid ? getSession(mid, sid) : undefined));
+  // the chat's own page reads its row already (ChatView); anywhere else no list has a closed chat's
+  const { session } = useRuntimeSession(mid, sid, !(page?.mid === mid && page.sid === sid));
   const machine = useStore((s) => s.machines.find((m) => m.id === mid));
   const home = useAgentRows((rows) => session && answerHome(session, rows, machine));
   const row = useAgentRows((rows) => botRowOf(rows, session));

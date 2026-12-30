@@ -9,6 +9,7 @@ import type { AgentSession, BotWaiting } from "../../lib/agents";
 import { ApiError, credentialOwner, errorText, isAbort } from "../../lib/api";
 import { BOT_CHATS_MAX, BotChatMismatch, botChatTarget, botTargetKey, createBotChat, fetchBotChats, groupBotChats, openBotChat, unconfirmedBotChat, unresolvedBotChat, type BotChat, type BotChats, type OpenedBotChat } from "../../lib/bot-chats";
 import { botApp, botChatRoute } from "../../lib/bot-rows";
+import { unnamedBotChat } from "../../lib/format";
 import { href, navigate, onLinkClick } from "../../lib/router";
 import { Button, cx, Dialog, Spinner, toast } from "../../ui/atoms";
 import { DisclosureSection } from "../../ui/DisclosureSection";
@@ -174,7 +175,7 @@ const notListed = (c: BotChat) => !c.sessionId && !c.closed && !c.canOpen;
 function ChatLine({ chat, machineId, asks, current, busy, disabled, onPick, onOpen }: {
   chat: BotChat; machineId: string; asks?: BotWaiting[]; current: boolean; busy: boolean; disabled: boolean; onPick: () => void; onOpen: () => void;
 }) {
-  const title = chat.home ? t("bot-chats.home") : chat.title?.trim() || t(chat.closed ? "bot-chats.untitled" : "bot-chats.new");
+  const title = chat.home ? t("bot-chats.home") : chat.title?.trim() || unnamedBotChat(chat.closed ? "offline" : "idle");
   const at = chat.lastActiveMs ? new Date(chat.lastActiveMs) : undefined;
   const ask = asks?.[0]?.ask?.trim();
   const box = "flex min-h-11 w-full min-w-0 items-center gap-2 rounded-row px-2 py-1.5 text-left transition-colors duration-150 motion-reduce:transition-none";

@@ -67,8 +67,13 @@ export async function fetchBotChats(target: BotChatTarget, signal?: AbortSignal)
   if (!names(target, answer)) throw new BotChatMismatch();
   const seen = new Set<string>();
   const chats = (Array.isArray(answer.chats) ? answer.chats : []).filter((c) => typeof c?.chatId === "string" && c.chatId && !seen.has(c.chatId) && seen.add(c.chatId));
+  for (const c of chats) if (c.sessionId) words.set(`${target.machineId}/${c.sessionId}`, c.title?.trim() ?? "");
   return { machineId: target.machineId, botId: target.botId, canCreate: answer.canCreate === true, chats };
 }
+
+const words = new Map<string, string>();
+/** What the last list of its bot's chats called a chat, for one nobody has named: the last words asked in it. */
+export const listedChatTitle = (mid: string, sid: string): string => words.get(`${mid}/${sid}`) ?? "";
 
 export interface GroupedBotChats {
   home?: BotChat;

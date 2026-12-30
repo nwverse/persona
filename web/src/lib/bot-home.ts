@@ -48,15 +48,14 @@ function answersByChat(machine: Pick<Machine, "engines"> | undefined): boolean {
   return major !== undefined && (Number(major) - 1 || Number(minor) - 4 || Number(patch) - 272) >= 0;
 }
 
-/** The bot's Home Chat, when the answer to a question `s` still holds goes there and not to `s`: the chat is closed, as
- *  the first Home Chat is once the bot has another. Both the question's line and the chat's own row have to say closed,
- *  since the line goes on saying it after a message has opened the chat again, and then the answer stays. Undefined while
- *  any of it is not known: nothing is promised then. */
+/** The bot's Home Chat, when the answer to a question asked in `s` goes there and not to `s`: the bot's computer decides
+ *  it by whether it last saw that chat open, and `status` of the chat's row is from the same look (docs/protocol/protocol.md
+ *  "Who gets an answer"): `offline` is closed. `s` has to be that row as it is now. Neither the bot's `waiting[].closed`,
+ *  which follows it, nor a fold says anything here. Undefined while any of it is not known: nothing is promised then. */
 export function answerHome(s: BotSession & Pick<Session, "status">, rows: readonly Pick<AgentSession, "id" | "title" | "bot">[], machine: Pick<Machine, "engines"> | undefined): string | undefined {
   if (!s.bot || s.bot.home || s.status !== "offline" || !answersByChat(machine)) return undefined;
   const bot = botRowOf(rows, s)?.bot;
-  if (!bot || bot.status === "unavailable" || !bot.waiting?.some((w) => w.closed && !w.terminalOnly && w.sessionId === s.session_id)) return undefined;
-  return bot.sessionId === s.session_id ? undefined : bot.sessionId;
+  return bot && bot.status !== "unavailable" && bot.sessionId !== s.session_id ? bot.sessionId : undefined;
 }
 
 // A message to a closed chat opens it again, and the chat's row says so only a while later. So from the moment this page

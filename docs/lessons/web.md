@@ -2805,8 +2805,9 @@ test it with the fold fields the hub sends, both orders of the two updates inclu
 A bot's `waiting[].closed` said that a question's chat was closed, and an answer to it went to the bot's Home Chat. After
 one message in that chat Orca had it open again and the next answer stayed there, but the flag did not change back (26 s
 watched on Orca 1.4.327). The chat's own session row changed within about a second. Before a page promises where
-something goes, change the state under it on a real server and see which source follows. Require all of them to agree and
-say nothing otherwise.
+something goes, change the state under it on a real server and see which source follows. Go by the row of the thing
+itself, the one that is sent on every change, and say nothing without it. A copy on a parent's row or on a card is sent
+again only when that changes: later the hub's flag was put right within a second, and a card still kept the chat's old name.
 
 Agreement was not enough. A message sent from the page itself opened the chat at once, while the row went on saying closed
 for a second, longer when its reads were held back: the card promised the Home Chat and the answer stayed. An action of

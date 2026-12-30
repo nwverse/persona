@@ -39,6 +39,7 @@ import type { InboxHandoffConversation, InboxHandoffOffers, InboxItemOffers } fr
 
 // Not the Inbox's: re-exported from their own modules until their importers import them from there (#11538).
 export { withToken } from "./media-url";
+import { cardChatName } from "./format";
 export { shortTime } from "./format";
 export { conversationRoute } from "./conversation-page";
 export { comparePosition, mergeMessages, type LarkMention, type LarkMessage, type LarkPage, type LarkPart } from "./lark-messages";
@@ -400,7 +401,7 @@ export function waitingAgents(interactions: Interaction[], sessions: Record<stri
   if (f.source || f.folder || (f.kind && f.kind !== "agent")) return [];
   // a card a task's supervisor holds is not the user's yet (lib/supervisor-held.ts)
   const shown = interactions
-    .filter((ix) => !ix.mirror_of && !supervisorHeld(ix) && !interactionMuted(ix, sessions, mutes) && hasText([ix.session_title, ix.summary, interactionTitle(ix), interactionAsk(ix)], f.query))
+    .filter((ix) => !ix.mirror_of && !supervisorHeld(ix) && !interactionMuted(ix, sessions, mutes) && hasText([cardChatName(ix), ix.summary, interactionTitle(ix), interactionAsk(ix)], f.query))
     .sort((a, b) => byTime(a.created_at, b.created_at) || a.id.localeCompare(b.id));
   return withChildCardsUnderParents(shown);
 }

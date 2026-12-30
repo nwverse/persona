@@ -42,6 +42,9 @@ beforeEach(async () => {
   resetAgents();
   resetBotHomesForTests();
   asked = [];
+  read = undefined;
+  getState().features = ["sessions_lookup"];
+  getState().conn = "online";
   vi.stubGlobal("fetch", (url: string) => {
     const { pathname } = new URL(url, "https://example.invalid");
     const json = (body: unknown) => new Response(JSON.stringify(body), { headers: { "Content-Type": "application/json" } });
@@ -50,6 +53,11 @@ beforeEach(async () => {
       return new Promise<Response>((yes, no) => {
         asked.push({ mid, answer: async (closed) => { yes(json({ machineId: mid, botId: "b-1", canCreate: true, chats: [{ chatId: "h", sessionId: "home", home: true }, { chatId: "o", sessionId: "old", closed }] })); await settle(); }, fail: async () => { no(new TypeError("Failed to fetch")); await settle(); } });
       });
+    }
+    if (pathname === "/api/v1/sessions") {
+      const q = new URL(url, "https://example.invalid").searchParams, mid = q.get("machine_id") ?? "";
+      const found = q.get("session_id") === "old" && read ? [chat(read, mid)] : [];
+      return Promise.resolve(json({ sessions: found, remove: [], total: found.length, has_more: false, revision: "r" }));
     }
     return Promise.resolve(json(pathname === "/api/v1/agents/sessions" ? { sessions: rows } : pathname === "/api/v1/agents" ? { sources: rows.map((r) => ({ source: r.source, enabled: true })) } : {}));
   });
@@ -67,6 +75,8 @@ afterEach(() => {
   resetAgents();
   vi.unstubAllGlobals();
 });
+let read: string | undefined; // the status of the chat's row as the hub has it, read by computer and session
+const inbox = async (mid = "m1") => { await act(async () => root.render(<div data-on={mid}><BotAnswerPlace ix={card(mid)} /></div>)); await settle(); };
 const draw = async (mids = ["m1"]) => { await act(async () => root.render(mids.map((mid) => <div key={mid} data-on={mid}><ApprovalHostChat.Provider value={{ mid, sid: "old" }}><BotAnswerPlace ix={card(mid)} /></ApprovalHostChat.Provider></div>))); await settle(); };
 /** The line on the page, as Orca has just confirmed it. */
 const shown = async () => { await draw(); await asked[0].answer(true); expect(says()).toBe(true); };
@@ -181,5 +191,30 @@ describe("the line on a closed chat's question", () => {
     expect([says("m1"), says("m2")]).toEqual([true, false]);
     await push("done", "m2");
     expect([says("m1"), says("m2")]).toEqual([true, false]);
+  });
+
+  it("goes by the chat's own row, read by computer and session, where no list has it: the Inbox", async () => {
+    read = "done"; // the row this page kept from before says closed; the hub has it open
+    await inbox();
+    await asked[0].answer(true);
+    expect(says()).toBe(false);
+    act(() => root.render(null));
+    read = "offline";
+    await inbox();
+    await asked.at(-1)!.answer(true);
+    expect(says()).toBe(true);
+    await push("offline", "m2");
+    await push("done", "m2"); // the same bot, chat and card on another computer
+    expect(says()).toBe(true);
+    await push("done");
+    expect(says()).toBe(false);
+  });
+
+  it("says nothing where the hub knows no such chat", async () => {
+    reset();
+    getState().features = ["sessions_lookup"];
+    getState().conn = "online";
+    await inbox();
+    expect([says(), asked.length]).toEqual([false, 0]);
   });
 });

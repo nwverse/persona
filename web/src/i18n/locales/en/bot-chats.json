@@ -2,7 +2,6 @@
   "action": "Bot chats",
   "title": "Chats with {bot}",
   "home": "Home chat",
-  "untitled": "Untitled chat",
   "automatic": "Automatic runs",
   "closed": "Closed",
   "new": "New chat",

@@ -35,26 +35,27 @@ describe("a bot's former Home Chat (#50239)", () => {
 describe("where the answer to a question of a closed chat goes (#50239)", () => {
   const closed = { ...chat("old", false), status: "offline" };
   const orca = (version?: string) => ({ engines: [{ id: "orca", name: "Orca", available: true, version }] });
-  const asks = (over: Partial<AgentBot> = {}) => [{ ...row("home"), bot: { ...row("home").bot!, status: "needs_you", waiting: [{ id: "q", sessionId: "old", closed: true }], ...over } }];
+  const bots = (over: Partial<AgentBot> = {}) => [{ ...row("home"), bot: { ...row("home").bot!, status: "needs_you", ...over } }];
+  const waiting = (closed: boolean) => ({ waiting: [{ id: "q", sessionId: "old", closed }] });
 
-  it("is the bot's Home Chat", () => {
-    expect(answerHome(closed, asks(), orca("1.4.327"))).toBe("home");
-    expect(answerHome(closed, asks(), orca("1.4.272"))).toBe("home");
-    expect(answerHome(closed, asks(), orca("1.10.0"))).toBe("home");
+  it("is the bot's Home Chat, whatever the bot's row and the fold say of the chat", () => {
+    expect(answerHome(closed, bots(), orca("1.4.327"))).toBe("home");
+    expect(answerHome(closed, bots(waiting(true)), orca("1.4.272"))).toBe("home");
+    expect(answerHome(closed, bots(waiting(false)), orca("1.10.0"))).toBe("home"); // the bot's row is behind
+    expect(answerHome({ ...closed, folded_under: "home", folded_as: "side" } as typeof closed, bots(), orca("1.4.327"))).toBe("home");
   });
 
   it.each([
-    ["the chat was opened again, though the question's line still says closed", { ...closed, status: "done" }, asks(), orca("1.4.327")],
-    ["an open branch asks", { ...closed, status: "idle" }, asks({ waiting: [{ id: "q", sessionId: "old" }] }), orca("1.4.327")],
-    ["the question's line does not say closed yet", closed, asks({ waiting: [{ id: "q", sessionId: "old" }] }), orca("1.4.327")],
-    ["the question is another chat's", closed, asks({ waiting: [{ id: "q", sessionId: "side", closed: true }] }), orca("1.4.327")],
-    ["only Orca takes the answer", closed, asks({ waiting: [{ id: "q", sessionId: "old", closed: true, terminalOnly: true }] }), orca("1.4.327")],
-    ["it is the Home Chat itself", { ...closed, ...chat("old", true) }, asks(), orca("1.4.327")],
-    ["no list has the new Home Chat yet", closed, asks({ sessionId: undefined }), orca("1.4.327")],
-    ["the computer is out of reach", closed, asks({ status: "unavailable" }), orca("1.4.327")],
-    ["an older Orca decides itself", closed, asks(), orca("1.4.271")],
-    ["the Orca is not known", closed, asks(), orca()],
-    ["the hub does not say what waits", closed, asks({ waiting: undefined }), orca("1.4.327")],
+    ["the chat is open, though the bot's row still calls it closed", { ...closed, status: "done" }, bots(waiting(true)), orca("1.4.327")],
+    ["the chat is open and still folded", { ...closed, status: "idle", folded_under: "home", folded_as: "side" } as typeof closed, bots(waiting(true)), orca("1.4.327")],
+    ["the row has no status", { ...closed, status: undefined as unknown as string }, bots(waiting(true)), orca("1.4.327")],
+    ["it is the Home Chat itself", { ...closed, ...chat("old", true) }, bots(), orca("1.4.327")],
+    ["no list has the new Home Chat yet", closed, bots({ sessionId: undefined }), orca("1.4.327")],
+    ["the bot's row still names this chat its Home Chat", closed, bots({ sessionId: "old" }), orca("1.4.327")],
+    ["the bot is another's, on another computer", closed, [{ ...bots()[0], bot: { ...bots()[0].bot, machineId: "m2" } }], orca("1.4.327")],
+    ["the computer is out of reach", closed, bots({ status: "unavailable" }), orca("1.4.327")],
+    ["an older Orca decides itself", closed, bots(), orca("1.4.271")],
+    ["the Orca is not known", closed, bots(), orca()],
   ])("is not said when %s", (_, s, rows, machine) => {
     expect(answerHome(s, rows, machine)).toBeUndefined();
   });

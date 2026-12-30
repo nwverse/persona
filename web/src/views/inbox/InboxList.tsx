@@ -1682,7 +1682,7 @@ const AgentRow = memo(function AgentRow({ ix, off = false }: { ix: Interaction; 
   const bot = useStore((s) => (ix.bot ?? s.sessions[ix.machine_id]?.find((x) => x.session_id === ix.session_id)?.bot)?.name ?? "");
   const home = useStore((s) => Boolean((ix.bot ?? s.sessions[ix.machine_id]?.find((x) => x.session_id === ix.session_id)?.bot)?.home));
   const title = interactionAgentTitle(ix, fallbackTitle);
-  const chat = !bot ? "" : home && title.trim() === bot.trim() ? t("bot-chats.home") : title;
+  const chat = !bot ? "" : title.trim() !== bot.trim() ? title : home ? t("bot-chats.home") : ""; // never its name twice
   const waits = interactionTitle(bot && !ix.bot ? { ...ix, bot: { id: "", name: bot } } : ix);
   const ask = interactionAskLine(ix);
   const glyph = IX_GLYPH[ix.kind];
