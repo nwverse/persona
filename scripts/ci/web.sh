@@ -92,7 +92,8 @@ if [ "$RUN_BUILD" -eq 1 ]; then
   if [ "$tests_rc" -ne 0 ]; then exit "$tests_rc"; fi
   if [ "$core_tests_rc" -ne 0 ]; then exit "$core_tests_rc"; fi
 elif [ "$RUN_LINT" -eq 1 ]; then
-  # Shard 3/N runs read-only ESLint concurrently with its full Vitest slice.
+  # Shard 3/N runs read-only ESLint concurrently with both its full and core-only Vitest slices
+  # so shard 3 finishes in max(lint, tests + core-only-tests) rather than waiting for lint before core-only tests.
   lint_log="$(mktemp "${TMPDIR:-/tmp}/persona-web-lint.XXXXXX")"
   trap 'rm -f "${log:-}" "${core_log:-}" "$lint_log"' EXIT
   (
@@ -102,12 +103,18 @@ elif [ "$RUN_LINT" -eq 1 ]; then
   lint_pid=$!
   tests_rc=0
   ci_run 'Web tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test' || tests_rc=$?
+  core_tests_done=0
+  core_tests_rc=0
+  if [ "$RUN_CORE_ONLY_BUILD" -eq 0 ] && [ "$tests_rc" -eq 0 ]; then
+    ci_run 'Web core-only tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm run test:core-only' || core_tests_rc=$?
+    core_tests_done=1
+  fi
   lint_rc=0
   wait "$lint_pid" || lint_rc=$?
   cat "$lint_log"
   if [ "$lint_rc" -ne 0 ]; then exit "$lint_rc"; fi
   if [ "$tests_rc" -ne 0 ]; then exit "$tests_rc"; fi
-  core_tests_done=0
+  if [ "$core_tests_rc" -ne 0 ]; then exit "$core_tests_rc"; fi
 else
   # Other shards validate PERSONA_WEB_TEST_SHARD inside npm test (web/scripts/test-shard.mjs) and run their disjoint
   # Vitest partitions.

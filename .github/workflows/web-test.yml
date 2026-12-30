@@ -7,7 +7,7 @@ permissions:
 jobs:
   web:
     name: Web lint, tests and build (${{ matrix.shard }})
-    runs-on: ${{ matrix.shard == '1/12' && 'persona-linux-heavy' || 'persona-linux-fast' }}
+    runs-on: ${{ (matrix.shard == '1/12' || matrix.shard == '2/12' || matrix.shard == '3/12') && 'persona-linux-heavy' || 'persona-linux-fast' }}
     timeout-minutes: 40
     strategy:
       fail-fast: false
