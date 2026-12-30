@@ -59,6 +59,11 @@ class Plugin:
             raise RpcError("initialize first", "not_initialized")
         if method == "ping":
             return {}
+        if method == "extension.contributions_changed":
+            setter = getattr(self.connector, "set_outbound_contributions", None)
+            if callable(setter):
+                setter(params.get("contributions_to_me"))
+            return {}
         channel, methods = ID, self.connector.channel_methods
         if params.get("contribution") == REACTION_CHANNEL:
             channel, methods = REACTION_CHANNEL, self.connector.reaction_channel_methods
@@ -152,6 +157,9 @@ class Plugin:
             if hasattr(self.connector, "_remember_routes_stat"):
                 self.connector._remember_routes_stat(routes_signature)
             self.connector.messaging = bool(os.environ.get("PERSONA_EXTENSION_SOCKET"))
+            set_contributions = getattr(self.connector, "set_outbound_contributions", None)
+            if callable(set_contributions):
+                set_contributions(params.get("contributions_to_me"))
             self.connector.start()
         return {"protocol": PROTOCOL, "id": self.manifest["id"], "version": self.manifest["version"], "contributes": self.manifest["contributes"]}
 

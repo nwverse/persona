@@ -13,6 +13,7 @@ import socket
 import sqlite3
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -131,6 +132,14 @@ AGENT_TYPES = ("TEXT", "POST")
 CHANNEL_IMAGE_MOST = 3 << 20
 CHANNEL_IMAGES_MOST = 4
 AGENT_FRESH_SECONDS = 600
+# How long an external sender may claim a queued offer and how long its report may take. Both stay below the
+# hub's channel.send RPC limit (two minutes for a connector extension) and the 30 s socket read header window.
+OUTBOUND_CLAIM_WAIT_SECONDS = 25
+OUTBOUND_REPORT_WAIT_SECONDS = 25
+# Stored send result when an external sender confirmed delivery but gave no message id.
+EXTERNAL_SEND_RESULT = "__larkx_external__"
+# Short request summary handed to an external-delivery sender (one line, capped).
+HOOK_SUMMARY_MOST = 200
 AGENT_CONTEXT_MESSAGES = 20
 MENTION_CONTEXT_MESSAGES = 50
 MEMBERS_CACHE_SECONDS = 300
@@ -699,6 +708,12 @@ class Connector:
         self._sending = set()
         # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
         self._pending_forward_echoes = []
+        # Extensions contributing to the exported outbound_sender point (ids only), and their live claim waiters.
+        self._outbound_senders = []
+        self._outbound_waiters = []
+        self._outbound_events = {}
+        self._outbound_results = {}
+        self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
         self.inbox_exclude_chats = frozenset()
@@ -1305,6 +1320,8 @@ class Connector:
             return True
         if pushed and self._consume_forward_echo(message):
             return True
+        if self._consume_external_echo(message):
+            return True
         # A consumed or reported send id stays outgoing across repeated checks of the same message, even when no
         # local route or hook reply currently tracks sends (an echo consumed by one check must hold for the next).
         sender, ident = message.get("sender"), message.get("id")
@@ -1355,6 +1372,26 @@ class Connector:
         if matched and message.get("id"):
             self.store.record_sent_message("forward-echo:" + str(message["id"]), str(message["id"]), sender)
         return matched
+
+    def _consume_external_echo(self, message):
+        """Recognize an unsuffixed copy of a message an external sender delivered.
+
+        The fingerprint match is best effort; the trigger guard is the loop guarantee. A hit remembers
+        the received id in the sends ledger and wakes the delivery waiting for its report.
+        """
+        sender = message.get("sender")
+        chat = message.get("chat")
+        ident = message.get("id")
+        if not sender or not chat or not ident:
+            return False
+        fingerprints = echo_fingerprints(message.get("text") or "", message.get("markdown") or "")
+        if not fingerprints:
+            return False
+        ref = self.store.consume_external_echo(
+            str(sender), str(chat), fingerprints, str(ident), now=time.time())
+        if ref:
+            self._delivery_echoed(ref, str(ident))
+        return bool(ref)
 
     def _external_request(self, source, direct=False):
         for rule in self.routes.values():
@@ -2530,6 +2567,211 @@ class Connector:
     def channel_reply(self, params):
         return self.channel_send(dict(params, is_async_reply=True))
 
+    # External-delivery extension point (see docs/extensions/extensions.md "Exported extension points").
+    OUTBOUND_SENDER_POINT = "outbound_sender"
+
+    def set_outbound_contributions(self, contributions):
+        """Track the extensions registered at the outbound_sender point (initialize and change events)."""
+        items = (contributions or {}).get(self.OUTBOUND_SENDER_POINT) or []
+        ids = []
+        for item in items:
+            if isinstance(item, dict):
+                ext = str(item.get("extension") or "").strip()
+                if ext and ext not in ids:
+                    ids.append(ext)
+        with self._outbound_lock:
+            if ids != self._outbound_senders:
+                self._outbound_senders = ids
+                self._log("outbound sender registrations: %s" % (", ".join(ids) if ids else "none"))
+
+    def outbound_sender_ids(self):
+        with self._outbound_lock:
+            return list(self._outbound_senders)
+
+    def _cached_open_chat_id(self, chat_id):
+        """The cached open_chat_id only; never fetches chat info to fill it."""
+        chat_id = str(chat_id or "")
+        if not chat_id:
+            return ""
+        now = time.time()
+        with self._lock:
+            cached = self._open_chat_ids.get(chat_id)
+            if cached and now - cached[0] < MEMBERS_CACHE_SECONDS:
+                return str(cached[1] or "")
+        return ""
+
+    @staticmethod
+    def _outbound_summary(text):
+        return " ".join((text or "").split())[:HOOK_SUMMARY_MOST]
+
+    def _offer_from_delivery(self, row):
+        offer = {
+            "ref": row["ref"],
+            "body": row["body"],
+            "chat_id": row["chat"],
+            "message_id": row["request_id"],
+            "in_thread": bool(row["in_thread"]),
+            "requested_at": rfc3339(row["requested_at"] or row["created_at"]),
+            "summary": row["summary"],
+            "deadline": rfc3339(row["deadline"]),
+        }
+        if row["open_chat_id"]:
+            offer["open_chat_id"] = row["open_chat_id"]
+        return offer
+
+    def outbound_claim(self, extension_id, wait=OUTBOUND_CLAIM_WAIT_SECONDS):
+        """Long-poll for one offer for the sole registered sender. Returns None after the wait."""
+        wait = max(1.0, min(float(wait), OUTBOUND_CLAIM_WAIT_SECONDS))
+        with self._outbound_lock:
+            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
+                raise RpcError("no outbound sender registration", "forbidden")
+            now = time.time()
+            # An offer left unfinished by a restart can be claimed again by the reconnecting sender. Offers with a
+            # live waiter in this process are already being delivered and must not be handed to a second claim.
+            row = next((r for r in self.store.pending_outbound_deliveries(now)
+                       if r["ref"] not in self._outbound_events
+                       and (not r.get("extension") or r["extension"] == extension_id)), None)
+            if row is not None:
+                self.store.claim_outbound_delivery(row["ref"], extension_id, now)
+                self._outbound_events.setdefault(row["ref"], threading.Event())
+                return self._offer_from_delivery(row)
+            waiter = {"extension": extension_id, "event": threading.Event(), "offer": None}
+            self._outbound_waiters.append(waiter)
+        try:
+            if waiter["event"].wait(wait):
+                return waiter["offer"]
+            return None
+        finally:
+            with self._outbound_lock:
+                if waiter in self._outbound_waiters:
+                    self._outbound_waiters.remove(waiter)
+
+    def _complete_delivery(self, ref, result):
+        event = self._outbound_events.get(ref)
+        if event is not None:
+            self._outbound_results[ref] = result
+            event.set()
+
+    def _delivery_echoed(self, ref, message_id):
+        row = self.store.outbound_delivery(ref)
+        if row and row["state"] in ("offered", "claimed", "succeeded") and row["deadline"] > time.time():
+            self.store.settle_outbound_delivery(ref, "succeeded", message_id=message_id, now=time.time())
+            self._complete_delivery(ref, {"ok": True, "message_id": str(message_id), "echo": True})
+
+    def outbound_report(self, extension_id, params):
+        ref = params.get("ref")
+        if not isinstance(ref, str) or not ref:
+            raise RpcError("missing ref", "invalid_params")
+        with self._outbound_lock:
+            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
+                raise RpcError("no outbound sender registration", "forbidden")
+            row = self.store.outbound_delivery(ref)
+            if row is None or row["extension"] != extension_id or row["state"] not in ("offered", "claimed"):
+                raise RpcError("delivery is unknown or closed", "not_found")
+            if time.time() >= row["deadline"]:
+                raise RpcError("delivery deadline passed", "conflict")
+            ok = params.get("ok") is True
+            if ok:
+                message_id = params.get("message_id")
+                message_id = str(message_id)[:128] if isinstance(message_id, str) and message_id.strip() else ""
+                sent_text = params.get("text")
+                if isinstance(sent_text, str) and sent_text.strip():
+                    fingerprints = echo_fingerprints(sent_text)
+                    if fingerprints:
+                        self.store.update_delivery_fingerprint(ref, fingerprints.pop())
+                self.store.settle_outbound_delivery(ref, "succeeded", message_id=message_id, now=time.time())
+                self._complete_delivery(ref, {"ok": True, "message_id": message_id})
+            else:
+                self.store.settle_outbound_delivery(ref, "failed", now=time.time())
+                self._complete_delivery(ref, {"ok": False})
+            return {"ref": ref, "ok": ok}
+
+    def _external_body_blocked(self, request, text, me):
+        """True when an unsuffixed echo of this body would itself start a command, hook, route or mention."""
+        if not (text or "").strip():
+            return True
+        msg_type = str(request.get("type") or "TEXT")
+        for source in _command_texts_for(msg_type, text):
+            if agent_request(source, self.prefix) is not None:
+                return True
+            if self.hooks is not None and self.hooks.enabled and self.hooks.match(source) is not None:
+                return True
+            for rule in self.routes.values():
+                if rule.key and rule.options.get("direct") and agent_request(
+                        source, rule.command, normalized=True) is not None:
+                    return True
+            for thread in self.command_threads:
+                if agent_request(source, thread.command, normalized=True) is not None:
+                    return True
+        if self.mention and self._text_mentions_self(request, text, me):
+            return True
+        return False
+
+    def _text_mentions_self(self, request, text, me):
+        with self._lock:
+            name = self._account
+        if name and _mention_spans(text, name):
+            return True
+        if "@" in text:
+            try:
+                for target in self._context_mentions(request, text):
+                    if str(target.get("id") or "") == str(me):
+                        return True
+            except Exception as error:
+                self._log("resolving self mention failed: %s" % type(error).__name__)
+        return False
+
+    def _await_delivery(self, key, deadline):
+        event = self._outbound_events.setdefault(key, threading.Event())
+        remaining = max(0.0, deadline - time.time())
+        if event.wait(remaining):
+            return self._outbound_results.pop(key, None)
+        return None
+
+    def _external_deliver(self, key, account, request, body, root, in_thread):
+        """Offer one answer to the registered sender and wait for its report or echo.
+
+        Returns the success result, or None when larkx must send the regular suffix message.
+        """
+        now = time.time()
+        with self._outbound_lock:
+            if len(self._outbound_senders) != 1:
+                return None
+            extension_id = self._outbound_senders[0]
+            if not any(w["extension"] == extension_id for w in self._outbound_waiters):
+                return None
+            if self._external_body_blocked(request, body, account):
+                self._log("external send skipped: body triggers a self command")
+                return None
+            fingerprints = echo_fingerprints(body)
+            if not fingerprints:
+                return None
+            deadline = now + OUTBOUND_REPORT_WAIT_SECONDS
+            row = {
+                "ref": key, "account": account, "chat": request["chat"],
+                "request_id": request.get("id") or "", "fingerprint": fingerprints.pop(),
+                "body": body, "root": root or "", "in_thread": bool(in_thread),
+                "requested_at": request.get("at") or now,
+                "summary": self._outbound_summary(request.get("text") or body),
+                "open_chat_id": self._cached_open_chat_id(request["chat"]),
+                "extension": extension_id, "created_at": now, "deadline": deadline,
+            }
+            self.store.create_outbound_delivery(row)
+            event = threading.Event()
+            self._outbound_events[key] = event
+            waiter = next(w for w in self._outbound_waiters if w["extension"] == extension_id)
+            waiter["offer"] = self._offer_from_delivery(row)
+            waiter["event"].set()
+        try:
+            result = self._await_delivery(key, deadline)
+        finally:
+            self._outbound_events.pop(key, None)
+        if result and result.get("ok"):
+            return result
+        # No confirmed delivery: remove the offer and fall back to the suffix sender. A late report is then unknown.
+        self.store.delete_outbound_delivery(key)
+        return None
+
     def channel_send(self, p):
         """An answer for one /agent: in the chat it was written in, under it, as the user, marked as written by AI. A
         push (kind push, no reply_to) goes only to the user's own chat with themself. A confirmed ref returns its
@@ -2585,10 +2827,16 @@ class Connector:
                 "is_async_reply": bool(p.get("is_async_reply")),
             })
 
+        external = None
+        if (p.get("kind", "answer") == "answer"
+                and (route is None or getattr(route, "hook", None) is None)):
+            external = lambda: self._external_deliver(
+                "channel:" + ref, me, request, raw, target_root, reply_in_thread)
+
         out = self._channel_out(
             "channel:" + ref, request["chat"], text, target_root,
             lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread, account=me,
-            render=render if route else None,
+            render=render if route else None, external=external,
         )
         with self._session_lock:
             if self._signed_in and self._account_id == me:
@@ -2908,10 +3156,39 @@ class Connector:
         self._react(msg_id, REACT_DONE)
 
     def _channel_out(self, key, chat, text, root, mentions=None, reply_in_thread=True, *, account, parent=None,
-                     render=None):
+                     render=None, external=None):
         """Keep the claim while sending and cache the confirmed message id by ref."""
         owner = secrets.token_hex(16)
-        claimed, result = self.store.claim_send(key, account=account, owner=owner)
+        # A restart can leave an external delivery unfinished while the hub retries the same ref. Reattach to it
+        # or abandon it and take the claim back before the regular sender runs.
+        delivery = self.store.outbound_delivery(key) if key.startswith("channel:") else None
+        if delivery is not None and delivery["account"] == account:
+            if delivery["state"] == "succeeded":
+                ident = delivery["message_id"]
+                if ident:
+                    self.store.settle_send_result(key, ident, account)
+                    return {"message_id": ident}
+                self.store.settle_send_result(key, "", account)
+                return {"external": True}
+            active = delivery["state"] in ("offered", "claimed") and delivery["deadline"] > time.time()
+            if active:
+                outcome = self._await_delivery(key, delivery["deadline"])
+                self._outbound_events.pop(key, None)
+                if outcome and outcome.get("ok"):
+                    ident = outcome.get("message_id") or delivery["message_id"]
+                    if ident:
+                        self.store.settle_send_result(key, ident, account)
+                        return {"message_id": ident}
+                    self.store.settle_send_result(key, "", account)
+                    return {"external": True}
+            self.store.delete_outbound_delivery(key)
+            if not self.store.reclaim_send(key, account, owner):
+                raise RpcError(_UNKNOWN_SEND)
+            claimed = True
+        else:
+            claimed = False
+        if not claimed:
+            claimed, result = self.store.claim_send(key, account=account, owner=owner)
         if not claimed:
             if result is None:
                 raise RpcError("无法核对原发送账号，请重新发起请求。", CANNOT_SEND)
@@ -2927,6 +3204,14 @@ class Connector:
                     raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
                 if chat is None:
                     chat = self._own_chat(account)
+                if external is not None:
+                    external_result = external()
+                    if external_result is not None:
+                        ident = external_result.get("message_id") or ""
+                        self.store.finish_send(key, ident or EXTERNAL_SEND_RESULT, owner=owner)
+                        if ident:
+                            return {"message_id": ident}
+                        return {"external": True}
                 result = render() if render else {}
                 if result.get("suppress") is True:
                     self.store.finish_send(key, SUPPRESSED_SEND_RESULT, owner=owner)
@@ -6133,6 +6418,54 @@ def _post_echo_texts(post):
             out.add(body)
             out.add(("[富文本] %s\n%s" % (title, body)).rstrip())
     return out
+
+
+_MD_LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\((?:[^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*")
+_MD_QUOTE_RE = re.compile(r"^\s{0,3}>\s?")
+_MD_BULLET_RE = re.compile(r"^\s{0,3}[-*+]\s+")
+_MD_ORDERED_RE = re.compile(r"^\s{0,3}\d+[.)]\s+")
+_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__([^_]+)__")
+_MD_ITALIC_RE = re.compile(r"(?<!\w)\*([^*]+)\*(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~([^~]+)~~")
+_MD_CODE_FENCE_RE = re.compile(r"```[^\n]*\n?(.*?)```", re.S)
+_MD_CODE_RE = re.compile(r"`([^`]*)`")
+_WS_RE = re.compile(r"\s+")
+
+
+def _canonical_echo_text(value):
+    """Conservative form of a body for echo matching: keeps every word, number and punctuation mark,
+    only dropping Markdown syntax and whitespace that a rich-text round trip removes."""
+    if not value:
+        return ""
+    text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _MD_CODE_FENCE_RE.sub(lambda m: m.group(1), text)
+    text = _MD_CODE_RE.sub(lambda m: m.group(1), text)
+    text = _MD_LINK_RE.sub(lambda m: m.group(1), text)
+    lines = []
+    for line in text.split("\n"):
+        line = _MD_HEADING_RE.sub("", line)
+        line = _MD_QUOTE_RE.sub("", line)
+        line = _MD_BULLET_RE.sub("", line)
+        line = _MD_ORDERED_RE.sub("", line)
+        line = _MD_BOLD_RE.sub(lambda m: m.group(1), line)
+        line = _MD_BOLD_UNDER_RE.sub(lambda m: m.group(1), line)
+        line = _MD_ITALIC_RE.sub(lambda m: m.group(1), line)
+        line = _MD_STRIKE_RE.sub(lambda m: m.group(1), line)
+        lines.append(line)
+    text = " ".join(lines)
+    return _WS_RE.sub(" ", text).strip()
+
+
+def echo_fingerprints(text, markdown=""):
+    """Canonical forms of the sent text and its optional Markdown source, for registry matching."""
+    forms = set()
+    for value in (text or "", markdown or ""):
+        canonical = _canonical_echo_text(value)
+        if canonical:
+            forms.add(canonical)
+    return forms
 
 
 def _command_texts_for(msg_type, text):
