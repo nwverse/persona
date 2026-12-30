@@ -60,7 +60,8 @@ func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string
 	}
 	out := make(map[string][2]string)
 	for _, facts := range factGroups {
-		if target, ok := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)[facts[0].ID]; ok {
+		targets := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)
+		if target, ok := targets[facts[0].ID]; ok {
 			out[facts[0].ID] = target
 		}
 	}

@@ -35,6 +35,12 @@ func (s *Service) previewPlanParents(ctx context.Context, machine, self string, 
 		})
 }
 
+func (b *todoBook) planParentCandidates(currentID, self string, isLeader bool, now time.Time) todobook.ParentCandidates {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PlanParentCandidates(b.todos, b.activeBySession, currentID, self, isLeader, now)
+}
+
 func (s *Service) findPlanParents(ctx context.Context, machine, self string, tasks []PlanTask, refs []map[string]bool, needsLinks bool, result []assistantwire.ParentPreview) error {
 	if self == "" {
 		return nil
@@ -42,41 +48,9 @@ func (s *Service) findPlanParents(ctx context.Context, machine, self string, tas
 	now, wantParents := time.Now(), slices.ContainsFunc(refs, func(r map[string]bool) bool { return r != nil })
 	current, _ := s.todoOfSession(ctx, machine, self)
 	isHost, isLeader := s.hostDirs(ctx), s.supervisionRoleOf(ctx, self).IsLeader()
-	book, parents, openAgents, latestDone := map[string]Todo{}, map[string]string{}, map[[2]string]bool{}, map[[2]string]time.Time{}
-	var matchIDs []string
-	var recentTodos []Todo
-	s.todos.mu.RLock()
-	for key, tid := range s.todos.activeBySession {
-		if t := s.todos.todos[tid]; t != nil && (t.DoneAt == nil || t.FollowUpStartFailed()) {
-			openAgents[key] = true
-		}
-	}
-	for id, todo := range s.todos.todos {
-		if todo.DoneAt != nil && !todo.FailedStart() {
-			for _, a := range todo.Agents {
-				if a.DismissedAt == nil && a.StartError == "" && a.MachineID != "" && a.SessionID != "" {
-					if key := [2]string{a.MachineID, a.SessionID}; todo.DoneAt.After(latestDone[key]) {
-						latestDone[key] = *todo.DoneAt
-					}
-				}
-			}
-		}
-		if todo.Cancelled() {
-			continue
-		}
-		sup := supervisorOf(*todo)
-		owned := id == current.ID || todo.Origin == self || sup == self || (sup == "" && todo.DirectionID == self && isLeader)
-		if owned || (todo.Origin == "" && sup == "" && todo.DirectionID == "") {
-			book[id], parents[id] = copyTodoLocked(todo), todo.PartOf
-		}
-		if owned {
-			matchIDs = append(matchIDs, id)
-			if todo.DoneAt != nil && !todo.FailedStart() && todo.Supervision != nil && todo.Supervision.StateOf(*todo) == todobook.ReviewAccepted && now.Sub(*todo.DoneAt) <= dispatchRecentClose {
-				recentTodos = append(recentTodos, book[id])
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
+	candidates := s.todos.planParentCandidates(current.ID, self, isLeader, now)
+	book, parents, openAgents, latestDone := candidates.Book, candidates.Parents, candidates.OpenAgents, candidates.LatestDone
+	matchIDs, recentTodos := candidates.MatchIDs, candidates.Recent
 	slices.Sort(matchIDs)
 	var request *briefs.BriefRequest
 	var selected map[string]bool
@@ -242,14 +216,7 @@ func (s *Service) scanPlanRepositoryDuplicates(ctx context.Context, tasks []Plan
 			continue
 		}
 		if !loaded {
-			s.todos.mu.RLock()
-			for _, todo := range s.todos.todos {
-				if todo.DoneAt == nil && !todo.Cancelled() {
-					openTodos = append(openTodos, copyTodoLocked(todo))
-				}
-			}
-			s.todos.mu.RUnlock()
-			slices.SortFunc(openTodos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+			openTodos = s.todos.openUncancelledTodos()
 			for _, todo := range openTodos {
 				links, err := s.savedPlanRepositoryLinks(ctx, todo.ID)
 				if err != nil {
@@ -306,4 +273,10 @@ func (s *Service) savedPlanRepositoryLinks(ctx context.Context, id string) ([]st
 		}
 	}
 	return links, nil
+}
+
+func (b *todoBook) openUncancelledTodos() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenUncancelledTodos(b.todos)
 }

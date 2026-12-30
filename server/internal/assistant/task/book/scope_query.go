@@ -176,19 +176,21 @@ func SupersededRelatedGroups(rows map[string]*Todo, byWork, closedBy map[string]
 		group := []Todo{CopyTodo(&candidate)}
 		added := map[string]bool{candidate.ID: true}
 		visit := func(row *Todo) {
-			if row != nil && !added[row.ID] {
-				added[row.ID] = true
+			if row != nil {
 				group = append(group, CopyTodo(row))
 			}
 		}
-		if live := rows[candidate.ID]; live != nil {
-			records.Related(rows, byWork, candidate.ID, live, func(row *Todo) []string {
+		live := rows[candidate.ID]
+		if live != nil {
+			keysOf := func(row *Todo) []string {
 				return projection.WorkIdentityKeys(projection.Facts{Title: row.Title, PRURL: row.PRURL})
-			}, added, visit)
-			if live.DoneAt != nil {
-				records.Related(rows, closedBy, candidate.ID, live, func(row *Todo) []string {
+			}
+			records.Related(rows, byWork, candidate.ID, &candidate, keysOf, added, visit)
+			if candidate.DoneAt != nil {
+				relatedKeys := func(row *Todo) []string {
 					return projection.RelatedKeys(projection.Facts{Title: row.Title, PlanID: row.PlanID, PRURL: row.PRURL})
-				}, added, visit)
+				}
+				records.Related(rows, closedBy, candidate.ID, &candidate, relatedKeys, added, visit)
 			}
 		}
 		out = append(out, group)

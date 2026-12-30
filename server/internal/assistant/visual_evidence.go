@@ -597,18 +597,10 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 		img, err = st.TodoImageContent(ctx, t.ID, imageID)
 	} else {
 		// The storeless book keeps the bytes privately; copyTodoLocked deliberately does not carry them.
-		s.todos.mu.RLock()
-		cur := s.todos.todos[t.ID]
-		if cur != nil {
-			img.Data = cur.ImageData[imageID]
-			for _, meta := range cur.Images {
-				if meta.ID == imageID {
-					img.Mime, img.Name = meta.Mime, meta.Name
-					break
-				}
-			}
+		name, mime, data, found := s.todos.imageData(t.ID, imageID)
+		if found {
+			img.Name, img.Mime, img.Data = name, mime, data
 		}
-		s.todos.mu.RUnlock()
 		if len(img.Data) == 0 {
 			err = db.ErrTodoImageNotFound
 		}
@@ -627,6 +619,12 @@ func (s *Service) readTodoImageScreenshot(ctx context.Context, t Todo, imageID s
 		name = "todo-image"
 	}
 	return name, img.Data, nil
+}
+
+func (b *todoBook) imageData(todoID, imageID string) (string, string, []byte, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.ImageData(b.todos, todoID, imageID)
 }
 
 func (s *Service) readVisualScreenshotBytes(ctx context.Context, t Todo, ss acceptance.VisualScreenshot) (name string, data []byte, errCode string, err error) {

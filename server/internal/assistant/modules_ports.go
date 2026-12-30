@@ -678,34 +678,19 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 	if err := h.s.ensureTodosLoaded(ctx); err != nil {
 		return nil, err
 	}
-	type matchedTodo struct {
-		todo       Todo
-		activeLink bool
+	matches := h.s.todos.agentLinkMatches(machine, session, h.s.sameMachine)
+	matched := make(map[string]todobook.AgentLinkMatch, len(matches))
+	for _, match := range matches {
+		matched[match.Todo.ID] = match
 	}
-	matched := map[string]matchedTodo{}
-	h.s.todos.mu.RLock()
-	for _, t := range h.s.todos.todos {
-		if t == nil {
-			continue
-		}
-		for _, a := range t.Agents {
-			if a.SessionID != session || (machine != "" && a.MachineID != "" && !h.s.sameMachine(a.MachineID, machine)) {
-				continue
-			}
-			if active := a.ReleasedAt == nil && a.DismissedAt == nil; !matched[t.ID].activeLink || matched[t.ID].todo.ID == "" {
-				matched[t.ID] = matchedTodo{todo: *t, activeLink: active}
-			}
-		}
-	}
-	h.s.todos.mu.RUnlock()
 	if cwd != "" && machine != "" {
-		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && matched[td.ID].todo.ID == "" {
-			matched[td.ID] = matchedTodo{todo: td, activeLink: td.DoneAt == nil}
+		if td, ok := h.s.dedicatedTaskWorkspaceTodo(ctx, machine, cwd); ok && matched[td.ID].Todo.ID == "" {
+			matched[td.ID] = todobook.AgentLinkMatch{Todo: td, ActiveLink: td.DoneAt == nil}
 		}
 	}
 	out := make([]webpublishadapt.TodoOriginInfo, 0, len(matched))
 	for _, m := range matched {
-		t, sup, planConv := m.todo, "", ""
+		t, sup, planConv := m.Todo, "", ""
 		if t.Supervision != nil {
 			sup = t.Supervision.Supervisor
 		}
@@ -718,9 +703,15 @@ func (h webPublishHost) AgentTodoLinks(ctx context.Context, machine, session, cw
 				planConv = plan.Conversation
 			}
 		}
-		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, m.activeLink, t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
+		out = append(out, webpublishadapt.NewTodoOriginInfo(t.ID, t.Title, t.DoneAt == nil && t.CancelledAt == nil, m.ActiveLink, t.UpdatedAt, t.InboxItem, t.Origin, t.ConversationID, sup, planConv))
 	}
 	return out, nil
+}
+
+func (b *todoBook) agentLinkMatches(machine, session string, sameMachine func(string, string) bool) []todobook.AgentLinkMatch {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.AgentLinkMatches(b.todos, machine, session, sameMachine)
 }
 
 func (h webPublishHost) AgentParentSession(ctx context.Context, machine, session string) (string, string, string, bool, error) {

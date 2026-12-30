@@ -646,28 +646,13 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 		visitTreeRows(out.Directions, nil, noteSess)
 		visitTreeRows(out.Conversations, nil, noteSess)
 		if len(closedIDs) > 0 {
-			s.todos.mu.RLock()
-			closedIDs = fleetinventory.ExpandDirectionTreeIDs(slices.Collect(maps.Keys(closedIDs)), func(id string, add func(string)) {
-				t := s.todos.todos[id]
-				if t == nil || t.Supervision == nil {
-					return
-				}
-				if m, sid, ok := parseLeaderRef(t.Supervision.Supervisor); ok {
-					for _, lid := range snap.LeaderTodos(s.canonical(m), sid) {
-						add(lid)
-					}
-				}
-			})
-			for cid := range closedIDs {
-				if ct := s.todos.todos[cid]; ct != nil {
-					cp := copyTodoLocked(ct)
-					privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(cp.Origin, cp.ConversationID, cp.Agents, func(a TodoAgent) string { return a.SessionID })...)
-					if _, inTree := tb.todos[cid]; !inTree {
-						tb.index(listedTodo{Todo: cp})
-					}
+			for _, cp := range s.todos.closedDirectionRows(snap, closedIDs, s.canonical) {
+				cid := cp.ID
+				privacyIDs = append(privacyIDs, fleetinventory.TaskPrivacyIDs(cp.Origin, cp.ConversationID, cp.Agents, func(a TodoAgent) string { return a.SessionID })...)
+				if _, inTree := tb.todos[cid]; !inTree {
+					tb.index(listedTodo{Todo: cp})
 				}
 			}
-			s.todos.mu.RUnlock()
 		}
 	}
 	spaces := s.conversationSpaces(ctx, privacyIDs)
@@ -895,51 +880,41 @@ func visitTreeRows(rows []treeDirection, hiddenTasks map[string]bool, fn func(st
 
 // directionTreeTodos returns the open/failed to-dos and the closed closure that can affect their tree placement.
 func (s *Service) directionTreeTodos() []listedTodo {
-	s.todos.mu.RLock()
-	curGen := s.todos.gen.Load()
-	if curGen == 0 {
-		s.todos.mu.RUnlock()
-		return s.treeTodos()
+	return formatTreeTodos(s.todos.directionTreeRows(s.canonical))
+}
+
+func (b *todoBook) directionTreeRows(canonical func(string) string) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	useIndex := b.gen.Load() != 0
+	var snap fleetinventory.TodoIndexSnapshot
+	if useIndex {
+		snap = b.indexCache.SnapshotLocked(b.gen.Load(), func() fleetinventory.TodoIndexSnapshot {
+			return todobook.TodoIndexSnapshot(b.todos)
+		})
 	}
-	snap := s.todos.indexCache.SnapshotLocked(curGen, s.buildTodoIndexSnapshotLocked)
-	selected := fleetinventory.ExpandDirectionTreeIDs(snap.OpenOrFailedIDs(), func(id string, add func(string)) {
-		t := s.todos.todos[id]
-		if t == nil {
-			return
-		}
-		if t.PartOf != "" && s.todos.todos[t.PartOf] != nil {
-			add(t.PartOf)
-		}
-		for child := range s.todos.childrenByTodo[id] {
-			add(child)
-		}
-		if t.Supervision != nil {
-			if m, sid, ok := parseLeaderRef(t.Supervision.Supervisor); ok {
-				for _, lid := range snap.LeaderTodos(s.canonical(m), sid) {
-					add(lid)
-				}
-			}
-		}
-		if t.StartError != "" && !t.Cancelled() {
-			s.todos.collectRelatedLocked(t, func(rel *Todo) { add(rel.ID) })
-		}
-		if hasParkInteractionLink(t.Supervision) {
-			for _, a := range t.Agents {
-				if a.DismissedAt == nil && a.StartError == "" {
-					for _, oid := range snap.ClosedTodosForSession(a.SessionID) {
-						add(oid)
-					}
-				}
-			}
-		}
-	})
-	return s.copyTreeTodosLocked(selected)
+	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, snap, useIndex, canonical)
 }
 
 // treeTodos are every to-do as the tree reads them, by id.
 func (s *Service) treeTodos() []listedTodo {
-	s.todos.mu.RLock()
-	return s.copyTreeTodosLocked(nil)
+	return formatTreeTodos(s.todos.treeRows())
+}
+
+func (b *todoBook) treeRows() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DirectionTreeRows(b.todos, b.childrenByTodo, b.byWorkIdentity, b.closedByRelation, fleetinventory.TodoIndexSnapshot{}, false, nil)
+}
+
+func formatTreeTodos(rows []Todo) []listedTodo {
+	out := make([]listedTodo, 0, len(rows))
+	for _, raw := range rows {
+		shown := formatOwnedTodo(raw)
+		shown.DoneBy = raw.DoneBy
+		out = append(out, listedTodo{Todo: shown})
+	}
+	return out
 }
 
 func (s *Service) copyTreeTodosLocked(selected map[string]bool) []listedTodo {
@@ -1557,4 +1532,10 @@ func (tb *treeBuild) sessionKids(machine, id, agent string, seen map[[2]string]b
 		out = append(out, n)
 	}
 	return out
+}
+
+func (b *todoBook) closedDirectionRows(snap fleetinventory.TodoIndexSnapshot, initial map[string]bool, canonical func(string) string) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.ClosedDirectionRows(b.todos, snap, initial, canonical)
 }

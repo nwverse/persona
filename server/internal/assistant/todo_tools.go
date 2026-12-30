@@ -1090,15 +1090,17 @@ func (s *Service) openTodoLike(title, kind string, plan db.TodoEdit) (Todo, bool
 	if plan.Project != nil {
 		probe.Project = *plan.Project
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && t.Kind == kind && strings.TrimSpace(t.Title) == title && t.DueDate == probe.DueDate && t.Project == probe.Project &&
-			(t.DueAt == nil) == (probe.DueAt == nil) && (t.DueAt == nil || t.DueAt.Equal(*probe.DueAt)) {
-			return formatOwnedTodo(copyTodoLocked(t)), true
-		}
+	candidate, ok := s.todos.openTodoLike(title, kind, probe.DueDate, probe.Project, probe.DueAt)
+	if !ok {
+		return Todo{}, false
 	}
-	return Todo{}, false
+	return formatOwnedTodo(candidate), true
+}
+
+func (b *todoBook) openTodoLike(title, kind, dueDate, project string, dueAt *time.Time) (Todo, bool) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenTodoLike(b.todos, title, kind, dueDate, project, dueAt)
 }
 
 // todoHasAgents: agents work or worked on t (the ones the user dismissed do not count).

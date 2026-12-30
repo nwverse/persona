@@ -1,11 +1,15 @@
 package book
 
 import (
+	"maps"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -196,4 +200,148 @@ func AfterCycleReachable(rows map[string]*Todo, todo Todo) bool {
 		return false
 	}
 	return slices.ContainsFunc(todo.After, walk)
+}
+
+// OpenSupervisorIDs returns supervisors of open supervised rows.
+func OpenSupervisorIDs(rows map[string]*Todo) []string {
+	out := make([]string, 0)
+	for _, row := range rows {
+		if row != nil && row.DoneAt == nil && row.Supervision != nil && row.Supervision.Supervisor != "" {
+			out = append(out, row.Supervision.Supervisor)
+		}
+	}
+	return out
+}
+
+// SupervisorGroups copies open supervised rows grouped by supervisor.
+func SupervisorGroups(rows map[string]*Todo, supervisors map[string]bool) map[string][]Todo {
+	out := make(map[string][]Todo, len(supervisors))
+	for id := range supervisors {
+		out[id] = nil
+	}
+	for _, row := range rows {
+		if row == nil || row.DoneAt != nil || row.Supervision == nil {
+			continue
+		}
+		id := row.Supervision.Supervisor
+		if supervisors[id] {
+			out[id] = append(out[id], CopyTodo(row))
+		}
+	}
+	return out
+}
+
+// UniqueLeaderSupervisor finds the unambiguous leader conversation for a leader agent reference.
+func UniqueLeaderSupervisor(rows map[string]*Todo, machine, session string) (string, bool) {
+	candidate := ""
+	for _, lead := range rows {
+		if lead == nil {
+			continue
+		}
+		for _, agent := range lead.Agents {
+			if agent.MachineID != machine || agent.SessionID != session || agent.Source != sourceLeader {
+				continue
+			}
+			if lead.Supervision == nil || lead.Supervision.Supervisor == "" {
+				continue
+			}
+			supervisor := lead.Supervision.Supervisor
+			if _, _, ok := strings.Cut(supervisor, "/"); ok {
+				return "", false
+			}
+			if candidate != "" && candidate != supervisor {
+				return "", false
+			}
+			candidate = supervisor
+		}
+	}
+	return candidate, candidate != ""
+}
+
+// DirectionTreeRows returns the tree's open/failed closure or every row when the index is unavailable.
+func DirectionTreeRows(rows map[string]*Todo, children map[string]map[string]struct{}, byWork, closedBy map[string]map[string]struct{}, snap fleetinventory.TodoIndexSnapshot, useIndex bool, canonical func(string) string) []Todo {
+	selected := map[string]bool(nil)
+	if useIndex {
+		selected = fleetinventory.ExpandDirectionTreeIDs(snap.OpenOrFailedIDs(), func(id string, add func(string)) {
+			row := rows[id]
+			if row == nil {
+				return
+			}
+			if row.PartOf != "" && rows[row.PartOf] != nil {
+				add(row.PartOf)
+			}
+			for child := range children[id] {
+				add(child)
+			}
+			if row.Supervision != nil {
+				if machine, session, ok := parseLeaderRef(row.Supervision.Supervisor); ok {
+					for _, leaderID := range snap.LeaderTodos(canonical(machine), session) {
+						add(leaderID)
+					}
+				}
+			}
+			if row.StartError != "" && !row.Cancelled() {
+				added := map[string]bool{id: true}
+				records.Related(rows, byWork, id, row, func(r *Todo) []string {
+					return projection.WorkIdentityKeys(projection.Facts{Title: r.Title, PRURL: r.PRURL})
+				}, added, func(rel *Todo) { add(rel.ID) })
+				if row.DoneAt != nil {
+					records.Related(rows, closedBy, id, row, func(r *Todo) []string {
+						return projection.RelatedKeys(projection.Facts{Title: r.Title, PlanID: r.PlanID, PRURL: r.PRURL})
+					}, added, func(rel *Todo) { add(rel.ID) })
+				}
+			}
+			if HasParkInteractionLink(row.Supervision) {
+				for _, agent := range row.Agents {
+					if agent.DismissedAt == nil && agent.StartError == "" {
+						for _, closedID := range snap.ClosedTodosForSession(agent.SessionID) {
+							add(closedID)
+						}
+					}
+				}
+			}
+		})
+	}
+	out := make([]Todo, 0)
+	for id, row := range rows {
+		if row == nil || (selected != nil && !selected[id]) {
+			continue
+		}
+		out = append(out, CopyTodo(row))
+	}
+	slices.SortFunc(out, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// ClosedDirectionRows expands closed session ids through leader links and returns their rows.
+func ClosedDirectionRows(rows map[string]*Todo, snap fleetinventory.TodoIndexSnapshot, initial map[string]bool, canonical func(string) string) []Todo {
+	expanded := fleetinventory.ExpandDirectionTreeIDs(slices.Collect(maps.Keys(initial)), func(id string, add func(string)) {
+		row := rows[id]
+		if row == nil || row.Supervision == nil {
+			return
+		}
+		if machine, session, ok := parseLeaderRef(row.Supervision.Supervisor); ok {
+			for _, leaderID := range snap.LeaderTodos(canonical(machine), session) {
+				add(leaderID)
+			}
+		}
+	})
+	out := make([]Todo, 0)
+	for id := range expanded {
+		if row := rows[id]; row != nil {
+			out = append(out, CopyTodo(row))
+		}
+	}
+	return out
+}
+
+func parseLeaderRef(ref string) (machine, session string, ok bool) {
+	machine, session, found := strings.Cut(ref, "/")
+	return machine, session, found && machine != "" && session != ""
+}
+
+// HasParkInteractionLink reports whether supervision is parked on an external interaction.
+func HasParkInteractionLink(v *Supervision) bool {
+	return v != nil && v.State == ReviewParked && v.Parked != nil && v.Parked.Evidence != nil &&
+		v.Parked.Evidence.Kind == ParkExternalEvent && v.Parked.Evidence.InteractionID != ""
 }

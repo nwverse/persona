@@ -196,15 +196,20 @@ func (s *Service) briefLeaders(ctx context.Context, now time.Time) []prompts.Bri
 	return s.supervisorSummaries(ctx, now, false)
 }
 
+func (b *todoBook) openSupervisorIDs() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenSupervisorIDs(b.todos)
+}
+
+func (b *todoBook) supervisorGroups(ids map[string]bool) map[string][]Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SupervisorGroups(b.todos, ids)
+}
+
 func (s *Service) activeConversationLineIDs(ctx context.Context, cfg Settings, base []string, hidden map[string]bool, maxExtra int) []string {
-	var taskSups []string
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && t.Supervision != nil && t.Supervision.Supervisor != "" {
-			taskSups = append(taskSups, t.Supervision.Supervisor)
-		}
-	}
-	s.todos.mu.RUnlock()
+	taskSups := s.todos.openSupervisorIDs()
 	return convpins.ActiveConversationIDs(cfg.Main, cfg.BackgroundSupervisor, base, cfg.Lists.Pins(), taskSups, hidden, func(id string) bool {
 		if s.archive().Has(id) {
 			return false
@@ -239,16 +244,11 @@ func (s *Service) supervisorSummaries(ctx context.Context, now time.Time, spaces
 	var out []prompts.BriefLeader
 	stuck, progress := s.directions().Reported(ctx)
 
-	s.todos.mu.RLock()
-	for _, t := range s.todos.todos {
-		if t.Supervision != nil && t.DoneAt == nil {
-			id := t.Supervision.Supervisor
-			if _, ok := todos[id]; ok {
-				todos[id] = append(todos[id], copyTodoLocked(t))
-			}
-		}
+	supIds := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		supIds[id] = true
 	}
-	s.todos.mu.RUnlock()
+	todos = s.todos.supervisorGroups(supIds)
 	names := s.leaderNames(ctx, ids)
 	for _, id := range ids {
 		seat, hasSeat := s.activeSupervisor(ctx, id)
