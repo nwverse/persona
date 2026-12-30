@@ -23,7 +23,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -105,25 +104,6 @@ func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums [
 type inboxForwardTodoIndex struct {
 	*inboxlink.ForwardIndex
 	open map[string]Todo
-}
-
-func inboxForwardWait(t Todo) (string, time.Time) {
-	if t.Supervision != nil {
-		if p := t.Supervision.Parking(); p != nil {
-			// The PR sweep owns a wait on a PR event: it wakes the park on that event alone (park_external_pr.go).
-			if p.Handoff != nil || p.Evidence == nil || p.WaitingOn == todobook.ParkOwnerPriority || todobook.ExternalParkPRURL(p) != "" {
-				return "", time.Time{}
-			}
-			if p.Evidence.URL != "" {
-				return p.Evidence.URL, p.At
-			}
-			return p.Evidence.Target, p.At
-		}
-	}
-	if w := t.WaitState; t.Phase == assistantwire.TaskPhaseWaiting && w != nil && w.WaitingOn == assistantwire.WaitExternal {
-		return w.Target.Ref, t.RuntimeAt
-	}
-	return "", time.Time{}
 }
 
 // addForwardChatWriters records the Lark chats each open task spoke in, for the index's chat match.
@@ -226,7 +206,7 @@ func (s *Service) forwardIndex(ctx context.Context) *inboxForwardTodoIndex {
 	idx := &inboxForwardTodoIndex{ForwardIndex: inboxlink.NewForwardIndex(), open: map[string]Todo{}}
 	for _, t := range openTodos {
 		idx.open[t.ID] = t
-		waitRef, waitAt := inboxForwardWait(t)
+		waitRef, waitAt := todobook.InboxForwardWait(t)
 		var reviewLinks []string
 		if t.Supervision != nil { // a review's link is what the supervisor looked at: a PR there is not one the task delivers
 			for _, r := range t.Supervision.Reviews {
@@ -250,7 +230,7 @@ func (s *Service) forwardIndex(ctx context.Context) *inboxForwardTodoIndex {
 }
 
 func (idx *inboxForwardTodoIndex) waitSince(id string) time.Time {
-	_, at := inboxForwardWait(idx.open[id])
+	_, at := todobook.InboxForwardWait(idx.open[id])
 	return at
 }
 
@@ -571,7 +551,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 		return prompts.SuperviseEntry{}, false, false
 	} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, prs); foreign || err != nil { // another task's PR: only one this task waits on now holds
 		excluded, xerr := s.stagePRExclusions(ctx, t.ID)
-		if wait, _ := inboxForwardWait(t); cmp.Or(err, xerr) != nil || !taskapp.WaitsOnPR(wait, it.Kind, prs, excluded) {
+		if wait, _ := todobook.InboxForwardWait(t); cmp.Or(err, xerr) != nil || !taskapp.WaitsOnPR(wait, it.Kind, prs, excluded) {
 			return prompts.SuperviseEntry{}, false, cmp.Or(err, xerr) != nil
 		}
 	}

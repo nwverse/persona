@@ -114,7 +114,7 @@ func (s *Service) raiseInboxEventFailure(ctx context.Context, e turns.TaskInboxE
 		s.signal(inboxUnhandledSignal(e))
 		return
 	}
-	wait, _ := inboxForwardWait(t)
+	wait, _ := todobook.InboxForwardWait(t)
 	if !s.inboxLinks().FailedEventRetire(e.Inbox.Item, s.inboxLinks().KindOf(e.Inbox.Item), e.Inbox.URL, e.Inbox.PRs,
 		needsUserWakeEligible(t), func(u string) bool { return inboxlink.PRStatusUrgent(todobook.PrFacts(t, u)) }, wait) {
 		s.signal(inboxUnhandledSignal(e))
