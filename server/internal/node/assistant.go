@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/secgate/inboxpolicy"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
@@ -126,13 +127,13 @@ func (n *Node) detachReaped(p *nodeassistant.Process, id, key string, ownsRecove
 func (n *Node) isAssistantSession(id string) bool { return n.isAssistantSessionIn(id, nil) }
 
 // isAssistantSessionIn is isAssistantSession with the assistant's project name and a Codex rollout's stat taken once
-// per list pass (codexListPass).
-func (n *Node) isAssistantSessionIn(id string, pass *codexListPass) bool {
+// per list pass (listRound).
+func (n *Node) isAssistantSessionIn(id string, pass *listRound) bool {
 	assistant, _ := n.assistantSessionRoute(id, pass)
 	return assistant
 }
 
-func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant bool, cwd string) {
+func (n *Node) assistantSessionRoute(id string, pass *listRound) (assistant bool, cwd string) {
 	if pass != nil {
 		if r, ok := pass.assistantRoutes[id]; ok {
 			return r.assistant, r.cwd
@@ -164,7 +165,7 @@ func (n *Node) assistantSessionRoute(id string, pass *codexListPass) (assistant 
 			if ((st.RuntimeAssistant || len(st.Guest) > 0 && pass.guestDirs().ext(n, st.Cwd)) && st.Pane == "") || n.roomStateIn(st, pass) {
 				return true, "" // a guest by its directory and the tools its record names: a revoked one has none (assistant_guest.go)
 			}
-			if cwd := n.resolvedCodexAssistantDir(id, st, pass); cwd != "" {
+			if cwd := n.resolvedCodexAssistantDir(id, st, pass.codexFacts()); cwd != "" {
 				if st.Cwd == "" {
 					return true, cwd
 				}
@@ -762,7 +763,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			current, _ = n.modesOf(id)
 			current = cmp.Or(current, st.AppMode, proto.ModeDefault)
 		}
-		mode = inboxPermissionMode(requested.InboxPermissionMode, current, keepCurrent)
+		mode = inboxpolicy.PermissionMode(requested.InboxPermissionMode, current, keepCurrent)
 	}
 	if err := checkFileReferenceAudience(ctx, text, origin, guest != nil || visitor, public); err != nil {
 		return "", err
@@ -1944,7 +1945,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			}, func(context.Context) bool {
 				busy, interruptedAt := p.InterruptSeen()
 				a, live := n.agent(id)
-				return steerrest.Settled(busy, interruptedAt, issuedAt, live, n.liveStatus(id, a, time.Now()))
+				return steerrest.Settled(busy, interruptedAt, issuedAt, live, n.liveStatusIn(id, a, time.Now(), nil))
 			}); err != nil {
 				return "", err
 			}
@@ -2593,12 +2594,7 @@ func (n *Node) persistAssistantSendMetadata(id, launcher, cwd string, execution 
 	})
 }
 
-// assistantSessions lists running headless conversations as live sessions.
-func (n *Node) assistantSessions() []proto.Session {
-	return n.assistantSessionsIn(nil)
-}
-
-func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
+func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 	n.mu.Lock()
 	procs := make([]*nodeassistant.Process, 0, n.processes.Count())
 	for _, p := range n.processes.Active() {
@@ -2645,7 +2641,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 		var record turnFailure // the transcript's word on a failed turn
 		var m quickMeta
 		if path := n.transcriptPathIn(p.ID(), pass); path != "" {
-			if st, err := pass.stat(path); err == nil {
+			if st, err := pass.files().stat(path); err == nil {
 				m = n.meta(path, st)
 				s.Title, s.Model, s.LastText, s.Rev = m.title, m.model, snippet(nodeassistant.AnswerText(m.answer, m.lastText)), st.Size()
 				s.Loop, s.Goal, s.Plan = m.loop, m.goal, m.plan
@@ -2653,7 +2649,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 				// Background shells outlive the turn, as in a pane's session: a channel run (Lark) waits for the turn
 				// they start, and a list shows them (channel.Background).
 				n.setBackground(&s, m)
-				s.Subagents = n.subagentsInPass(p.ID(), pass) // native Agent children, as in sessions.go (#29846)
+				s.Subagents = n.subagentsInPass(p.ID(), pass.files()) // native Agent children, as in sessions.go (#29846)
 				s.ModelFallback = m.modelFallback
 				n.setModelRestore(&s, path, m)
 				untitled(&s, m)
@@ -2680,6 +2676,7 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			}
 			record.set(&s)
 		}
+		var queueRevision string
 		liveCodex := p.StartedWith().Agent == "codex" && p.Codex() != nil
 		if liveCodex {
 			checklist, threadID := p.Codex().Plan()
@@ -2688,13 +2685,16 @@ func (n *Node) assistantSessionsIn(pass *codexListPass) []proto.Session {
 			// The persistent Codex queue waits while a turn runs and also while an interrupted
 			// thread is paused, so project it whenever the cache has it (never only while busy).
 			if threadID != "" {
-				s.Queued = codexqueue.DisplayTexts(n.codexQueuedTexts(threadID))
+				texts, revision, _ := n.codexQueues.CachedRevision(threadID, time.Now(), codexQueueCacheTTL)
+				queueRevision = revision
+				s.Queued = codexqueue.DisplayTexts(texts)
 			}
 		}
 		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
 		n.decorateIn(&s, pass)
 		if s.Capabilities != nil {
 			s.Capabilities.QueueExpected = checksQueue || liveCodex
+			s.Capabilities.QueueRevision = queueRevision
 		}
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)

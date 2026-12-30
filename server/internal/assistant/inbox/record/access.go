@@ -2,6 +2,7 @@ package record
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxautoagent"
@@ -225,12 +226,12 @@ func (it *InboxItem) ResetJudgment() {
 // MuteSkipsSender reports whether a mute match must not use the sender tag for this item: an assigned owner bot's
 // direct chat is matched by its chat, not its sender.
 func (it *InboxItem) MuteSkipsSender() bool {
-	return it.Source == "larkcli" && it.Connector != nil && it.Connector.OwnerAssigned
+	return it.FromTrustedSource() && it.Connector != nil && it.Connector.OwnerAssigned
 }
 
 // PolicyTierApplies reports whether a policy that sets a tier may apply to the item: a main-chat hand-off is no request.
 func (it *InboxItem) PolicyTierApplies() bool {
-	return !(it.Source == "larkcli" && it.Kind == "bot_handoff")
+	return !(it.FromTrustedSource() && it.Kind == "bot_handoff")
 }
 
 // OwnerPromiseKeepsTwin reports whether a connector's owner promise keeps the item's handling theirs.
@@ -335,4 +336,17 @@ func (it *InboxItem) Viewed() inboxview.Item {
 		agent = it.Agent.TodoID
 	}
 	return inboxview.NewItem(it.ExternalPath, forward, agent).WithEntityContext(it.EntityContext())
+}
+
+func (it *InboxItem) ActivityThread() string {
+	c := it.Connector
+	return inboxcontext.ActivityThread(it.Kind, c.Thread, c.URL, c.Tags)
+}
+
+func (it *InboxItem) ForwardEnvelope(todoID, canonicalURL, matchKind, body string) string {
+	author := strings.TrimSpace(it.Sender)
+	if author == "" && it.Mail != nil {
+		author = strings.TrimSpace(it.Mail.From.Email)
+	}
+	return inboxcontext.ForwardEnvelope(it.Source, it.ID, author, it.Title, body, todoID, canonicalURL, matchKind)
 }

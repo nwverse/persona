@@ -78,9 +78,9 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 	} else {
 		mode.replacement = taskapp.NewReplacement(t.stopped)
 	}
-	if ls, ok := s.store().(planTaskSettlementStore); ok && t.planID != "" {
+	if ls, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
-			return ls.LinkTodoAgentForPlanTask(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, !allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
 		}
 	} else if t.planID != "" {
 		mode.beforeWrite = func() error {
@@ -1004,7 +1004,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		}
 		leaderGuard = db.TodoSupervisionGuard{Run: run, ClearStartFailureAt: t.DoneAt}
 	}
-	modelLed := s.modelLedOrchestration(ctx)
+	modelLed := s.autonomousOrchestration(ctx)
 	reworkCap := s.maxReworkRounds(ctx)
 	// The round view is re-read inside the write closure under completionMu:
 	// a turn start after the pre-check must invalidate the accept (#33827 P1).

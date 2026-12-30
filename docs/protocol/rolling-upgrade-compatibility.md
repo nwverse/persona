@@ -80,8 +80,9 @@ The guard compares with the merge base and follows Git file renames under the sa
 stays and a target moves out, update that target in `keep` or in the same item's `providers`. Put the
 complete old target in `moved_from` on the new entry. Each move must pair one distinct merge-base
 target with one distinct destination. The old file must still exist with zero matches. The new site
-must have the same exact count (one by default). A `json-key` keeps its key and Go field name even if
-the enclosing type changes. For rewritten code, identify each replacement with its own precise selector.
+must have the same exact count (one by default). Moves of `route`, `config-key` and `json-key` targets
+preserve both `match` and `value`, and a `json-key` also keeps its Go field name even if the enclosing
+type changes. For rewritten code, identify each replacement with its own precise selector.
 Once merged, the destination is the protected target for subsequent comparisons. Keep runtime preflight
 rules separate from this source audit.
 
@@ -394,7 +395,7 @@ pure mapping `compat.FoldInnerCall` / `FoldCanonicalName` and builds the card fr
 arguments: the card title resolves through the hub's normal Persona-tool title catalog and the risk/decision
 classification sees the original action. The same canonical mapping is applied at the other display/tracking
 sites named in the design — tool-view correlation (`node/tool_views.go`), runtime permission interactions
-(`node/runtimes_events.go`) and the Codex live-tool reader (`node/codex_live_tools_shim.go`) — with safe fallback for
+(`node/runtimes_events.go`) and the Codex live-tool reader (`node/agentexec/codex/codexlivetools`) — with safe fallback for
 empty names or non-object arguments.
 
 For an Agent session, choosing "Always" on such a card records only `foldGrants[sessionID][innerName]` in the
