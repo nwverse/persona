@@ -44,15 +44,14 @@ func conversationIDs(r assistantwire.AssistantConversationsResult) (ids []string
 	return ids
 }
 func TestDirectionProjectForConversationMemory(t *testing.T) {
-	const id = "leader"
+	const id = "lead0001"
 	for want, direction := range map[string]*directionowner.Direction{
 		"atlas": {By: directionowner.ByUser},
 		"beta":  {By: directionowner.ByUser, Project: "beta"},
 		"":      {By: directionowner.ByUser, Project: "beta", EndedAt: &convDay},
 	} {
-		s, f := newQuietService(t)
+		s, f := leadTakeEnv(t)
 		f.setSessions("server", proto.Session{SessionID: id, MachineID: "server", Assistant: true, Origin: "user", UpdatedAt: convDay})
-		setSettings(t, s, func(v *Settings) { v.Leaders = []string{id} })
 		setDirections(t, s, map[string]*directionowner.Direction{id: direction})
 		s.convProjects.Install(map[string]string{id: "atlas"})
 		list := readConversations(t, s, `{"since":"2026-01-01T00:00:00Z"}`)
