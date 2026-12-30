@@ -22,7 +22,7 @@ type readIndexes struct {
 	counts      *readCounts // isolated counter for tests
 }
 
-func (r *readIndexes) count(event readEvent) {
+func (r *readIndexes) count(event int) {
 	c := r.counts
 	if c == nil {
 		c = &processReads
@@ -46,6 +46,12 @@ type directoryStamp struct {
 func parentStamp(path string) (directoryStamp, bool) {
 	info, err := os.Stat(path)
 	if err != nil || !info.IsDir() {
+		return directoryStamp{}, false
+	}
+	// Within one filesystem clock tick even a delete followed by a create
+	// can leave every stamp field unchanged. As in the session file cache,
+	// only admit listings already settled before the scan began.
+	if time.Since(info.ModTime()) <= 2*time.Second {
 		return directoryStamp{}, false
 	}
 	links, change := directoryChange(info)

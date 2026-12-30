@@ -2,7 +2,10 @@ package inboxcontext
 
 import (
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/kb"
 	"pgregory.net/rapid"
@@ -61,6 +64,10 @@ func TestChatNameIndexMatchesLinearSearch(t *testing.T) {
 			row := kb.Chat{ID: id, Source: pick("sample", "other"), Name: pick("Team", "team"), Kind: rapid.SampledFrom(kinds).Draw(rt, "kind")}
 			rows[id] = row
 			if err := store.PutChat(&row); err != nil {
+				rt.Fatal(err)
+			}
+			old := time.Unix(1, 0)
+			if err := os.Chtimes(filepath.Join(store.Dir, kb.KindChat), old, old); err != nil {
 				rt.Fatal(err)
 			}
 			for _, kind := range kinds {

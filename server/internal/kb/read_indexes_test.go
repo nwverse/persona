@@ -34,7 +34,7 @@ func TestReadCountsPerActiveMinute(t *testing.T) {
 		for range 32 {
 			wg.Go(func() {
 				for event := range readEvents {
-					for n := readEvent(0); n <= event; n++ {
+					for n := 0; n <= event; n++ {
 						c.add(event)
 					}
 				}
@@ -54,6 +54,15 @@ func TestReadCountsPerActiveMinute(t *testing.T) {
 	})
 }
 
+// Use an old directory timestamp even under the virtual clock.
+func settleListing(t testing.TB, path string) {
+	t.Helper()
+	old := time.Unix(1, 0)
+	if err := os.Chtimes(path, old, old); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestReadIndexesConcurrentColdHits(t *testing.T) {
 	s := testEngine(t, nil).Store
 	if err := s.PutProject(&Project{Slug: "sample", Name: "  Sample\n Project ", Aliases: []string{"Alpha", "Alpha"}, Goal: strings.Repeat("long", 4096)}); err != nil {
@@ -62,6 +71,8 @@ func TestReadIndexesConcurrentColdHits(t *testing.T) {
 	if err := s.PutChat(&Chat{ID: "c", Source: "sample", Name: "Team", Kind: "group", People: []string{"person"}}); err != nil {
 		t.Fatal(err)
 	}
+	settleListing(t, filepath.Join(s.Dir, KindProject))
+	settleListing(t, filepath.Join(s.Dir, KindChat))
 	synctest.Test(t, func(t *testing.T) {
 		c := &readCounts{emit: func(time.Time, readTotals) {}}
 		s.reads.counts = c
@@ -109,6 +120,7 @@ func TestReadIndexInvalidation(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	settleListing(t, filepath.Join(s.Dir, KindProject))
 	if got := RecallProjects(s, catalogRow); len(got) != 2 || got[0].slug != "done" || got[1].slug != "paused" {
 		t.Fatalf("visibility or order %v", got)
 	}
@@ -131,6 +143,7 @@ func TestReadIndexInvalidation(t *testing.T) {
 	if err := s.PutChat(c); err != nil {
 		t.Fatal(err)
 	}
+	settleListing(t, filepath.Join(s.Dir, KindChat))
 	if lookup("Before") == nil {
 		t.Fatal("stale negative lookup")
 	}
@@ -162,6 +175,7 @@ func TestDirectoryChangesAndRetry(t *testing.T) {
 			t.Fatalf("got %v, %v, want %v", got, err, want)
 		}
 	}
+	settleListing(t, dir)
 	check()
 	if err := os.Mkdir(filepath.Join(dir, "z"), 0700); err != nil {
 		t.Fatal(err)
@@ -198,6 +212,7 @@ func TestDirectoryChangesAndRetry(t *testing.T) {
 
 func TestReadSnapshotStateMachine(t *testing.T) {
 	dir := t.TempDir()
+	settleListing(t, dir)
 	rapid.Check(t, func(rt *rapid.T) {
 		var cache readSnapshot[int]
 		var version uint64

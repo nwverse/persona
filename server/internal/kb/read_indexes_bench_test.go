@@ -2,6 +2,7 @@ package kb
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -24,6 +25,8 @@ func BenchmarkReadIndexes(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
+	settleListing(b, filepath.Join(s.Dir, KindProject))
+	settleListing(b, filepath.Join(s.Dir, KindChat))
 	RecallProjects(s, catalogRow)
 	s.ChatByName("sample", "sample-255", "dm", sameKind)
 	for _, tc := range []struct {

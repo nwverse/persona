@@ -8,10 +8,8 @@ import (
 
 // Only these six events can reach the process-wide log. Count actual work at
 // the scan site, including failed attempts, independently of logical requests.
-type readEvent uint8
-
 const (
-	projectRequest readEvent = iota
+	projectRequest = iota
 	projectScan
 	chatRequest
 	chatScan
@@ -38,7 +36,7 @@ type readCounts struct {
 
 // One timer per active wall-clock minute, even if its last call is followed
 // by hours of silence. A late timer must never drain the next minute.
-func (c *readCounts) add(event readEvent) {
+func (c *readCounts) add(event int) {
 	c.mu.Lock()
 	now := time.Now()
 	start := now.Truncate(time.Minute)
