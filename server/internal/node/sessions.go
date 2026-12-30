@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -322,7 +323,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// ran in before are left out (engine_switch.go).
 	var earlier map[string]bool
 	if chains := n.state.engineHistories(); chains != nil {
-		earlier = joinStretches(out, chains)
+		earlier = modelswitch.JoinStretches(out, chains)
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
@@ -973,7 +974,7 @@ func (n *Node) listBlockedIn(sid, cwd string, pass *listRound) bool {
 	if n.herdrSessionIDBlocked(sid) {
 		return true
 	}
-	return cwd != "" && n.cwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.keptSessions()[sid]
+	return cwd != "" && n.claudeDirsOwner().CwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.keptSessions()[sid]
 }
 
 // Keep the start response and later inventory snapshots in step with the owning daemon.

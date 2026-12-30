@@ -321,8 +321,8 @@ func (n *Node) agentProcessIn(id string, pass *claudeRound) (pid int, start stri
 	if c, ok := n.liveClaudeByIDIn(id, pass); ok {
 		return c.pid, claudeFileStart(c.ProcStart)
 	}
-	if r, ok := n.sessionRun(id); ok && r.PID > 0 && processAlive(r.PID, r.Start) {
-		return r.PID, r.Start
+	if r, ok := n.claudeDirsOwner().SessionRun(id); ok && r.RunPID() > 0 && processAlive(r.RunPID(), r.RunStart()) {
+		return r.RunPID(), r.RunStart()
 	}
 	n.mu.Lock()
 	a, ok := n.panes.View().AgentOK(id)
@@ -358,7 +358,7 @@ func argsHasPrintFlag(argv []string) bool { return claude.ArgsHasPrintFlag(argv)
 func argvSessionID(argv []string) string { return claude.ArgvSessionID(argv, validID) }
 
 func rawHerdrProcessIsClaude(p herdr.Process) bool {
-	return claude.RawHerdrProcessIsClaude(p, isClaudeCmd)
+	return claude.RawHerdrProcessIsClaude(p, claude.IsClaudeCmd)
 }
 
 func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, classic.PIDNSState, string, error) {
@@ -679,7 +679,7 @@ func (p modePort) ListUserProcessArgv(fresh bool) (map[int][]string, bool, bool)
 	return listUserProcessArgv(fresh)
 }
 
-func (p modePort) IsClaudeCmd(argv []string) bool { return isClaudeCmd(argv) }
+func (p modePort) IsClaudeCmd(argv []string) bool { return claude.IsClaudeCmd(argv) }
 
 func (p modePort) ValidID(id string) bool { return validID(id) }
 
@@ -808,7 +808,7 @@ func (p modePort) QuitAgent(ctx context.Context, id, pane string) (bool, error) 
 }
 
 func (p modePort) ShellAfterQuit(ctx context.Context, id, engine string, a host.Agent, h host.Host, ref host.PaneRef) ([]string, string, error) {
-	return p.n.shellAfterQuit(ctx, id, engine, a, h, ref)
+	return p.n.shellAfterQuit(ctx, id, p.n.stillOpen(engine), a, h, ref)
 }
 
 func (p modePort) SwitchStartCtx(ctx context.Context, a host.Agent, h host.Host, ref host.PaneRef, shells []string, dir, cwd string) (context.Context, context.CancelFunc) {
@@ -826,11 +826,13 @@ func (p modePort) StateRestoreLaunch(id string, prev *record.LaunchRestore, had 
 }
 
 func (p modePort) ClearPane(ctx context.Context, id string, a host.Agent, h host.Host, ref host.PaneRef) ([]string, string, error) {
-	return p.n.clearPane(ctx, id, a, h, ref)
+	return p.n.clearPane(ctx, id, p.n.stillOpen("claude"), a, h, ref)
 }
 
 func (p modePort) Refusal(code, message string) error { return refusal(code, message, nil) }
 
-func (p modePort) SwitchUnsupported(message string) error { return switchUnsupported(message) }
+func (p modePort) SwitchUnsupported(message string) error {
+	return modelswitch.SwitchUnsupported(message)
+}
 
-func (p modePort) SwitchUnderWay() error { return switchUnderWay() }
+func (p modePort) SwitchUnderWay() error { return modelswitch.SwitchUnderWay() }
