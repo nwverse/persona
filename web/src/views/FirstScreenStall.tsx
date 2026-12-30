@@ -11,7 +11,7 @@ const POLL_MS = 250;
 let timer: ReturnType<typeof setInterval> | null = null;
 let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
-let banner: HTMLElement | null = null;
+let removeBanner: (() => void) | null = null;
 
 /** Adds a non-destructive status row above the page; only its button reloads. Returns a remover for tests. */
 export function mountFirstScreenStallBanner(
@@ -38,10 +38,10 @@ export function mountFirstScreenStallBanner(
 }
 
 function setStall(phase: FirstScreenPhase | null): void {
-  if (phase && !banner) banner = mountFirstScreenStallBanner(phase);
-  else if (!phase && banner) {
-    banner.remove();
-    banner = null;
+  if (phase && !removeBanner) removeBanner = mountFirstScreenStallBanner(phase);
+  else if (!phase && removeBanner) {
+    removeBanner();
+    removeBanner = null;
   }
 }
 
