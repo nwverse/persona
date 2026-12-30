@@ -23,6 +23,7 @@ const held = new Map<string, BotChats>();
 
 /** How soon the list is read again while it has a chat Persona has not listed yet, as one just started has. */
 const SETTLE_MS = 3_000;
+const SETTLE_TRIES = 10;
 
 const reasonOf = (e: unknown) => (e instanceof BotChatMismatch ? t("bot-chats.wrong_answer") : errorText(e));
 
@@ -80,9 +81,13 @@ function Chats({ target, row, sid, onClose }: { target: NonNullable<ReturnType<t
   }, [read]);
 
   const settling = Boolean(chats?.chats.some(notListed));
+  const settles = useRef(0);
   useEffect(() => {
-    if (!settling || !fresh) return;
-    const timer = setTimeout(() => void read(), SETTLE_MS);
+    if (!settling || !fresh || settles.current >= SETTLE_TRIES) return;
+    const timer = setTimeout(() => {
+      settles.current++;
+      void read();
+    }, SETTLE_MS);
     return () => clearTimeout(timer);
   }, [settling, fresh, chats, read]);
 
