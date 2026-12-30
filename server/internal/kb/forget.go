@@ -233,6 +233,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindChat, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindChat)
 		e.Store.invalidatePrompt()
 		e.Store.meta.drop(e.Store.path(KindChat, id, "meta.json"))
 		e.Store.chatFactsIdx.drop(e.Store.path(KindChat, id, "meta.json"))
@@ -243,6 +244,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := os.RemoveAll(e.Store.path(KindPerson, id)); err != nil {
 			return out, err
 		}
+		e.Store.reads.invalidate(KindPerson)
 		forgottenPeople = append(forgottenPeople, id)
 	}
 	for kind, ids := range out.Items {
@@ -251,6 +253,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			if err := removeForgottenFile(path); err != nil {
 				return out, err
 			}
+			e.Store.reads.invalidate(kind)
 			if kind == KindDoc || kind == KindMeeting || kind == KindEvent {
 				e.Store.itemMeta.drop(path)
 			}

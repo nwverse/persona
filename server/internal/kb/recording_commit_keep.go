@@ -155,6 +155,7 @@ func (s *Store) commitRecording(r *Recording, segs []RecordingSegment) (err erro
 	if err = remove(journal); err != nil {
 		return err
 	}
+	s.reads.invalidate(KindRecording)
 	syncRecordingDir(s.path(KindRecording, string(r.ID)))
 	conv := r.Conv // meeting.json's, never in meta.json
 	*r = Recording{}
