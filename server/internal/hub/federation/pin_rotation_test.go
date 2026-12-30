@@ -323,9 +323,14 @@ func (h *stubPeerHost) CenterChangedEffects(string, string)     {}
 func (h *stubPeerHost) SendLinkEndpoints()                      {}
 func (h *stubPeerHost) AssistantUpdated()                       {}
 func (h *stubPeerHost) ForgetToken(string)                      {}
-func (h *stubPeerHost) BuildRecord() *Record                    { return &Record{HubID: h.id} }
-func (h *stubPeerHost) MeshRebuild()                            {}
-func (h *stubPeerHost) PrincipalOf(context.Context) Principal   { return h.principal }
+func (h *stubPeerHost) RecordFacts() RecordFacts {
+	return RecordFacts{}
+}
+func (h *stubPeerHost) CenterRecordFacts(context.Context) CenterRecordFacts {
+	return CenterRecordFacts{}
+}
+func (h *stubPeerHost) MeshRebuild()                          {}
+func (h *stubPeerHost) PrincipalOf(context.Context) Principal { return h.principal }
 
 func newTestPeer(host Host) *peer {
 	p := NewPeer(host, &TunnelState{}, nil, nil)

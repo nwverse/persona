@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -83,8 +84,17 @@ func (h *stateOwnerHost) MaybeSyncCenterRevocations(from *Link, rec *Record) {
 	}
 }
 func (h *stateOwnerHost) CenterChangedEffects(_, _ string) {}
-func (h *stateOwnerHost) SendLinkEndpoints()               {}
-func (h *stateOwnerHost) AssistantUpdated()                {}
+func (h *stateOwnerHost) RecordFacts() RecordFacts         { return RecordFacts{} }
+func (h *stateOwnerHost) CenterRecordFacts(context.Context) CenterRecordFacts {
+	return CenterRecordFacts{}
+}
+func (h *stateOwnerHost) SendLinkEndpoints()                       {}
+func (h *stateOwnerHost) AssistantUpdated()                        {}
+func (h *stateOwnerHost) TLSPin() (int, string)                    { return 0, "" }
+func (h *stateOwnerHost) TLSPins() (int, string, string)           { return 0, "", "" }
+func (h *stateOwnerHost) MeshPlaintextConfig() MeshPlaintextConfig { return MeshPlaintextConfig{} }
+func (h *stateOwnerHost) IsContainerGateway(netip.Addr) bool       { return false }
+func (h *stateOwnerHost) EndpointList() []EndpointInfo             { return nil }
 
 func TestPeerZeroStateSafeBeforeStartState(t *testing.T) {
 	st := newRecordingElectionStore()
