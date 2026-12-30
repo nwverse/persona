@@ -17,9 +17,14 @@ import (
 func TestWrongLineageRetiresAndBlocksNearVariantsAcrossRestart(t *testing.T) {
 	c := lockedCurator(t)
 	makeEntry := func(text, object, scope string) *entry.Entry {
+		ref := "chats/fixture-" + hash(text, object, scope)[:12]
 		return &entry.Entry{
 			Facet: entry.Tools, Grain: entry.Action, Status: entry.Stable, Text: text,
 			Object: object, Scopes: []entry.Scope{{Kind: entry.ScopeObject, Name: scope}}, Domain: entry.Work,
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcAssistant, Ref: ref + "-a", Day: "2026-02-01", N: 1, Quote: text},
+				{Source: entry.SrcAssistant, Ref: ref + "-b", Day: "2026-02-02", N: 1, Quote: text},
+			},
 		}
 	}
 	original := "Inspect the ceramic filter gauge before starting the kiln at 800 degrees"

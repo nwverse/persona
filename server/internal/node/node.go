@@ -67,6 +67,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -125,7 +126,6 @@ type Node struct {
 
 	memoryMu sync.Mutex
 
-	scratchMu   sync.Mutex
 	homeSpaceMu sync.Mutex // panes.home: one look, find or make, open at a time (panes_home.go)
 	Version     string
 
@@ -1042,7 +1042,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 	n.state.beginLoad()
 	go func() {
 		ok := n.loadState(ctx)
-		n.noteVisitorProcesses() // of what the runtimes listed before
+		n.state.noteVisitorProcesses(n.runtimes.runsIn) // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -1053,7 +1053,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedTasks(adopted)
-			n.noteVisitorProcesses()
+			n.state.noteVisitorProcesses(n.runtimes.runsIn)
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -1324,9 +1324,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := n.segmentSendRefusal(ctx, params); err != nil {
 			return nil, err
 		}
-	}
-	if verb, ok := strings.CutPrefix(method, methodGitBackendPrefix); ok {
-		return n.localWorkspace().BackendGit(ctx, verb, params)
 	}
 	if method == devicewire.MethodStartBackendSession {
 		var envelope struct {
@@ -2048,6 +2045,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 	}
+	if verb, ok := strings.CutPrefix(method, methodGitBackendPrefix); ok {
+		return n.localWorkspace().BackendGit(ctx, verb, params)
+	}
 	// Domain handlers registered through bindRequest own their method after the
 	// shared admission chain; they never fall through to the legacy switch.
 	if h, ok := n.methods().request(method); ok {
@@ -2543,14 +2543,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		n.configured()
 		n.useBotmux(true, true)
 		return n.listWorkspaces(ctx)
-	case "workspace.resolve":
-		var a struct {
-			Terminal bool `json:"terminal"` // cwd as a terminal here opens it (workspaces.go)
-		}
-		_ = json.Unmarshal(params, &a)
-		return n.resolveWorkspace(p.Path, a.Terminal)
-	case "workspace.create":
-		return n.createWorkspaceProjectWithBindings(ctx, p.Path, p.Name, p.DesktopApp, p.IdempotencyKey, p.CreateDirectory, p.BoundDirectories)
 	case "sessions.list":
 		var handoff struct {
 			UpdateHandoff *bool `json:"update_handoff"`
@@ -2658,10 +2650,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}
-			if err := checkGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
+			if err := sessionassistant.CheckGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
 				return nil, err
 			}
-			sctx = withGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
+			sctx = nodekit.WithGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
 		var round *roundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {
@@ -3218,78 +3210,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return n.gitOp(ctx, dir, p.Op)
-	case methodWorktreePrepare: // "New worktree…": what the dialog starts from (worktree.go)
-		var in worktreePrepareParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		if in.Cwd != "" {
-			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
-				return nil, err
-			}
-		}
-		if in.Composer {
-			return n.worktreeComposerPrepare(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID)
-		}
-		return n.worktreePrepareBranch(worktreeComposerContext(ctx, params), in)
-	case methodWorktreeCreate: // a Git worktree of a workspace's repository, opened as a workspace (worktree.go)
-		var in worktreeCreateParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		if err := in.ValidateWorkspaceKey(); err != nil {
-			return nil, err
-		}
-		if in.ForAgent {
-			if err := n.guardAgentDirectory(ctx, in.Cwd); err != nil {
-				return nil, err
-			}
-		}
-		if in.Composer {
-			return n.worktreeCompose(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID.String(), params)
-		}
-		if err := rejectComposerFields(ctx, params); err != nil {
-			return nil, err
-		}
-		if in.AutoName {
-			if strings.TrimSpace(in.Branch) != "" || strings.TrimSpace(in.Path) != "" {
-				return nil, errors.New("Choose automatic naming or an explicit branch and path")
-			}
-			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID.String(), in.Cwd, in.ParentWorkspaceID.String())
-		}
-		ctx = withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent)
-		return n.worktreeCreateFixed(ctx, in)
-	case methodWorktreeSource, methodWorktreePreset, methodWorktreeDelete:
-		var in worktreeSourceParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		switch method {
-		case methodWorktreeSource:
-			return n.worktreeSources(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
-		case methodWorktreePreset:
-			return n.worktreeSavePreset(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
-		}
-		return n.worktreeDelete(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, params)
-	case methodWorktreeAdd, methodWorktreeStatus, methodWorktreeRemove: // a new agent's own worktree (agentworktree.go, #6115)
-		ctx = worktreeComposerContext(ctx, params) // its refusals in the request's language (the hub sends it)
-		switch method {
-		case methodWorktreeAdd:
-			var in worktreeAddParams
-			_ = json.Unmarshal(params, &in)
-			return n.worktreeAdd(ctx, in.Kind, in.Cwd, in.Branch, in.NameHint)
-		case methodWorktreeStatus:
-			var in worktreeStatusParams
-			_ = json.Unmarshal(params, &in)
-			return n.worktreeStatus(ctx, in.Kind, in.Cwd)
-		}
-		var in worktreeRemoveParams
-		_ = json.Unmarshal(params, &in)
-		return n.worktreeRemove(ctx, in.Kind, in.Path, in.DeleteBranch, in.Force)
-	case methodWorktreeSnapshot: // a reviewer's own copy of an agent's change (reviewsnapshot.go, #2173)
-		var in worktreeSnapshotParams
-		_ = json.Unmarshal(params, &in)
-		return n.worktreeSnapshot(ctx, in.Kind, in.Cwd, in.NameHint)
 	case "tabs.close":
 		return ok(n.closeTab(ctx, p.Kind, p.TabID))
 	case "tabs.rename":
@@ -3578,12 +3498,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return map[string]any{"settings": list}, err
 	case "health.reports.list", "health.reports.delete":
 		return n.healthReportsCall(method, params)
-	case methodGitBlob:
-		var b proto.GitBlobRequest
-		if err := json.Unmarshal(params, &b); err != nil {
-			return nil, err
-		}
-		return n.gitBlob(ctx, b)
 	case "port.dial":
 		return n.portDial(ctx, params)
 	case "screen.dial", "screen.phone": // the screen-share module's per-node methods (screenport.ScreenMethod)
@@ -3602,12 +3516,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return map[string]any{"ok": true, "name": name}, nil
-	case methodWorktreeRename: // its refusals in the request's language (the hub sends it)
-		var in worktreeRenameParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return ok(n.renameWorktree(worktreeComposerContext(ctx, params), in.Kind, in.WorkspaceID, in.Name))
 	case "session.rename":
 		return ok(n.renameSession(ctx, p.SessionID, p.TabName, p.Title))
 	case assistantwire.DeviceSessionRenameTabIfCurrent:
@@ -3623,48 +3531,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return nil, err
 		}
 		return ok(n.syncTodoTokens(ctx, in.Tokens))
-	case methodGitStatus:
-		var in gitStatusParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		if in.IdentityOnly {
-			return n.gitIdentity(ctx, in.Cwd)
-		}
-		return n.gitStatus(ctx, in.Cwd)
-	case methodGitPull:
-		var in gitCwdParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return n.gitPull(ctx, in.Cwd)
-	case methodGitDiff:
-		var in gitDiffParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return n.gitDiff(ctx, in.Cwd, in.Path, in.Staged)
-	case methodGitShow:
-		var in gitShowParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		return n.gitShow(ctx, in.Cwd, in.Hash)
-	case methodGitReview: // every file a scope changed, with its hunks, for the web's Review panel (gitreview.go)
-		var rv proto.GitReviewRequest
-		if err := json.Unmarshal(params, &rv); err != nil {
-			return nil, err
-		}
-		return n.gitReview(ctx, rv)
-	case methodGitLog:
-		var in gitLogParams
-		if err := json.Unmarshal(params, &in); err != nil {
-			return nil, fmt.Errorf("bad params: %w", err)
-		}
-		list, err := n.gitLog(ctx, in.Cwd, in.Skip, in.Limit)
-		return map[string]any{"commits": list}, err
-	case methodGitStage, methodGitCommit, methodGitPush, methodGitBranches, methodGitSwitch, methodGitStash, methodGitPR, methodGitPRCreate, methodGitPRMerge:
-		return n.gitWrite(ctx, method, params) // the Git panel's writes and pull request (gitwrite.go, gitpr.go)
 	case "skills.import":
 		return n.importSkill(ctx, params)
 	case "skills.list": // the skills the assistant gets on this machine (docs/operations/hub-update.md "Skills move out of the binary")
