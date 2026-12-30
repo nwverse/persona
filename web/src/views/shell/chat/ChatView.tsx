@@ -48,6 +48,11 @@ import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, mark
 import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
 import { useStoreRows } from "../../../lib/store-rows";
 import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../lib/ui-placements-client";
+import { LINK_ROUTING_CHOOSE_MACHINE, projectLinkRouting } from "../../../views/link/link-routing-placements";
+
+const LinkRoutingPickerHost = lazy(() =>
+  import("../../../views/link/LinkRoutingPickerOverlay").then((m) => ({ default: m.LinkRoutingPickerHost })),
+);
 import { resolvedRegionsOf } from "../../../lib/ui-placements-resolve";
 import type { TimelineReadPolicy } from "../../../lib/timeline-policy";
 import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting";
@@ -863,6 +868,10 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     () => projectConversationChrome(publicPlacements, phoneViewport ? "compact" : "regular"),
     [publicPlacements, phoneViewport],
   );
+  const linkRoutingProjection = useMemo(
+    () => projectLinkRouting(publicPlacements, phoneViewport ? "compact" : "regular"),
+    [publicPlacements, phoneViewport],
+  );
   const panelDrawn = !maximized || narrowPage;
   const teamOpen = Boolean(leads && panelDrawn && teamPanelOf(panel, mid, sid));
   // its side sessions (#7944, lib/side-fold.ts): in its Side sessions panel, never rows or cards of their own; the panel
@@ -1145,7 +1154,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const ownQueued = useMemo(() => ownQueuedSlice({ queued, queued_relayed }), [queued, queued_relayed]);
   const withdrawnQueuedIds = session?.withdrawn_queued_ids;
   const hydrating = Boolean(session?.source_kind && session.capabilities?.send === undefined && !detail.ready && !detail.legacy && !detailMissing);
-  const summarySessionRow = Boolean(session && typeof session.waiting === "boolean");
+  const queueUnverified = session?.capabilities?.queue_unverified === true;
+  const incompleteQueue = queueUnverified || typeof session?.waiting === "boolean";
   const queueSnapshotAuthoritative = isAuthoritativeQueueSnapshot(session, {
     online,
     noRow,
@@ -1158,8 +1168,8 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   });
   const [visitPending, setVisitPending] = useState<Pending[]>([]);
   const { optimisticQueue: sendingQueue, shownPending: normalPending, inQueueIds: inQueue, expiringPending } = useMemo(
-    () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds, summarySessionRow),
-    [pending, ownQueued, state, withdrawnQueuedIds, summarySessionRow],
+    () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds, incompleteQueue),
+    [pending, ownQueued, state, withdrawnQueuedIds, incompleteQueue],
   );
   const shownPending = ephemeral ? visitPending : normalPending;
   const draftKey = ephemeral?.draftKey ?? `${mid}/${sid}`;
@@ -1311,7 +1321,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const progress = assistant && !outgoing && queuedUser?.queued && !lastSeg.answer &&
     live.streamingInput && userOwnsInput(queuedUser, live.streamingInput) &&
     segs.findLast((seg) => seg.answer || (seg.user && !seg.user.queued))?.answer;
-  const savedPreview = progress && !progress.codex_heartbeat_quiet && progress.text?.trim() === live.streaming.trim();
+  const savedPreview = progress && !progress.codex_heartbeat_quiet && (live.streamingItemId
+    ? (progress.id === live.streamingItemId || progress.id.startsWith(`${live.streamingItemId}#`))
+    : progress.text?.trim() === live.streaming.trim());
   const replyPreview = inputAfterPreview || savedPreview ? "" : live.streaming;
   const streamEnded = !inputAfterPreview && (live.streamEnded || state === "needs_you" && Boolean(replyPreview));
   const [awaitNow, setAwaitNow] = useState(() => Date.now());
@@ -2304,9 +2316,9 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   }, [withdrawnQueuedIds, mid, sid, ownOutbox, recoveryScope]);
   useLayoutEffect(() => {
     const now = Date.now();
-    const { promotedIds } = promoteDequeuedToHandoff(pending, ownQueued, now, withdrawnQueuedIds, summarySessionRow);
+    const { promotedIds } = promoteDequeuedToHandoff(pending, ownQueued, now, withdrawnQueuedIds, incompleteQueue);
     if (!promotedIds.length) return;
-    setPending((ps) => promoteDequeuedToHandoff(ps, ownQueued, now, withdrawnQueuedIds, summarySessionRow).nextPending);
+    setPending((ps) => promoteDequeuedToHandoff(ps, ownQueued, now, withdrawnQueuedIds, incompleteQueue).nextPending);
     const key = outboxKey(mid, sid);
     const echoes: (() => boolean)[] = [];
     for (const id of promotedIds) {
@@ -2317,7 +2329,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     }
     if (echoes.length) live.catchUp?.(() => echoes.every((echoed) => echoed()), { canRead: () => true });
     if (atEnd.current) follow(true);
-  }, [pending, ownQueued, withdrawnQueuedIds, summarySessionRow, mid, sid, follow, live.catchUp]);
+  }, [pending, ownQueued, withdrawnQueuedIds, incompleteQueue, mid, sid, follow, live.catchUp]);
 
   // Authoritative dequeue of restored confirmed-queued outbox entries (#44284): hand off cleanly without waiting on a
   // stale send timestamp when the turn is still running, or trigger immediate receipt/transcript reconciliation when idle.
@@ -2356,7 +2368,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     if (queueReconcileWait.current.key !== draftKey) {
       queueReconcileWait.current = { key: draftKey, wait: resetQueueRestoreWait() };
     }
-    if (!unverifiedRestored.length) {
+    if (!unverifiedRestored.length || (queueUnverified && !terminalDeleted)) {
       queueReconcileWait.current.wait = resetQueueRestoreWait();
       return;
     }
@@ -2396,7 +2408,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     }
     return () => { for (const timer of timers) clearTimeout(timer); };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- bounded timers follow the active unverified id set and connectivity
-  }, [draftKey, unverifiedRestoredKey, terminalDeleted, online, queueSnapshotAuthoritative, mid, sid, retryDetail, live.catchUp]);
+  }, [draftKey, unverifiedRestoredKey, terminalDeleted, queueUnverified, online, queueSnapshotAuthoritative, mid, sid, retryDetail, live.catchUp]);
   const dragging = useRef(false);
   const pointerButtons = useRef<number | undefined>(undefined);
   const firstLiveSeq = earlier.liveItems[0]?.seq ?? Infinity;
@@ -3703,11 +3715,11 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const sendQueueNow = useCallback(async () => {
     try {
       const { sendQueuedNow } = await import("../../chat/queue-send-now");
-      await sendQueuedNow(mid, sid, session?.manager);
+      await sendQueuedNow(mid, sid, session?.manager, session?.capabilities?.queue_revision);
     } catch (e) {
       toast(t("chat-chatview.send_now_failed", { error: errorText(e) }), "error");
     }
-  }, [mid, sid, session?.manager]);
+  }, [mid, sid, session?.manager, session?.capabilities?.queue_revision]);
   // Once the hub says the turn is over, four kinds of background work draw the last exchange finished (its work folded,
   // any run's card inside it) instead of keeping the turn's "Working…" clock going: first a workflow (#3434), then
   // background subagents (#5030), commands that only wait (#6045), and finally a real background command or Monitor
@@ -5327,15 +5339,20 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     : undefined;
   const pendingReply = !detached && !viewingHistory && timelinePreview && !streamingOwnerLine &&
     (outgoing > 0 ? streaming || endedPreview : endedPreview && !previewLine);
+  const lineOwnsTimelinePreview = (line: ChatLine) =>
+    !detached && (line.kind === "segment" || line.kind === "supervision") &&
+    Boolean(streamingOwnerLine ? line === streamingOwnerLine && (streaming || endedPreview) : !outgoing && (line.live && streaming || line === previewLine));
   const wordsFor = (line: ChatLine) => {
     if (detached || (line.kind !== "segment" && line.kind !== "supervision")) return undefined;
-    if (streamingOwnerLine ? line === streamingOwnerLine && (streaming || endedPreview) : !outgoing && (line.live && streaming || line === previewLine)) {
+    if (lineOwnsTimelinePreview(line)) {
       return timelinePreview;
     }
     if (viewingHistory || state === "offline" || !live.retiredPreviews || line.kind !== "segment" || !line.seg.user) return undefined;
     const { user } = line.seg;
     return live.retiredPreviews[user.id.split("#")[0]] ?? user.rawInput?.map((i) => live.retiredPreviews?.[i.id.split("#")[0]]).find(Boolean);
   };
+  const streamingItemIdFor = (line: ChatLine) =>
+    live.streamingItemId && lineOwnsTimelinePreview(line) ? live.streamingItemId : undefined;
   // "Retry" on the error banner and the failure note: sends "continue" alone, not what is in the box. Whether it went:
   // deliver can refuse without leaving a bubble (the setup gate, a row that cannot send, a refused launcher switch)
   const retry = useCallback(() => deliver({ text: t("chat-chatview.continue_text"), images: [] }, uuid()), [deliver]);
@@ -6558,6 +6575,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                               expandBackgroundInnerFold={viewingHistory ? undefined : live.expandBackgroundInnerFold}
                               backgroundFoldCache={viewingHistory ? undefined : live.backgroundFoldCache}
                               streamingFor={viewingHistory ? undefined : wordsFor}
+                              streamingItemIdFor={viewingHistory ? undefined : streamingItemIdFor}
                               latestReplyId={!viewingHistory && latestReply && d.lines.some((l) => l.id === latestReplyLine?.id) ? latestReply.id : undefined}
                               dockTurnClock={(!viewingHistory && dockTurnClock) || undefined} liveLabel={(!viewingHistory && liveLabel) || undefined} />
                           </Suspense>
@@ -6582,6 +6600,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                           mid={mid}
                           sid={sid}
                           streaming={viewingHistory ? undefined : wordsFor(d.line)}
+                          streamingItemId={viewingHistory ? undefined : streamingItemIdFor(d.line)}
                           expandFold={viewingHistory ? NO_EXPAND_FOLD : tr.expandFold}
                           launcher={session?.launcher}
                           fix={d.line.id === lastLine?.id ? turnFix : undefined}
@@ -6619,6 +6638,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
                             mid={mid}
                             sid={sid}
                             streaming={viewingHistory ? undefined : wordsFor(row.line)}
+                            streamingItemId={viewingHistory ? undefined : streamingItemIdFor(row.line)}
                             expandFold={viewingHistory ? NO_EXPAND_FOLD : tr.expandFold}
                             turnErrorCode={row.line.id === lastLine?.id ? session?.turn_error_code : undefined}
                             limit={row.line.kind === "apiError" && row.line.id === limitOn ? limitLine : undefined}
@@ -6992,7 +7012,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
               canSteer={canSteer}
               followUpMode={followUpMode}
               onSend={send}
-              onSendNow={!followUpSafetyGuarded && unverifiedRestored.length === 0 && session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
+              onSendNow={!followUpSafetyGuarded && !queueUnverified && unverifiedRestored.length === 0 && session && (session.capabilities?.queue_send_now ?? (assistant || (((session.agent === "claude" || session.agent === "agy" || session.agent === "codex")) && session.source_kind !== "runtime"))) ? sendQueueNow : undefined}
               disabled={composerDisabled}
               keepDraftFocus={holdDraftFocus && composerDisabled}
               footer={holdReadOnlyReason}
@@ -7126,7 +7146,16 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   // a link tapped in the chat opens what it opens as the chat's manager, and markdown links carry originating session context.
   return (
     <LinkManager.Provider value={session?.manager}>
-      <ReviewSourceContext.Provider value={reviewSource}>{page}</ReviewSourceContext.Provider>
+      <ReviewSourceContext.Provider value={reviewSource}>{page}
+        {linkRoutingProjection.showChooseMachine && (
+          <Suspense fallback={null}>
+            <LinkRoutingPickerHost
+              data-ui-placement={LINK_ROUTING_CHOOSE_MACHINE}
+              formFactor={phoneViewport ? "compact" : "regular"}
+            />
+          </Suspense>
+        )}
+      </ReviewSourceContext.Provider>
     </LinkManager.Provider>
   );
 }

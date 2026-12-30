@@ -273,9 +273,6 @@ type Node struct {
 	mu      sync.Mutex
 	deltaMu sync.Mutex // orders the session.delta sends (emitDelta, flushPartial)
 	state   *stateFile
-	files   map[string]*transcript.File // session id -> parsed transcript
-	paths   map[string]string           // session id -> transcript path
-	pathsAt map[string]time.Time        // when a path was last reported or chosen (transcriptPath looks again after 30 s)
 	// agyShown: agy pane row -> the conversation it showed when it was last listed (agyaliases.go).
 	agyShown map[string]agyShown
 	// agyStopped: agy conversation -> the pane the user closed or stopped it in, and when (agystopped.go).
@@ -340,6 +337,7 @@ type Node struct {
 	fulls            map[string]*fullClient  // client id -> a full herdr client running for the web (fullclient.go)
 	focus            focusState              // focus sync for the full views (focus.go)
 	listPolicy       sessionlist.Book
+	localTranscripts transcriptindex.LocalCache
 	boxDrafts        inputbox.DraftMemory       // pane -> the draft the box probe last found there (boxprobe.go)
 	checkpoints      checkpointTracker          // per-turn working-tree snapshots (checkpoint.go)
 	driving          map[string]bool            // session id -> Persona is working its TUI (a picker it opened is not "blocked")
@@ -370,11 +368,10 @@ type Node struct {
 	bgWait           bgWatch      // whether background commands only wait (bgwait.go)
 	codices          *codexRegistry
 	cdxOnce          sync.Once
-	cdx              *codexdesktop.Driver               // made on first use: cdxDriver (codex_desktop.go)
-	codexQueues      codexqueue.WireCache[*codexRemote] // short-TTL app-server queue text projection (#21867)
-	codexWithdrawals codexqueue.Withdrawals             // Codex queued messages removed before entering the transcript (#32509)
-	codexHooks       map[string]codexHookState          // session -> last observation, under mu
-	codexHookPanes   map[string]string                  // pane -> observed Codex session, under mu
+	cdx              *codexdesktop.Driver      // made on first use: cdxDriver (codex_desktop.go)
+	codexWithdrawals codexqueue.Withdrawals    // Codex queued messages removed before entering the transcript (#32509)
+	codexHooks       map[string]codexHookState // session -> last observation, under mu
+	codexHookPanes   map[string]string         // pane -> observed Codex session, under mu
 
 	foregroundStall panes.ForegroundStallWatch
 
@@ -534,8 +531,6 @@ type Node struct {
 	workspaceDirs workspaceDirectoryCache
 
 	// fileUse: when each parsed transcript in files was last asked for (a counter), to drop the least recently used.
-	fileUse map[string]uint64
-	useTick uint64
 
 	// Execution authority is published as one snapshot. Transport changes only invalidate it.
 	policy               execpolicy.PolicyStore
@@ -704,8 +699,6 @@ func New(version string, args ...any) (*Node, error) {
 		exe:     exe,
 		bin:     bin,
 		logger:  log.New(errreport.Stderr, "node: ", log.LstdFlags|log.Lmsgprefix),
-		files:   map[string]*transcript.File{},
-		paths:   map[string]string{},
 		watches: map[string]*watch{},
 
 		metas:    map[string]quickMeta{},
@@ -1053,9 +1046,7 @@ const stateLoadTimeout = 20 * time.Second
 func (n *Node) loadState(ctx context.Context) bool {
 	defer n.ultracodeStateLoaded()
 	n.resident.StateDirty().NextConnEpoch()
-	n.state.mu.Lock()
-	n.state.persist, n.state.onDelete = n.persistState, func(id string) { n.resident.StateDirty().ClearClean(id, 0) }
-	n.state.mu.Unlock()
+	n.state.connect(n.persistState, func(id string) { n.resident.StateDirty().ClearClean(id, 0) })
 	n.importLegacyState()
 	return n.fetchState(ctx)
 }
@@ -1073,7 +1064,6 @@ func (n *Node) reloadState(ctx context.Context) bool {
 	}
 }
 
-func (n *Node) notifyState(id string, v sessionState) error { return n.notifyStateVer(id, v, 0, 0) }
 func (n *Node) notifyStateVer(id string, v sessionState, ver, epoch uint64) error {
 	return n.peer.Notify("state.put", struct {
 		SessionID string       `json:"session_id"`
@@ -1118,14 +1108,10 @@ func (n *Node) fetchState(ctx context.Context) bool {
 	}
 	n.agyQuota.Restore(res.AgyIdleQuotas, n.peer, n.logger)
 	n.restoreBackendOrcaStarts(res.Sessions)
-	n.state.persistMu.Lock()
-	resident.ReconcileMerged(n.resident.StateDirty(), res.Sessions, n.state.merge, func(id string) (sessionState, bool, bool) {
-		cur, ok := n.state.get(id) // both reads see one state: whatever adds, drops or revokes a record holds persistMu
-		_, rev := n.state.revokedGuestKind(id)
-		return cur, ok, rev
-	}, func(v sessionState) bool { return v.Guest != nil && len(v.Guest) == 0 },
-		func(id string, v sessionState, ver, epoch uint64) { _ = n.notifyStateVer(id, v, ver, epoch) })
-	n.state.persistMu.Unlock()
+	n.state.reconcileRemote(res.Sessions, n.resident.StateDirty(),
+		func(id string, v sessionState, ver, epoch uint64) {
+			_ = n.notifyStateVer(id, v, ver, epoch)
+		})
 	nodeassistant.ReplayRestarts(n.dir, n.state.replayRestart, n.logf)
 	n.state.rememberOlderStarts(res.OlderStarts)
 	if applied, _ := n.stopLoss.ApplyStateLoad(res.StopLoss); applied {
@@ -1381,6 +1367,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		return n.claudeTakeoverCall(ctx, method, params)
 	}
 	type callParams struct {
+		ExpectedQueueRevision string `json:"expected_queue_revision"`
 		// What a start reads (start_op.go); other calls share some of it.
 		sessionStartParams
 
@@ -1500,6 +1487,9 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err := json.Unmarshal(params, &p); err != nil {
 			return nil, fmt.Errorf("bad params: %w", err)
 		}
+	}
+	if method == "session.queue.send_now" {
+		ctx = context.WithValue(ctx, queueRevisionKey{}, p.ExpectedQueueRevision)
 	}
 	if devicewire.IsSessionStart(method) {
 		ctx, release, err := n.prepareSessionStart(ctx, method, &p.sessionStartParams, params)
@@ -2146,7 +2136,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			if err := n.awaitStateLoaded(ctx); err != nil {
 				return nil, err
 			}
-			existing := n.findGuestRoomSession(p.NewSessionID)
+			existing, _, _ := n.state.byGuestRoom(p.NewSessionID)
 			known := n.knowsConversation(p.NewSessionID)
 			if p.VisitorBind != "" && (known || existing != "") || p.VisitorRuntime != "" && (existing != "" || known && !n.isVisitorSession(p.NewSessionID)) {
 				return nil, nodekit.ErrVisitorMismatch
@@ -2384,7 +2374,6 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		// claudepeer.go: who wrote it, for the relay head of an outside Claude's inbox and the card of a message it holds
 		ctx = withRelayFrom(ctx, dialogwire.HeldSend{From: opts.RelayFrom, FromRuntime: opts.RelayFromRuntime, FromSession: opts.RelayFromSession}, opts.RelayFromMachine)
 		ctx, waits := claude.WithComputerWait(ctx) // claudebg.go: an outside Claude took it behind a dialog
-		ctx, queued := withSendQueued(ctx)         // codex_desktop_queue.go: it waits behind the turn under way
 		ctx, compacted := withCompactNote(ctx)     // compact_before_send.go: compacted first, or held for it (#11137)
 		var owner *ownerDelivery
 		if opts.OwnerInput && ownerInputExact(params) {
@@ -2399,7 +2388,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			ctx = sessionassistant.WithInterject(ctx, interject)
 		}
 		syntheticSegment := nodeassistant.IsSyntheticSegmentMsgID(opts.ClientMsgID)
-		err := n.execution().Deliveries().OnceReplacing(opts.ClientMsgID, previous, func() error {
+		receipt, err := n.execution().Deliveries().SendOnce(ctx, opts.ClientMsgID, previous, func(ctx context.Context) error {
 			if retry != nil {
 				if clearTaint && n.awaitStateLoaded(ctx) == nil {
 					n.applySessionContentTaint(p.SessionID, nil, true)
@@ -2476,9 +2465,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if *waits {
 			res["waits_on_computer"] = true
 		}
-		if *queued {
+		if receipt.Queued() {
 			res["queued"] = true
-			runtimeextras.QueuedInput(p.SessionID, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID)).Send(n.peer) // autonomy/taint
+			if !receipt.Replayed() {
+				runtimeextras.QueuedInput(p.SessionID, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID)).Send(n.peer) // autonomy/taint
+			}
 		}
 		if compacted.held {
 			res["compact_after_turn"] = true
@@ -2740,7 +2731,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		if err != nil {
 			return nil, n.readErr(p.SessionID, err)
 		}
-		n.refresh(p.SessionID, f)
+		_ = n.refreshForPage(p.SessionID, f) // do not queue image reads behind a watch's catch-up pushes
 		it, err := f.Full(a.ItemID)
 		if err != nil {
 			return nil, fmt.Errorf("session %s: %w", p.SessionID, err)

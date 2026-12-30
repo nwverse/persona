@@ -10,7 +10,7 @@ vi.hoisted(() => {
   window.matchMedia ??= ((media: string) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia;
 });
 import { initI18n, t } from "../i18n";
-import { agentsChanged, personalAgentDraftKey, personalSessions, refreshAgentSessions, resetAgents, setAgentListMode, type AgentBot, type AgentSession } from "../lib/agents";
+import { agentsChanged, personalAgentDraftKey, personalSessions, refreshAgentSessions, resetAgents, setAgentListMode, updateAgentPrefs, type AgentBot, type AgentSession } from "../lib/agents";
 import { fetchBotChats } from "../lib/bot-chats";
 import { storedPageDraft, storePageDraft } from "../lib/drafts";
 import { openFirstScreenGate } from "../lib/first-screen-gate";
@@ -230,15 +230,15 @@ describe.each([["the complete list", false], ["pages by account", true]])("the n
     send() {}
     close() { this.readyState = 3; }
   }
-  const waiting = (first?: string, second?: string) => [
-    { id: "q1", sessionId: "side-1", ask: "Roll back or fix first?", ...(first !== undefined && { chatTitle: first }) },
+  const waiting = (first?: string, second?: string, ask = "Roll back or fix first?") => [
+    { id: "q1", sessionId: "side-1", ask, ...(first !== undefined && { chatTitle: first }) },
     { id: "q2", sessionId: "side-2", ask: "Which paper next?", ...(second !== undefined && { chatTitle: second }) },
   ];
   const asking = (key: string, machineId: string, entries: ReturnType<typeof waiting>) => bot(key, `Bot on ${machineId}`, { botId: "b-1", machineId, status: "needs_you", needsYou: 2, waiting: entries, chatsAvailable: true });
   // another computer's bot of the same id, whose chats and questions have the same ids too
   const twin = asking("twin", "attic", waiting("Attic notes", "Attic plan"));
   const chat = (machine_id: string, session_id: string, title: string): Session => ({ machine_id, session_id, title, cwd: "/home/example", status: "blocked", state: "needs_you", bot: { id: "b-1", name: "Bot", home: false } });
-  let epoch: string, hold: boolean, held: (() => void) | undefined;
+  let epoch: string, hold: boolean, held: { release: () => void; names: (string | undefined)[] } | undefined;
   // a list, and each open section of it, reads once in two seconds at most
   const settle = async () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(2_100); });
@@ -267,18 +267,22 @@ describe.each([["the complete list", false], ["pages by account", true]])("the n
 
   beforeEach(async () => {
     [epoch, hold, held] = ["r", false, undefined];
+    let prefs = "{}"; // the hub keeps the pins it is sent
     vi.stubGlobal("WebSocket", Socket);
-    vi.stubGlobal("fetch", async (url: string) => {
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       const { pathname: path, searchParams: q } = new URL(url, "https://example.invalid");
+      if (path === "/api/v1/agents/prefs") return new Response(init?.method === "PUT" ? (prefs = init.body as string) : prefs);
       if (path === "/api/v1/agents/sessions") {
         const mine = listed.filter((s) => !q.get("group") || s.accountId === q.get("group")), since = q.get("since");
         if (q.has("counts")) return response({ total: mine.length, revision: epoch, machine: {}, project: {}, group: Object.fromEntries(mine.map((s) => [s.accountId ?? "", 1])), state: { needs_you: 2 } });
         // another start of the hub does not know the revision
         if (since && !epoch.startsWith(since)) return new Response(JSON.stringify({ error: "expired", code: "revision_expired" }), { status: 409 });
-        const answer = response(!paged ? { sessions: listed } : { sessions: since === epoch ? [] : since ? mine.filter((s) => s === listed[0]) : mine, remove: [], added: [], has_more: false, total: mine.length, revision: epoch });
-        if (!hold) return answer;
+        const sent = !paged || !since ? mine : since === epoch ? [] : mine.filter((s) => s === listed[0]);
+        const answer = response(paged ? { sessions: sent, remove: [], added: [], has_more: false, total: mine.length, revision: epoch } : { sessions: sent });
+        // the read the lines are drawn from: by account that is the section's, not the whole list's beside it
+        if (!hold || (paged && q.get("group") !== listed[0].accountId)) return answer;
         hold = false;
-        return new Promise<Response>((r) => { held = () => r(answer); });
+        return new Promise<Response>((r) => { held = { release: () => r(answer), names: sent.filter((s) => s === listed[0]).flatMap((s) => s.bot!.waiting!.map((w) => w.chatTitle)) }; });
       }
       // everything else the page has goes on naming the chats: the bot's list of them, their rows and the first one's card
       if (path.endsWith("/chats")) return response({ machineId: "studio", botId: "b-1", canCreate: false, chats: [{ chatId: "c1", sessionId: "side-1", title: "Login page" }, { chatId: "c2", sessionId: "side-2", title: "Sketch" }] });
@@ -326,13 +330,61 @@ describe.each([["the complete list", false], ["pages by account", true]])("the n
   });
 
   it("does not come back with an answer from before it went", async () => {
+    // the first question is put otherwise while both chats still have their names, and the answer that says so is on its way
+    listed = [asking("research", "studio", waiting("Login page", "Sketch", "Roll back now?")), twin, other];
+    epoch += "+";
     hold = true;
     await push({ type: "agents", session_ids: [listed[0].id] });
-    expect(held).toBeTruthy(); // on its way, with the names in it
+    expect(held?.names).toEqual(["Login page", "Sketch"]);
+    expect(host.textContent).not.toContain("Roll back now?");
+    // the names go. The lines are drawn from the read that is out, so they still have them
     await tell();
-    await act(async () => held!());
+    expect(lines()).toEqual(expected("Login page", "Sketch"));
+    await act(async () => held!.release());
     await settle();
     expect(lines()).toEqual(expected());
+  });
+
+  // a row can come without all that the bot's chats say and which chats they are, and with everything else it had
+  it("shows the bot, its state, count and pin, and none of its words, once its row comes without them", async () => {
+    const secret = ["Roll back or fix first?", "Which paper next?", "Login page", "Sketch", "The draft is on your desk"];
+    const full = (): AgentSession => ({ ...asking("research", "studio", waiting("Login page", "Sketch")), previewText: secret[4] });
+    const { sessionId: _, ask: __, ...facts } = full().bot!;
+    const bare = (over: Partial<AgentBot> = {}): AgentSession => ({ ...asking("research", "studio", []), previewText: undefined, bot: { ...facts, waiting: facts.waiting!.map((w) => ({ id: w.id, terminalOnly: true })), ...over } });
+    const is = async (row: AgentSession) => {
+      listed = [row, twin, other];
+      epoch += "+";
+      await push({ type: "agents", session_ids: [row.id] });
+    };
+    const own = () => rows().filter((a) => a.querySelector("[data-bot-avatar], [data-bot-question]") && !a.textContent?.includes("Bot on attic") && !a.getAttribute("href")?.includes("/attic/"));
+    const words = () => own().map((a) => a.textContent).join("\n");
+    await is(full());
+    await act(async () => { updateAgentPrefs((p) => ({ ...p, pins: [listed[0].id] })); });
+    for (const word of secret.slice(0, 4)) expect(words()).toContain(word);
+
+    const withheld = `${stateName("needs_you")}${t("bot-chats.asked_in_untitled")} · ${t("bot-chats.open_in_app", { app: "Orca" })}`;
+    const seen = () => {
+      for (const word of secret) expect(words()).not.toContain(word);
+      expect(own().slice(1).map((a) => [a.getAttribute("href"), a.getAttribute("aria-disabled"), a.textContent])).toEqual([[null, "true", withheld], [null, "true", withheld]]);
+      expect(own()[0].getAttribute("href")).toBe("/a/bot_research%3Aendpoint"); // no chat of it is named, so none is guessed
+      expect(own()[0].querySelector(`[title="${stateCount("needs_you", 2)}"]`)).toBeTruthy();
+      expect(own()[0].closest("div")!.querySelector(`button[aria-label="${t("sidebar.unpin")}"]`)).toBeTruthy();
+    };
+    await is(bare());
+    seen();
+    await act(async () => own()[1].click());
+    expect(location.pathname).toBe("/");
+    epoch = "s"; // the hub starts again
+    await online();
+    seen();
+    // at rest a row without its newest words says what the bot is for
+    await is(bare({ status: "idle", needsYou: 0, waiting: [], purpose: "Reads papers" }));
+    expect(own()).toHaveLength(1);
+    expect(own()[0].querySelector("[data-bot-line]")!.textContent).toBe("Reads papers");
+
+    await is(full());
+    for (const word of secret.slice(0, 4)) expect(words()).toContain(word);
+    expect(own()[0].getAttribute("href")).toBe("/s/studio/chat-research");
   });
 });
 

@@ -1374,7 +1374,7 @@ export interface ItemsEvent {
 
 type SessionListener = {
   items?: (e: ItemsEvent) => void;
-  delta?: (text: string) => void;
+  delta?: (text: string, itemId?: string) => void;
   /** The hub's `revs` event: the transcript grew to this rev; the list's row keeps the rev it had (lib/stale-page.ts). */
   rev?: (rev: number) => void;
   reconnected?: () => void;
@@ -1566,6 +1566,7 @@ export function connect() {
   const cold = stopped && !state.loaded;
   stopped = false;
   clearTimeout(retryTimer);
+  stopSocketCheck();
   ws?.close();
   socketChanged(false);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1588,6 +1589,7 @@ export function connect() {
     sendHello(sock);
     lastMessage = Date.now();
     lastPing = Date.now();
+    if (ws === sock) startSocketCheck();
   };
   sock.onmessage = (ev) => {
     if (ws !== sock) return;
@@ -1658,6 +1660,7 @@ export function connect() {
     if (ws !== sock) return;
     const wasLive = authenticatedSocket === sock;
     ws = null;
+    stopSocketCheck();
     setCompatibilityFeatures([]);
     socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
@@ -1815,6 +1818,7 @@ export function disconnect() {
   refusedUntil = 0;
   // a reconnect scheduled after a drop would otherwise fire connect(), which clears stopped (signed out: an empty token)
   clearTimeout(retryTimer);
+  stopSocketCheck();
   back();
   ws?.close();
   ws = null;
@@ -1828,7 +1832,20 @@ export function disconnect() {
 // as before: the quiet limit alone, so a hub with nothing to say is reconnected now and then. Checked every 5 s, so a
 // ping goes out every 25 to 30 s while timers run normally; background tabs can delay it further.
 const APP_PING_EVERY = 25_000;
+const SOCKET_CHECK_EVERY = 5_000;
 let pingSeq = 0;
+let socketCheckTimer: ReturnType<typeof setInterval> | undefined;
+
+function startSocketCheck() {
+  if (socketCheckTimer !== undefined) return;
+  socketCheckTimer = setInterval(() => checkSocket(), SOCKET_CHECK_EVERY);
+}
+
+function stopSocketCheck() {
+  if (socketCheckTimer === undefined) return;
+  clearInterval(socketCheckTimer);
+  socketCheckTimer = undefined;
+}
 
 /** One look at the socket (every 5 s): reconnect a quiet one, or ask a hub with app_ping whether it is there. */
 export function checkSocket() {
@@ -1843,7 +1860,6 @@ export function checkSocket() {
     send({ type: "ping", id: `web-${++pingSeq}` });
   }
 }
-setInterval(() => checkSocket(), 5_000);
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -2212,10 +2228,12 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "todos":
       todosPushed();
       break;
-    case "delta":
+    case "delta": {
       if (conversationDeleted(msg.machine_id as string, msg.session_id as string)) break;
-      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string));
+      const itemId = typeof msg.item_id === "string" && msg.item_id ? msg.item_id : undefined;
+      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string, itemId));
       break;
+    }
   }
   if (typeof msg.type !== "string") return;
   // another manager's schedule than the assistant page shows (lib/manager-choice.ts) is not this page's; what names a
