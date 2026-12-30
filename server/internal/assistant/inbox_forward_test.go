@@ -1060,6 +1060,9 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 			}
 			s.forwardInboxToTodos(t.Context())
 			rows, err := s.feedItems(t.Context(), "conv1", time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
 			notices := 0
 			for _, row := range rows {
 				if row.Kind == feedNotice && strings.Contains(string(row.Body), "/pull/777") {
@@ -1069,8 +1072,8 @@ func TestInboxForwardSuspendsUncertainRetry(t *testing.T) {
 					t.Fatal("preparation exposed as a delivery")
 				}
 			}
-			if err != nil || change == "release" && notices != 1 || change == "park" && notices != 0 {
-				t.Fatalf("verification notices after %s: %d, %v", change, notices, err)
+			if change == "release" && notices != 1 || change == "park" && notices != 0 {
+				t.Fatalf("verification notices after %s: %d", change, notices)
 			}
 			edit(func(t *Todo) { t.Supervision, t.Agents[0].ReleasedAt = task.Supervision, nil })
 			s.forwardInboxToTodos(t.Context())
