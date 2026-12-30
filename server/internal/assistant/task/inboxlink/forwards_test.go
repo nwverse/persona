@@ -191,98 +191,20 @@ func TestForwardMentionEachTask(t *testing.T) {
 	}
 }
 
-// Only a certain start of the newest message drops the history before it. Without one the whole context counts.
-func TestForwardCurrentMention(t *testing.T) {
+// The companion connector's context does not mark where the newest message begins. Text that looks like a mark must not
+// cost the item its link.
+func TestForwardMentionWholeContext(t *testing.T) {
 	x := strings.Repeat("x", 200)
-	const header = "Sender（12:00）："                     // i18n-ignore: connector timestamp
-	old := "Other（11:00）：" + x + " " + forwardPR + "\n" // i18n-ignore: connector timestamp
-	for _, tc := range []struct {
-		name, history, header, body string
-		change                      func(*record.InboxItem)
-		want                        bool
-	}{
-		{name: "one line", header: header, body: x + " " + forwardPR, want: true},
-		{name: "link after a break", header: header, body: x + "\nSee " + forwardPR, want: true},
-		{name: "break within the preview", header: header, body: "See below\n" + x + " " + forwardPR, want: true},
-		{name: "break after the link", header: header, body: x + " " + forwardPR + "\nThanks", want: true},
-		{name: "multibyte", header: header, body: strings.Repeat("界", 200) + "\n" + forwardPR, want: true}, // i18n-ignore: multibyte preview
-		{name: "cleaned sender", header: "Sender Team（12:00）：", body: x + "\n" + forwardPR, want: true, // i18n-ignore: connector timestamp
-			change: func(it *record.InboxItem) { it.Sender = "Sender:Team" }},
-		{name: "marked sender", header: "Sender（@了我）（12:00）：", body: x + "\n" + forwardPR, want: true},        // i18n-ignore: connector marks
-		{name: "topic", header: "最新消息：\n" + header, body: x + "\n" + forwardPR, want: true},                   // i18n-ignore: connector heading
-		{name: "quotes another message", header: header, body: x + "\nOther（11:00）：" + forwardPR, want: true}, // i18n-ignore: connector timestamp
-		{name: "unknown header", header: "Sender (12:00): ", body: x + "\n" + forwardPR, want: true},
-		{name: "unknown header with only old link", history: "Other (11:00): " + forwardPR + "\n", header: "Sender (12:00): ", body: x, want: true},
-		{name: "merged", history: old, header: header, body: x, want: true, change: func(it *record.InboxItem) { it.MergedFrom = make([]assistantwire.InboxMergeRef, 1) }},
-		{name: "old link", history: old, header: header, body: x + "\nfresh"},
-		{name: "same sender same minute", history: header + x + " " + forwardPR + "\n", header: header, body: x + " fresh", want: true},
-		{name: "whole preview", history: old, header: header, body: x},
-		{name: "short", history: old, header: header, body: "Done"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, it := forwardMentionPair()
-			it.Body, it.Preview = "", string([]rune(tc.body)[:min(200, len([]rune(tc.body)))])
-			it.Context = tc.history + tc.header + tc.body
-			if tc.change != nil {
-				tc.change(it)
-			}
-			if got := forwardedOnce(nil, "", it); (len(got) == 1) != tc.want {
-				t.Fatalf("sent %v, want %t", got, tc.want)
-			}
-		})
-	}
-}
-
-// What the sender wrote right before the newest message, up to five minutes apart each, is read with it.
-func TestForwardMentionSameTurn(t *testing.T) {
 	line := func(sender, at, text string) string { return sender + "（" + at + "）：" + text } // i18n-ignore: connector line
-	link := "See " + forwardPR
-	for _, tc := range []struct {
-		name  string
-		lines []string
-		want  bool
-	}{
-		{"two in a row", []string{line("Sender", "05-12 11:58", link)}, true},
-		{"three in a row", []string{line("Sender", "05-12 11:56", link), line("Sender", "05-12 11:58", "It is urgent")}, true},
-		{"marked", []string{line("Sender（@了我）（提及他人 Other）", "05-12 11:58", link)}, true}, // i18n-ignore: connector marks
-		{"link on a later line", []string{line("Sender", "05-12 11:58", "Two things\n"+link)}, true},
-		{"another sender between", []string{line("Sender", "05-12 11:58", link), line("Other", "05-12 11:59", "Hello")}, false},
-		{"another sender in the same minute", []string{line("Sender", "05-12 12:00", link), line("Other", "05-12 12:00", "Hello")}, false},
-		{"another sender only", []string{line("Other", "05-12 11:59", link)}, false},
-		{"five minutes", []string{line("Sender", "05-12 11:55", link)}, true},
-		{"six minutes", []string{line("Sender", "05-12 11:54", link)}, false},
-		{"an hour", []string{line("Sender", "05-12 11:00", link)}, false},
-		{"yesterday at this time", []string{line("Sender", "05-11 12:00", link)}, false},
-		{"time without a date", []string{line("Sender", "11:00", link)}, true},
-		{"unreadable time", []string{line("Sender", "just now", link)}, true},
-		{"quotes an older message", []string{line("Sender", "05-12 11:58", link+"\n"+line("Other", "05-12 11:00", "Hello"))}, true},
-		{"quotes its own older message", []string{line("Sender", "05-12 11:58", link+"\n"+line("Sender", "05-12 11:00", "Hello"))}, true},
-		{"text like a header", []string{line("Sender", "05-12 11:58", link+"\n"+line("Result", "as below", "Done"))}, true},
+	for name, tc := range map[string][2]string{                                             // preview, context
+		"quote repeats the preview":  {x, line("Sender", "05-12 12:00", x+"\n"+forwardPR+"\n"+line("Other", "05-12 09:00", x))},
+		"quote in the message above": {"Please review", line("Sender", "05-12 11:58", forwardPR+"\n"+line("Other", "10:00", "quoted")+"\n"+line("Sender", "05-12 12:00", "Please review"))},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		t.Run(name, func(t *testing.T) {
 			_, it := forwardMentionPair()
-			it.Body, it.Preview = "", "Please take a look"
-			it.Context = strings.Join(append(tc.lines, line("Sender", "05-12 12:00", it.Preview)), "\n")
-			if got := forwardedOnce(nil, "", it); (len(got) == 1) != tc.want {
-				t.Fatalf("sent %v, want %t", got, tc.want)
-			}
-		})
-	}
-	for _, tc := range []struct {
-		name, before, now string
-		want              bool
-	}{
-		{"midnight without a date", "23:58", "00:02", true},
-		{"midnight with a date", "05-12 23:58", "05-13 00:02", true},
-		{"long before midnight", "05-12 23:00", "05-13 00:02", false},
-		{"new year", "12-31 23:58", "01-01 00:02", true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			_, it := forwardMentionPair()
-			it.Body, it.Preview = "", "Please take a look"
-			it.Context = line("Sender", tc.before, link) + "\n" + line("Sender", tc.now, it.Preview)
-			if got := forwardedOnce(nil, "", it); (len(got) == 1) != tc.want {
-				t.Fatalf("sent %v, want %t", got, tc.want)
+			it.Body, it.Preview, it.Context = "", tc[0], tc[1]
+			if got := forwardedOnce(nil, "", it); len(got) != 1 {
+				t.Fatalf("sent %v, want the item", got)
 			}
 		})
 	}

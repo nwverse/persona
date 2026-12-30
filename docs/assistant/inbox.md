@@ -130,10 +130,9 @@ are insufficient. Chat background history cannot supply a new event link; only t
 A cached older mail body is not reused for a newer mailbox event. A connector must publish the relevant event into the Inbox before matching can occur; source
 filtering is separate from task routing.
 
-When a Lark message's text links the task's pull request or issue, history before the newest message is left out if its
-start is certain, or if the built-in connector marked it as background. Otherwise the whole context counts, so an old
-link can still send the item. Messages the same sender wrote right before the newest one, each within five minutes of the
-next, count with it; another sender's message ends that run. A mention that both Lark connectors report goes to one task once, by the evidence under
+When the built-in Lark connector marks background history in a message's context, a pull request or issue link there does
+not send the item to a task. The companion connector's context has no such mark, so all of it counts and an old link can
+still send the item. A mention that both Lark connectors report goes to one task once, by the evidence under
 "Duplicate group mentions from Lark connectors", even after its row was filed, renamed or hidden. Rows that match
 different tasks each go to their own.
 

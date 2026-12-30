@@ -19,7 +19,7 @@ type Subject struct {
 	open, eligible, pinned          bool // pinned: the context is the newest mail's own text
 	hasMail, hasLark, hasConnector  bool
 	title, preview, body, context   string
-	current                         string   // the context without history, where that can be told apart
+	current                         string   // the context without the background larkcli marks
 	links                           []string // Links
 	thread                          string   // a connector's
 	group, groupThread              string   // the connector a grouped item is of, and its thread
@@ -83,6 +83,20 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 		thread = s.thread
 	}
 	return taskapp.ExtractInboxTaskURLs(direct, s.message, []string{s.title, s.preview, s.body, s.current}, thread, githubOnly)
+}
+
+// currentContext leaves out the background history that larkcli marks in its context. Another connector's context has no
+// such mark, and where its newest message begins must not be guessed from its text: a wrong guess loses a link.
+func currentContext(it *record.InboxItem) string {
+	if it.Source != "larkcli" || it.Group != nil || len(it.MergedFrom) != 0 {
+		return it.Context // a group's or a merge's context holds several events
+	}
+	_, current, ok := strings.Cut(it.Context, inboxread.LarkCurrentMessages)
+	if !ok {
+		return it.Context
+	}
+	current, _, _ = strings.Cut(current, inboxread.LarkBackground)
+	return current
 }
 
 // NewestTexts are the texts that tell what came last, without the older history a context may hold.
