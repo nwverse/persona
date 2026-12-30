@@ -22,6 +22,14 @@ func TestChatNameFallback(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	add := func(id, kind string) {
+		t.Helper()
+		put(id, kind)
+		old := time.Unix(1, 0)
+		if err := os.Chtimes(filepath.Join(store.Dir, kb.KindChat), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
 	check := func(chatID, kind, want string, exact bool) {
 		t.Helper()
 		got, byID := resolveKBChat(store, ItemSnapshot{chatID: chatID, source: "sample", title: "Team", kind: kind})
@@ -29,17 +37,21 @@ func TestChatNameFallback(t *testing.T) {
 			t.Fatalf("id %q kind %q got %v exact %t, want %q exact %t", chatID, kind, got, byID, want, exact)
 		}
 	}
-	put("a", "group")
+	add("a", "group")
 	check("missing", "group", "", false)
 	check("", "reply", "a", false)
-	put("b", "dm")
+	check("", "group", "a", false)
+	add("b", "dm")
 	check("", "mention", "a", false)
 	check("", "", "", false)
-	put("c", "")
+	check("", "dm", "b", false)
+	add("c", "")
 	check("", "group", "", false)
 	check("", "dm", "", false)
 	check("", "bot", "c", false)
+	check("", "bot", "c", false)
 	put("c", "group")
+	check("", "bot", "", false)
 	check("", "group", "", false)
 	check("b", "group", "b", true)
 	check("", "dm", "b", false)

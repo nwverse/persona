@@ -71,13 +71,13 @@ type readSnapshot[T any] struct {
 // Published values are immutable. Never retain a partial scan, or label
 // one that raced a write with the newer version. The TTL also bounds the
 // lifetime of child metadata changed outside this store.
-func (c *readSnapshot[T]) load(path string, version func() uint64, build func() (T, bool, error)) (T, error) {
+func (c *readSnapshot[T]) load(path string, version func() uint64, build func() (T, bool, error)) (T, uint64, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	v := version()
 	stamp, ok := parentStamp(path)
 	if ok && c.version == v && c.stamp == stamp && time.Now().Before(c.expires) {
-		return c.value, nil
+		return c.value, c.version, nil
 	}
 	var zero T
 	c.value, c.expires = zero, time.Time{}
@@ -88,7 +88,7 @@ func (c *readSnapshot[T]) load(path string, version func() uint64, build func() 
 			c.expires = time.Now().Add(readIndexTTL)
 		}
 	}
-	return value, err
+	return value, v, err
 }
 
 func (s *Store) cachedIDs(kind string) ([]string, error) {
@@ -102,7 +102,7 @@ func (s *Store) cachedIDs(kind string) ([]string, error) {
 	if !ok {
 		entry, _ = s.reads.dirs.LoadOrStore(kind, new(readSnapshot[[]string]))
 	}
-	ids, err := entry.(*readSnapshot[[]string]).load(filepath.Join(s.Dir, kind), func() uint64 { return 0 }, func() ([]string, bool, error) {
+	ids, _, err := entry.(*readSnapshot[[]string]).load(filepath.Join(s.Dir, kind), func() uint64 { return 0 }, func() ([]string, bool, error) {
 		ids, err := s.scanIDs(kind)
 		size := len(ids) * 16
 		for _, id := range ids {
@@ -122,7 +122,7 @@ type recallProject struct {
 // Projects. Each caller owns the result and every aliases slice it receives.
 func RecallProjects[T any](s *Store, makeProject func(string, string, ...string) T) []T {
 	s.reads.count(projectRequest)
-	rows, _ := s.reads.projects.load(filepath.Join(s.Dir, KindProject), s.MutationVersion, s.scanRecallProjects)
+	rows, _, _ := s.reads.projects.load(filepath.Join(s.Dir, KindProject), s.MutationVersion, s.scanRecallProjects)
 	out := make([]T, len(rows))
 	for i, p := range rows {
 		out[i] = makeProject(p.slug, p.name, slices.Clone(p.aliases)...)
@@ -188,28 +188,35 @@ func (s *Store) scanChatNames() (chatNames, bool, error) {
 // ambiguous. Only the selected record is materialized on a cache hit.
 func (s *Store) ChatByName(source, name, kind string, matches func(string, string) bool) (*Chat, bool) {
 	s.reads.count(chatRequest)
-	version := s.reads.chatVersion.Load()
-	names, _ := s.reads.chats.load(filepath.Join(s.Dir, KindChat), s.reads.chatVersion.Load, s.scanChatNames)
-	var found bool
-	var id string
-	for _, ref := range names[chatName{source, name}] {
-		if matches(ref.kind, kind) {
+	path := filepath.Join(s.Dir, KindChat)
+	for range 2 {
+		names, snapVersion, _ := s.reads.chats.load(path, s.reads.chatVersion.Load, s.scanChatNames)
+		var id string
+		found, ambiguous := false, false
+		for _, ref := range names[chatName{source, name}] {
+			if !matches(ref.kind, kind) {
+				continue
+			}
 			if found {
-				return nil, true
+				ambiguous = true
+				break
 			}
 			found, id = true, ref.id
 		}
+		if snapVersion != s.reads.chatVersion.Load() {
+			continue
+		}
+		if !found || ambiguous {
+			return nil, ambiguous
+		}
+		c, ok := s.Chat(id)
+		if !ok || c.Source != source || c.Name != name || !matches(c.Kind, kind) {
+			s.reads.invalidate(KindChat)
+			continue
+		}
+		if snapVersion == s.reads.chatVersion.Load() {
+			return c, false
+		}
 	}
-	if !found {
-		return nil, false
-	}
-	c, ok := s.Chat(id)
-	if !ok || c.Source != source || c.Name != name || !matches(c.Kind, kind) {
-		s.reads.invalidate(KindChat)
-		return nil, false
-	}
-	if version != s.reads.chatVersion.Load() {
-		return nil, false
-	}
-	return c, false
+	return nil, false
 }

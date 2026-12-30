@@ -173,46 +173,77 @@ func TestReadIndexInvalidation(t *testing.T) {
 func TestDirectoryChangesAndRetry(t *testing.T) {
 	s := testEngine(t, nil).Store
 	dir := filepath.Join(s.Dir, KindPerson)
-	check := func(want ...string) {
-		t.Helper()
-		got, err := s.entityIDs(KindPerson)
-		if err != nil || !slices.Equal(got, want) {
-			t.Fatalf("got %v, %v, want %v", got, err, want)
+	synctest.Test(t, func(t *testing.T) {
+		counts := &readCounts{emit: func(time.Time, readTotals) {}}
+		s.reads.counts = counts
+		var scans uint64
+		check := func(miss bool, want ...string) {
+			t.Helper()
+			got, err := s.entityIDs(KindPerson)
+			if err != nil || !slices.Equal(got, want) {
+				t.Fatalf("got %v, %v, want %v", got, err, want)
+			}
+			if miss {
+				scans++
+			}
+			if got := counts.totals[directoryScan]; got != scans {
+				t.Fatalf("directory scans %d, want %d", got, scans)
+			}
 		}
-	}
-	settleListing(t, dir)
-	check()
-	if err := os.Mkdir(filepath.Join(dir, "z"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	check("z")
-	if err := os.WriteFile(filepath.Join(dir, "a.json"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	check("a", "z")
-	if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
-		t.Fatal(err)
-	}
-	check("z")
-	if err := os.Rename(dir, dir+"-old"); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(dir, nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if _, err := s.entityIDs(KindPerson); err == nil {
-			t.Fatal("directory error hidden")
+		warm := func(want ...string) {
+			t.Helper()
+			settleListing(t, dir)
+			check(true, want...)
+			check(false, want...)
 		}
-	}
-	if err := os.Remove(dir); err != nil {
-		t.Fatal(err)
-	}
-	check()
-	if err := os.MkdirAll(filepath.Join(dir, "new"), 0700); err != nil {
-		t.Fatal(err)
-	}
-	check("new")
+		warm()
+		if err := os.Mkdir(filepath.Join(dir, "z"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		check(true, "z")
+		warm("z")
+		if err := os.WriteFile(filepath.Join(dir, "a.json"), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(true, "a", "z")
+		warm("a", "z")
+		if err := os.Remove(filepath.Join(dir, "a.json")); err != nil {
+			t.Fatal(err)
+		}
+		check(true, "z")
+		warm("z")
+		if err := os.Rename(dir, dir+"-old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "replacement"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		warm("replacement")
+		if err := os.Rename(dir, dir+"-replaced"); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(dir, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if _, err := s.entityIDs(KindPerson); err == nil {
+				t.Fatal("directory error hidden")
+			}
+			scans++
+			if counts.totals[directoryScan] != scans {
+				t.Fatal("failed scan not counted exactly once")
+			}
+		}
+		if err := os.Remove(dir); err != nil {
+			t.Fatal(err)
+		}
+		check(true)
+		if err := os.MkdirAll(filepath.Join(dir, "new"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		check(true, "new")
+		warm("new")
+	})
 }
 
 func TestReadSnapshotStateMachine(t *testing.T) {
@@ -232,8 +263,8 @@ func TestReadSnapshotStateMachine(t *testing.T) {
 				cache.expires = time.Time{}
 				valid = false
 			}
-			before := scans
-			got, err := cache.load(dir, func() uint64 { return version }, func() (int, bool, error) {
+			before, beforeVersion := scans, version
+			got, snapVersion, err := cache.load(dir, func() uint64 { return version }, func() (int, bool, error) {
 				scans++
 				switch op {
 				case 3:
@@ -245,6 +276,9 @@ func TestReadSnapshotStateMachine(t *testing.T) {
 				}
 				return scans, true, nil
 			})
+			if snapVersion != beforeVersion {
+				rt.Fatalf("snapshot version %d, want %d", snapVersion, beforeVersion)
+			}
 			if !valid {
 				want = before + 1
 				valid = op < 3
@@ -258,6 +292,51 @@ func TestReadSnapshotStateMachine(t *testing.T) {
 
 func TestReadIndexesConcurrentWrites(t *testing.T) {
 	s := testEngine(t, nil).Store
+	if err := s.PutProject(&Project{Slug: "sample", Name: "Initial"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []*Chat{
+		{ID: "stable", Source: "sample", Name: "Stable", Kind: "dm"},
+		{ID: "c", Source: "sample", Name: "Initial", Kind: "dm"},
+	} {
+		if err := s.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settleListing(t, filepath.Join(s.Dir, KindChat))
+	settleListing(t, filepath.Join(s.Dir, KindProject))
+	if rows := RecallProjects(s, catalogRow); len(rows) != 1 || rows[0].name != "Initial" {
+		t.Fatalf("initial projects %v", rows)
+	}
+	if c, ambiguous := s.ChatByName("sample", "Stable", "dm", sameKind); c == nil || ambiguous {
+		t.Fatal("missing initial chat")
+	}
+	if s.reads.chats.expires.IsZero() || s.reads.projects.expires.IsZero() {
+		t.Fatal("initial snapshots were not cached")
+	}
+	// Force an unrelated write after the cached match and before validation.
+	// A retry must still find the stable chat without counting another request.
+	synctest.Test(t, func(t *testing.T) {
+		counts := &readCounts{emit: func(time.Time, readTotals) {}}
+		s.reads.counts = counts
+		defer func() { s.reads.counts = nil }()
+		update := sync.OnceFunc(func() {
+			done := make(chan error, 1)
+			go func() {
+				done <- s.PutChat(&Chat{ID: "c", Source: "sample", Name: "Other", Kind: "dm"})
+			}()
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		})
+		c, ambiguous := s.ChatByName("sample", "Stable", "dm", func(a, b string) bool {
+			update()
+			return sameKind(a, b)
+		})
+		if c == nil || c.ID != "stable" || ambiguous || counts.totals[chatRequest] != 1 || counts.totals[chatScan] != 1 {
+			t.Fatalf("unrelated write lost stable chat or miscounted retry: %v, %t, %v", c, ambiguous, counts.totals)
+		}
+	})
 	var wg sync.WaitGroup
 	for range 4 {
 		wg.Go(func() {
@@ -288,4 +367,40 @@ func TestReadIndexesConcurrentWrites(t *testing.T) {
 	if len(rows) != 1 || rows[0].name != "Version 15" || c == nil {
 		t.Fatalf("stale final state %v, %v", rows, c)
 	}
+}
+
+func TestChatNameRetryOnReplacedMetadata(t *testing.T) {
+	s := testEngine(t, nil).Store
+	replace := func(id, name string) {
+		t.Helper()
+		if err := writeJSON(s.path(KindChat, id, "meta.json"), Chat{ID: id, Source: "sample", Name: name, Kind: "dm"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	replace("a", "Team")
+	replace("b", "Other")
+	settleListing(t, filepath.Join(s.Dir, KindChat))
+	synctest.Test(t, func(t *testing.T) {
+		counts := &readCounts{emit: func(time.Time, readTotals) {}}
+		s.reads.counts = counts
+		if c, _ := s.ChatByName("sample", "Team", "dm", sameKind); c == nil || c.ID != "a" {
+			t.Fatal("missing initial match")
+		}
+		// Only child metadata changes. The parent and store version stay unchanged.
+		replace("a", "Other")
+		replace("b", "Team")
+		c, ambiguous := s.ChatByName("sample", "Team", "dm", sameKind)
+		if c == nil || c.ID != "b" || ambiguous || counts.totals[chatRequest] != 2 || counts.totals[chatScan] != 2 {
+			t.Fatalf("replacement lookup %v, ambiguous %t, totals %v", c, ambiguous, counts.totals)
+		}
+		// If both attempts race, never return an unverified match or scan again.
+		s.reads.invalidate(KindChat)
+		c, ambiguous = s.ChatByName("sample", "Team", "dm", func(a, b string) bool {
+			s.reads.invalidate(KindChat)
+			return sameKind(a, b)
+		})
+		if c != nil || ambiguous || counts.totals[chatRequest] != 3 || counts.totals[chatScan] != 4 {
+			t.Fatalf("retry limit %v, ambiguous %t, totals %v", c, ambiguous, counts.totals)
+		}
+	})
 }
