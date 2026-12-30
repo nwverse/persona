@@ -805,3 +805,82 @@ func TestBatchGrantPersistenceConcurrentRace(t *testing.T) {
 		t.Fatalf("persisted batches = %d, want 3", len(store.snapshot()))
 	}
 }
+
+func TestPrepareCallMarksLedgerFallbackCardOwnerOnly(t *testing.T) {
+	c := newPolicyFake()
+	r, _ := registryWith(t, c, nil)
+	guard, _ := guardFor("main-1", "shared")
+	r.SetLedgerGuard(guard)
+
+	// Outside writer roles: ledger write policy falls back to a card and marks OwnerOnly.
+	prep, imm := r.PrepareCall(ownerIn("priv-1"), exUpsert, json.RawMessage(`{"book":"shared","key":"k1"}`))
+	if imm != nil || prep == nil {
+		t.Fatalf("PrepareCall(priv-1, ledger) = (%v, %+v), want prepared card", prep, imm)
+	}
+	if !prep.OwnerOnly() {
+		t.Fatal("ledger fallback card must set PreparedAction.OwnerOnly() = true")
+	}
+	prep.Release()
+
+	// Non-ledger batchable write policy stays OwnerOnly = false.
+	notePrep, noteImm := r.PrepareCall(ownerIn("priv-1"), exNote, json.RawMessage(`{"list":"inbox","text":"a"}`))
+	if noteImm != nil || notePrep == nil {
+		t.Fatalf("PrepareCall(priv-1, note) = (%v, %+v), want prepared card", notePrep, noteImm)
+	}
+	if notePrep.OwnerOnly() {
+		t.Fatal("non-ledger write policy must not set PreparedAction.OwnerOnly() = true")
+	}
+	notePrep.Release()
+}
+
+func TestPreparedActionReleaseWakesBatchWaitersWithoutFalseDecline(t *testing.T) {
+	c := newPolicyFake()
+	r, _ := registryWith(t, c, nil)
+	guard, _ := guardFor("main-1", "shared")
+	r.SetLedgerGuard(guard)
+
+	waiting := make(chan struct{}, 1)
+	oldWaiting := batchWaiting
+	batchWaiting = func() {
+		select {
+		case waiting <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { batchWaiting = oldWaiting })
+
+	first, imm := r.PrepareCall(ownerIn("priv-1"), exUpsert, json.RawMessage(`{"book":"shared","key":"k1"}`))
+	if imm != nil || first == nil {
+		t.Fatalf("first PrepareCall = (%v, %+v), want prepared card", first, imm)
+	}
+
+	type prepResult struct {
+		prep *PreparedAction
+		imm  *proto.ToolResult
+	}
+	secondDone := make(chan prepResult, 1)
+	go func() {
+		p, res := r.PrepareCall(ownerIn("priv-1"), exUpsert, json.RawMessage(`{"book":"shared","key":"k2"}`))
+		secondDone <- prepResult{prep: p, imm: res}
+	}()
+
+	select {
+	case <-waiting:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sibling call to block on open batch")
+	}
+
+	// Releasing the first call (no confirmation card shown) must let the sibling
+	// re-evaluate and prepare its own card instead of failing with ToolErrorDeclined.
+	first.Release()
+
+	select {
+	case got := <-secondDone:
+		if got.imm != nil || got.prep == nil {
+			t.Fatalf("sibling after Release = (%v, %+v), want independent prepared card (not declined)", got.prep, got.imm)
+		}
+		got.prep.Discard()
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for sibling after Release")
+	}
+}

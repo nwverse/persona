@@ -473,8 +473,9 @@ type gatePlan struct {
 	// preview is the optional canonical outbound message preview described by the connector.
 	preview *proto.ApprovalMessagePreview
 	// format is how the card draws summary: connectorwire.FormatMarkdown, or "" for literal text.
-	format string
-	batch  *batchOwner
+	format    string
+	batch     *batchOwner
+	ownerOnly bool
 }
 
 // prepareGate evaluates the write gate up to (but not including) displaying the phone approval card.
@@ -551,7 +552,9 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		// The ledger's content stays in the hub, so the outbound privacy review is not asked for it; a batch's may
 		// leave, so a review that asks keeps each write on its own card.
 		w, hasPolicy := policyWrite{}, false
-		if _, declared := c.Manifest().WritePolicyFor(name); declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
+		wp, declared := c.Manifest().WritePolicyFor(name)
+		ledgerCard := declared && wp.Ledger != ""
+		if declared && rule == nil && !confirmsEach(ctx) && OwnerCallerOf(ctx) {
 			w, hasPolicy = policyFor(ctx, d, rule, c.Manifest(), name, args)
 		}
 		if hasPolicy {
@@ -609,6 +612,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 		plan := prepareCardFor(ctx, rule, autoConfirm, c, a, name, args, privacy, previewCheck, notice, clamped, desc)
 		if plan.needsCard {
 			plan.batch = batch
+			plan.ownerOnly = ledgerCard
 			return plan
 		}
 		if batch != nil {

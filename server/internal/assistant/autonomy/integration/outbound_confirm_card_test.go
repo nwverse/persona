@@ -70,6 +70,19 @@ func TestAutonomousAskPreparedOpensOwnerCardForReviewAndOwnerOnlyBoundaries(t *t
 			},
 			op: approval.Operation{},
 		},
+		{
+			name: "ledger_fallback_owner_only_with_preview",
+			ix: proto.Interaction{
+				ID: "ix_ledger_owner_only", MachineID: "server", SessionID: "main-sess",
+				Kind: proto.IxPermission, ToolName: "samplebook_rule_import",
+				OutwardWrite: true, DecisionClass: proto.DecisionOutward,
+				Summary:        "Import 3 rules into shared-rules",
+				ToolInput:      json.RawMessage(`{"rulebook":"shared-rules","items":[{"key":"k1","text":"r1"}]}`),
+				MessagePreview: fullPreview,
+				CreatedAt:      now, ExpiresAt: now.Add(5 * time.Minute),
+			},
+			op: approval.Operation{OwnerOnly: true},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			applied := 0

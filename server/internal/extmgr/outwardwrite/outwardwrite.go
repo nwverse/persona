@@ -11,12 +11,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
@@ -198,4 +200,29 @@ func BuildAuditRow(
 	outboundvoice.StampSentVoiceMeta(&row, identity, originKind, machine, "", lintReport, editReason)
 	outboundvoice.StampSentAuthorship(&row, identity, authoredKind, surface, sentText, toneCard, rawDraft, editedFrom)
 	return row
+}
+
+// ConnectorWaitResult maps a connector prepared-approval wait that finished without running Apply
+// into the model-facing ToolResult and reports whether an open write-policy batch should be
+// released (no confirmation card was shown) rather than discarded as user-declined.
+func ConnectorWaitResult(name, outcomeText, denied, unanswered string, err, callerErr error, offline bool) (proto.ToolResult, bool) {
+	if err != nil {
+		if callerErr != nil && errors.Is(err, callerErr) {
+			return proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
+				Outcome: proto.OutcomeWithdrawn, Nothing: name + " did not run",
+			}), 0), false
+		}
+		msg := strings.TrimSpace(outcomeText)
+		if msg == "" {
+			msg = fmt.Sprintf("%s did not run: could not request confirmation (%v). No confirmation card was shown.", name, err)
+		}
+		if offline {
+			return proto.ErrorResult(proto.ToolErrorUnavailable, msg, 0), true
+		}
+		return proto.TextResult(msg, true), true
+	}
+	if strings.HasPrefix(outcomeText, denied) {
+		return proto.ErrorResult(proto.ToolErrorDeclined, outcomeText, 0), false
+	}
+	return proto.ErrorResult(proto.ToolErrorUnanswered, cmp.Or(outcomeText, unanswered), 0), false
 }

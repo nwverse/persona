@@ -618,12 +618,13 @@ type PreparedAction struct {
 	input               json.RawMessage
 	approvedPayloadHash string
 
-	r       *Registry
-	through LetThrough
-	batch   *batchOwner
-	batchMu sync.Mutex
-	settled bool
-	applied atomic.Bool
+	r         *Registry
+	through   LetThrough
+	batch     *batchOwner
+	ownerOnly bool
+	batchMu   sync.Mutex
+	settled   bool
+	applied   atomic.Bool
 }
 
 // ConnectorID returns the owning connector's ID.
@@ -649,6 +650,11 @@ func (p *PreparedAction) ApprovedPayloadHash() string { return p.approvedPayload
 
 // ThroughSummary returns the gate summary recorded in the sent ledger on apply.
 func (p *PreparedAction) ThroughSummary() string { return p.through.Summary }
+
+// OwnerOnly reports whether the gate requires explicit owner confirmation on the
+// card (for example, a hub-guarded ledger write policy whose guard did not admit
+// the calling conversation).
+func (p *PreparedAction) OwnerOnly() bool { return p != nil && p.ownerOnly }
 
 // Detach releases any concurrent calls waiting on an open batch card while keeping the card
 // eligible to grant the batch once the owner later approves it.
@@ -676,6 +682,22 @@ func (p *PreparedAction) Discard() {
 	}
 	p.settled = true
 	p.r.batches.settle(p.batch.key, p.batch.grant, false, "", batchNow())
+}
+
+// Release clears any open batch without marking it user-declined when no
+// confirmation card could be shown, so waiting sibling calls re-evaluate
+// independently instead of inheriting a false decline.
+func (p *PreparedAction) Release() {
+	if p == nil || p.batch == nil {
+		return
+	}
+	p.batchMu.Lock()
+	defer p.batchMu.Unlock()
+	if p.settled {
+		return
+	}
+	p.settled = true
+	p.r.batches.release(p.batch.key, p.batch.grant)
 }
 
 // Apply re-verifies connector availability and gate policy, settles any batch, executes the action
@@ -887,6 +909,7 @@ func (r *Registry) PrepareCall(ctx context.Context, name string, args json.RawMe
 			r:                   r,
 			through:             plan.through,
 			batch:               plan.batch,
+			ownerOnly:           plan.ownerOnly,
 		}, nil
 	}
 	var done DoResult

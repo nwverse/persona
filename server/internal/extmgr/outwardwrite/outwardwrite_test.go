@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,6 +192,79 @@ func TestConnectorPrivacyTextMergesPreviewOnlyAndExpandedBodies(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := outwardwrite.ConnectorPrivacyText(tc.argsText, tc.preview); got != tc.want {
 				t.Fatalf("ConnectorPrivacyText(%q, %+v) = %q, want %q", tc.argsText, tc.preview, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) {
+	const (
+		tool       = "samplebook_rule_import"
+		denied     = "The user declined samplebook_rule_import."
+		unanswered = "Nobody answered the confirmation card on the phone (it was closed without a choice): samplebook_rule_import did not run."
+	)
+	for _, tc := range []struct {
+		name        string
+		outcomeText string
+		err         error
+		callerErr   error
+		offline     bool
+		wantKind    string
+		wantRelease bool
+		wantSubstr  string
+		forbidSub   string
+	}{
+		{
+			name:        "pre_card_error_never_reports_unanswered",
+			err:         errors.New("the operation was not applied: owner confirmation is required"),
+			wantKind:    "",
+			wantRelease: true,
+			wantSubstr:  "No confirmation card was shown.",
+			forbidSub:   "Nobody answered the confirmation card",
+		},
+		{
+			name:        "assistant_offline_reports_unavailable",
+			err:         errors.New("assistant offline"),
+			offline:     true,
+			wantKind:    proto.ToolErrorUnavailable,
+			wantRelease: true,
+			wantSubstr:  "No confirmation card was shown.",
+			forbidSub:   "Nobody answered the confirmation card",
+		},
+		{
+			name:        "caller_canceled_reports_withdrawn_unanswered",
+			err:         context.Canceled,
+			callerErr:   context.Canceled,
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstr:  "withdrawn before anyone answered it",
+		},
+		{
+			name:        "owner_declined_preserved",
+			outcomeText: denied + " Owner note: not now.",
+			wantKind:    proto.ToolErrorDeclined,
+			wantRelease: false,
+			wantSubstr:  denied,
+		},
+		{
+			name:        "legitimate_unanswered_preserved",
+			outcomeText: unanswered,
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstr:  "Nobody answered the confirmation card",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, release := outwardwrite.ConnectorWaitResult(tool, tc.outcomeText, denied, unanswered, tc.err, tc.callerErr, tc.offline)
+			if !res.IsError || res.ErrorKind != tc.wantKind || release != tc.wantRelease {
+				t.Fatalf("got (IsError=%v, Kind=%q, release=%v), want (true, %q, %v)", res.IsError, res.ErrorKind, release, tc.wantKind, tc.wantRelease)
+			}
+			text := res.Content[0].Text
+			if tc.wantSubstr != "" && !strings.Contains(text, tc.wantSubstr) {
+				t.Fatalf("text = %q, want substring %q", text, tc.wantSubstr)
+			}
+			if tc.forbidSub != "" && strings.Contains(text, tc.forbidSub) {
+				t.Fatalf("text = %q, must not contain %q", text, tc.forbidSub)
 			}
 		})
 	}
