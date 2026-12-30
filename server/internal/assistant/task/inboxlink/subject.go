@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
@@ -21,7 +20,7 @@ type Subject struct {
 	open, eligible, pinned          bool // pinned: the context is the newest mail's own text
 	hasMail, hasLark, hasConnector  bool
 	title, preview, body, context   string
-	newest                          string
+	current                         string   // the context without history, where that can be told apart
 	links                           []string // Links
 	thread                          string   // a connector's
 	group, groupThread              string   // the connector a grouped item is of, and its thread
@@ -33,14 +32,8 @@ type Subject struct {
 func SubjectOf(it *record.InboxItem) Subject {
 	s := Subject{id: it.ID, kind: it.Kind, source: it.Source, last: it.Last, at: it.UpdatedAt, open: it.Open(), eligible: it.TaskLinkEligible(),
 		pinned: it.BodyOf == it.Last && it.Last != "", hasMail: it.Mail != nil, hasLark: it.Lark != nil, hasConnector: it.Connector != nil,
-		title: it.Title, preview: it.Preview, body: it.Body, context: it.Context, links: Links(it),
+		title: it.Title, preview: it.Preview, body: it.Body, context: it.Context, current: currentContext(it), links: Links(it),
 		message: cmp.Or(it.Mail, &record.InboxMail{}).MessageID, thread: cmp.Or(it.Connector, &assistantwire.InboxConnector{}).Thread}
-	if s.hasLark || inboxview.LarkMentionSource(it.Source) {
-		s.newest = it.NewestText()
-		if s.newest == "" && it.Source != "larkcli" {
-			s.newest = currentMentionText(it)
-		}
-	}
 	if it.Group != nil {
 		s.group, s.groupThread = it.Group.Connector, it.Group.Thread
 	}
@@ -90,37 +83,40 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 	if s.source == "github" {
 		thread = s.thread
 	}
-	texts := s.texts()
-	if s.hasLark || inboxview.LarkMentionSource(s.source) {
-		texts = s.NewestTexts()
-	}
-	return taskapp.ExtractInboxTaskURLs(direct, s.message, texts, thread, githubOnly)
+	return taskapp.ExtractInboxTaskURLs(direct, s.message, []string{s.title, s.preview, s.body, s.current}, thread, githubOnly)
 }
 
-// Collection drops the event's full text after capture. A clipped preview can
-// still identify the final sender line in a saved conversation. Never search
-// older lines, even when an earlier message starts with the same preview.
-func currentMentionText(it *record.InboxItem) string {
-	if it.Sender == "" || utf8.RuneCountInString(it.Preview) != 200 {
-		return ""
+// currentContext drops a Lark chat's older messages from the context when it is certain where the newest one begins, and
+// is the whole context otherwise: a link sent twice is better than one lost. It keeps everything from that place on, so a
+// message with line breaks, or one quoting others, stays whole.
+func currentContext(it *record.InboxItem) string {
+	if it.Lark == nil && !inboxview.LarkMentionSource(it.Source) || it.Group != nil || len(it.MergedFrom) != 0 {
+		return it.Context // a group's or a merge's context holds several events
 	}
-	line := it.Context[strings.LastIndexByte(it.Context, '\n')+1:]
-	header, text, ok := strings.Cut(line, "）：") // i18n-ignore: connector timestamp delimiter
-	if !ok || !strings.HasPrefix(header, it.Sender) || !strings.Contains(header, "（") {
-		text, ok = strings.CutPrefix(line, it.Sender+": ")
+	if it.Source == "larkcli" {
+		_, current, ok := strings.Cut(it.Context, inboxread.LarkCurrentMessages)
+		if !ok {
+			return it.Context
+		}
+		current, _, _ = strings.Cut(current, inboxread.LarkBackground)
+		return current
 	}
-	if ok && strings.HasPrefix(text, it.Preview) {
-		return text
+	if it.Preview == "" {
+		return it.Context
 	}
-	return ""
+	// The preview is the start of the newest message's text, right after its sender and time.
+	context := "\n" + it.Context
+	at := max(strings.LastIndex(context, "）："+it.Preview), // i18n-ignore: connector timestamp delimiter
+		strings.LastIndex(context, "\n"+it.Sender+": "+it.Preview))
+	if at < 0 {
+		return it.Context
+	}
+	return context[at:]
 }
 
 // NewestTexts are the texts that tell what came last, without the older history a context may hold.
 func (s Subject) NewestTexts() []string {
 	texts := []string{s.title, s.preview, s.body}
-	if s.newest != "" {
-		texts = append(texts, s.newest)
-	}
 	switch {
 	case s.source == "larkcli":
 		_, current, ok := strings.Cut(s.context, inboxread.LarkCurrentMessages)

@@ -918,7 +918,11 @@ var rpcFailureKeys = map[string]string{
 	"t3code_send_now_unchecked": "rpc-errors.t3code_send_now_unchecked",
 	"t3code_send_now_access":    "rpc-errors.t3code_send_now_access",
 	// queued messages edited where no pane takes the keys: a Claude in its desktop app, a background one (#12789)
-	"queue_edit_unsupported": "rpc-errors.queue_edit_unsupported",
+	"queue_edit_unsupported":             "rpc-errors.queue_edit_unsupported",
+	"queue_reconciled":                   "rpc-errors.queue_reconciled",
+	"queue_text_ambiguous":               "rpc-errors.queue_text_ambiguous",
+	"queue_edit_in_doubt":                "rpc-errors.queue_edit_in_doubt",
+	"queue_attachment_identity_required": "rpc-errors.queue_attachment_identity_required",
 	// a new agent's worktree (#6115)
 	"not_a_repository":  "rpc-errors.not_a_repository",
 	"not_our_worktree":  "rpc-errors.not_our_worktree",
@@ -1139,7 +1143,7 @@ var notFoundKeys = map[string]string{
 	proto.NotFoundSessionUnreadable: "apierr-apierr.session_unreadable",
 }
 
-// bridgeReasonKeys word the refusals of the node's Orca chat bridge by their reason (node/orcabridge.go): Orca is not
+// bridgeReasonKeys word bridge refusals by reason, including T3 Code queue recovery. Orca is not
 // running, turned the request down, may or may not have done it, or no longer has the chat; a chat it closed takes no
 // mode change; a permission mode the chat's provider does not take, or that this Orca changes only in its own apps; an
 // Orca that cannot rename chats; a chat Orca can't open for that provider on the computer, its chat runtime not
@@ -1147,6 +1151,9 @@ var notFoundKeys = map[string]string{
 // orcaStartErr, #17684); a waiting message that cannot be changed any more, the queue being another than the app showed
 // or the message with the agent already (#41192).
 var bridgeReasonKeys = map[string]string{
+	"t3code_queue_recovery":           "rpc-errors.t3code_queue_recovery",
+	"t3code_queue_recovery_truncated": "rpc-errors.t3code_queue_recovery_truncated",
+
 	"orca_away":                 "rpc-errors.orca_away",
 	"orca_away_page":            "rpc-errors.orca_away_page", // an inline visual asked for meanwhile (#41194)
 	"orca_refused":              "rpc-errors.orca_refused",
@@ -1284,6 +1291,27 @@ func localizeFailure(body map[string]any, status int, err error, l i18n.Lang) {
 	}
 	key := rpcFailureKeys[code]
 	args := i18n.Args{"reason": original}
+	if code == "send_now_unrecognized" && body["reason"] == "codex_head_changed" {
+		key = "rpc-errors.codex_head_changed"
+	}
+	if code == "send_now_in_doubt" {
+		switch body["reason"] {
+		case "codex_queue_pending":
+			key = "rpc-errors.codex_queue_pending"
+		case "codex_queue_departed":
+			key = "rpc-errors.codex_queue_departed"
+		case "codex_queue_web":
+			key = "rpc-errors.codex_queue_web"
+		}
+	}
+	if code == "queue_edit_in_doubt" {
+		if pos, ok := body["position"].(string); ok && pos != "" {
+			args["position"] = pos
+			if _, ok := body["queue"]; !ok {
+				key = "rpc-errors.codex_move_in_doubt"
+			}
+		}
+	}
 	if code == proto.CodeNodeOutdated && body["reason"] == nodeproto.SessionClear {
 		if machine, _ := body["machine_name"].(string); machine != "" {
 			key, args["machine"] = "rpc-errors.session_clear_node_outdated", machine

@@ -130,6 +130,12 @@ are insufficient. Chat background history cannot supply a new event link; only t
 A cached older mail body is not reused for a newer mailbox event. A connector must publish the relevant event into the Inbox before matching can occur; source
 filtering is separate from task routing.
 
+When a Lark message's text links the task's pull request or issue, history before the newest message is left out if its
+start is certain, or if the built-in connector marked it as background. Otherwise the whole context counts, so an old
+link can still send the item. A mention that both Lark connectors report goes to one task once, by the evidence under
+"Duplicate group mentions from Lark connectors", even after its row was filed, renamed or hidden. Rows that match
+different tasks each go to their own.
+
 With forwarding enabled, a high-confidence match requires evidence from the task and a quote from the Inbox item.
 A lower-confidence match remains visible as a related task. The judgement belongs to that version of the event.
 

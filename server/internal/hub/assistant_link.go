@@ -239,8 +239,8 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 		if slices.Contains(storedTerminalTexts, pattern) {
 			relay = h.withoutTerminalControls(relay)
 		}
-		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
+		if receipt, ok := assistantwire.RecordingBodyIDReceipt(pattern); ok {
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(string(receipt.Kind), next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -420,13 +420,13 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				m.mu.Lock()
 				online, info, detail := m.online, m.info, m.err
 				m.mu.Unlock()
+				computer, browser, _ := h.extrasOf(m)
 				list = append(list, assistantwire.Device{ID: m.cfg.ID, Name: m.name(), Kind: m.kind(), SSHHost: m.cfg.SSHHost, Home: info.Home,
 					HomeReal: info.HomeReal, DataDir: info.DataDir, Online: online, Reachable: m.reachable(), Version: info.Version, StatusTimedOut: !online && proto.MachineStatusTimedOut(detail),
 					ModelConfiguration: info.ModelConfiguration, ClaudeVersion: info.ClaudeVersion, Engine: startEngine(info),
-					TaskInstructions:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions),
-					StartIdempotency:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
-					ScratchWorkspace:  info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace),
-					SpaceWorkspace:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
+					BrowserDesktop:   proto.MacBrowserDesktop(info.OS, browser, computer),
+					TaskInstructions: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TaskInstructions), StartIdempotency: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.StartIdempotency),
+					ScratchWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ScratchWorkspace), SpaceWorkspace: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.SpaceWorkspace),
 					ExternalInventory: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.ExternalLauncherInventory),
 					RepoAdapters:      online && info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.RepoAdapters),
 					TodoCreationID:    info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.TodoCreationID), BoundaryConstraints: info.Protocol > 0 && slices.Contains(info.Capabilities, nodeproto.BoundaryConstraints)})

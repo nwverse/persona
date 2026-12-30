@@ -19,10 +19,9 @@ type Forward struct {
 
 func (f Forward) Item() record.InboxItem { return f.snap }
 
-// Forwards matches each row independently under the item lock. The additional
-// permission check for competing rows runs on snapshots after releasing it.
-func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(Subject) bool, allowed func(string) bool) (out []Forward) {
-	var duplicates map[string]string
+// Forwards are the items pick accepts for a task: ones that may go to one, muted ones included, and that owner, the user, did
+// not write. pick knows the tasks; it runs while the items are held.
+func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward) {
 	l.book.Step(func(b *ledger.Step) {
 		var own []string
 		b.Kept(func(it *record.InboxItem) {
@@ -30,33 +29,72 @@ func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(S
 				own = append(own, it.AccountName)
 			}
 		})
-		mentions := map[string]*record.InboxItem{}
 		b.Kept(func(it *record.InboxItem) {
-			eligible := !it.VisibilityExcluded && (it.Open() || it.NowKey() == record.NowDoneMuted) &&
-				!it.ExternallyRouted() && !it.CommandFYI() && !source.OwnWriting(it, owner, own) && pick(SubjectOf(it))
-			if it.Kind == record.KindMention && inboxview.LarkMentionSource(it.Source) && (eligible || it.ForwardAttempted(attempts)) {
-				mentions[it.ID] = it
+			if it.Kind == "ci_failed" && strings.HasPrefix(it.Last, "pr-ci:") {
+				return // the PR status claim that filed it delivers it
 			}
-			if eligible {
-				out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
+			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
+				return
+			}
+			out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
+		})
+	})
+	return out
+}
+
+// OncePerMention leaves out a Lark mention that its other reader's row takes to the same task, or took there before, even
+// if that row may no longer go: a retry must keep its message id. task is where a picked item goes, tried whether an item
+// was sent to a task at a version, and allowed whether a picked item may go now; allowed runs with no lock held. While
+// the receipts are not known, no Lark mention goes.
+func (l *Linker) OncePerMention(picked []Forward, known bool, task func(item string) string, tried func(item, task, last string) bool, allowed func(item string) bool) []Forward {
+	mentions, rows := map[string]bool{}, map[string]*record.InboxItem{}
+	for _, f := range picked {
+		if f.snap.Kind == record.KindMention && inboxview.LarkMentionSource(f.snap.Source) {
+			mentions[f.snap.ID], rows[f.snap.ID] = true, &f.snap
+		}
+	}
+	if len(mentions) == 0 {
+		return picked
+	} else if !known {
+		return slices.DeleteFunc(slices.Clone(picked), func(f Forward) bool { return mentions[f.snap.ID] })
+	}
+	went := func(it *record.InboxItem, to string) bool {
+		return tried(it.ID, to, it.Last) || it.TodoForward != nil && it.TodoForward.TodoID == to && it.TodoForward.Last == it.Last
+	}
+	l.book.Step(func(b *ledger.Step) {
+		b.Kept(func(it *record.InboxItem) {
+			if it.Kind != record.KindMention || !inboxview.LarkMentionSource(it.Source) || mentions[it.ID] {
+				return
+			}
+			for id := range mentions {
+				if went(it, task(id)) {
+					snap := inboxread.Clone(*it)
+					rows[it.ID] = &snap
+					return
+				}
 			}
 		})
-		if len(mentions) > 1 {
-			duplicates = record.DuplicateForwards(mentions, attempts)
-		}
 	})
-	if len(duplicates) == 0 {
-		return out
-	}
-	skip := map[string]bool{}
-	for id, preferred := range duplicates {
-		if preferred != "" && allowed != nil && !allowed(preferred) {
-			skip[preferred] = true
-		} else {
-			skip[id] = true
+	copies := record.MentionCopies(rows)
+	return slices.DeleteFunc(slices.Clone(picked), func(f Forward) bool {
+		it, twin := &f.snap, rows[copies[f.snap.ID]]
+		if twin == nil {
+			return false
 		}
-	}
-	return slices.DeleteFunc(out, func(f Forward) bool { return skip[f.snap.ID] })
+		to, cli := task(it.ID), it.Source == "larkcli"
+		if mine, theirs := went(it, to), went(twin, to); mine || theirs {
+			return theirs && (!mine || !cli) // both were sent before they were known as one: one of them retries
+		}
+		if !mentions[twin.ID] || task(twin.ID) != to {
+			return false
+		}
+		// Neither went yet. An open row reaches the Agent, a muted one its supervisor alone; then the companion's goes.
+		first := !cli
+		if it.Open() != twin.Open() {
+			first = it.Open()
+		}
+		return !first && allowed(twin.ID)
+	})
 }
 
 // Stands says whether the item is still what was picked. A muted one goes only to a task that waits for it.

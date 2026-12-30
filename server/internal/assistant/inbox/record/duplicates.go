@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/connector"
 )
 
 // DuplicateIndex says which rows of one list another row supersedes, and which row stands for them. The matching is
@@ -22,10 +23,6 @@ func (d DuplicateIndex) Linked(id string) bool {
 // BuildDuplicateIndex projects the items of one list window into the deduplication index. The show predicate is the
 // same done-window test the list uses, so a row outside the window never dedupes a visible one.
 func BuildDuplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time, cut inboxview.DoneCut) DuplicateIndex {
-	return duplicateIndex(items, all, cutoff, cut, nil)
-}
-
-func duplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time, cut inboxview.DoneCut, attempted func(*InboxItem) bool) DuplicateIndex {
 	found := inboxview.FindLarkDuplicates(items, all, func(it *InboxItem) (inboxview.LarkDuplicateCandidate, bool) {
 		// FindLarkDuplicates applies the source-family filter itself; here only the kind, the window and connector shape gate.
 		if it.Kind != KindMention || it.Connector == nil ||
@@ -33,7 +30,7 @@ func duplicateIndex(items map[string]*InboxItem, all bool, cutoff time.Time, cut
 			return inboxview.LarkDuplicateCandidate{}, false
 		}
 		keepOwn := it.Follow != nil ||
-			it.Handling != nil || it.Agent != nil && (attempted == nil || !attempted(it)) || it.Suggestion != nil || it.Parent != nil ||
+			it.Handling != nil || it.Agent != nil || it.Suggestion != nil || it.Parent != nil ||
 			len(it.Handoffs) != 0 || len(it.MergedFrom) != 0 || it.FolderBy == PathByUser || it.TitleBy == TitleByUser
 		return inboxview.NewLarkDuplicateCandidate(
 			it.ID, it.Source, it.Kind, it.Title, it.Sender, it.Last, it.Preview, it.Context,
@@ -58,31 +55,28 @@ func ApplyDuplicateLink(it *InboxItem, idx DuplicateIndex) {
 	it.Related = append(it.Related, InboxRelated{ID: ref.ID(), Title: ref.Title(), Source: ref.Source()})
 }
 
-// ForwardAttempted ties a receipt or retry to this exact version of the row.
-func (it *InboxItem) ForwardAttempted(attempts map[[2]string]bool) bool {
-	return attempts[[2]string{it.ID, it.Last}] || it.TodoForward != nil && it.TodoForward.Last == it.Last
-}
-
-// DuplicateForwards maps a redundant row to the candidate that would replace
-// it. An empty replacement means the peer already owns this delivery, even
-// if that peer is no longer eligible. A retry must use its original ID.
-func DuplicateForwards(mentions map[string]*InboxItem, attempts map[[2]string]bool) map[string]string {
-	// Forwarded creates an Agent link. Ignore that presentation-only reason
-	// to keep both rows visible when checking an already attempted mention.
-	attempted := func(it *InboxItem) bool { return it.ForwardAttempted(attempts) }
-	idx := duplicateIndex(mentions, true, time.Time{}, inboxview.DoneCut{}, attempted)
-	duplicates := map[string]string{}
-	for id, it := range mentions {
-		if peer, ok := idx.found.Related(id); ok {
-			switch {
-			case attempted(mentions[peer.ID()]):
-				duplicates[id] = ""
-			case attempted(it):
-				duplicates[peer.ID()] = ""
-			default:
-				duplicates[peer.ID()] = id
+// MentionCopies pairs the rows that hold the same latest Lark mention, each with the other, by the evidence the list
+// pairs them with. What only decides whether the list shows both rows (a folder, a name the user gave, separate work, the
+// reply route) does not make them two messages.
+func MentionCopies(items map[string]*InboxItem) map[string]string {
+	found := inboxview.FindLarkDuplicates(items, true, func(it *InboxItem) (inboxview.LarkDuplicateCandidate, bool) {
+		if it.Kind != KindMention || it.Connector == nil {
+			return inboxview.LarkDuplicateCandidate{}, false
+		}
+		title := it.Title
+		for _, tag := range it.Connector.Tags {
+			if it.TitleBy == TitleByUser && tag.Key == connector.TagChat {
+				title = tag.Name // the chat's own name
 			}
 		}
+		return inboxview.NewLarkDuplicateCandidate(it.ID, it.Source, it.Kind, title, it.Sender, it.Last, it.Preview, it.Context,
+			it.UpdatedAt, it.Connector.Tags, true, false, true, false), true
+	})
+	copies := map[string]string{}
+	for id := range items {
+		if cli, ok := found.Related(id); ok {
+			copies[id], copies[cli.ID()] = cli.ID(), id
+		}
 	}
-	return duplicates
+	return copies
 }

@@ -35,7 +35,7 @@ const owners: readonly [tab: Tab, route: SettingsV2Route, anchors: readonly stri
     "agents", "wait-until", "inbox-todo-forward", "advanced-automation", "main-supervises", "auto-supervision-mode", "supervision-triage",
     "supervision-digest", "delivery-gate", "orchestration-policy", "prompt-runtime-slim", "prompt-context-dedup", "prompt-worker-slim", "schedule-conclusion-relay", "schedule-launcher-fallback",
     "claude-interactive", "main-auto-rotate", "auto-fresh-segment", "triage", "triage-decide",
-    "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-reply-reminder",
+    "triage-auto-continue", "triage-wake", "triage-tool-loop", "triage-closeout", "triage-closeout-ask", "triage-transient-retry", "triage-reply-reminder",
     // Landing guards sit on their own line a few stable lines below the prompt/schedule line
     // where upstream keeps appending anchors, so those appends merge without touching this block.
     "accept-goal-landing-check", "accept-unlanded-followup", "handoff-requires-structure",
@@ -149,6 +149,7 @@ describe("Settings v2 search destinations", () => {
     const extraOwners: Record<string, SettingsV2Route["category"]> = {
       // AppearanceCustomization + AppearancePage (and its Show in sidebar & More group)
       "ui-customization": "appearance", "safe-ui-escape": "appearance", "scroll-mode": "appearance", "sidebar-visibility": "appearance",
+      "keep-panel-composer-open": "appearance",
       "interface-layout": "interface-layout",
       // MemoryPage, RepositoriesPage, SkillsPage, AutomationPage (Admission subpage)
       knows: "memory", repositories: "repositories", "main-tool-surface": "skills", "tools-mcp": "skills", "cli-skills": "skills", "saved-prompts": "skills", admission: "automation", "admission-global": "automation", "admission-per-machine": "automation",

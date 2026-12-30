@@ -7,13 +7,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Whether dispatched Agents leave the owner's list is the owner's to decide: whatever the assistant may do by itself, it
 // asks first, for on and for off, alone or as a batch, and nothing changes before the answer.
 func TestTheAssistantAsksBeforeItHidesDispatchedAgents(t *testing.T) {
-	for _, policy := range []string{settings.OrchestrationGuided, settings.OrchestrationAutonomous} {
+	for _, policy := range []string{permissions.OrchestrationGuided, permissions.OrchestrationAutonomous} {
 		for _, reversible := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, reversible settings by itself: %v", policy, reversible), func(t *testing.T) {
 				ctx, store := t.Context(), newDurableBatchMemStore()
@@ -23,15 +24,16 @@ func TestTheAssistantAsksBeforeItHidesDispatchedAgents(t *testing.T) {
 				hub := newBatchTestHub("en", reversible, assistant.Device{ID: "server", Name: "Dev Host", Online: true, Reachable: true})
 				hub.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "main-sess", Assistant: true}}
 				s := newBatchService(t, hub, store)
-				stored := func() (on bool) {
+				stored := func() bool {
 					t.Helper()
+					on := true
 					if _, err := store.Setting(ctx, settings.HideDispatchedAgentsKey, &on); err != nil {
 						t.Fatal(err)
 					}
 					return on
 				}
-				now := false
-				for _, step := range []struct{ to, yes, batch bool }{{true, false, false}, {true, true, true}, {false, false, true}, {false, true, false}} {
+				now := true
+				for _, step := range []struct{ to, yes, batch bool }{{false, false, false}, {false, true, true}, {true, false, true}, {true, true, false}} {
 					args := map[string]any{"action": "set", "key": settings.HideDispatchedAgentsKey, "value": step.to}
 					if step.batch {
 						args = map[string]any{"action": "batch", "changes": []any{args}}

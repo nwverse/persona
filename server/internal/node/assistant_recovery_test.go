@@ -383,7 +383,7 @@ func TestCLIFixtureIdleWaitsOutTheModelSwitch(t *testing.T) {
 	if f.turnOver(id) {
 		t.Fatal("the registered replacement, not yet busy, ended a turn its recovery still holds")
 	}
-	if sessions := n.assistantSessions(); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
+	if sessions := n.assistantSessionsIn(nil); len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		t.Fatalf("the node publishes the model switch as %+v, want working", sessions)
 	}
 	n.mu.Lock()
@@ -502,7 +502,7 @@ func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("recovery did not reach the process replacement gap")
 	}
-	sessions := n.assistantSessions()
+	sessions := n.assistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].SessionID != id || sessions[0].Status != proto.StatusWorking {
 		close(release)
 		<-returned
@@ -511,7 +511,7 @@ func TestAssistantRecoveryKeepsSessionWorkingBetweenProcesses(t *testing.T) {
 	n.mu.Lock()
 	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: id, Agent: "claude", Launcher: "claude"}, agentexec.ProcessRun{}, modelExecution{Model: "fallback-model"}))
 	n.mu.Unlock()
-	sessions = n.assistantSessions()
+	sessions = n.assistantSessionsIn(nil)
 	if len(sessions) != 1 || sessions[0].Status != proto.StatusWorking {
 		close(release)
 		<-returned
@@ -550,18 +550,6 @@ func TestAssistantRecoveryIgnoresAReplacedProcessCleanup(t *testing.T) {
 	n.clearAssistantRecovery(current, true)
 	if n.recoveryReg().Lookup(id) != nil {
 		t.Fatal("the current process did not clear its completed recovery")
-	}
-}
-
-func TestAssistantInterruptCancelsRecovery(t *testing.T) {
-	n := assistantNode(t)
-	const id = "11111111-2222-3333-4444-555555555555"
-	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {running: true}})
-	if err := n.assistantInterrupt(id); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := n.recoveryReg().Get(id); ok {
-		t.Fatal("an explicit Stop left a recovery able to restart the conversation")
 	}
 }
 
@@ -910,7 +898,7 @@ func TestTaskExecutionEachTurnCanRetryWithoutModelFallback(t *testing.T) {
 		if recovery != nil {
 			t.Errorf("turn %d left its exhausted recovery on the idle process", turn)
 		}
-		rows := f.n.assistantSessions()
+		rows := f.n.assistantSessionsIn(nil)
 		if len(rows) != 1 || rows[0].SessionID != id || rows[0].TurnErrorKind != proto.TurnErrorUser || !strings.Contains(rows[0].TurnError, "503") {
 			t.Fatalf("turn %d exposed a failure for generic continuation: %+v", turn, rows)
 		}
@@ -1121,20 +1109,20 @@ func TestAssistantFallbackMarksTheResolvedDefaultUsed(t *testing.T) {
 func TestAssistantInterruptCancelsBeforeWaiting(t *testing.T) {
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
+	n.state.put(id, sessionState{RuntimeAssistant: true})
 	n.recoveryReg().Replace(map[string]*assistantTurnRecovery{id: {running: true}})
 	unlock := n.execution().Writes().Take(id) // another send holds the conversation
-	done := make(chan struct{})
-	go func() {
-		_ = n.assistantInterrupt(id)
-		close(done)
-	}()
+	done := make(chan error, 1)
+	go func() { done <- interruptAssistantEntry(n, id) }()
 	waitWithin(t, time.Second, "Stop cancels the recovery before the send lock is released", func() bool {
 		n.mu.Lock()
 		defer n.mu.Unlock()
 		return n.recoveryReg().Lookup(id) == nil
 	})
 	unlock()
-	<-done
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 // A turn's first failure while the connection hands over is carried to the next one, not published as final (#3495).

@@ -1,6 +1,7 @@
 package inboxlink
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -58,7 +59,7 @@ func TestForwardsSkipsWhatTheOwnerWrote(t *testing.T) {
 		b.Publish(it.ID, it)
 	}
 	got := map[string]bool{}
-	for _, f := range NewLinker(b).Forwards("Alice", nil, func(Subject) bool { return true }, nil) {
+	for _, f := range NewLinker(b).Forwards("Alice", func(Subject) bool { return true }) {
 		got[f.Item().ID] = true
 	}
 	if len(got) != 1 || !got["ext:mr881-ci"] {
@@ -66,149 +67,167 @@ func TestForwardsSkipsWhatTheOwnerWrote(t *testing.T) {
 	}
 }
 
-func forwardMentionPair() (*record.InboxItem, *record.InboxItem) {
+// A CI failure filed from a pull request's status is delivered by the claim on that status. Forwarding it as well would
+// tell the Agent twice; a connector's own notification still goes.
+func TestForwardsLeaveClaimedCIFailures(t *testing.T) {
+	book := ledger.New(nil, nil, nil, nil, nil, nil, nil)
+	for _, it := range []*record.InboxItem{
+		{ID: "claimed", Kind: "ci_failed", Last: "pr-ci:1"},
+		{ID: "notified", Kind: "ci_failed", Last: "2026-01-02T03:04:05Z"},
+	} {
+		book.Publish(it.ID, it)
+	}
+	got := NewLinker(book).Forwards("", func(Subject) bool { return true })
+	if len(got) != 1 || got[0].Item().ID != "notified" {
+		t.Fatalf("%d items go to the task, want the connector's notification alone", len(got))
+	}
+}
+
+const forwardPR = "https://github.com/example/repo/pull/321"
+
+// forwardMentionPair is one mention as larkcli and its companion connector report it.
+func forwardMentionPair() (cli, other *record.InboxItem) {
 	at := time.Unix(1800000000, 0).UTC()
 	const body = "Please review the latest report before release."
-	makeItem := func(source string) *record.InboxItem {
+	row := func(source string) *record.InboxItem {
 		return &record.InboxItem{
 			ID: source, Source: source, Kind: record.KindMention, Title: "Group", Sender: "Sender",
-			Last: source + "-cursor", Preview: body, Context: body, UpdatedAt: at,
+			Last: source + "-cursor", Preview: body, Context: body, Body: forwardPR, UpdatedAt: at,
 			Connector: &assistantwire.InboxConnector{CanReply: true, Tags: []connector.Tag{
 				{Key: connector.TagChat, Value: "chat-id", Name: "Group"},
 				{Key: connector.TagSender, Value: "sender-id", Name: "Sender"},
 			}},
 		}
 	}
-	cli, other := makeItem("larkcli"), makeItem("larkx")
+	cli, other = row("larkcli"), row("larkx")
 	cli.Context = inboxread.LarkCurrentMessages + "[" + at.Format(time.RFC3339) + "] Sender（@了我）: " + body // i18n-ignore: source marker
 	return cli, other
 }
 
-func TestForwardMentionPairKeepsAttemptedRow(t *testing.T) {
-	cli, other := forwardMentionPair()
+// forwardedOnce are the rows a pass sends, each with its task. tried holds item, task and version of earlier sends.
+func forwardedOnce(tried map[[3]string]bool, denied string, rows ...*record.InboxItem) map[string]string {
+	idx := NewForwardIndex()
+	idx.Add(ForwardTask{id: "task", prURL: forwardPR}, nil, nil)
+	idx.Add(ForwardTask{id: "second", prURL: forwardPR + "0"}, nil, nil)
 	b := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
-	attempts := map[[2]string]bool{}
-	check := func(want ...string) {
-		t.Helper()
-		var got []string
-		for _, f := range NewLinker(b).Forwards("", attempts, func(Subject) bool { return true }, nil) {
-			got = append(got, f.Item().ID)
-		}
-		slices.Sort(got)
-		if !slices.Equal(got, want) {
-			t.Fatalf("picked %v, want %v", got, want)
-		}
+	for _, it := range rows {
+		b.Publish(it.ID, it)
 	}
-	b.Publish(cli.ID, cli)
-	check(cli.ID)
-	b.Publish(other.ID, other)
-	check(other.ID)
-	attempts[[2]string{cli.ID, cli.Last}] = true
-	check(cli.ID)
-	clear(attempts)
-	cli.Agent = &record.InboxAgent{}
-	cli.TodoForward = &record.InboxTodoForward{Last: cli.Last, Status: "failed"}
-	check(cli.ID)
-	cli.Agent, cli.TodoForward = nil, nil
-	other.UpdatedAt = cli.UpdatedAt.Add(time.Minute)
-	check(cli.ID, other.ID)
+	l, to, got := NewLinker(b), map[string]string{}, map[string]string{}
+	picked := l.Forwards("", func(s Subject) bool {
+		m, ok := idx.MatchForward(s, nil)
+		to[s.ID()] = m.TaskID()
+		return ok
+	})
+	for _, f := range l.OncePerMention(picked, denied != "unread receipts", func(id string) string { return to[id] }, func(item, task, last string) bool {
+		return tried[[3]string{item, task, last}]
+	}, func(id string) bool { return id != denied }) {
+		got[f.Item().ID] = to[f.Item().ID]
+	}
+	return got
 }
 
-func TestForwardMentionPairEligibility(t *testing.T) {
-	const pr = "https://github.com/example/repo/pull/321"
-	idx := NewForwardIndex()
-	idx.Add(ForwardTask{id: "task", prURL: pr}, nil, nil)
-	for _, mode := range []string{"done", "hidden", "routed", "self", "cliURL", "cliBody", "xURL", "xBody", "permission", "hiddenAfterAttempt", "pendingCLI"} {
-		t.Run(mode, func(t *testing.T) {
+// One mention goes to one task once, whichever row went first and whatever became of that row since.
+func TestForwardMentionOncePerTask(t *testing.T) {
+	file := func(it *record.InboxItem) { folder := "Filed"; it.ApplyUserPath(&folder) }
+	const cliOnly, otherOnly = "larkcli", "larkx"
+	for _, tc := range []struct {
+		name   string
+		change func(cli, other *record.InboxItem)
+		tried  string // the row an earlier pass sent to the task
+		denied string
+		want   []string
+	}{
+		{name: "both new", want: []string{otherOnly}},
+		{name: "cli sent", tried: cliOnly, want: []string{cliOnly}},
+		{name: "cli sent then filed", tried: cliOnly, change: func(cli, _ *record.InboxItem) { file(cli) }, want: []string{cliOnly}},
+		{name: "companion sent and cli filed", tried: otherOnly, change: func(cli, _ *record.InboxItem) { file(cli) }, want: []string{otherOnly}},
+		{name: "cli filed first", change: func(cli, _ *record.InboxItem) { file(cli) }, want: []string{otherOnly}},
+		{name: "cli sent then renamed", tried: cliOnly, change: func(cli, _ *record.InboxItem) {
+			cli.Title, cli.TitleBy = "My name", record.TitleByUser
+		}, want: []string{cliOnly}},
+		{name: "failed attempt", change: func(cli, _ *record.InboxItem) {
+			cli.Agent, cli.TodoForward = &record.InboxAgent{}, &record.InboxTodoForward{TodoID: "task", Last: cli.Last, Status: "failed"}
+		}, want: []string{cliOnly}},
+		{name: "companion sent then hidden", tried: otherOnly, change: func(_, other *record.InboxItem) { other.VisibilityExcluded = true }},
+		{name: "cli sent and no longer matching", tried: cliOnly, change: func(cli, _ *record.InboxItem) { cli.Body = "" }},
+		{name: "companion done", change: func(_, other *record.InboxItem) { other.DoneAt, other.DoneBy = &other.UpdatedAt, "user" }, want: []string{cliOnly}},
+		{name: "companion hidden", change: func(_, other *record.InboxItem) { other.VisibilityExcluded = true }, want: []string{cliOnly}},
+		{name: "companion routed", change: func(_, other *record.InboxItem) { other.ExternalRouteOf = other.Last }, want: []string{cliOnly}},
+		{name: "companion self", change: func(_, other *record.InboxItem) {
+			other.Connector.Tags = append(other.Connector.Tags, connector.Tag{Key: "self", Value: "true"})
+		}, want: []string{cliOnly}},
+		{name: "only cli matches", change: func(_, other *record.InboxItem) { other.Body = "" }, want: []string{cliOnly}},
+		{name: "only companion matches", change: func(cli, _ *record.InboxItem) { cli.Body = "" }, want: []string{otherOnly}},
+		{name: "companion denied", denied: otherOnly, want: []string{cliOnly, otherOnly}}, // its own check stops it later
+		{name: "receipts unread", denied: "unread receipts"},
+		{name: "another minute", change: func(_, other *record.InboxItem) { other.UpdatedAt = other.UpdatedAt.Add(time.Minute) }, want: []string{cliOnly, otherOnly}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			cli, other := forwardMentionPair()
-			attempts := map[[2]string]bool{}
-			want := cli.ID
-			switch mode {
-			case "cliURL":
-				cli.Connector.URL = pr
-			case "cliBody":
-				cli.Body = pr
-			case "xURL":
-				other.Connector.URL, want = pr, other.ID
-			case "xBody":
-				other.Body, want = pr, other.ID
-			default:
-				cli.Body, other.Body = pr, pr
-				switch mode {
-				case "done":
-					other.DoneAt, other.DoneBy = &other.UpdatedAt, "user"
-				case "hidden":
-					other.VisibilityExcluded = true
-				case "routed":
-					other.ExternalRouteOf = other.Last
-				case "self":
-					other.Connector.Tags = append(other.Connector.Tags, connector.Tag{Key: "self", Value: "true"})
-				case "hiddenAfterAttempt":
-					other.VisibilityExcluded = true
-					other.TodoForward = &record.InboxTodoForward{Last: other.Last, Status: "forwarded"}
-					want = ""
-				case "pendingCLI":
-					attempts[[2]string{cli.ID, cli.Last}] = true
-					cli.Body, want = "", ""
-				}
+			if tc.change != nil {
+				tc.change(cli, other)
 			}
-			b := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
-			b.Publish(cli.ID, cli)
-			b.Publish(other.ID, other)
-			got := NewLinker(b).Forwards("", attempts, func(s Subject) bool {
-				m, ok := idx.MatchForward(s, nil)
-				return ok && m.TaskID() == "task"
-			}, func(id string) bool { return mode != "permission" || id != other.ID })
-			if want == "" && len(got) == 0 {
-				return
+			tried := map[[3]string]bool{}
+			if tc.tried != "" {
+				tried[[3]string{tc.tried, "task", tc.tried + "-cursor"}] = true
 			}
-			if len(got) != 1 || got[0].Item().ID != want {
-				t.Fatalf("picked %d rows, want only %q", len(got), want)
+			if got := slices.Sorted(maps.Keys(forwardedOnce(tried, tc.denied, cli, other))); !slices.Equal(got, tc.want) {
+				t.Fatalf("sent %v, want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestForwardFullCurrentMention(t *testing.T) {
-	const pr = "https://github.com/example/repo/pull/321"
-	idx := NewForwardIndex()
-	idx.Add(ForwardTask{id: "task", prURL: pr}, nil, nil)
-	for _, mode := range []string{"xLong", "ordinary", "topic", "quote", "forward", "legacyBlock", "history", "oldQuote", "stale", "collected"} {
-		t.Run(mode, func(t *testing.T) {
-			_, it := forwardMentionPair()
-			it.Preview = strings.Repeat("x", 200)
-			current := it.Preview + "x " + pr
-			it.Context = "Sender: " + current
-			want := true
-			switch mode {
-			case "xLong":
-				// Only the final sender line is available on an older row.
-			case "collected":
-				it.Preview = strings.Repeat("界", 200) // i18n-ignore: multibyte preview
+// Two rows of one mention that match different tasks each go to their own.
+func TestForwardMentionEachTask(t *testing.T) {
+	for _, tried := range []map[[3]string]bool{nil, {{"larkcli", "task", "larkcli-cursor"}: true}} {
+		cli, other := forwardMentionPair()
+		other.Body = forwardPR + "0"
+		want := map[string]string{"larkcli": "task", "larkx": "second"}
+		if got := forwardedOnce(tried, "", cli, other); !maps.Equal(got, want) {
+			t.Fatalf("sent %v, want %v", got, want)
+		}
+	}
+}
 
-				it.Context = "Sender（12:00）：" + it.Preview + " " + pr // i18n-ignore: source line
-			case "history", "oldQuote", "stale":
-				it.Context += "\nSender: " + it.Preview + " new request"
-				if mode == "oldQuote" {
-					it.KeepNewestText(it.Preview+" new request", true)
-				}
-				if mode == "stale" {
-					it.KeepNewestText(current, true)
-					it.Last = "next"
-				}
-				want = false
-			default:
-				it.KeepNewestText(mode+" "+current, true)
-				it.Context = "Earlier topic: " + pr
-				if mode == "topic" {
-					it.Connector.Thread = "group:topic"
-				}
-				if mode == "legacyBlock" {
-					it.Source, it.Lark = "connector", &assistantwire.InboxLark{}
-				}
+// Only a certain start of the newest message drops the history before it. Without one the whole context counts.
+func TestForwardCurrentMention(t *testing.T) {
+	x := strings.Repeat("x", 200)
+	const header = "Sender（12:00）："                     // i18n-ignore: connector timestamp
+	old := "Other（11:00）：" + x + " " + forwardPR + "\n" // i18n-ignore: connector timestamp
+	for _, tc := range []struct {
+		name, history, header, body string
+		change                      func(*record.InboxItem)
+		want                        bool
+	}{
+		{name: "one line", header: header, body: x + " " + forwardPR, want: true},
+		{name: "link after a break", header: header, body: x + "\nSee " + forwardPR, want: true},
+		{name: "break within the preview", header: header, body: "See below\n" + x + " " + forwardPR, want: true},
+		{name: "break after the link", header: header, body: x + " " + forwardPR + "\nThanks", want: true},
+		{name: "multibyte", header: header, body: strings.Repeat("界", 200) + "\n" + forwardPR, want: true}, // i18n-ignore: multibyte preview
+		{name: "cleaned sender", header: "Sender Team（12:00）：", body: x + "\n" + forwardPR, want: true, // i18n-ignore: connector timestamp
+			change: func(it *record.InboxItem) { it.Sender = "Sender:Team" }},
+		{name: "marked sender", header: "Sender（@了我）（12:00）：", body: x + "\n" + forwardPR, want: true},        // i18n-ignore: connector marks
+		{name: "topic", header: "最新消息：\n" + header, body: x + "\n" + forwardPR, want: true},                   // i18n-ignore: connector heading
+		{name: "quotes another message", header: header, body: x + "\nOther（11:00）：" + forwardPR, want: true}, // i18n-ignore: connector timestamp
+		{name: "unknown header", header: "Sender (12:00): ", body: x + "\n" + forwardPR, want: true},
+		{name: "unknown header with only old link", history: "Other (11:00): " + forwardPR + "\n", header: "Sender (12:00): ", body: x, want: true},
+		{name: "merged", history: old, header: header, body: x, want: true, change: func(it *record.InboxItem) { it.MergedFrom = make([]assistantwire.InboxMergeRef, 1) }},
+		{name: "old link", history: old, header: header, body: x + "\nfresh"},
+		{name: "old link of the same sender", history: header + x + " " + forwardPR + "\n", header: header, body: x + " fresh"},
+		{name: "whole preview", history: old, header: header, body: x},
+		{name: "short", history: old, header: header, body: "Done"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, it := forwardMentionPair()
+			it.Body, it.Preview = "", string([]rune(tc.body)[:min(200, len([]rune(tc.body)))])
+			it.Context = tc.history + tc.header + tc.body
+			if tc.change != nil {
+				tc.change(it)
 			}
-			if m, ok := idx.Match(SubjectOf(it), nil); ok != want || ok && m.TaskID() != "task" {
-				t.Fatalf("match = %+v, ok = %t, want %t", m, ok, want)
+			if got := forwardedOnce(nil, "", it); (len(got) == 1) != tc.want {
+				t.Fatalf("sent %v, want %t", got, tc.want)
 			}
 		})
 	}
