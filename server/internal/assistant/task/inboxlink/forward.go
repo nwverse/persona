@@ -29,6 +29,9 @@ func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward)
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
+			if filedCI(it) {
+				return // the PR status claim that filed it delivers it
+			}
 			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
 				return
 			}

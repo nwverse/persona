@@ -4,210 +4,192 @@ import (
 	"context"
 	"errors"
 	"maps"
-	"sort"
+	"slices"
 	"sync"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
 const (
-	ForwardLedgerKey = "inbox.todo_forward.ledger"
-	ForwardIntentKey = "inbox.todo_forward.pending"
-	receiptLimit     = 2000
+	// ReceiptsKey is the setting the receipts are stored under.
+	ReceiptsKey = "inbox.todo_forward.ledger"
+	receiptsCap = 2000
 )
 
-type ForwardStore interface {
-	Setting(context.Context, string, any) (bool, error)
-	PutSetting(context.Context, string, any) error
+// Receipt is the record of one item forwarded to one task.
+type Receipt interface {
+	// Receipt gives its key, the item's version, how the sending ended and when. Settled: it was delivered. Unsure: the
+	// computer's answer left it open, so a later pass asks again with the same message id.
+	Receipt() (key, last string, settled, unsure bool, at time.Time)
 }
 
-type ForwardRecord = assistantwire.InboxForwardReceipt
-
-// ForwardLedger serializes changes to two settings. The bounded receipt history
-// can be pruned. An outstanding intent must survive until the receipt commits.
-// A claim covers the whole item so changing the owning task cannot race a send.
-type ForwardLedger struct {
-	writes            sync.Mutex
-	mu                sync.Mutex
-	receipts, pending map[string]ForwardRecord
-	active            map[string]bool
+// ReceiptStore keeps the receipts; nil keeps them in memory alone.
+type ReceiptStore interface {
+	Setting(ctx context.Context, key string, out any) (bool, error)
+	PutSetting(ctx context.Context, key string, v any) error
 }
 
-func ForwardKey(item, task string) string { return item + "\n" + task }
+// Receipts deduplicates the forwards. A forward is claimed before it is sent, and its receipt is stored before it counts.
+// The zero value is ready; the first claim reads what is stored.
+type Receipts[T Receipt] struct {
+	storeMu  sync.Mutex // serializes loading and saving; taken before mu
+	mu       sync.Mutex
+	loaded   bool
+	kept     map[string]T
+	pending  map[string]T // unsure ones
+	inFlight map[string]bool
+}
 
-func (b *ForwardLedger) Load(ctx context.Context, st ForwardStore) error {
-	b.mu.Lock()
-	loaded := b.receipts != nil
-	b.mu.Unlock()
-	if loaded {
+func (r *Receipts[T]) ready() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.loaded
+}
+
+// Load reads the stored receipts once. A failed read leaves them unread: an empty set must never replace what is stored.
+func (r *Receipts[T]) Load(ctx context.Context, st ReceiptStore) error {
+	return r.load(ctx, st, false)
+}
+
+func (r *Receipts[T]) load(ctx context.Context, st ReceiptStore, intents bool) error {
+	if r.ready() {
 		return nil
 	}
-	b.writes.Lock()
-	defer b.writes.Unlock()
-	if b.receipts != nil {
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	if r.ready() {
 		return nil
 	}
-	var history, pending map[string]ForwardRecord
+	var stored, pending map[string]T
 	if st != nil {
-		if _, err := st.Setting(ctx, ForwardLedgerKey, &history); err != nil {
+		if _, err := st.Setting(ctx, ReceiptsKey, &stored); err != nil {
 			return err
 		}
-		if _, err := st.Setting(ctx, ForwardIntentKey, &pending); err != nil {
-			return err
+		if intents {
+			if _, err := st.Setting(ctx, ForwardIntentKey, &pending); err != nil {
+				return err
+			}
 		}
 	}
-	if history == nil {
-		history = make(map[string]ForwardRecord)
-	}
-	if pending == nil {
-		pending = make(map[string]ForwardRecord)
-	}
-	for key, r := range history {
-		intent, ok := pending[key]
-		if ok && Terminal(r.Status) && intent.Last == r.Last {
-			delete(pending, key)
-		} else if !ok && r.Status == "uncertain" {
-			// Older versions kept ambiguous sends in the receipt history alone.
-			pending[key] = r
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.kept = map[string]T{}
+	maps.Copy(r.kept, stored)
+	for key, rec := range r.kept {
+		if _, _, _, unsure, _ := rec.Receipt(); unsure {
+			r.pend(key, rec)
 		}
 	}
-	b.mu.Lock()
-	b.receipts, b.pending, b.active = history, pending, make(map[string]bool)
-	b.mu.Unlock()
+	// A crash may leave a preparation behind after its receipt was committed.
+	for key, intent := range pending {
+		if rec, ok := r.kept[key]; ok {
+			_, last, settled, _, _ := rec.Receipt()
+			if _, version, _, _, _ := intent.Receipt(); settled && version == last {
+				continue
+			}
+		}
+		r.pend(key, intent)
+	}
+	r.loaded = true
 	return nil
 }
 
-func Terminal(status string) bool {
-	switch status {
-	case "forwarded", "queued", "resumed", "fallback":
-		return true
-	}
-	return false
-}
-
-func (b *ForwardLedger) Claim(ctx context.Context, st ForwardStore, item, task, last string) (bool, *ForwardRecord, error) {
-	if err := b.Load(ctx, st); err != nil {
+// Claim takes the forward of key at the item's version last, unless it was delivered or is being sent. pending is the
+// receipt of an earlier try whose outcome is not known.
+func (r *Receipts[T]) Claim(ctx context.Context, st ReceiptStore, key, last string) (claimed bool, pending *T, err error) {
+	if err := r.Load(ctx, st); err != nil {
 		return false, nil, err
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.active[item] {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.claim(key, last)
+}
+
+func (r *Receipts[T]) claim(key, last string) (claimed bool, pending *T, err error) {
+	if r.inFlight[key] {
 		return false, nil, nil
 	}
-	same := func(r ForwardRecord) bool {
-		return r.InboxItemID.String() == item && (last == "" || r.Last == "" || r.Last == last)
-	}
-	for _, r := range b.receipts {
-		if same(r) && Terminal(r.Status) {
+	same := func(of string) bool { return last == "" || of == "" || of == last }
+	if rec, ok := r.kept[key]; ok {
+		if _, of, settled, _, _ := rec.Receipt(); settled && same(of) {
 			return false, nil, nil
 		}
 	}
-	var retry *ForwardRecord
-	for _, r := range b.pending {
-		if !same(r) {
-			continue
+	if rec, ok := r.pending[key]; ok {
+		if _, of, _, _, _ := rec.Receipt(); same(of) {
+			pending = &rec
 		}
-		if r.TodoID.String() != task {
-			// The new owner may request verification, never resend this event.
-			return false, &r, nil
-		}
-		if r.SessionID == "" || r.MachineID == "" {
-			return false, nil, nil
-		}
-		retry = &r
 	}
-	b.active[item] = true
-	return true, retry, nil
+	if r.inFlight == nil {
+		r.inFlight = map[string]bool{}
+	}
+	r.inFlight[key] = true
+	return true, pending, nil
 }
 
-// Intent pins the recipient before sending. Only a definite non-send may
-// withdraw it without a terminal receipt.
-func (b *ForwardLedger) Intent(ctx context.Context, st ForwardStore, r ForwardRecord, keep bool) error {
-	b.writes.Lock()
-	defer b.writes.Unlock()
-	key := ForwardKey(r.InboxItemID.String(), r.TodoID.String())
-	next := maps.Clone(b.pending)
-	if keep {
-		if next == nil {
-			next = make(map[string]ForwardRecord)
-		}
-		next[key] = r
-	} else {
-		delete(next, key)
-	}
-	if st != nil {
-		if err := st.PutSetting(ctx, ForwardIntentKey, next); err != nil {
-			return err
-		}
-	}
-	b.mu.Lock()
-	b.pending = next
-	b.mu.Unlock()
-	return nil
+// Release gives a claim back without a receipt.
+func (r *Receipts[T]) Release(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.inFlight, key)
 }
 
-// Finish publishes a receipt only after storage accepts it. A failed write
-// leaves the original intent available to the next pass, including on restart.
-func (b *ForwardLedger) Finish(ctx context.Context, st ForwardStore, r ForwardRecord, persist bool) error {
-	defer func() { b.mu.Lock(); delete(b.active, r.InboxItemID.String()); b.mu.Unlock() }()
-	if !persist {
-		return nil
+// Pend remembers an unsure receipt even if storing it fails, so a later try in this process keeps its message id.
+func (r *Receipts[T]) Pend(rec T) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key, _, _, _, _ := rec.Receipt()
+	r.pend(key, rec)
+}
+
+func (r *Receipts[T]) pend(key string, rec T) {
+	if r.pending == nil {
+		r.pending = map[string]T{}
 	}
-	b.writes.Lock()
-	defer b.writes.Unlock()
-	if b.receipts == nil {
+	r.pending[key] = rec
+}
+
+// Commit stores rec, and then counts it and releases its claim. When storing fails the receipts stay as they were and the
+// claim is released, so a later pass tries again.
+func (r *Receipts[T]) Commit(ctx context.Context, st ReceiptStore, rec T) error {
+	key, _, settled, unsure, _ := rec.Receipt()
+	r.storeMu.Lock()
+	defer r.storeMu.Unlock()
+	defer r.Release(key)
+
+	r.mu.Lock()
+	if !r.loaded {
+		r.mu.Unlock()
 		return errors.New("todo forward ledger not loaded")
 	}
-	key := ForwardKey(r.InboxItemID.String(), r.TodoID.String())
-	next := maps.Clone(b.receipts)
-	next[key] = r
-	if len(next) > receiptLimit {
-		pruneReceipts(next, receiptLimit)
-	}
+	next := maps.Clone(r.kept)
+	r.mu.Unlock()
+	next[key] = rec
+	prune(next, receiptsCap)
 	if st != nil {
-		if err := st.PutSetting(ctx, ForwardLedgerKey, next); err != nil {
+		if err := st.PutSetting(ctx, ReceiptsKey, next); err != nil {
 			return err
 		}
 	}
-	b.mu.Lock()
-	b.receipts = next
-	_, pending := b.pending[key]
-	if Terminal(r.Status) {
-		delete(b.pending, key)
-	} else if r.Status == "uncertain" {
-		b.pending[key] = r
-	}
-	b.mu.Unlock()
-	if pending && Terminal(r.Status) && st != nil {
-		// Load reconciles an interrupted cleanup against the terminal receipt.
-		if err := st.PutSetting(ctx, ForwardIntentKey, b.pending); err != nil {
-			return err
-		}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.kept = next
+	if settled {
+		delete(r.pending, key)
+	} else if unsure {
+		r.pend(key, rec)
 	}
 	return nil
 }
 
-// State returns a consistent view without exposing the mutable maps.
-func (b *ForwardLedger) State(item, task string) (recorded, active bool, pending ForwardRecord) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	key := ForwardKey(item, task)
-	_, recorded = b.receipts[key]
-	return recorded, b.active[item], b.pending[key]
-}
-
-func pruneReceipts(m map[string]ForwardRecord, keep int) {
-	type entry struct {
-		key string
-		at  time.Time
+// prune keeps the most recent receipts.
+func prune[T Receipt](m map[string]T, keep int) {
+	if len(m) <= keep {
+		return
 	}
-	list := make([]entry, 0, len(m))
-	for k, v := range m {
-		list = append(list, entry{key: k, at: v.ForwardedAt})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].at.After(list[j].at) })
-	for i := keep; i < len(list); i++ {
-		delete(m, list[i].key)
+	at := func(key string) time.Time { _, _, _, _, at := m[key].Receipt(); return at }
+	keys := slices.SortedFunc(maps.Keys(m), func(a, b string) int { return at(b).Compare(at(a)) })
+	for _, key := range keys[keep:] {
+		delete(m, key)
 	}
 }

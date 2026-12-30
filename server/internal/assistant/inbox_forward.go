@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 
@@ -15,11 +14,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
@@ -34,7 +36,7 @@ import (
 
 const (
 	inboxTodoForwardSettingKey = "inbox.todo_forward.enabled"
-	inboxTodoForwardLedgerKey  = inboxlink.ForwardLedgerKey
+	inboxTodoForwardLedgerKey  = inboxlink.ReceiptsKey
 
 	// Delivery statuses persisted on InboxTodoForward and the idempotency ledger.
 	TodoForwardSent     = "forwarded"
@@ -156,6 +158,7 @@ type todoForwardMatch struct {
 	canonicalURL string
 	matchKind    string
 	wait         bool
+	peers        []string
 }
 
 func (s *Service) claimTodoForward(ctx context.Context, itemID, todoID, last string) (bool, *inboxTodoForwardRecord, error) {
@@ -171,11 +174,7 @@ func (s *Service) finishTodoForward(ctx context.Context, rec inboxTodoForwardRec
 }
 
 func formatInboxTodoForwardEnvelope(it *record.InboxItem, todo Todo, canonicalURL, matchKind string) string {
-	author := strings.TrimSpace(it.Sender)
-	if author == "" && it.Mail != nil {
-		author = strings.TrimSpace(it.Mail.From.Email)
-	}
-	return inboxcontext.ForwardEnvelope(it.Source, it.ID, author, it.Title, source.EventBody(it), todo.ID, canonicalURL, matchKind)
+	return it.ForwardEnvelope(todo.ID, canonicalURL, matchKind, source.EventBody(it))
 }
 
 func (s *Service) budgetInboxForward(ctx context.Context, machine, session, key string, it *record.InboxItem, canonicalURL, envelope string) (string, error) {
@@ -251,30 +250,24 @@ func (idx *inboxForwardTodoIndex) waitSince(id string) time.Time {
 	return at
 }
 
-func (idx *inboxForwardTodoIndex) forwardMatch(it inboxlink.Subject) (todoForwardMatch, bool) {
-	fm, ok := idx.Match(it, idx.waitSince)
-	if !it.Open() {
-		// A mute still files the ordinary notification. Only its exact current wait may notify supervision.
-		var ambiguous bool
-		fm, ok, ambiguous = idx.MatchWait(it)
-		if !ok || ambiguous || it.At().IsZero() || it.At().Before(idx.waitSince(fm.TaskID())) {
-			return todoForwardMatch{}, false
+func (idx *inboxForwardTodoIndex) forwardMatches(it inboxlink.Subject) []todoForwardMatch {
+	var out []todoForwardMatch
+	recipients := idx.Recipients(it, idx.waitSince)
+	var ids []string
+	for _, fm := range recipients {
+		ids = append(ids, fm.TaskID())
+	}
+	for _, fm := range recipients {
+		if t, ok := idx.open[fm.TaskID()]; ok && !fm.Delivered(it) {
+			out = append(out, todoForwardMatch{todo: t, canonicalURL: fm.CanonicalURL(), matchKind: fm.Kind(), wait: fm.Wait(), peers: ids})
 		}
-		fm = fm.WithWait()
 	}
-	t, exists := idx.open[fm.TaskID()]
-	if tf, was := it.Forwarded(); !ok || !exists || was && isTerminalTodoForwardStatus(tf.Status) && (it.Last() == "" || tf.Last == "" || tf.Last == it.Last()) {
-		return todoForwardMatch{}, false
-	}
-	return todoForwardMatch{todo: t, canonicalURL: fm.CanonicalURL(), matchKind: fm.Kind(), wait: fm.Wait()}, true
+	return out
 }
 
 // forwardInboxToTodos runs the opt-in forwarding pass over open Inbox items.
 func (s *Service) forwardInboxToTodos(ctx context.Context) {
-	if !s.inboxTodoForwardOn(ctx) {
-		return
-	}
-	if err := s.ensureTodosLoaded(ctx); err != nil {
+	if !s.inboxTodoForwardOn(ctx) || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
 
@@ -282,23 +275,17 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	if idx == nil {
 		return
 	}
-	hello := s.hello(ctx)
-	owner := strings.TrimSpace(hello.Owner)
+	owner := strings.TrimSpace(s.hello(ctx).Owner)
 
-	matches := map[string]todoForwardMatch{}
+	matches := map[string][]todoForwardMatch{}
 	forwards := s.inboxLinks().Forwards(owner, func(it inboxlink.Subject) bool {
-		m, ok := idx.forwardMatch(it)
-		if !ok {
-			return false
-		}
-		matches[it.ID()] = m
-		return true
+		matches[it.ID()] = idx.forwardMatches(it)
+		return len(matches[it.ID()]) > 0
 	})
-
 	for _, f := range forwards {
-		item := f.Item().ID
-		m := matches[item]
-		s.forwardOneInboxItemToTodo(ctx, f, m)
+		for _, m := range matches[f.Item().ID] {
+			s.forwardOneInboxItemToTodo(ctx, f, m)
+		}
 	}
 }
 
@@ -328,17 +315,11 @@ func (s *Service) openTodoRepositories(ctx context.Context, ids []string) (map[s
 }
 
 func (s *Service) beginForward(ctx context.Context, rec inboxTodoForwardRecord, check func() bool) bool {
-	if err := s.inbox.forwards.Intent(ctx, s.store(), rec, true); err != nil {
-		s.logf("inbox: persist pending forward: %v", err)
-		return false
+	ok, err := s.inbox.forwards.Begin(ctx, s.store(), rec, check)
+	if err != nil {
+		s.logf("inbox: update pending forward: %v", err)
 	}
-	if !check() {
-		if err := s.inbox.forwards.Intent(ctx, s.store(), rec, false); err != nil {
-			s.logf("inbox: withdraw stale forward: %v", err)
-		}
-		return false
-	}
-	return true
+	return ok
 }
 
 // Rebuild ownership after blocking operations. A new owner needs a new scan,
@@ -366,8 +347,10 @@ func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, 
 	if !ok {
 		return false
 	}
-	current, ok := idx.forwardMatch(inboxlink.SubjectOf(&live))
-	if !ok || current.todo.ID != t.ID || current.canonicalURL != m.canonicalURL || current.wait != m.wait || current.matchKind != m.matchKind {
+	matches := idx.forwardMatches(inboxlink.SubjectOf(&live))
+	if !slices.ContainsFunc(matches, func(current todoForwardMatch) bool {
+		return current.todo.ID == t.ID && (m.peers == nil || s.inbox.forwards.StillAssigned(it.ID, t.ID, it.Last, current.peers)) && current.canonicalURL == m.canonicalURL && current.wait == m.wait && current.matchKind == m.matchKind
+	}) {
 		return false
 	}
 	now, ok := s.todoNow(t.ID)
@@ -426,10 +409,16 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	if visErr != nil || !allowed {
 		return
 	}
-	claimed, pending, err := s.claimTodoForward(ctx, snap.ID, m.todo.ID, snap.Last)
+	if !m.wait && snap.Kind == "ci_failed" && s.observeInboxCI(ctx, snap, m) {
+		return
+	}
+	claimed, pending, err := s.inbox.forwards.Claim(ctx, s.store(), snap.ID, m.todo.ID, snap.Last, m.peers...)
 	if err != nil {
 		s.logf("inbox: todo forward ledger check for %s -> %s: %v", snap.ID, m.todo.ID, err)
 		return
+	}
+	if pending != nil {
+		m.peers = nil // Verification and retries cannot introduce another destination.
 	}
 	if !claimed {
 		if pending != nil && s.forwardStillCurrent(ctx, f, m, m.todo) {
@@ -438,9 +427,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		return
 	}
 
-	release := func() {
-		_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: wireids.InboxItemID(snap.ID), TodoID: wireids.TodoID(m.todo.ID)}, false)
-	}
+	release := func() { s.inbox.forwards.Release(inboxlink.ForwardKey(snap.ID, m.todo.ID)) }
 	// Re-check that the to-do is still open right before delivery.
 	curTodo, ok := s.todoNow(m.todo.ID)
 	if !ok || !taskOpen(curTodo) {
@@ -452,7 +439,9 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 		release()
 		return
 	}
-	undo, won, err := s.reserveLegacyExternalInbox(ctx, snap, curTodo.ID)
+	undo, won, err := s.inbox.forwards.Reserve(snap.ID, curTodo.ID, snap.Last, func(owner string) (func(context.Context) error, bool, error) {
+		return s.reserveLegacyExternalInbox(ctx, snap, owner)
+	})
 	if !won || err != nil {
 		if err != nil {
 			s.logf("inbox: check external receipt before legacy forwarding: %v", err)
@@ -495,19 +484,10 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	now := time.Now().UTC()
 
 	rec := inboxTodoForwardRecord{
-		InboxItemID:  wireids.InboxItemID(snap.ID),
-		TodoID:       wireids.TodoID(curTodo.ID),
-		Last:         snap.Last,
-		CanonicalURL: m.canonicalURL,
-		Status:       res.status,
-		MachineID:    wireids.MachineID(res.machineID),
-		SessionID:    wireids.SessionID(res.sessionID),
-		ClientMsgID:  wireids.ClientMsgID(res.clientMsgID),
-		WasResume:    res.wasResume,
-		Reason:       res.reason,
-		ForwardedAt:  now,
+		InboxItemID: wireids.InboxItemID(snap.ID), TodoID: wireids.TodoID(curTodo.ID), Last: snap.Last, CanonicalURL: m.canonicalURL,
+		Status: res.status, MachineID: wireids.MachineID(res.machineID), SessionID: wireids.SessionID(res.sessionID),
+		ClientMsgID: wireids.ClientMsgID(res.clientMsgID), WasResume: res.wasResume, Reason: res.reason, ForwardedAt: now,
 	}
-
 	if res.uncertain {
 		if pending != nil {
 			release()
@@ -535,18 +515,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 
 	// Persist forwarding metadata on the Inbox item without dropping it.
-	w := s.inboxLinks().Forwarded(f, record.InboxTodoForward{
-		TodoID:       curTodo.ID,
-		TodoTitle:    clip(oneLine(curTodo.Title), 120),
-		CanonicalURL: m.canonicalURL,
-		MatchKind:    m.matchKind,
-		Status:       res.status,
-		MachineID:    res.machineID,
-		SessionID:    res.sessionID,
-		Reason:       res.reason,
-		ForwardedAt:  now,
-		Last:         snap.Last,
-	}, res.commitLedger, m.matchKind != todoForwardMatchJudge, res.status == TodoForwardFailed)
+	w := s.inboxLinks().Forwarded(f, rec.Mark(curTodo.Title, m.matchKind), res.commitLedger, m.matchKind != todoForwardMatchJudge, res.status == TodoForwardFailed)
 	if w != nil {
 		s.inbox.SaveWrites(ctx, []*ledger.Write{w}, "its deterministic todo forward")
 	}
@@ -562,7 +531,10 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	// Append audit entry on the to-do for traceability. A coalesced fallback was already announced by the
 	// PR-status channel, so it adds no second feed row (#34981).
 	if (res.commitLedger || w != nil) && !res.coalesced {
-		s.recordTodoForwardAudit(ctx, &snap, curTodo, m.canonicalURL, res.status, res.machineID, res.sessionID, res.reason)
+		conv := cmp.Or(supervisorOf(curTodo), curTodo.Origin)
+		if _, err := s.appendFeedAt(ctx, conv, feedRouted, curTodo.ID, rec.Audit(snap.Sender, routedFromAssistant), now); err != nil {
+			s.logf("task %s: todo forward audit feed: %v", curTodo.ID, err)
+		}
 	}
 	// If the task is in reviewNeedsUser and auto-forward delivered to the bound Agent (not already to the supervisor),
 	// also emit a non-destructive external-info wake so supervision can evaluate superseding the pending ask (#13112).
@@ -619,87 +591,15 @@ type resolvedBoundAgent struct {
 // resolveLatestBoundAgent resolves the matched open to-do's latest bound Agent (machine + session_id).
 // Prefers the latest active live session; if all bound sessions are stopped/offline, returns the latest stopped one.
 func (s *Service) resolveLatestBoundAgent(ctx context.Context, t Todo, eligible ...func(proto.Session) bool) resolvedBoundAgent {
-	type binding struct {
-		agent TodoAgent
-		index int
-	}
-	var active []binding
-	for i, a := range t.Agents {
-		if a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "" || a.MachineID == "" || a.SessionID == "" {
-			continue
-		}
-		active = append(active, binding{agent: a, index: i})
-	}
-	if len(active) == 0 {
-		return resolvedBoundAgent{reason: "no bound agent on to-do"}
-	}
-	// Latest LinkedAt first; break ties by later slice index.
-	sort.SliceStable(active, func(i, j int) bool {
-		if !active[i].agent.LinkedAt.Equal(active[j].agent.LinkedAt) {
-			return active[i].agent.LinkedAt.After(active[j].agent.LinkedAt)
-		}
-		return active[i].index > active[j].index
-	})
-
-	machineCache := map[string][]proto.Session{}
-	machineErr := map[string]error{}
-	var firstStopped *resolvedBoundAgent
-	var lastReason string
-
-	for _, b := range active {
-		a := b.agent
-		am, ok := s.device(ctx, a.MachineID)
-		if !ok || !am.Reachable {
-			if lastReason == "" {
-				lastReason = fmt.Sprintf("machine %s is offline", a.MachineID)
-			}
-			continue
-		}
-		list, cached := machineCache[a.MachineID]
-		if !cached {
-			var err error
-			list, err = s.sessions(ctx, a.MachineID)
-			machineCache[a.MachineID], machineErr[a.MachineID] = list, err
-		}
-		if machineErr[a.MachineID] != nil {
-			if lastReason == "" {
-				lastReason = fmt.Sprintf("machine %s unreachable: %v", a.MachineID, machineErr[a.MachineID])
-			}
-			continue
-		}
-		var matched *proto.Session
-		for i := range list {
-			if list[i].SessionID == a.SessionID {
-				sess := list[i]
-				sess.MachineID = a.MachineID
-				matched = &sess
-				break
-			}
-		}
-		if matched == nil {
-			if lastReason == "" {
-				lastReason = fmt.Sprintf("bound session %s/%s not found", a.MachineID, short(a.SessionID))
-			}
-			continue
-		}
-		if len(eligible) > 0 && !eligible[0](*matched) {
-			continue
-		}
-		stopped := matched.Status == proto.StatusOffline || matched.ReadOnlyReason == "stopped"
-		if !stopped {
-			return resolvedBoundAgent{session: *matched, found: true}
-		}
-		if firstStopped == nil {
-			firstStopped = &resolvedBoundAgent{session: *matched, found: true}
+	var active []taskapp.ForwardBinding
+	for _, a := range t.Agents {
+		if a.ReleasedAt == nil && a.DismissedAt == nil && a.StartError == "" && a.MachineID != "" && a.SessionID != "" {
+			active = append(active, taskapp.ForwardBinding{MachineID: a.MachineID, SessionID: a.SessionID, LinkedAt: a.LinkedAt})
 		}
 	}
-	if firstStopped != nil {
-		return *firstStopped
-	}
-	if lastReason == "" {
-		lastReason = "no usable bound agent"
-	}
-	return resolvedBoundAgent{reason: lastReason, unreachable: machineErr[active[0].agent.MachineID] != nil}
+	reachable := func(id string) bool { m, ok := s.device(ctx, id); return ok && m.Reachable }
+	session, found, reason, unreachable := taskapp.LatestForwardSession(ctx, active, reachable, s.sessions, eligible...)
+	return resolvedBoundAgent{session: session, found: found, reason: reason, unreachable: unreachable}
 }
 
 // deliverInboxForwardToTodo sends, queues, or resumes the bound Agent, falling back to the supervising conversation on definite unavailability.
@@ -739,12 +639,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 			delivery = s.fallbackInboxForwardToSupervisor(ctx, it, t, canonicalURL, envelope, reviewParked, check, nil)
 			return delivery.status == TodoForwardFallback
 		}) {
-			return todoForwardDelivery{
-				status:       TodoForwardFallback,
-				reason:       "coalesced with the PR-status route",
-				commitLedger: true,
-				coalesced:    true,
-			}
+			return todoForwardDelivery{status: TodoForwardFallback, reason: "coalesced with the PR-status route", commitLedger: true, coalesced: true}
 		}
 		return delivery
 	}
@@ -775,14 +670,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	}
 	if err := s.call(sctx, c.MachineID, DeviceSessionSend, params, nil); err != nil {
 		if sendUnknown(err) {
-			return todoForwardDelivery{
-				status:      todoForwardUncertain,
-				machineID:   c.MachineID,
-				sessionID:   c.SessionID,
-				clientMsgID: clientMsgID,
-				reason:      clip(oneLine(err.Error()), 240),
-				uncertain:   true,
-			}
+			return todoForwardDelivery{status: todoForwardUncertain, machineID: c.MachineID, sessionID: c.SessionID, clientMsgID: clientMsgID, reason: clip(oneLine(err.Error()), 240), uncertain: true}
 		}
 		// A definite refusal is the only worker result that permits a new destination.
 		if s.inbox.forwards.Intent(ctx, s.store(), intent, false) != nil {
@@ -794,13 +682,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	if working {
 		status = TodoForwardQueued
 	}
-	return todoForwardDelivery{
-		status:       status,
-		machineID:    c.MachineID,
-		sessionID:    c.SessionID,
-		clientMsgID:  clientMsgID,
-		commitLedger: true,
-	}
+	return todoForwardDelivery{status: status, machineID: c.MachineID, sessionID: c.SessionID, clientMsgID: clientMsgID, commitLedger: true}
 }
 
 // A verification notice is not an event delivery. Its identity follows the
@@ -825,15 +707,7 @@ func (s *Service) noticeUnconfirmedForward(ctx context.Context, t Todo, it *reco
 // node's idempotent send/resume path using the same client_msg_id, never emitting an independent supervisor fallback.
 func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, envelope string, pending inboxTodoForwardRecord, clientMsgID string, check func() bool) todoForwardDelivery {
 	stayUncertain := func(reason string) todoForwardDelivery {
-		return todoForwardDelivery{
-			status:      todoForwardUncertain,
-			machineID:   pending.MachineID.String(),
-			sessionID:   pending.SessionID.String(),
-			clientMsgID: clientMsgID,
-			wasResume:   pending.WasResume,
-			reason:      clip(oneLine(reason), 240),
-			uncertain:   true,
-		}
+		return todoForwardDelivery{status: todoForwardUncertain, machineID: pending.MachineID.String(), sessionID: pending.SessionID.String(), clientMsgID: clientMsgID, wasResume: pending.WasResume, reason: clip(oneLine(reason), 240), uncertain: true}
 	}
 
 	wait := func(reason string, temporary bool) todoForwardDelivery {
@@ -886,13 +760,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 		if _, err := s.resumeAndSend(ctx, supervisorSelf, am, matched, params, resumeWhy, envelope, "", nil); err != nil {
 			return stayUncertain(err.Error())
 		}
-		return todoForwardDelivery{
-			status:       TodoForwardResumed,
-			machineID:    matched.MachineID,
-			sessionID:    matched.SessionID,
-			clientMsgID:  clientMsgID,
-			commitLedger: true,
-		}
+		return todoForwardDelivery{status: TodoForwardResumed, machineID: matched.MachineID, sessionID: matched.SessionID, clientMsgID: clientMsgID, commitLedger: true}
 	}
 
 	working := matched.Status == proto.StatusWorking || matched.State == proto.StateWorking
@@ -909,13 +777,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 	if working {
 		status = TodoForwardQueued
 	}
-	return todoForwardDelivery{
-		status:       status,
-		machineID:    matched.MachineID,
-		sessionID:    matched.SessionID,
-		clientMsgID:  clientMsgID,
-		commitLedger: true,
-	}
+	return todoForwardDelivery{status: status, machineID: matched.MachineID, sessionID: matched.SessionID, clientMsgID: clientMsgID, commitLedger: true}
 }
 
 // resolveFallbackSupervisorConversation picks the supervising conversation for a mandatory inbox auto-forward fallback.
@@ -981,16 +843,6 @@ func (s *Service) resolveFallbackSupervisorConversation(ctx context.Context, t T
 	return "", ""
 }
 
-func formatInboxTodoForwardFallbackNotice(it *record.InboxItem, t Todo, canonicalURL, reason, envelope string) string {
-	var sb strings.Builder
-	fmt.Fprintf(&sb, "Inbox auto-forward fallback for task %q (%s)\n", clip(oneLine(t.Title), 120), t.ID)
-	fmt.Fprintf(&sb, "Canonical URL: %s\n", canonicalURL)
-	fmt.Fprintf(&sb, "Fallback reason: %s\n", reason)
-	sb.WriteString("Could not deliver this event directly to the bound Agent; please review and decide the next step.\n\n")
-	sb.WriteString(envelope)
-	return sb.String()
-}
-
 func (s *Service) deliverFallbackRelay(ctx context.Context, machineID, convID string, msg relayMsg, check func() bool) (accepted bool, failReason string, ambiguous bool) {
 	c, ok := s.session(ctx, machineID, convID)
 	queue := !ok || c.Starting || s.relayReplacing(convID) || c.Status == proto.StatusWorking || s.relayWaits(convID, msg)
@@ -1039,11 +891,7 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 		return todoForwardDelivery{}
 	}
 	if machineID == "" || convID == "" {
-		return todoForwardDelivery{
-			status:       TodoForwardFailed,
-			reason:       reason + " (no supervising conversation)",
-			commitLedger: false,
-		}
+		return todoForwardDelivery{status: TodoForwardFailed, reason: reason + " (no supervising conversation)", commitLedger: false}
 	}
 	key := namedClientID("inbox-todo-forward-fallback\n" + it.ID + "\n" + t.ID + "\n" + it.Last)
 	if pending != nil && pending.ClientMsgID != "" {
@@ -1056,22 +904,14 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 		}
 		return todoForwardDelivery{status: TodoForwardFailed, reason: err.Error()}
 	}
-	msg := relayMsg{
-		From:      t.ID,
-		FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": clip(oneLine(t.Title), 60)}),
-		Tool:      noticeTool,
-		Text:      formatInboxTodoForwardFallbackNotice(it, t, canonicalURL, reason, envelope),
-		OnceID:    key,
-		At:        time.Now().UTC(),
-	}
 	intent := inboxTodoForwardRecord{
 		InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(t.ID), Last: it.Last, CanonicalURL: canonicalURL,
-		Status: TodoForwardFallback, MachineID: wireids.MachineID(machineID), SessionID: wireids.SessionID(convID), ClientMsgID: wireids.ClientMsgID(key), Reason: reason, ForwardedAt: msg.At,
+		Status: TodoForwardFallback, MachineID: wireids.MachineID(machineID), SessionID: wireids.SessionID(convID), ClientMsgID: wireids.ClientMsgID(key), Reason: reason, ForwardedAt: time.Now().UTC(),
 	}
 	if pending == nil && !s.beginForward(ctx, intent, check) {
 		return todoForwardDelivery{}
 	}
-	accepted, failReason, ambiguous := s.deliverFallbackRelay(ctx, machineID, convID, msg, check)
+	accepted, failReason, ambiguous := s.relayFallbackNotice(ctx, t, machineID, convID, key, canonicalURL, reason, envelope, check)
 	if !accepted {
 		// A refusal on a retry cannot rule out earlier acceptance.
 		if pending != nil || ambiguous {
@@ -1085,41 +925,160 @@ func (s *Service) fallbackInboxForwardToSupervisor(ctx context.Context, it *reco
 		}
 		return todoForwardDelivery{status: TodoForwardFailed, reason: reason + " (" + failReason + ")"}
 	}
-	return todoForwardDelivery{
-		status:       TodoForwardFallback,
-		machineID:    machineID,
-		sessionID:    convID,
-		reason:       reason,
-		commitLedger: true,
-	}
+	return todoForwardDelivery{status: TodoForwardFallback, machineID: machineID, sessionID: convID, reason: reason, commitLedger: true}
 }
 
-func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxItem, t Todo, canonicalURL, status, machineID, sessionID, reason string) {
-	conv := supervisorOf(t)
-	if conv == "" {
-		conv = t.Origin
+func (s *Service) relayFallbackNotice(ctx context.Context, t Todo, machineID, convID, onceID, url, reason, body string, check func() bool) (accepted bool, failReason string, ambiguous bool) {
+	return s.deliverFallbackRelay(ctx, machineID, convID, relayMsg{
+		From: t.ID, FromTitle: i18n.T(s.lang(ctx), "assistant-conversations.task_notice_source", i18n.Args{"title": clip(oneLine(t.Title), 60)}),
+		Tool: noticeTool, Text: inboxcontext.ForwardFallbackNotice(t.Title, t.ID, url, reason, body), OnceID: onceID, At: time.Now().UTC(),
+	}, check)
+}
+
+// forwardInboxFailure runs synchronously under the durable observation claim.
+// A single Inbox receipt selects the task. The PR outbox continues to own the
+// transport, including receipts from before Inbox forwarding was enabled.
+func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskReview, p stages.TodoPRStatus, previous *stages.TodoPRStatus, forward bool) error {
+	identity, link, err := repository.ParseTaskLink(p.URL)
+	if err != nil || link.Kind != "pull_request" {
+		return err
 	}
-	summary := fmt.Sprintf("Inbox auto-forward (%s): %s from %s (%s)", status, canonicalURL, oneLine(it.Sender), it.ID)
-	if reason != "" {
-		summary += " — " + reason
+	f := p.FailingCheck
+	key := ciActivityKey(p, link.CanonicalURL)
+	s.prEventLocks.acquire(key)
+	defer s.prEventLocks.release(key)
+	box, ok := s.todoOutbox()
+	if !ok {
+		return errors.New("missing CI receipt store")
 	}
-	body := map[string]string{
-		"text":                summary,
-		"from":                routedFromAssistant,
-		"inbox_item":          it.ID,
-		"canonical_url":       canonicalURL,
-		"todo_forward_status": status,
+	recovered, err := ciRecoveredAt(ctx, box, p, previous)
+	if err != nil {
+		return err
 	}
-	if machineID != "" {
-		body["machine_id"] = machineID
+	parked := parkedPREvent(held, p)
+	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
+	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
+	eligible := supervised && !waiting && !needsUserWakeEligible(t) && (forward || parked || s.prEventsRouteToAgentOn(ctx)) && (forward || parked || p.URL == t.PRURL)
+	file := func(at time.Time) (bool, error) {
+		thing := inboxcontext.FailureNotice(s.lang(ctx), link.CanonicalURL, identity.Path, f.Branch, cmp.Or(p.Title, p.URL), p.HeadOID, f.Name, namedClientID(key+at.UTC().Format(time.RFC3339Nano)), at)
+		it := &record.InboxItem{ID: source.ItemID(identity.Provider, thing.Thread, thing.Last), Source: identity.Provider, Account: identity.Provider, StartedAt: thing.At, Count: 1, SourceTrusted: new(bool)}
+		source.FillConnector(it, thing)
+		return s.inbox.RecordActivity(ctx, it, eligible || waiting)
 	}
-	if sessionID != "" {
-		body["session_id"] = sessionID
+	owner := ""
+	if eligible {
+		owner = t.ID
 	}
-	if reason != "" {
-		body["reason"] = reason
+	ev := prFailureEvent(p, t.ID, parked, held)
+	ev.Inbox, ev.ActivityKey = forward, key
+	confirm := func() (bool, error) { return s.verifyInboxCI(ctx, box, ev, p.FailureEpisodeAt) }
+	return box.RouteActivity(ctx, key, p.CheckedAt, recovered, owner, forward, confirm, file, func(again time.Time) error {
+		if err := s.settleInboxFailure(ctx, p, ""); err != nil {
+			return err
+		}
+		if again.After(p.FailureEpisodeAt) { // this task missed the recovery: its own clock names the failure it was sent
+			p.FailureEpisodeAt = again
+			ev.EventID = prFailureEvent(p, t.ID, parked, held).EventID
+		}
+		return s.deliverPRFeedback(ctx, t, ev)
+	})
+}
+
+func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus, current string) error {
+	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", current, p.CheckedAt)
+}
+
+// leaveInboxFailure ends what an observation after a failure shows is over. Checks that recovered on the same commit
+// are remembered for every task on the PR: another may see only the failures on both sides.
+func (s *Service) leaveInboxFailure(ctx context.Context, p stages.TodoPRStatus) error {
+	if p.State == "open" && p.Checks == "failure" {
+		return s.settleInboxFailure(ctx, p, p.HeadOID)
 	}
-	if _, err := s.appendFeedAt(ctx, conv, feedRouted, t.ID, body, time.Now()); err != nil {
-		s.logf("task %s: todo forward audit feed: %v", t.ID, err)
+	if box, ok := s.todoOutbox(); ok && p.State == "open" && p.Checks != "" {
+		if err := box.RecoverActivity(ctx, ciRecoveryKey(p), p.CheckedAt); err != nil {
+			return err
+		}
 	}
+	return s.settleInboxFailure(ctx, p, "")
+}
+
+func ciRecoveredAt(ctx context.Context, box todoruntime.Outbox, p stages.TodoPRStatus, previous *stages.TodoPRStatus) (at time.Time, err error) {
+	if previous != nil && previous.Checks != "" && previous.Checks != "failure" {
+		at = previous.CheckedAt
+	}
+	return box.RecoveredActivity(ctx, ciRecoveryKey(p), at, p.CheckedAt)
+}
+
+func ciRecoveryKey(p stages.TodoPRStatus) string {
+	return "inbox.ci_recovered." + namedClientID(normalizePRKey(p.URL)+"\n"+p.HeadOID)
+}
+
+// inboxFilesCI reports whether Inbox can file the PR's failure. Any other review link keeps the direct route.
+func inboxFilesCI(url string) bool {
+	_, link, err := repository.ParseTaskLink(url)
+	return err == nil && link.Kind == "pull_request"
+}
+
+// A GitHub branch notification has no reliable check identity. For a linked
+// delivery PR, read the same forge facts as the poller and share its claim.
+// A failed read leaves the notification open for the next forwarding pass.
+func (s *Service) observeInboxCI(ctx context.Context, snap record.InboxItem, m todoForwardMatch) bool {
+	prs, _ := inboxlink.PRs(&snap)
+	identity, _, err := repository.ParseTaskLink(m.canonicalURL)
+	if err != nil || identity.Provider != snap.Source || len(prs) != 1 || normalizePRKey(prs[0]) != normalizePRKey(m.canonicalURL) {
+		return false
+	}
+	match := ciPRURL.FindStringSubmatch(m.canonicalURL)
+	if match == nil {
+		return false
+	}
+	delivers, err := s.stageDelivery(ctx, m.todo.ID, m.canonicalURL)
+	if err != nil || !delivers {
+		return err != nil
+	}
+	at := time.Now().UTC()
+	p, err := s.readInboxCI(ctx, match)
+	if err != nil {
+		s.logf("inbox: refresh CI for %s: %v", m.canonicalURL, err)
+		return true
+	}
+	if p.Checks == "failure" && (!p.Own || p.HeadOID == "") {
+		return false
+	}
+	p.URL, p.CheckedAt = m.canonicalURL, at
+	if err := s.applyPRStatus(ctx, m.todo, p); err != nil {
+		s.logf("inbox: observe CI for %s: %v", p.URL, err)
+	} else if p.Checks == "success" || p.State == "closed" || p.State == "merged" || p.Checks == "failure" && p.Own {
+		if err := s.inbox.SettleMirror(ctx, snap.ID, snap.Last, at); err != nil {
+			s.logf("inbox: settle CI notification %s: %v", snap.ID, err)
+		}
+	}
+	return true
+}
+
+func ciActivityKey(p stages.TodoPRStatus, url string) string {
+	f := p.FailingCheck
+	return "inbox.ci_failed." + namedClientID(url+"\n"+p.HeadOID+"\n"+prfacts.CIFailureEventID(f.Digest, f.ID, f.Name, time.Time{}))
+}
+
+// Match the *current* failure to the exact archived activity. When in doubt,
+// collect the notification normally and let forwarding retry the forge read.
+func (s *Service) matchesCIActivity(ctx context.Context, url, last string) bool {
+	match := ciPRURL.FindStringSubmatch(url)
+	box, ok := s.todoOutbox()
+	if match == nil || !ok {
+		return false
+	}
+	p, err := s.readInboxCI(ctx, match)
+	if err != nil || !p.Own || p.State != "open" || p.Checks != "failure" {
+		return false
+	}
+	key := ciActivityKey(p, url)
+	owner, at := box.HandedActivity(ctx, key)
+	if owner == "" || last != "pr-ci:"+namedClientID(key+at.UTC().Format(time.RFC3339Nano)) {
+		return false
+	}
+	t, ok := s.todoNow(owner)
+	facts := prFacts(t, url)
+	return ok && taskOpen(t) && facts != nil && facts.Checks == "failure" && facts.HeadOID == p.HeadOID && !facts.FailureEpisodeAt.After(at)
 }
