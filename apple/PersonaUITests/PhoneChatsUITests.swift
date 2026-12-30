@@ -476,7 +476,7 @@ import XCTest
 
         let tripRow = conversationRows(titled: "京都五天行程").firstMatch
 
-        // Collapse "旅行": its row hides, header stays.
+        // Collapse the travel group: its row hides while the header stays.
         XCTAssertTrue(ensureVisible(travelHeader))
         travelHeader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
         XCTAssertTrue(tripRow.waitForNonExistence(timeout: 5))
@@ -487,7 +487,7 @@ import XCTest
         search.typeText("京都")
         XCTAssertTrue(tripRow.waitForExistence(timeout: 8))
 
-        // Clear search, dismiss keyboard so lower section headers are not clipped, and expand "旅行" again.
+        // Clear search, dismiss keyboard so lower section headers are not clipped, and expand the travel group again.
         let clearSearch = app.buttons["清除搜索"].firstMatch
         if clearSearch.waitForExistence(timeout: 3) {
             clearSearch.tap()
@@ -502,7 +502,7 @@ import XCTest
         travelHeader.coordinate(withNormalizedOffset: .init(dx: 0.5, dy: 0.5)).tap()
         try await assertRowBetween("京都五天行程", after: travelHeader, before: decorHeader, scroll: true)
 
-        // 2. Close history and create a new group ("周末") from the active chat's top-right More menu.
+        // 2. Close history and create a new weekend group from the active chat's top-right More menu.
         tap("assistant-drawer-close")
         XCTAssertTrue(travelHeader.waitForNonExistence(timeout: 5))
         tap("assistant-chat-more")
@@ -516,7 +516,7 @@ import XCTest
         alert.buttons["创建"].tap()
         XCTAssertTrue(alert.waitForNonExistence(timeout: 5))
 
-        // Verify the new group appears before Chats with the active chat strictly inside "周末" (not in Chats).
+        // Verify the new weekend group appears before Chats with the active chat strictly inside it (not in Chats).
         tap("assistant-sidebar-button")
         let weekendHeader = item("sidebar-tag-group-周末")
         XCTAssertTrue(ensureVisible(weekendHeader))
@@ -533,7 +533,7 @@ import XCTest
         scrollHistoryToTop()
         try await assertRowBetween("阳台种什么好养", after: pinnedHeading, before: travelHeader)
 
-        // 4. Long-press the pinned chat -> Move to Group -> 装修 (Pinned -> Group atomic switch).
+        // 4. Long-press the pinned chat -> Move to Group -> decor group (Pinned -> Group atomic switch).
         XCTAssertTrue(ensureVisible(gardenRow))
         gardenRow.press(forDuration: 0.8)
         tap("conversation-menu-move-to-group")
@@ -546,7 +546,7 @@ import XCTest
         moveDecor.tap()
         try await assertRowBetween("阳台种什么好养", after: decorHeader, before: bookHeader, scroll: true)
 
-        // 5. Long-press an ungrouped chat in history -> New Group… ("灵感"), verifying history long-press create entry.
+        // 5. Long-press an ungrouped chat in history -> New Group… (idea group), verifying history long-press create entry.
         let notesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
         XCTAssertTrue(ensureVisible(notesRow))
         notesRow.press(forDuration: 0.8)
@@ -579,7 +579,7 @@ import XCTest
         XCTAssertTrue(ensureVisible(chatsHeading))
         try await assertRowBetween("整理这个季度的读书笔记", after: ideaHeader, before: chatsHeading, scroll: true)
 
-        // 7. Move to existing group ("装修") via top-bar More menu on trip (currently in 旅行), then remove from group.
+        // 7. Move to existing decor group via top-bar More menu on trip (currently in travel group), then remove from group.
         tap("assistant-drawer-close")
         tap("assistant-chat-more")
         tap("conversation-menu-move-to-group")
@@ -594,7 +594,7 @@ import XCTest
         XCTAssertTrue(ensureVisible(decorHeader))
         try await assertRowBetween("京都五天行程", after: decorHeader, before: bookHeader, scroll: true)
 
-        // 8. Remove from group via top-bar More menu on trip (now in 装修) -> lands strictly under Chats.
+        // 8. Remove from group via top-bar More menu on trip (now in decor group) -> lands strictly under Chats.
         tap("assistant-drawer-close")
         tap("assistant-chat-more")
         tap("conversation-menu-remove-from-group")
@@ -602,7 +602,7 @@ import XCTest
         XCTAssertTrue(ensureVisible(chatsHeading))
         try await assertRowBetween("京都五天行程", after: chatsHeading, before: nil, scroll: true)
 
-        // 9. Remove from group via history long-press on notes (which is in 灵感) -> lands strictly under Chats.
+        // 9. Remove from group via history long-press on notes (currently in idea group) -> lands strictly under Chats.
         let reloadedNotesRow = conversationRows(titled: "整理这个季度的读书笔记").firstMatch
         XCTAssertTrue(ensureVisible(reloadedNotesRow))
         reloadedNotesRow.press(forDuration: 0.8)
