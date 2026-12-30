@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -264,8 +263,8 @@ func TestOrcaBotRegisteredByHandHasTheSameRow(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Title != "My helper" || list[0].Bot == nil || list[0].Bot.Status != proto.BotNeedsYou || list[0].Bot.SessionID != "persona-1" {
 		t.Fatalf("rows %+v %v", list, err)
 	}
-	if len(h.orcaBots.found) != 0 || len(h.orcaBots.held) != 1 {
-		t.Fatalf("discovery is off: found %v, kept %v", h.orcaBots.found, h.orcaBots.held)
+	if len(h.orcaBots.found) != 0 || h.orcaBots.held.Len() != 1 {
+		t.Fatalf("discovery is off: found %v, kept %v", h.orcaBots.found, h.orcaBots.held.Len())
 	}
 	peer.set(func(p *orcaBotsPeer) { p.roster = proto.OrcaBotRoster{Running: false} })
 	h.discoverOrcaBots(t.Context())
@@ -298,79 +297,5 @@ func TestOrcaBotRowsWithAnOlderNode(t *testing.T) {
 	if got, want := string(mustJSON(list[0].Bot)), `{"botId":"bot-1","machineId":"machine-b","machineName":"Machine B","agent":"claude","purpose":"Tidies the workspace.",`+
 		`"status":"needs_you","needsYou":1,"openItems":1}`; got != want {
 		t.Errorf("bot %s, want %s", got, want)
-	}
-}
-
-// A bot's chats are offered, read, opened and started while its computer's node says it can. Only the owner's own apps
-// with full access start or open one: a device that reads and answers, a pairing token and an extension do neither, and an
-// extension does not read them either. A partial read, as the assistant's send makes, takes the offer from nobody.
-func TestOrcaBotChatRoutes(t *testing.T) {
-	h, peer := orcaBotsManager(t, true)
-	roster := twoBots()
-	roster.Chats = true
-	roster.Bots[0].Waiting = []proto.OrcaBotWaiting{{ID: "i1/e1", SessionID: "side-1", ChatTitle: "Paint", Ask: "Merge **it**?", LastActiveMs: 9},
-		{ID: "chat/c9", SessionID: "old-1", Closed: true, OnlyInOrca: true}}
-	peer.set(func(p *orcaBotsPeer) { p.roster = roster })
-	h.initAgents()
-	mux := http.NewServeMux()
-	h.agentRoutes(mux)
-	h.discoverOrcaBots(t.Context())
-	path := "/api/v1/agents/sessions/" + botSource("bot-1", "Helper") + ":endpoint"
-	bot := func() map[string]any {
-		b, _ := botRows(t, mux, "/api/v1/agents/sessions")["Helper"]["bot"].(map[string]any)
-		return b
-	}
-	want := `[{"ask":"Merge it?","chatTitle":"Paint","id":"i1/e1","sessionId":"side-1"},{"closed":true,"id":"chat/c9","sessionId":"old-1","terminalOnly":true}]`
-	if b := bot(); b["chatsAvailable"] != true || string(mustJSON(b["waiting"])) != want {
-		t.Fatalf("the row says %s, want waiting %s", mustJSON(b), want)
-	}
-	h.foundOrcaBots("machine-b", &proto.OrcaBotRoster{Running: true, Bots: roster.Bots[:1]}, false)
-	if b := bot(); b["chatsAvailable"] != true {
-		t.Errorf("after a partial read: %s", mustJSON(b))
-	}
-	body := `{"machineId":"machine-b","botId":"bot-1","clientId":"00000000-0000-4000-8000-00000000000a","chatId":"c4"}`
-	as := func(p principal, method, path, body string) (int, map[string]any) {
-		rec := httptest.NewRecorder()
-		req := httptest.NewRequest(method, path, strings.NewReader(body))
-		mux.ServeHTTP(rec, req.WithContext(withPrincipal(req.Context(), p)))
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return rec.Code, out
-	}
-	for name, tc := range map[string]struct {
-		who         principal
-		read, write int
-		canCreate   bool
-	}{
-		"the owner's app":                      {principal{ID: "phone", Role: roleFull}, 200, 200, true},
-		"a device that only reads and answers": {principal{ID: "watch", Role: roleAnswer}, 200, 403, false},
-		"a pairing token":                      {principal{ID: "guest", Role: roleFull, Paired: true}, 200, 403, false},
-		"an extension":                         {principal{ID: "extension:x", Role: roleFull, Extension: "x"}, 403, 403, false},
-	} {
-		peer.set(func(p *orcaBotsPeer) { p.calls = nil })
-		code, out := as(tc.who, "GET", path+"/chats", "")
-		if code != tc.read || code == 200 && (out["canCreate"] != tc.canCreate || out["botId"] != "bot-1" || out["machineId"] != "machine-b") {
-			t.Errorf("%s reads: %d %v", name, code, out)
-		}
-		for _, to := range []string{"/chats", "/chats/open"} {
-			code, out := as(tc.who, "POST", path+to, body)
-			if code != tc.write || code == 200 && (out["chatId"] != "c4" || out["sessionId"] != "old-1") {
-				t.Errorf("%s posts to %s: %d %v", name, to, code, out)
-			}
-		}
-		if wrote := strings.Contains(strings.Join(peer.calls, "\n"), "agentbot.chat."); wrote != (tc.write == 200) {
-			t.Errorf("%s: the computer was asked %v", name, peer.calls)
-		}
-	}
-	if code, out := as(principal{ID: "phone", Role: roleFull}, "POST", path+"/chats", strings.Replace(body, "bot-1", "bot-2", 1)); code != 409 || out["code"] != agents.BotChatConflict {
-		t.Errorf("another bot's chat: %d %v", code, out)
-	}
-	peer.set(func(p *orcaBotsPeer) { p.roster.Chats = false }) // an older Link, or one whose engine is not Orca any more
-	h.discoverOrcaBots(t.Context())
-	if b := bot(); b["chatsAvailable"] != nil {
-		t.Errorf("offered by a computer that has it no more: %s", mustJSON(b))
-	}
-	if code, out := do(t, mux, "GET", path+"/chats", ""); code != 404 || out["code"] != agents.BotChatUnsupported {
-		t.Errorf("read there: %d %v", code, out)
 	}
 }

@@ -200,6 +200,57 @@ func TestStartBotChatAfterALostAnswer(t *testing.T) {
 	}
 }
 
+// A bot that cannot be reached says nothing of an earlier try. A request whose answer was lost hears that this is not known,
+// not that there is no such bot, with the bot's row there or gone, on a manager started again too, and finds its one chat
+// once the bot is back. One that has its chat gets it all the while. A first request then is refused, and leaves nothing.
+func TestStartBotChatWhileTheBotIsAway(t *testing.T) {
+	kv := &memKV{m: map[string][]byte{}}
+	computer := &chatComputer{chats: proto.OrcaBotChats{CanCreate: true}, start: newChat}
+	svc, helper, _ := chatService(t, kv, computer)
+	ask := func(svc *Service, id proto.ClientOpID) (int, string, *proto.SessionBotChatReceipt) {
+		got, err := svc.StartBotChat(t.Context(), helper, helperChat(proto.SessionBotChatRequest{ClientID: id}))
+		if err != nil {
+			return HTTPStatus(err), ErrorCode(err), nil
+		}
+		return 200, "", got
+	}
+	const answered, lost, first = otherChatRequest, chatRequest, "00000000-0000-4000-8000-00000000000c"
+	if status, _, _ := ask(svc, answered); status != 200 {
+		t.Fatal(status)
+	}
+	computer.start = func(proto.OrcaBotChatRequest) (proto.OrcaBotChatOpened, error) {
+		return proto.OrcaBotChatOpened{}, errors.New("made, and the connection is gone")
+	}
+	if status, code, _ := ask(svc, lost); status != 502 || code != BotChatUnavailable {
+		t.Fatalf("the answer lost: %d %s", status, code)
+	}
+	away := NewBotRegistry(kv, computer)
+	away.UseLookup(func(_, id string) (BotRow, bool) { return RowOfBot("studio", "Studio", helperBot(), false), true })
+	src, err := away.Source(DiscoveredBot("studio", "bot-1", "Helper"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := len(computer.calls)
+	for name, offline := range map[string]*Service{"the computer is away": NewService(kv, nil, nil, src), "the row is gone": NewService(kv, nil, nil)} {
+		if status, code, _ := ask(offline, lost); status != 502 || code != BotChatUnavailable {
+			t.Errorf("%s, the one not known: %d %s", name, status, code)
+		}
+		if status, _, got := ask(offline, answered); status != 200 || got.ChatID != "chat-new" {
+			t.Errorf("%s, the one answered: %d %+v", name, status, got)
+		}
+		if status, _, _ := ask(offline, first); status != 404 {
+			t.Errorf("%s, a first one: %d", name, status)
+		}
+	}
+	if len(computer.calls) != asked || strings.Contains(string(kv.m[botChatStartsKey]), first) {
+		t.Errorf("asked %v, kept %s", computer.calls[asked:], kv.m[botChatStartsKey])
+	}
+	computer.start = newChat
+	if status, _, got := ask(svc, lost); status != 200 || got.ChatID != "chat-new" || !computer.starts[len(computer.starts)-1].Retry {
+		t.Errorf("back again: %d %+v, asked %+v", status, got, computer.starts[len(computer.starts)-1])
+	}
+}
+
 // Nothing is asked of a computer that cannot start a chat, for a request that names no bot, another one or no id, or for a
 // session that is no such bot's.
 func TestBotChatCallsAreChecked(t *testing.T) {
@@ -261,7 +312,7 @@ func TestBotChatCallsAreChecked(t *testing.T) {
 func TestStartBotChatAnswersInTimeAndGoesOn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		computer := &chatComputer{chats: proto.OrcaBotChats{CanCreate: true}, start: func(proto.OrcaBotChatRequest) (proto.OrcaBotChatOpened, error) {
-			time.Sleep(botChatStarting - time.Second)
+			<-time.After(botChatStarting - time.Second)
 			return proto.OrcaBotChatOpened{ChatID: "chat-new", SessionID: "session-new"}, nil
 		}}
 		svc, helper, _ := chatService(t, nil, computer)

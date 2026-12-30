@@ -234,10 +234,7 @@ func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	if ok && l.Task {
 		ix.TaskTitle, ix.Titles.TaskTodo = l.Title, wireids.TodoID(l.TodoID)
 	}
-	ix = s.resolveInteractionSessionTitleCached(ix)
-	if sess, ok := s.lookupNodeSession(ix.MachineID, ix.SessionID); ok && sess.IsBot() && (sess.Bot().ID != "" || ix.Bot == nil) {
-		ix.Bot = sess.Bot().Clone() // as the row names it now; an older node's card names none, and a row may not know the id yet
-	}
+	ix = fleetinventory.NameCardBot(s.resolveInteractionSessionTitleCached(ix), s.lookupNodeSession)
 	ix.FoldedUnderMachineID, ix.FoldedUnder, ix.FoldedAs, ix.FoldedSide = s.foldedUnderWithMachine(ix.MachineID, ix.SessionID)
 	return s.withPreparedStaleness(ix)
 }

@@ -109,19 +109,25 @@ func (s *Service) OpenBotChat(ctx context.Context, id string, req proto.SessionB
 // StartBotChat starts a new chat of the bot for the user. The clientId is the request: asking again with it, at the same
 // time or after the answer was lost, on a manager started again too, answers with the one chat it made. It goes on when
 // the app asking goes away, or when it takes longer than an app is kept waiting (botChatAnswer): asking again joins it.
+//
+// What the request led to is looked up before the bot is. A bot that cannot be reached now says nothing of an earlier
+// try: a request that has its chat gets it, and one whose outcome is not known hears just that (BotChatUnavailable), not
+// that there is no such bot.
 func (s *Service) StartBotChat(ctx context.Context, id string, req proto.SessionBotChatRequest) (*proto.SessionBotChatReceipt, error) {
-	bot, err := s.botOf(id)
-	if err != nil {
-		return nil, err
-	}
-	if err := bot.isTarget(req); err != nil {
-		return nil, err
-	}
 	clientID := strings.ToLower(string(req.ClientID))
 	if !uuidRe.MatchString(clientID) {
 		return nil, fail(http.StatusBadRequest, "agents: clientId must be a UUID")
 	}
-	return bot.starts.start(ctx, bot, proto.ClientOpID(clientID))
+	if req.MachineID == "" || req.BotID == "" {
+		return nil, fail(http.StatusBadRequest, "agents: machineId and botId are required")
+	}
+	return s.starts.start(ctx, botChatTarget{row: id, machine: req.MachineID, bot: req.BotID}, proto.ClientOpID(clientID), func() (*BotSource, error) {
+		bot, err := s.botOf(id)
+		if err != nil {
+			return nil, err
+		}
+		return bot, bot.isTarget(req)
+	})
 }
 
 // isTarget refuses a request for another bot than the row's: the client shows one that is gone, or mixed two up.
@@ -133,6 +139,20 @@ func (s *BotSource) isTarget(req proto.SessionBotChatRequest) error {
 		return botChatFail(http.StatusConflict, BotChatConflict, "the session is another bot's")
 	}
 	return nil
+}
+
+// botChatTarget is the bot a request is for: the row it was made on, and the computer and the bot it named.
+type botChatTarget struct {
+	row     string
+	machine wireids.MachineID
+	bot     proto.OrcaRef
+}
+
+func (t botChatTarget) receipt(chat proto.OrcaRef, session wireids.SessionID) (*proto.SessionBotChatReceipt, error) {
+	if chat == "" || session == "" {
+		return nil, botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot's computer named no chat")
+	}
+	return &proto.SessionBotChatReceipt{MachineID: t.machine, BotID: t.bot, ChatID: chat, SessionID: session}, nil
 }
 
 func (s *BotSource) chats(ctx context.Context) (*proto.OrcaBotChats, error) {
@@ -150,14 +170,7 @@ func (s *BotSource) openChat(ctx context.Context, chat proto.OrcaRef) (*proto.Se
 	if err := s.chatCall(ctx, "agentbot.chat.open", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(s.reg.BotID), ChatID: chat}, &opened); err != nil {
 		return nil, botChatCallError(err)
 	}
-	return s.receipt(chat, opened.SessionID)
-}
-
-func (s *BotSource) receipt(chat proto.OrcaRef, session wireids.SessionID) (*proto.SessionBotChatReceipt, error) {
-	if chat == "" || session == "" {
-		return nil, botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot's computer named no chat")
-	}
-	return &proto.SessionBotChatReceipt{MachineID: wireids.MachineID(s.reg.MachineID), BotID: proto.OrcaRef(s.reg.BotID), ChatID: chat, SessionID: session}, nil
+	return botChatTarget{machine: wireids.MachineID(s.reg.MachineID), bot: proto.OrcaRef(s.reg.BotID)}.receipt(chat, opened.SessionID)
 }
 
 // chatCall is one call to the bot's computer, its error as it came.
@@ -198,14 +211,16 @@ func madeNothing(err error) bool {
 // botChatStart is one new chat asked for: by which request, of which bot, and the chat and session it led to once that
 // is known. Until then Known are the chats the bot had before it was first asked for. It holds no words of the user's.
 type botChatStart struct {
-	EndpointID string            `json:"endpoint_id"`
-	MachineID  string            `json:"machine_id"`
-	BotID      string            `json:"bot_id"`
-	Known      []proto.OrcaRef   `json:"known,omitempty"`
-	ChatID     proto.OrcaRef     `json:"chat_id,omitempty"`
-	SessionID  wireids.SessionID `json:"session_id,omitempty"`
-	CreatedAt  time.Time         `json:"created_at"`
+	Row       string            `json:"row"`
+	MachineID wireids.MachineID `json:"machine_id"`
+	BotID     proto.OrcaRef     `json:"bot_id"`
+	Known     []proto.OrcaRef   `json:"known,omitempty"`
+	ChatID    proto.OrcaRef     `json:"chat_id,omitempty"`
+	SessionID wireids.SessionID `json:"session_id,omitempty"`
+	CreatedAt time.Time         `json:"created_at"`
 }
+
+func (r botChatStart) target() botChatTarget { return botChatTarget{r.Row, r.MachineID, r.BotID} }
 
 const (
 	botChatStartsKey = "agents.bot.chat_starts"
@@ -224,21 +239,18 @@ type botChatStartBook struct {
 
 // botChatFlight is a start under way: done is closed when receipt or err stands.
 type botChatFlight struct {
-	bot     BotRegistration
+	target  botChatTarget
 	done    chan struct{}
 	receipt *proto.SessionBotChatReceipt
 	err     error
 }
 
-func sameBot(a, b BotRegistration) bool {
-	return a.ID == b.ID && a.MachineID == b.MachineID && a.BotID == b.BotID
-}
-
-func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID proto.ClientOpID) (*proto.SessionBotChatReceipt, error) {
+// start is the request clientID for target; reach is the bot when it can be asked now, else why it cannot.
+func (b *botChatStartBook) start(ctx context.Context, target botChatTarget, clientID proto.ClientOpID, reach func() (*BotSource, error)) (*proto.SessionBotChatReceipt, error) {
 	b.mu.Lock()
 	flight := b.flights[clientID]
 	if flight == nil {
-		flight = &botChatFlight{bot: bot.reg, done: make(chan struct{})}
+		flight = &botChatFlight{target: target, done: make(chan struct{})}
 		if b.flights == nil {
 			b.flights = map[proto.ClientOpID]*botChatFlight{}
 		}
@@ -246,7 +258,7 @@ func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID p
 		go func() {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), botChatsTimeout+botChatStarting)
 			defer cancel()
-			flight.receipt, flight.err = b.run(ctx, bot, clientID)
+			flight.receipt, flight.err = b.run(ctx, target, clientID, reach)
 			b.mu.Lock()
 			delete(b.flights, clientID)
 			b.mu.Unlock()
@@ -254,7 +266,7 @@ func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID p
 		}()
 	}
 	b.mu.Unlock()
-	if !sameBot(flight.bot, bot.reg) {
+	if flight.target != target {
 		return nil, botChatFail(http.StatusConflict, BotChatConflict, "clientId was already used for another bot")
 	}
 	ctx, cancel := context.WithTimeout(ctx, botChatAnswer)
@@ -269,15 +281,22 @@ func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID p
 
 // run is one try of the start clientID. What is about to be asked for is stored first: when it is not known what came of
 // it, the next try knows which chats the bot had before.
-func (b *botChatStartBook) run(ctx context.Context, bot *BotSource, clientID proto.ClientOpID) (*proto.SessionBotChatReceipt, error) {
+func (b *botChatStartBook) run(ctx context.Context, target botChatTarget, clientID proto.ClientOpID, reach func() (*BotSource, error)) (*proto.SessionBotChatReceipt, error) {
 	row, tried, err := b.get(ctx, clientID)
 	switch {
 	case err != nil:
 		return nil, err
-	case tried && !(row.EndpointID == bot.reg.ID && row.MachineID == bot.reg.MachineID && row.BotID == bot.reg.BotID):
+	case tried && row.target() != target:
 		return nil, botChatFail(http.StatusConflict, BotChatConflict, "clientId was already used for another bot")
 	case row.ChatID != "":
-		return bot.receipt(row.ChatID, row.SessionID)
+		return target.receipt(row.ChatID, row.SessionID)
+	}
+	bot, err := reach()
+	switch {
+	case err != nil && tried:
+		return nil, botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot cannot be reached, and it is not known whether its chat was made; try again with the same clientId")
+	case err != nil:
+		return nil, err
 	case !tried:
 		chats, err := bot.chats(ctx)
 		if err != nil {
@@ -286,7 +305,7 @@ func (b *botChatStartBook) run(ctx context.Context, bot *BotSource, clientID pro
 		if !chats.CanCreate {
 			return nil, botChatFail(http.StatusNotFound, BotChatUnsupported, "the bot's computer does not start its chats")
 		}
-		row = botChatStart{EndpointID: bot.reg.ID, MachineID: bot.reg.MachineID, BotID: bot.reg.BotID, CreatedAt: b.clock()}
+		row = botChatStart{Row: target.row, MachineID: target.machine, BotID: target.bot, CreatedAt: b.clock()}
 		for _, c := range chats.Chats {
 			row.Known = append(row.Known, c.ChatID)
 		}
@@ -298,14 +317,14 @@ func (b *botChatStartBook) run(ctx context.Context, bot *BotSource, clientID pro
 	defer cancel()
 	var opened proto.OrcaBotChatOpened
 	err = bot.chatCall(ctx, "agentbot.chat.start", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(bot.reg.BotID), OperationID: clientID,
-		Known: append(slices.Clone(row.Known), b.madeFor(bot.reg, clientID)...), Retry: tried}, &opened)
+		Known: append(slices.Clone(row.Known), b.madeFor(target, clientID)...), Retry: tried}, &opened)
 	if err != nil {
 		if madeNothing(err) {
 			_ = b.put(ctx, clientID, nil) // else the next try only looks first
 		}
 		return nil, botChatCallError(err)
 	}
-	receipt, err := bot.receipt(opened.ChatID, opened.SessionID)
+	receipt, err := target.receipt(opened.ChatID, opened.SessionID)
 	if err != nil {
 		return nil, err
 	}
@@ -322,12 +341,12 @@ func (b *botChatStartBook) clock() time.Time {
 }
 
 // madeFor are the chats other requests made of the bot: none of them is clientID's.
-func (b *botChatStartBook) madeFor(bot BotRegistration, clientID proto.ClientOpID) []proto.OrcaRef {
+func (b *botChatStartBook) madeFor(target botChatTarget, clientID proto.ClientOpID) []proto.OrcaRef {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var out []proto.OrcaRef
 	for id, row := range b.rows {
-		if id != clientID && row.ChatID != "" && row.MachineID == bot.MachineID && row.BotID == bot.BotID {
+		if id != clientID && row.ChatID != "" && row.MachineID == target.machine && row.BotID == target.bot {
 			out = append(out, row.ChatID)
 		}
 	}

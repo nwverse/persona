@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost/orcawire"
 	"github.com/nwverse/persona/server/internal/orcart"
@@ -569,7 +570,10 @@ func (b *Bridge) offerItem(ctx context.Context, key string, place itemPlace, it 
 			return
 		}
 		if a.card != "" && !place.lists(a.session) {
-			a.over() // no list has the session its card was on
+			// No list has the session its card was on when the node stopped, so nobody can be asked how that ended. The owner
+			// may have answered it: the next card says that this is not clear.
+			a.over()
+			a.failed = firstOf(a.failed, i18n.T(orcaItemLang(it, ""), "node-orca-items.unknown"))
 		}
 		mine.card, mine.session = a.card, a.session
 		if a.done || a.retryAt.IsZero() || b.now().Before(a.retryAt) {
@@ -584,12 +588,14 @@ func (b *Bridge) offerItem(ctx context.Context, key string, place itemPlace, it 
 		b.bots.wg.Go(func() { b.sendItemMessage(ctx, key, mine, *m) })
 		return
 	}
+	earlier := ""
 	if mine.card == "" {
-		id := key
+		mine.card, mine.session = orcaItemCardID(key, mine.attempt), place.session
 		if place.closed {
-			id += "/closed" // an earlier Persona Link put such a card on the open Home Chat under the question's own id
+			// An earlier Persona Link may have left the question's card with this id, on the open Home Chat or here, and
+			// kept no word of it. That one goes, answered by nobody, and this one has an id of its own.
+			earlier, mine.card = mine.card, orcaItemCardID(key+"/closed", mine.attempt)
 		}
-		mine.card, mine.session = orcaItemCardID(id, mine.attempt), place.session
 	}
 	ix := orcaItemInteraction(mine.session, it)
 	ix.ID, ix.Bot = mine.card, &place.bot
@@ -597,6 +603,9 @@ func (b *Bridge) offerItem(ctx context.Context, key string, place itemPlace, it 
 	up, cancel := context.WithCancel(ctx)
 	mine.cancel = cancel
 	b.bots.mu.Unlock()
+	if earlier != "" {
+		_ = b.peer.Notify("interaction.cancel", interactionCancelParams{ID: earlier})
+	}
 	b.bots.wg.Go(func() {
 		defer cancel()
 		// Taken down, the card is withdrawn, and the ask goes on until the hub says how it ended: the owner may have

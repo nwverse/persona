@@ -60,6 +60,7 @@ type Service struct {
 	listIndex sessionlist.Index
 	out       *outbox
 	prefs     *prefsStore
+	starts    *botChatStartBook  // the new chats of bots asked for (bot_chats.go)
 	onChange  func(ids []string) // sessions whose content changed: the apps re-pull them
 	logf      func(string, ...any)
 
@@ -77,7 +78,7 @@ type listing struct {
 }
 
 func NewService(kv KV, onChange func(ids []string), logf func(string, ...any), sources ...Source) *Service {
-	s := &Service{sources: map[string]Source{}, polls: map[string]*pollMarks{}, listings: map[string]listing{}, cache: newCache(20 * time.Second), out: &outbox{kv: kv}, prefs: &prefsStore{kv: kv},
+	s := &Service{sources: map[string]Source{}, polls: map[string]*pollMarks{}, listings: map[string]listing{}, cache: newCache(20 * time.Second), out: &outbox{kv: kv}, prefs: &prefsStore{kv: kv}, starts: &botChatStartBook{kv: kv},
 		onChange: onChange, logf: logf}
 	s.cache.onSessions = s.indexSessions
 	if s.onChange == nil {

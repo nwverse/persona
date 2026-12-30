@@ -7,6 +7,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -23,7 +24,10 @@ import (
 // production bridge local adapter without needing *Node.
 type rpcBridgeLocal struct {
 	bookBridgeLocal
+	h *rpcBridge
 }
+
+func (l *rpcBridgeLocal) PublishBotHomes(homes *orcahost.BotHomes) { l.h.homes.Store(homes) }
 
 func (l *rpcBridgeLocal) ToolSummary(name string, input json.RawMessage) string {
 	if name == "Bash" {
@@ -53,6 +57,35 @@ type rpcBridge struct {
 	cancels   []string
 	modeSets  []proto.ModeSetEvent
 	resolve   func(proto.Interaction) proto.Resolution
+	homes     atomic.Pointer[orcahost.BotHomes]
+	seen      func([]proto.Session) // onRows
+}
+
+// folded are the rows last pushed as the node lists them: a bot's runs under its Home Chat.
+func (h *rpcBridge) folded() []proto.Session {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.foldedLocked()
+}
+
+func (h *rpcBridge) foldedLocked() []proto.Session {
+	list := make([]proto.Session, 0, len(h.rows))
+	for _, row := range h.rows {
+		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: row.Status, Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
+		if row.Bot != nil {
+			s.SetBot(&proto.BotRef{ID: proto.BotID(row.Bot.ID), Name: row.Bot.Name, Home: row.Bot.Home})
+		}
+		list = append(list, s)
+	}
+	orcahost.LinkBotRuns(list, h.homes.Load())
+	return list
+}
+
+// onRows has fn see every list from now on, as folded gives it, when it is pushed.
+func (h *rpcBridge) onRows(fn func([]proto.Session)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.seen = fn
 }
 
 func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, tabs, bots time.Duration,
@@ -103,6 +136,9 @@ func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, 
 					next[string(row.SessionID)] = row
 				}
 				h.rows = next
+				if h.seen != nil {
+					h.seen(h.foldedLocked())
+				}
 				h.mu.Unlock()
 			}
 		case "runtime.launchers":
@@ -138,7 +174,7 @@ func startRPCBridge(t *testing.T, client *orcart.Client, bookPath string, poll, 
 	}
 	nodeDone, bridgeDone := make(chan error, 1), make(chan error, 1)
 	go func() { nodeDone <- h.peer.Serve(ctx, nodeEnd) }()
-	local := &rpcBridgeLocal{bookBridgeLocal: bookBridgeLocal{book: orca.OpenBook(bookPath)}}
+	local := &rpcBridgeLocal{bookBridgeLocal: bookBridgeLocal{book: orca.OpenBook(bookPath)}, h: h}
 	bridge := orcahost.NewBridge(client, bridgeEnd, local, t.Logf)
 	h.bridge = bridge
 	go func() { bridgeDone <- bridge.Run(ctx, "test", "inst", poll, tabs, bots) }()

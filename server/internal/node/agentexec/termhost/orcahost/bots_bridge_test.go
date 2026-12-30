@@ -140,8 +140,14 @@ func TestOrcaBotItemRaisedInAClosedChatIsAskedThere(t *testing.T) {
 	waitUntil(t, "the same item's card while the chat was open", func() bool { open.mu.Lock(); defer open.mu.Unlock(); return len(open.asked) > 0 })
 	open.mu.Lock()
 	defer open.mu.Unlock()
-	if was := open.asked[0]; was.ID == ix.ID || was.Bot == nil || !was.Bot.Home {
+	was := open.asked[0]
+	if was.ID == ix.ID || was.Bot == nil || !was.Bot.Home {
 		t.Fatalf("the card on the Home Chat was %q for %+v, and is %q now", was.ID, was.Bot, ix.ID)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !slices.Equal(h.cancels, []string{was.ID}) { // else the owner sees two, and the answer to that one goes nowhere
+		t.Fatalf("withdrawn %v, want the card an earlier Persona Link left, %s", h.cancels, was.ID)
 	}
 }
 
