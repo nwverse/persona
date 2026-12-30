@@ -190,6 +190,30 @@ func TestOutwardPermissionReviewGateRendering(t *testing.T) {
 			wantAllow: false,
 		},
 		{
+			name: "mcp summary preview does not cover a long editable payload",
+			ix: func() proto.Interaction {
+				ix := outwardGateInteraction("ext_send_message", &proto.ApprovalMessagePreview{
+					Channel: "mcp_outward", Operation: "write", TargetName: "Ext",
+					Body: strings.Repeat("s", 200), OriginalRunes: 200,
+				}, strings.Repeat("m", maxEditInputRunes+200), false)
+				ix.OutwardWrite = true
+				return ix
+			}(),
+			wantAllow: false,
+		},
+		{
+			name: "mcp summary with short editable payload keeps the edit input",
+			ix: func() proto.Interaction {
+				ix := outwardGateInteraction("ext_send_message", &proto.ApprovalMessagePreview{
+					Channel: "mcp_outward", Operation: "write", TargetName: "Ext",
+					Body: strings.Repeat("s", 200), OriginalRunes: 200,
+				}, strings.Repeat("m", 300), false)
+				ix.OutwardWrite = true
+				return ix
+			}(),
+			wantAllow: true,
+		},
+		{
 			name:      "non-outward card keeps allow unchanged",
 			ix:        proto.Interaction{ID: "ix_bash_gate", Kind: proto.IxPermission, ToolName: "Bash", Summary: "run tests", CreatedAt: time.Now().UTC()},
 			wantAllow: true,
@@ -347,6 +371,15 @@ func TestOutwardPermissionReviewGate(t *testing.T) {
 				return ix
 			}(),
 		},
+		"mcp summary hides long editable payload": {
+			func() proto.Interaction {
+				ix := outwardGateInteraction("ext_send_message", &proto.ApprovalMessagePreview{
+					Channel: "mcp_outward", Body: strings.Repeat("s", 200),
+				}, strings.Repeat("m", maxEditInputRunes+200), false)
+				ix.OutwardWrite = true
+				return ix
+			}(),
+		},
 	}
 
 	for name, tc := range blocked {
@@ -421,6 +454,13 @@ func TestOutwardPermissionReviewGate(t *testing.T) {
 			ix.OutwardWrite = true
 			ix.OwnerProposal = true
 			ix.ApprovalBatchID = "batch_1"
+			return ix
+		}(),
+		"mcp summary with short editable payload": func() proto.Interaction {
+			ix := outwardGateInteraction("ext_send_message", &proto.ApprovalMessagePreview{
+				Channel: "mcp_outward", Body: strings.Repeat("s", 200),
+			}, strings.Repeat("m", 300), false)
+			ix.OutwardWrite = true
 			return ix
 		}(),
 	}
