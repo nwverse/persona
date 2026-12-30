@@ -77,6 +77,117 @@ nonisolated struct SidebarDragResizeModel: Equatable, Sendable {
     }
 }
 
+/// Pure geometric & eligibility policy for the left-edge swipe that expands a collapsed `SplitNavigation` sidebar.
+/// Shared by `SplitColumnControl` and unit tests so edge hit-zones, rail coverage, velocity ratios, and back-swipe
+/// yielding stay verified across iPhone Duo (overlay & side-by-side) and iPad regular widths.
+nonisolated struct SplitOpenGesturePolicy: Equatable, Sendable {
+    let hasLeadingRail: Bool
+    let railWidth: CGFloat
+    let edgeMargin: CGFloat
+
+    init(hasLeadingRail: Bool, railWidth: CGFloat, edgeMargin: CGFloat = Theme.Size.tapTarget / 2) {
+        self.hasLeadingRail = hasLeadingRail
+        self.railWidth = hasLeadingRail ? max(0, railWidth) : 0
+        self.edgeMargin = max(0, edgeMargin)
+    }
+
+    /// Leading open-swipe hit zone width from the gesture host's leading edge.
+    /// When `DuoLeadingIconRail` is shown (`splitOriginX >= railWidth`), covers the physical screen edge, the entire
+    /// collapsed rail (`0...splitOriginX`), plus `edgeMargin` into the detail seam.
+    func maxStartX(splitOriginX: CGFloat) -> CGFloat {
+        let railExtent = hasLeadingRail ? max(max(0, splitOriginX), railWidth) : 0
+        return railExtent + edgeMargin
+    }
+
+    /// Whether a rightward pan starting at `start` (in the gesture host's coordinates) with `velocity` should begin
+    /// expanding the collapsed sidebar.
+    func shouldBegin(
+        start: CGPoint,
+        velocity: CGPoint,
+        splitFrameInHost: CGRect,
+        sidebarShown: Bool,
+        canGoBack: Bool,
+        sidewaysScrollerBlocks: Bool
+    ) -> Bool {
+        guard !sidebarShown, !canGoBack else { return false }
+        guard start.y >= splitFrameInHost.minY, start.y <= splitFrameInHost.maxY else { return false }
+        let splitOriginX = max(0, splitFrameInHost.minX)
+        guard start.x >= 0, start.x <= maxStartX(splitOriginX: splitOriginX) else { return false }
+        guard velocity.x > 0, abs(velocity.x) > abs(velocity.y) * 1.5 else { return false }
+        // Touches starting inside the detail pane (past the collapsed rail) yield to a horizontal scroller that
+        // still has room to scroll toward its leading edge; touches on the rail or screen edge always open.
+        if start.x >= splitOriginX, sidewaysScrollerBlocks { return false }
+        return true
+    }
+
+    /// Source x-range of the pre-drag detail page snapshot (`0...totalWidth`).
+    /// In side-by-side mode with a collapsed leading rail, excludes the `0...collapsedEdge` rail strip so the detail
+    /// snapshot never shows a duplicated copy of `DuoLeadingIconRail` while the sidebar slides open.
+    static func openingPageSourceRange(
+        totalWidth: CGFloat,
+        beside: Bool,
+        hasLeadingRail: Bool,
+        collapsedEdge: CGFloat
+    ) -> ClosedRange<CGFloat> {
+        let upper = max(0, totalWidth)
+        guard beside, hasLeadingRail else { return 0...upper }
+        let lower = min(max(0, collapsedEdge), upper)
+        return lower...upper
+    }
+
+    /// Normalized open progress in `0...1` across `collapsedEdge...sidebarWidth`.
+    static func openFraction(line: CGFloat, collapsedEdge: CGFloat, sidebarWidth: CGFloat) -> CGFloat {
+        let span = max(sidebarWidth - collapsedEdge, 1)
+        return min(max((line - collapsedEdge) / span, 0), 1)
+    }
+}
+
+/// Invisible zero-layout anchor placed on `SplitNavigation.regularSplitContent` so `SplitColumnControl` can locate
+/// the exact UIKit ancestor view enclosing both `DuoLeadingIconRail` and `UISplitViewController.view` without ever
+/// attaching gestures to `UIWindow` (which would intercept touches over presented sheets/modals).
+struct SplitOpenContainerAnchor: UIViewRepresentable {
+    let state: SplitColumnState
+
+    func makeUIView(context: Context) -> AnchorView {
+        let view = AnchorView()
+        view.state = state
+        return view
+    }
+
+    func updateUIView(_ uiView: AnchorView, context: Context) {
+        uiView.state = state
+        uiView.notifyAttached()
+    }
+
+    final class AnchorView: UIView {
+        weak var state: SplitColumnState?
+
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            isUserInteractionEnabled = false
+            backgroundColor = .clear
+        }
+
+        @available(*, unavailable)
+        required init?(coder: NSCoder) { nil }
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            notifyAttached()
+        }
+
+        func notifyAttached() {
+            guard let state else { return }
+            if window != nil {
+                state.containerAnchor = self
+            } else if state.containerAnchor === self {
+                state.containerAnchor = nil
+            }
+            state.onContainerAnchorChanged?()
+        }
+    }
+}
+
 struct SplitColumnControl: UIViewControllerRepresentable {
     /// The finger may slide the column.
     var drags: Bool
@@ -107,6 +218,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         var state = SplitColumnState()
         var settle: (Bool) -> Void = { _ in }
         private weak var split: UISplitViewController?
+        private weak var openHost: UIView?
         private var open: UIPanGestureRecognizer?
         private var close: UIPanGestureRecognizer?
         private var drag: Drag?
@@ -118,11 +230,15 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             let beside: Bool
             /// The column's width when the drag began.
             let width: CGFloat
+            /// The leading rail width (`0` when no leading rail is shown).
+            let collapsedEdge: CGFloat
             let resizeModel: SidebarDragResizeModel
             /// Over the window, the pictures and the blur over them.
             let overlay: UIView
             let column: Picture
             let page: Picture
+            /// Pre-drag collapsed rail snapshot crossfaded out smoothly as the sidebar slides open.
+            let rail: Picture?
             /// Over the page where the column lies over it: the system's dimming, as far as the column is out.
             let dim: UIView?
             /// Dark translucent scrim + centered white `×` shown over the sidebar strip when dragged below threshold.
@@ -139,7 +255,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         private struct Picture {
             let strip: UIView
             var image: UIView
-            let from: ClosedRange<CGFloat>
+            var from: ClosedRange<CGFloat>
         }
 
         override func loadView() {
@@ -149,7 +265,12 @@ struct SplitColumnControl: UIViewControllerRepresentable {
 
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
-            if parent == nil { uninstall() } else { apply() }
+            if parent == nil {
+                state.onContainerAnchorChanged = nil
+                uninstall()
+            } else {
+                apply()
+            }
         }
 
         override func viewWillLayoutSubviews() {
@@ -159,25 +280,80 @@ struct SplitColumnControl: UIViewControllerRepresentable {
 
         func apply() {
             guard let split = splitViewController else { return }
-            install(on: split)
             state.split = split
+            state.onContainerAnchorChanged = { [weak self] in
+                self?.apply()
+            }
+            install(on: split)
             // The split's own edge swipe laid the column over the page and left its state unkept: ours replaces it.
             if split.presentsWithGesture == drags { split.presentsWithGesture = !drags }
         }
 
         // MARK: Gestures
 
+        static func lowestCommonAncestor(_ a: UIView, _ b: UIView) -> UIView? {
+            var ancestors = Set<ObjectIdentifier>()
+            var cursor: UIView? = a
+            while let view = cursor {
+                ancestors.insert(ObjectIdentifier(view))
+                cursor = view.superview
+            }
+            cursor = b
+            while let view = cursor {
+                if ancestors.contains(ObjectIdentifier(view)) { return view }
+                cursor = view.superview
+            }
+            return nil
+        }
+
+        /// Resolves the UIKit host view for the `open` pan recognizer. When paired with `DuoLeadingIconRail` (which
+        /// sits outside `split.view`), installs on the lowest common ancestor of `SplitOpenContainerAnchor` and
+        /// `split.view` so touches from the physical screen edge and across the collapsed rail reach the recognizer
+        /// while remaining strictly inside the split container (never on `UIWindow` over presented modals).
+        static func resolveOpenHost(
+            for split: UISplitViewController,
+            hasLeadingRail: Bool,
+            containerAnchor: UIView?
+        ) -> UIView {
+            guard hasLeadingRail else { return split.view }
+            if let anchor = containerAnchor,
+               let lca = lowestCommonAncestor(anchor, split.view),
+               !(lca is UIWindow) {
+                return lca
+            }
+            if let parentView = split.parent?.view, !(parentView is UIWindow) {
+                return parentView
+            }
+            if let superview = split.view.superview, !(superview is UIWindow) {
+                return superview
+            }
+            return split.view
+        }
+
+        /// Exposes the installed open recognizer for unit tests inspecting gesture host wiring and delegate arbitration.
+        var installedOpenRecognizer: UIPanGestureRecognizer? { open }
+
         private func install(on split: UISplitViewController) {
-            guard self.split !== split else { return }
+            // Never swap or detach recognizers mid-drag.
+            guard drag == nil else { return }
+            let targetOpenHost = Self.resolveOpenHost(
+                for: split,
+                hasLeadingRail: hasLeadingRail,
+                containerAnchor: state.containerAnchor
+            )
+            if self.split === split, self.openHost === targetOpenHost, open != nil, close != nil {
+                return
+            }
             uninstall()
             self.split = split
+            self.openHost = targetOpenHost
             let open = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
             open.maximumNumberOfTouches = 1
             open.delegate = self
             let close = UIPanGestureRecognizer(target: self, action: #selector(moved(_:)))
             close.maximumNumberOfTouches = 1
             close.delegate = self
-            split.view.addGestureRecognizer(open)
+            targetOpenHost.addGestureRecognizer(open)
             split.view.addGestureRecognizer(close)
             self.open = open
             self.close = close
@@ -188,20 +364,38 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             if let close { close.view?.removeGestureRecognizer(close) }
             open = nil
             close = nil
+            openHost = nil
             split = nil
         }
 
         private func shown(_ split: UISplitViewController) -> Bool { split.displayMode != .secondaryOnly }
 
         func gestureRecognizerShouldBegin(_ recognizer: UIGestureRecognizer) -> Bool {
-            guard drags, drag == nil, let split, split.view.window != nil, let pan = recognizer as? UIPanGestureRecognizer else { return false }
+            guard drags, drag == nil, !state.isAnimatingToggle,
+                  let split, split.view.window != nil, split.presentedViewController == nil,
+                  let pan = recognizer as? UIPanGestureRecognizer else { return false }
             if recognizer === open {
                 // A page that can go back keeps its edge (SwipeBack); the column comes from its button there.
-                // From the window's leading edge (or right edge of DuoLeadingIconRail), to the right.
-                let v = pan.velocity(in: split.view)
-                let x = pan.location(in: split.view).x - pan.translation(in: split.view).x
-                let openEdge = hasLeadingRail ? Theme.Size.tapTarget : Theme.Size.tapTarget / 2
-                return !shown(split) && x <= openEdge && v.x > 0 && abs(v.x) > abs(v.y) * 1.5 && !canGoBack(split)
+                // From the physical left edge across `DuoLeadingIconRail` and the leading seam of `split.view`.
+                guard let splitView = split.view else { return false }
+                let host = openHost ?? splitView
+                let v = pan.velocity(in: host)
+                let location = pan.location(in: host)
+                let translation = pan.translation(in: host)
+                let start = CGPoint(x: location.x - translation.x, y: location.y - translation.y)
+                let splitFrame = splitView.convert(splitView.bounds, to: host)
+                let startInSplit = host.convert(start, to: splitView)
+                let sidewaysBlocks = start.x >= splitFrame.minX
+                    && Self.sidewaysScrollerCanScrollLeft(at: startInSplit, in: splitView)
+                let policy = SplitOpenGesturePolicy(hasLeadingRail: hasLeadingRail, railWidth: railWidth)
+                return policy.shouldBegin(
+                    start: start,
+                    velocity: v,
+                    splitFrameInHost: splitFrame,
+                    sidebarShown: shown(split),
+                    canGoBack: canGoBack(split),
+                    sidewaysScrollerBlocks: sidewaysBlocks
+                )
             }
             guard recognizer === close, shown(split) else { return false }
             let v = pan.velocity(in: split.view)
@@ -220,10 +414,18 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         /// first move anywhere but on the line, or moving up and down; the edge's anywhere but at the screen's edge
         /// (`gestureRecognizerShouldBegin`). Without this the list's pan, or the page's, took the touch first.
         func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldBeRequiredToFailBy other: UIGestureRecognizer) -> Bool {
-            guard let split, recognizer === close || recognizer === open, other !== open, other !== close,
+            guard drags, let split, recognizer === close || recognizer === open, other !== open, other !== close,
                   other is UIPanGestureRecognizer, let view = other.view else { return false }
-            // The page's own swipe back is not made to wait: where it can go back, ours does not begin at all.
-            if recognizer === open, other is UIScreenEdgePanGestureRecognizer { return false }
+            if recognizer === open {
+                // Never delay other gestures when the sidebar is already open or when the detail stack can pop back.
+                guard !shown(split), !canGoBack(split) else { return false }
+                // The page's own swipe back (edge or iOS 26 full-content pop) is never made to wait.
+                if other is UIScreenEdgePanGestureRecognizer || isInteractivePopGesture(other, in: split) {
+                    return false
+                }
+                return view.isDescendant(of: split.view)
+            }
+            guard shown(split) else { return false }
             return view.isDescendant(of: split.view)
         }
 
@@ -238,12 +440,39 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             return false
         }
 
+        private func isInteractivePopGesture(_ recognizer: UIGestureRecognizer, in split: UISplitViewController) -> Bool {
+            guard let page = split.viewController(for: .secondary) else { return false }
+            var queue: [UIViewController] = [page]
+            while let next = queue.popLast() {
+                if let nav = next as? UINavigationController {
+                    if recognizer === nav.interactivePopGestureRecognizer { return true }
+                    if #available(iOS 26.0, *), recognizer === nav.interactiveContentPopGestureRecognizer { return true }
+                }
+                queue.append(contentsOf: next.children)
+            }
+            return false
+        }
+
+        private static func sidewaysScrollerCanScrollLeft(at point: CGPoint, in view: UIView) -> Bool {
+            var hit = view.hitTest(point, with: nil)
+            while let current = hit, current !== view {
+                if let scroll = current as? UIScrollView, scroll.isScrollEnabled,
+                   scroll.contentSize.width > scroll.bounds.width - scroll.adjustedContentInset.left - scroll.adjustedContentInset.right + 1,
+                   scroll.contentOffset.x > -scroll.adjustedContentInset.left + 1 {
+                    return true
+                }
+                hit = current.superview
+            }
+            return false
+        }
+
         @objc private func moved(_ pan: UIPanGestureRecognizer) {
             guard let split else { return }
+            let coordView = split.view.window ?? openHost ?? split.view
             switch pan.state {
             case .began: begin(split, opening: pan === open)
-            case .changed: follow(pan.translation(in: split.view).x)
-            case .ended: end(split, velocity: pan.velocity(in: split.view).x)
+            case .changed: follow(pan.translation(in: coordView).x)
+            case .ended: end(split, velocity: pan.velocity(in: coordView).x)
             case .cancelled, .failed: end(split, velocity: 0)
             default: break
             }
@@ -263,13 +492,20 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                 ScreenshotBanner.endReveal()
                 return
             }
-            let width = split.primaryColumnWidth > 0 ? split.primaryColumnWidth : SplitColumns.listWidth
+            let baseModel = SidebarDragResizeModel.current(
+                hasLeadingRail: hasLeadingRail,
+                railWidth: railWidth
+            )
+            let width = split.primaryColumnWidth > 0 ? split.primaryColumnWidth : baseModel.defaultWidth
             let full = 0...window.bounds.width
             // Beside the page where it keeps its least width (`SplitPageMin`); elsewhere the column lies over the page.
             let beside = state.fitsBeside ?? Self.beside(split)
-            let resizeModel = SidebarDragResizeModel.current(
-                hasLeadingRail: hasLeadingRail,
-                railWidth: railWidth
+            let splitOriginInWindow = max(0, split.view.convert(CGPoint.zero, to: window).x)
+            let collapsedEdge = hasLeadingRail ? min(max(splitOriginInWindow, railWidth), width) : 0
+            let resizeModel = SidebarDragResizeModel(
+                collapseThreshold: baseModel.collapseThreshold,
+                defaultWidth: baseModel.defaultWidth,
+                railWidth: collapsedEdge
             )
             state.dragging = true
             let overlay = UIView(frame: window.bounds)
@@ -277,7 +513,15 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             overlay.clipsToBounds = true
             window.addSubview(overlay)
             // The screen as it is, first, over whatever changes under it.
-            var page = Self.picture(screen, from: opening || !beside ? full : width...full.upperBound, in: overlay)
+            let pageFrom = opening
+                ? SplitOpenGesturePolicy.openingPageSourceRange(
+                    totalWidth: window.bounds.width,
+                    beside: beside,
+                    hasLeadingRail: hasLeadingRail,
+                    collapsedEdge: collapsedEdge
+                )
+                : (beside ? width...full.upperBound : full)
+            var page = Self.picture(screen, from: pageFrom, in: overlay)
             var dim: UIView?
             if !beside {
                 let shade = UIView(frame: overlay.bounds)
@@ -287,6 +531,11 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                 overlay.addSubview(shade)
                 dim = shade
             }
+            var railPicture: Picture?
+            if opening, hasLeadingRail, collapsedEdge > 0,
+               let railSnapshot = root.snapshotView(afterScreenUpdates: false) {
+                railPicture = Self.picture(railSnapshot, from: 0...collapsedEdge, in: overlay)
+            }
             var column = Self.picture(screenAgain, from: 0...width, in: overlay)
             if opening {
                 // Out under the pictures now: the column's picture is then of the column as it is.
@@ -295,6 +544,10 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                     split.view.layoutIfNeeded()
                 }
                 settle(true)
+                window.layoutIfNeeded()
+                let sidebarOrigin = max(0, split.view.convert(CGPoint.zero, to: window).x)
+                let sidebarSpan = min(width, max(0, window.bounds.width - sidebarOrigin))
+                column.from = sidebarOrigin...(sidebarOrigin + max(sidebarSpan, 1))
                 if let now = root.snapshotView(afterScreenUpdates: true) { Self.swap(&column, to: now) }
             } else if !beside {
                 // Over the page: the page's picture without the column over it.
@@ -325,15 +578,17 @@ struct SplitColumnControl: UIViewControllerRepresentable {
 
             let haptic = UIImpactFeedbackGenerator(style: .light)
             haptic.prepare()
-            let initialLine = opening ? resizeModel.railWidth : width
+            let initialLine = opening ? collapsedEdge : width
             let d = Drag(
                 opening: opening,
                 beside: beside,
                 width: width,
+                collapsedEdge: collapsedEdge,
                 resizeModel: resizeModel,
                 overlay: overlay,
                 column: column,
                 page: page,
+                rail: railPicture,
                 dim: dim,
                 collapseScrim: collapseScrim,
                 collapseMark: collapseMark,
@@ -423,8 +678,21 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             let width = d.overlay.bounds.width
             let height = d.overlay.bounds.height
             Self.draw(d.page, into: d.beside ? d.line...max(d.line, width) : 0...width)
-            d.dim?.alpha = d.width > 0 ? Theme.Split.overDim * min(1, d.line / d.width) : 0
-            Self.draw(d.column, into: 0...d.line)
+            let openFraction = SplitOpenGesturePolicy.openFraction(
+                line: d.line,
+                collapsedEdge: d.collapsedEdge,
+                sidebarWidth: d.width
+            )
+            d.dim?.alpha = Theme.Split.overDim * openFraction
+            if d.opening, let rail = d.rail {
+                Self.draw(rail, into: 0...d.collapsedEdge)
+                Self.slide(d.column, into: 0...d.line)
+                let band = SplitRailTransitionGeometry.crossfadeBand
+                rail.strip.alpha = openFraction >= band ? 0 : (1 - openFraction / band)
+                d.column.strip.alpha = openFraction >= band ? 1 : (openFraction / band)
+            } else {
+                Self.draw(d.column, into: 0...d.line)
+            }
             d.collapseScrim.frame = CGRect(x: 0, y: 0, width: max(d.line, 0), height: height)
             d.collapseMark.center = CGPoint(x: max(d.line, 0) / 2, y: height / 2)
             let handleW = Theme.Split.handleWidth
@@ -435,6 +703,18 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                 width: handleW,
                 height: handleH
             )
+        }
+
+        /// Slides `p`'s slice into `into` at 1:1 scale with its trailing edge glued to `into.upperBound`
+        /// so the sidebar never squishes horizontally while being dragged open from the collapsed rail.
+        private static func slide(_ p: Picture, into: ClosedRange<CGFloat>) {
+            let height = p.strip.superview?.bounds.height ?? 0
+            let span = max(0, into.upperBound - into.lowerBound)
+            p.strip.frame = CGRect(x: into.lowerBound, y: 0, width: span, height: height)
+            p.image.transform = .identity
+            let sourceWidth = max(p.from.upperBound - p.from.lowerBound, 1)
+            let offsetX = span - sourceWidth - p.from.lowerBound
+            p.image.frame = CGRect(x: offsetX, y: 0, width: p.image.bounds.width, height: height)
         }
 
         /// A strip of `overlay` showing `from` of the screen's picture, below the blur and the strips made before it.
@@ -546,6 +826,11 @@ final class SplitColumnState {
     /// A finger is moving the column: the split lays it over the page meanwhile, which is not its posture.
     var dragging = false
     weak var split: UISplitViewController?
+    /// Anchor view mounted on `SplitNavigation.regularSplitContent` so `SplitColumnControl` can locate the common
+    /// ancestor enclosing both `DuoLeadingIconRail` and `split.view`.
+    weak var containerAnchor: UIView?
+    /// Called when `containerAnchor` attaches to or detaches from a window so `SplitColumnControl` re-hosts `open`.
+    var onContainerAnchorChanged: (() -> Void)?
     /// Quantized, echo-guarded, and transition-latched top safe-area padding state (`SplitNavigation`, #12777).
     /// Lazy so constructing `SplitColumnState` as a `@State` initial value stays trivial (P3).
     lazy var topPad = SplitTopPadState()
@@ -553,6 +838,9 @@ final class SplitColumnState {
     private var toggleOverlay: UIView?
     private var toggleGeneration = 0
     private var toggleRevealingBanner = false
+
+    /// True while `animateToggle` owns a full-window transition overlay.
+    @MainActor var isAnimatingToggle: Bool { toggleOverlay != nil }
 
     /// Pure gate selecting the coordinated single-commit GPU transition when collapsing/expanding a split paired with `DuoLeadingIconRail`.
     nonisolated static func shouldUseCoordinatedToggle(

@@ -984,6 +984,246 @@ struct DuoChatsHeadingTests {
                 "Real ChatView composer must stay clear of trailing rail when enabled: \(withRail.composerField)")
     }
 
+    /// Collapsed `DuoLeadingIconRail` renders only the top Expand Sidebar button (`leading-rail-expand`) by default,
+    /// omitting all shortcut, place, resources, and settings icons underneath while keeping a comfortable >= 44 pt hit target.
+    @Test func duoLeadingIconRailShowsOnlyExpandButtonByDefault() async throws {
+        try automation(true)
+        defer { try? automation(false) }
+
+        var expandCount = 0
+        let rail = HStack(spacing: Theme.Space.flush) {
+            DuoLeadingIconRail { expandCount += 1 }
+            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 669, height: 951)
+        window.rootViewController = UIHostingController(rootView: rail)
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+
+        for _ in 0..<6 {
+            try await Task.sleep(for: .milliseconds(50))
+            window.layoutIfNeeded()
+        }
+
+        let elements = RuntimeCLI.elements(matching: [:])
+            .filter { RuntimeCLI.view(of: $0.object)?.window === window }
+        let byID = Dictionary(elements.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+
+        let expandBtn = try #require(byID["leading-rail-expand"], "missing leading-rail-expand in DuoLeadingIconRail")
+        #expect(expandBtn.frame.minX >= 0 && expandBtn.frame.maxX <= Theme.Shell.tabBarItemWidth + 1,
+                "expand button must stay inside the 56 pt leading rail: \(expandBtn.frame)")
+        #expect(expandBtn.frame.width >= Theme.Size.tapTarget - 0.5 && expandBtn.frame.height >= Theme.Size.tapTarget - 0.5,
+                "expand button hit target below 44 pt: \(expandBtn.frame)")
+
+        let removedIDs = [
+            "leading-rail-search", "leading-rail-new", "leading-rail-main", "leading-rail-inbox",
+            "leading-rail-todos", "leading-rail-knowledge", "leading-rail-agents",
+            "leading-rail-resources", "leading-rail-settings"
+        ]
+        for id in removedIDs {
+            #expect(byID[id] == nil, "collapsed rail must omit \(id) by default")
+        }
+
+        try #require(expandBtn.object.accessibilityActivate())
+        #expect(expandCount == 1)
+    }
+
+    /// `SplitOpenGesturePolicy` covers the physical screen left edge, the full collapsed rail, and the leading seam
+    /// of the detail column while yielding unconditionally when `canGoBack` is true, when vertical scrolling or
+    /// leftward swipes dominate, or when a horizontal scroller inside the detail pane has room to scroll left.
+    @Test func splitOpenGesturePolicyCoversLeftEdgeAndRailWhileYieldingToBackAndScrollers() {
+        let railWidth = Theme.Shell.tabBarItemWidth
+        let edgeMargin = Theme.Size.tapTarget / 2
+        let railPolicy = SplitOpenGesturePolicy(hasLeadingRail: true, railWidth: railWidth)
+        let duoPortraitSplit = CGRect(x: railWidth, y: 0, width: 669 - railWidth, height: 951)
+        let rightward = CGPoint(x: 320, y: 15)
+
+        // Left screen edge (x=0, x=12), collapsed rail body (x=28), rail boundary (x=56), and detail seam (x=78) open.
+        #expect(railPolicy.maxStartX(splitOriginX: railWidth) == railWidth + edgeMargin)
+        for startX: CGFloat in [0, 12, 28, railWidth, railWidth + edgeMargin] {
+            #expect(railPolicy.shouldBegin(
+                start: CGPoint(x: startX, y: 400),
+                velocity: rightward,
+                splitFrameInHost: duoPortraitSplit,
+                sidebarShown: false,
+                canGoBack: false,
+                sidewaysScrollerBlocks: false
+            ), "expected open gesture to begin at x=\(startX)")
+        }
+        // Past the leading seam rejects so in-page horizontal gestures stay undisturbed.
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: railWidth + edgeMargin + 1, y: 400),
+            velocity: rightward,
+            splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false,
+            canGoBack: false,
+            sidewaysScrollerBlocks: false
+        ))
+
+        // Leading vertical side bar posture (e.g. 84 pt inset + 56 pt rail = 140 pt) shifts hit-zone cleanly.
+        let leadingBarSplit = CGRect(x: 140, y: 0, width: 951 - 140, height: 669)
+        #expect(railPolicy.maxStartX(splitOriginX: 140) == 140 + edgeMargin)
+        #expect(railPolicy.shouldBegin(
+            start: CGPoint(x: 110, y: 300),
+            velocity: rightward,
+            splitFrameInHost: leadingBarSplit,
+            sidebarShown: false,
+            canGoBack: false,
+            sidewaysScrollerBlocks: false
+        ))
+
+        // Secondary pushed detail page (`canGoBack == true`) always yields to system swipe-back.
+        for startX: CGFloat in [0, 28, railWidth, railWidth + 10] {
+            #expect(!railPolicy.shouldBegin(
+                start: CGPoint(x: startX, y: 400),
+                velocity: rightward,
+                splitFrameInHost: duoPortraitSplit,
+                sidebarShown: false,
+                canGoBack: true,
+                sidewaysScrollerBlocks: false
+            ), "must yield to system back swipe at x=\(startX)")
+        }
+
+        // Sidebar already shown, leftward swipe, vertical scroll, and out-of-band Y all reject.
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: true, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: CGPoint(x: -320, y: 0), splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: 400), velocity: CGPoint(x: 100, y: 200), splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: 12, y: -10), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+
+        // Horizontal scroller inside detail pane blocks touches starting inside detail (`x >= splitOriginX`),
+        // but never blocks touches starting on the collapsed rail (`x < splitOriginX`).
+        #expect(!railPolicy.shouldBegin(
+            start: CGPoint(x: railWidth + 10, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: true
+        ))
+        #expect(railPolicy.shouldBegin(
+            start: CGPoint(x: 24, y: 400), velocity: rightward, splitFrameInHost: duoPortraitSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: true
+        ))
+
+        // Non-rail splits keep the compact 22 pt leading edge zone.
+        let plainPolicy = SplitOpenGesturePolicy(hasLeadingRail: false, railWidth: railWidth)
+        let plainSplit = CGRect(x: 0, y: 0, width: 1032, height: 768)
+        #expect(plainPolicy.maxStartX(splitOriginX: 0) == edgeMargin)
+        #expect(plainPolicy.shouldBegin(
+            start: CGPoint(x: edgeMargin, y: 300), velocity: rightward, splitFrameInHost: plainSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+        #expect(!plainPolicy.shouldBegin(
+            start: CGPoint(x: edgeMargin + 1, y: 300), velocity: rightward, splitFrameInHost: plainSplit,
+            sidebarShown: false, canGoBack: false, sidewaysScrollerBlocks: false
+        ))
+
+        // Snapshot slicing excludes the collapsed rail in side-by-side mode so the rail is never duplicated mid-drag.
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 951, beside: true, hasLeadingRail: true, collapsedEdge: railWidth
+        ) == railWidth...951)
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 669, beside: false, hasLeadingRail: true, collapsedEdge: railWidth
+        ) == 0...669)
+        #expect(SplitOpenGesturePolicy.openingPageSourceRange(
+            totalWidth: 951, beside: true, hasLeadingRail: false, collapsedEdge: 0
+        ) == 0...951)
+
+        // Normalized open fraction starts at 0 on the collapsed rail edge and reaches 1 at full sidebar width.
+        #expect(SplitOpenGesturePolicy.openFraction(line: railWidth, collapsedEdge: railWidth, sidebarWidth: 320) == 0)
+        #expect(SplitOpenGesturePolicy.openFraction(line: (railWidth + 320) / 2, collapsedEdge: railWidth, sidebarWidth: 320) == 0.5)
+        #expect(SplitOpenGesturePolicy.openFraction(line: 320, collapsedEdge: railWidth, sidebarWidth: 320) == 1)
+    }
+
+    /// `SplitColumnControl` installs its `open` pan recognizer on the common ancestor enclosing both
+    /// `DuoLeadingIconRail` and `UISplitViewController.view` (never on `UIWindow`), delays detail scroll pans when
+    /// collapsed at root, and yields immediately to system interactive pop gestures and pushed secondary stacks.
+    @Test func splitColumnControlHostsOpenGestureOnCommonAncestorAndYieldsToInteractivePop() throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 951, height: 669)
+
+        let hostVC = UIViewController()
+        let containerView = UIView(frame: window.bounds)
+        hostVC.view.addSubview(containerView)
+
+        let anchorView = UIView(frame: containerView.bounds)
+        containerView.addSubview(anchorView)
+
+        let railView = UIView(frame: CGRect(x: 0, y: 0, width: Theme.Shell.tabBarItemWidth, height: 669))
+        containerView.addSubview(railView)
+
+        let split = UISplitViewController(style: .doubleColumn)
+        let primary = UIViewController()
+        let detailRoot = UIViewController()
+        let detailScroll = UIScrollView(frame: CGRect(x: 0, y: 0, width: 800, height: 669))
+        detailRoot.view.addSubview(detailScroll)
+        let detailNav = UINavigationController(rootViewController: detailRoot)
+        split.setViewController(primary, for: .primary)
+        split.setViewController(detailNav, for: .secondary)
+        split.preferredDisplayMode = .secondaryOnly
+
+        hostVC.addChild(split)
+        split.view.frame = CGRect(x: Theme.Shell.tabBarItemWidth, y: 0, width: 951 - Theme.Shell.tabBarItemWidth, height: 669)
+        containerView.addSubview(split.view)
+        split.didMove(toParent: hostVC)
+
+        let control = SplitColumnControl.Control()
+        let state = SplitColumnState()
+        state.containerAnchor = anchorView
+        control.drags = true
+        control.hasLeadingRail = true
+        control.railWidth = Theme.Shell.tabBarItemWidth
+        control.state = state
+
+        detailRoot.addChild(control)
+        detailRoot.view.addSubview(control.view)
+        control.didMove(toParent: detailRoot)
+
+        window.rootViewController = hostVC
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+        control.apply()
+
+        // Host resolution selects the common ancestor (`containerView`), never `split.view` or `UIWindow`.
+        let resolved = SplitColumnControl.Control.resolveOpenHost(
+            for: split, hasLeadingRail: true, containerAnchor: anchorView
+        )
+        #expect(resolved === containerView)
+        #expect(SplitColumnControl.Control.resolveOpenHost(
+            for: split, hasLeadingRail: false, containerAnchor: anchorView
+        ) === split.view)
+
+        let openPan = try #require(control.installedOpenRecognizer)
+        #expect(openPan.view === containerView, "open recognizer must cover the rail sibling outside split.view")
+
+        // Collapsed at root: detail scroll pan waits for `open`, while system interactive pop gestures never wait.
+        #expect(control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: detailScroll.panGestureRecognizer))
+        if let pop = detailNav.interactivePopGestureRecognizer {
+            #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: pop))
+        }
+        if #available(iOS 26.0, *), let contentPop = detailNav.interactiveContentPopGestureRecognizer {
+            #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: contentPop))
+        }
+
+        // Pushed secondary detail page (`canGoBack == true`): `open` never makes detail pans wait.
+        detailNav.pushViewController(UIViewController(), animated: false)
+        window.layoutIfNeeded()
+        #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: detailScroll.panGestureRecognizer))
+    }
+
     private func automation(_ enabled: Bool) throws {
         let library = try #require(dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW))
         defer { dlclose(library) }
