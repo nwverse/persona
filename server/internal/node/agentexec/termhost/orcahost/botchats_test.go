@@ -200,6 +200,21 @@ func TestBotChatStartWithALostAnswerMakesNoSecondChat(t *testing.T) {
 	}
 }
 
+// The chats made since for others are not taken for this one: a request whose outcome is not known, and that made none,
+// makes its own though another's chat has words in it by now. Any other chat with words in it may be the one.
+func TestBotChatStartTellsOtherRequestsChatsApart(t *testing.T) {
+	c := startBotChats(t, func(o *orcaisotest.Bots) {
+		o.Chats = []orcaisotest.BotChat{{ID: "orca_side_1", Title: "Paint", Words: "Which blue?", At: 1795756200000}}
+	})
+	home := proto.OrcaRef(orcaisotest.BotHome)
+	if opened, err := c.start(t.Context(), "op-1", proto.OrcaBotChatRequest{Known: []proto.OrcaRef{home}, Retry: true}); rpcErrCode(err) != "unresolved" || c.o.Started() != 0 {
+		t.Fatalf("a chat with words in it that nobody accounts for: %+v %v, %d made", opened, err, c.o.Started())
+	}
+	if opened, err := c.start(t.Context(), "op-1", proto.OrcaBotChatRequest{Known: []proto.OrcaRef{home, "orca_side_1"}, Retry: true}); err != nil || opened.ChatID != "orca_new_1" {
+		t.Fatalf("with it accounted for: %+v %v", opened, err)
+	}
+}
+
 // What Orca turned down did nothing: the caller hears which it was, and asking again asks Orca again.
 func TestBotChatStartRefused(t *testing.T) {
 	c := startBotChats(t, func(o *orcaisotest.Bots) { o.ChatFates = []string{orcaisotest.ChatRefused} })

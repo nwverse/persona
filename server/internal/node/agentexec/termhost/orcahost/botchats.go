@@ -29,8 +29,8 @@ import (
 // BotChats answers the calls. The zero value is ready.
 type BotChats struct {
 	mu     sync.Mutex
-	starts map[proto.ClientOpID]*botStart // by operation id, at most botStartsMax
-	lanes  map[proto.OrcaRef]*sync.Mutex
+	starts map[proto.ClientOpID]*botStart  // by operation id, at most botStartsMax
+	lanes  map[proto.OrcaRef]chan struct{} // one start of a bot at a time holds its lane
 	// offers is what the runtime last asked (offers.runtime) said of its actions.
 	offers botOffers
 }
@@ -177,9 +177,13 @@ func (s *BotChats) start(ctx context.Context, c *orcart.Client, req proto.OrcaBo
 			defer close(op.done)
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), botStartTimeout)
 			defer cancel()
-			lane.Lock()
-			defer lane.Unlock()
-			op.chat, op.err = s.startOnce(ctx, c, req)
+			select {
+			case lane <- struct{}{}:
+				defer func() { <-lane }()
+				op.chat, op.err = s.startOnce(ctx, c, req)
+			case <-ctx.Done():
+				op.err = agentBotRPCError("unknown", "the bot's other new chats are not there yet")
+			}
 		}()
 	}
 	s.mu.Unlock()
@@ -191,9 +195,9 @@ func (s *BotChats) start(ctx context.Context, c *orcart.Client, req proto.OrcaBo
 	}
 }
 
-// startOnce asks Orca for the chat, unless an earlier ask for the same operation may have made it: a chat the bot did not
-// have before then that nobody has written in is it. One that somebody has written in may be it as well, or one the
-// owner started in Orca meanwhile; that is not guessed, and nothing is made.
+// startOnce asks Orca for the chat, unless an earlier ask for the same operation may have made it: when nobody has written
+// in any chat the bot did not have before then, the newest of them is it. One that somebody has written in may be it as
+// well, or one of another ask or of the owner's in Orca; that is not guessed, and nothing is made.
 func (s *BotChats) startOnce(ctx context.Context, c *orcart.Client, req proto.OrcaBotChatRequest) (proto.OrcaRef, error) {
 	if req.Retry {
 		chats, err := c.AllBotChats(ctx, req.BotID)
@@ -201,16 +205,16 @@ func (s *BotChats) startOnce(ctx context.Context, c *orcart.Client, req proto.Or
 			return "", agentBotRPCError("unknown", "it is not known whether the chat was made")
 		}
 		chats = slices.DeleteFunc(chats, func(chat proto.OrcaBotChat) bool {
-			return chat.Home || slices.Contains(req.Known, chat.ChatID)
+			return chat.Home || chat.Empty && chat.Closed || slices.Contains(req.Known, chat.ChatID)
 		})
 		slices.SortFunc(chats, func(a, b proto.OrcaBotChat) int {
 			return cmp.Or(cmp.Compare(b.LastActiveMs, a.LastActiveMs), cmp.Compare(a.ChatID, b.ChatID))
 		})
-		if i := slices.IndexFunc(chats, func(chat proto.OrcaBotChat) bool { return chat.Empty && !chat.Closed }); i >= 0 {
-			return chats[i].ChatID, nil
+		if slices.ContainsFunc(chats, func(chat proto.OrcaBotChat) bool { return !chat.Empty }) {
+			return "", agentBotRPCError("unresolved", "the chat may be one of the bot's newest")
 		}
 		if len(chats) > 0 {
-			return "", agentBotRPCError("unresolved", "the chat may be one of the bot's newest")
+			return chats[0].ChatID, nil
 		}
 	}
 	chat, err := c.StartBotChat(ctx, req.BotID)
@@ -221,12 +225,12 @@ func (s *BotChats) startOnce(ctx context.Context, c *orcart.Client, req proto.Or
 }
 
 // lane is where bot's starts queue. Callers hold mu.
-func (s *BotChats) lane(bot proto.OrcaRef) *sync.Mutex {
+func (s *BotChats) lane(bot proto.OrcaRef) chan struct{} {
 	if s.lanes == nil {
-		s.lanes = map[proto.OrcaRef]*sync.Mutex{}
+		s.lanes = map[proto.OrcaRef]chan struct{}{}
 	}
 	if s.lanes[bot] == nil {
-		s.lanes[bot] = new(sync.Mutex)
+		s.lanes[bot] = make(chan struct{}, 1)
 	}
 	return s.lanes[bot]
 }

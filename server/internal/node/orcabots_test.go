@@ -130,3 +130,87 @@ func TestOrcaBridgePublishesItsChats(t *testing.T) {
 	n.runtimeHost.setOrcaBridge(false)
 	settles("")
 }
+
+// agentbot.roster says that the bots' chats can be read while the bridge lists Orca's chats. A chat started through the
+// node is in the list the hub gets by the time it is answered, with the bot's mark and as a row of its own, never folded
+// under the Home Chat as the bot's own run is, not even in the first list that has it.
+func TestOrcaBotChatStartedHereIsListedApart(t *testing.T) {
+	n, hub, o := orcaBotsBridge(t, nil, func(o *orcaisotest.Bots) { o.Question, o.Status = "", "working" })
+	waitFor(t, "the run folded", func() bool {
+		run := listed(t, n)[orcaisotest.BotRunUUID]
+		return run.ParentAgentID() == orcaisotest.BotHomeUUID
+	})
+	var roster proto.OrcaBotRoster
+	if raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{}); err != nil || json.Unmarshal(raw, &roster) != nil || !roster.Chats {
+		t.Fatalf("roster %+v %v", roster, err)
+	}
+	raw, err := nodeCall(t, n, "agentbot.chat.start", proto.OrcaBotChatRequest{BotID: orcaisotest.BotID, OperationID: "op-1"})
+	var opened proto.OrcaBotChatOpened
+	if err != nil || json.Unmarshal(raw, &opened) != nil || opened.SessionID == "" {
+		t.Fatalf("started %+v %v", opened, err)
+	}
+	seen := 0
+	hub.mu.Lock()
+	for _, list := range hub.lists {
+		for _, row := range list {
+			if row.SessionID != opened.SessionID.String() {
+				continue
+			}
+			seen++
+			if b := row.Bot(); row.ParentAgentID() != "" || b == nil || b.ID != orcaisotest.BotID || b.Home {
+				t.Errorf("listed under %q with the mark %+v", row.ParentAgentID(), b)
+			}
+		}
+	}
+	hub.mu.Unlock()
+	if seen == 0 {
+		t.Error("answered before the hub had a list with it")
+	}
+	raw, err = nodeCall(t, n, "agentbot.chats", proto.OrcaBotChatRequest{BotID: orcaisotest.BotID})
+	var chats proto.OrcaBotChats
+	if err != nil || json.Unmarshal(raw, &chats) != nil {
+		t.Fatal(err)
+	}
+	kinds := map[string]string{}
+	for _, c := range chats.Chats {
+		switch {
+		case c.Home:
+			kinds[c.SessionID.String()] = "home"
+		case c.Automatic:
+			kinds[c.SessionID.String()] = "automatic"
+		default:
+			kinds[c.SessionID.String()] = "chat"
+		}
+	}
+	if kinds[orcaisotest.BotHomeUUID] != "home" || kinds[orcaisotest.BotRunUUID] != "automatic" || kinds[opened.SessionID.String()] != "chat" {
+		t.Errorf("the bot's chats %+v", chats.Chats)
+	}
+	n.runtimeHost.setOrcaBridge(false)
+	if raw, err := nodeCall(t, n, "agentbot.roster", map[string]any{}); err != nil || strings.Contains(string(raw), `"chats"`) {
+		t.Errorf("the roster without a bridge: %s %v", raw, err)
+	}
+	if _, err := nodeCall(t, n, "agentbot.chats", proto.OrcaBotChatRequest{BotID: orcaisotest.BotID}); err == nil || o.Started() != 1 {
+		t.Errorf("chats without a bridge: %v, %d made", err, o.Started())
+	}
+}
+
+// A card names a bot only on the word of the built-in bridge: any other runtime could pass for one in the Inbox.
+func TestOnlyTheOrcaBridgeNamesACardsBot(t *testing.T) {
+	n, hub := runtimeNode(t)
+	host := dialRuntime(t, n, dshHello())
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "mine", "title": "mine", "cwd": "/w/app"}}})
+	waitFor(t, "listed", func() bool { _, ok := listed(t, n)["mine"]; return ok })
+	hub.mu.Lock()
+	hub.resolve = func(proto.Interaction) proto.Resolution { return proto.Resolution{Dismiss: true} }
+	hub.mu.Unlock()
+	var res proto.Resolution
+	if err := host.peer.Call(t.Context(), "interaction.create", map[string]any{"interaction": map[string]any{"kind": "question", "session_id": "mine",
+		"questions": []map[string]any{{"question": "Which?", "options": []any{}}}, "bot": map[string]any{"id": "bot-1", "name": "Helper", "home": true}}}, &res); err != nil {
+		t.Fatal(err)
+	}
+	hub.mu.Lock()
+	defer hub.mu.Unlock()
+	if len(hub.asked) != 1 || hub.asked[0].Bot != nil {
+		t.Fatalf("asked as %+v", hub.asked)
+	}
+}

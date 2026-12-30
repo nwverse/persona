@@ -59,6 +59,10 @@ func (p *orcaBotsPeer) Call(_ context.Context, method string, params, out any) e
 		_ = json.Unmarshal(raw, &req)
 		p.sends = append(p.sends, req)
 		res = map[string]any{"accepted": true}
+	case "agentbot.chats":
+		res = proto.OrcaBotChats{BotID: "bot-1", CanCreate: true, Chats: []proto.OrcaBotChat{{ChatID: "c1", SessionID: "persona-1", Home: true}}}
+	case "agentbot.chat.open", "agentbot.chat.start":
+		res = proto.OrcaBotChatOpened{ChatID: "c4", SessionID: "old-1"}
 	default:
 		return &rpc.Error{Code: "invalid", Message: "unexpected " + method}
 	}

@@ -1954,6 +1954,7 @@ Provider responses carry only the description and `has_key`, never secrets. Defa
  // cwd: for a card of an assistant chat, the chat's directory, where it started (set by the node, and again by the manager when it takes the card), not
  // the hook's directory after a `cd`; a hook directory inside a health space a chat outside it does not have is kept. A card whose cwd is a health space's
  // directory or inside one counts as the health space's: hidden on the lock screen, not forwarded, confirmed each time (#2368, docs/assistant/health.md)
+ "bot":{"id":"…","name":"…","home":false}, // when the session is a bot's chat: its bot, as in Session.bot (#50238). The Inbox says who asks with it, and in which chat with session_title. Set by the manager when sending to clients; absent otherwise
  "task_title":"…",   // when the asking Agent works on a task opened from an assistant chat, the hub fills in the task name when sending to clients (docs/assistant/unified-entry.md)
  "folded_under":"<sid>",   // when the asking session is a child folded under another (its folded_under, see "Session hierarchy"): the session whose chat shows the card. Set by the manager when sending to clients; absent otherwise
  "folded_under_machine_id":"<mid>", // beside folded_under when that ancestor lives on another computer; absent for same-machine folds. Set by the manager when sending to clients
@@ -9941,6 +9942,7 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 
 ```json
 "bot": {
+  "botId": "b-1",
   "machineId": "studio",
   "machineName": "Studio",
   "sessionId": "6f1c…",
@@ -9950,12 +9952,15 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
   "status": "needs_you",
   "needsYou": 1,
   "openItems": 3,
-  "ask": "Merge the fix today?"
+  "ask": "Merge the fix today?",
+  "chatsAvailable": true,
+  "waiting": [{"id": "…", "sessionId": "8a2b…", "chatTitle": "Release notes", "ask": "Merge the fix today?"}]
 }
 ```
 
 | Field | Meaning |
 | --- | --- |
+| `botId` | the id the sessions of its chats carry in `bot.id`, on the same `machineId` only (#50238) |
 | `machineId`, `machineName` | the computer the bot runs on; the name is left out when unknown |
 | `sessionId` | the session on that computer that is the bot's open Home Chat: a client opens `machineId` + `sessionId` as any Agent's chat. Left out while no list has it (its computer does not run the Orca engine, say): the client then shows the row's own messages |
 | `agent`, `agentLabel` | as `agent` / `agent_label` on a session: what the Home Chat runs, and its name for an Agent the apps do not know |
@@ -9963,8 +9968,31 @@ the Lark plugin picks its own source id; keeping the same id across upgrades kee
 | `status` | what it is doing, a closed set (`proto.BotStatus`) the server decides, the first that holds: `unavailable` (its computer is offline, its Orca cannot be reached, or it has no chat open), `needs_you` (an item waits on the user, or one of its chats waits for an approval or an answer), `working` (one of its chats works, a run it started by itself included), `paused`, `idle`. A client shows a value it does not know as `idle` |
 | `needsYou`, `openItems` | how many of its items wait on the user, and how many are not finished. One whose question they answered in Persona waits no more once the bot has the answer |
 | `ask` | the newest question that waits, one plain line; only while `needsYou` > 0 |
+| `waiting` | what waits on the user and where, newest first, at most 20 (#50238): items that need them, and chats that stand on an approval or a question. A client opens `machineId` + the entry's `sessionId` to find the card. `ask` is left out for an approval, `chatTitle` for a chat without a title, `sessionId` when no list has a chat for it: then the entry cannot be opened, and a client says so instead of opening the Home Chat. `closed`: that session is of a chat Orca has closed. `terminalOnly`: the answer is given in Orca |
+| `chatsAvailable` | the chats of the bot can be read now ("A bot's chats" below) |
+
+Bots stand in one order, in the whole list among themselves and in a page of one provider (`provider=bot`), after every start of the manager (#50238): those whose `status` is `needs_you` first, pinned ones (`pins` in the preferences below) first among them and among the others, then the newest `rankTimeMs`, then the `id`. Every other view keeps its order. In the paged form a bot that waits has the state `needs_you`: `provider=bot&state=needs_you` lists those bots, and `counts.state.needs_you` counts them. That is not unread, which a bot never is. `spec/fixtures/agent-bots/order.json` has cases.
 
 Clients never work any of this out themselves; `spec/fixtures/agent-bots/rows.json` has a row for every status and for what is left out. `bot` is absent on every other row and from an older server; clients then behave as before it. An extension's source cannot set it: it is not among the fields of `agentsrc.sessions`. When something in a bot's row changes, the apps get `{"type":"agents","session_ids":["<its id>"]}` for that bot alone. An older node answers its roster without the new facts: `sessionId`, `agentLabel` and `ask` are then left out, there is no `previewText`, and `status` is never `working`. An `unavailable` bot stays in the list, so its source in `GET /api/v1/agents` has no `error`; it says so in `providers[].available`. A bot nobody has read since the manager started (one an entry of `bots.endpoints` binds by `bot_id`, on a computer that has not connected yet) is left out like any source that fails.
+
+### A bot's chats
+
+For a row whose `bot.chatsAvailable` is true (#50238). `{id}` is the row's id, percent-encoded. An older server or Persona Link never says so, and a client then offers none of this.
+
+| Request | Response | Permission |
+|---|---|---|
+| `GET /api/v1/agents/sessions/{id}/chats` | `{"machineId","botId","canCreate","chats":[{"chatId","sessionId"?,"title"?,"home"?,"automatic"?,"closed"?,"canOpen"?,"lastActiveMs"?}]}`, within 20 s | any device; no extension |
+| `POST /api/v1/agents/sessions/{id}/chats/open` `{"machineId","botId","chatId"}` | `{"machineId","botId","chatId","sessionId"}`, within 50 s | the user's own apps with full access |
+| `POST /api/v1/agents/sessions/{id}/chats` `{"machineId","botId","clientId":"<UUID>"}` | the same, within 50 s | the user's own apps with full access |
+
+- The open Home Chat comes first, then the newest activity, at most 200 chats. `automatic` is a run the bot started by itself. A chat with a `sessionId` opens as any session, closed or not. One without can be opened first when `canOpen` says so.
+- `canCreate` is true when the computer's Orca starts chats of a bot and the one asking may. Everything after a new chat goes through its session as for any other: messages, attachments, queueing, permissions.
+- `machineId` and `botId` are the ones the client shows. A row that is another bot's by now refuses the request (409 `bot_chat_conflict`).
+- **One `clientId` is one chat.** A client keeps it, with its target, until it has an answer. The same request again answers with the same chat: at the same time, after the first message, after a restart of either side. A client that got no answer, or 502, does not know yet; the chat may still be on its way, for up to 85 s after the first request. It asks again with the same `clientId`, and never makes another by itself.
+- Orca answers a new chat with one nobody has written in yet when the bot has one, so two requests can lead to the same empty chat.
+- Errors carry `code`: `bot_chat_conflict` (409, the `clientId` or the row is another bot's), `bot_chat_unresolved` (409, an earlier try may have made the chat and it cannot be told which; the client shows the list again), `bot_chat_unsupported` (404), `bot_chat_unavailable` (502, may be tried again as it is). 400 is a malformed request, 403 a device that may not.
+
+`spec/fixtures/agent-bots/chats.json` has cases.
 
 ## Personal Agent list preferences
 

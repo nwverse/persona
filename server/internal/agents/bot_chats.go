@@ -32,9 +32,13 @@ const (
 	BotChatUnavailable = "bot_chat_unavailable"
 )
 
+// How long the calls take at the most. An app hears within botChatAnswer, whatever becomes of its chat, so that one that
+// waits a minute never gives up on an answer that is still to come. A start goes on for as long as it takes: reading the
+// chats, then the computer's turn for that bot, Orca's answer and the list (orcahost: 50 s, 10 s and 3 s).
 const (
-	botChatsTimeout     = 20 * time.Second // reading them
-	botChatWriteTimeout = 65 * time.Second // the computer waits for Orca, then for the chat to be listed
+	botChatsTimeout = 20 * time.Second
+	botChatAnswer   = 50 * time.Second
+	botChatStarting = 65 * time.Second
 )
 
 func botChatFail(status int, code, msg string) error {
@@ -104,7 +108,7 @@ func (s *Service) OpenBotChat(ctx context.Context, id string, req proto.SessionB
 
 // StartBotChat starts a new chat of the bot for the user. The clientId is the request: asking again with it, at the same
 // time or after the answer was lost, on a manager started again too, answers with the one chat it made. It goes on when
-// the app asking goes away.
+// the app asking goes away, or when it takes longer than an app is kept waiting (botChatAnswer): asking again joins it.
 func (s *Service) StartBotChat(ctx context.Context, id string, req proto.SessionBotChatRequest) (*proto.SessionBotChatReceipt, error) {
 	bot, err := s.botOf(id)
 	if err != nil {
@@ -140,7 +144,7 @@ func (s *BotSource) chats(ctx context.Context) (*proto.OrcaBotChats, error) {
 }
 
 func (s *BotSource) openChat(ctx context.Context, chat proto.OrcaRef) (*proto.SessionBotChatReceipt, error) {
-	ctx, cancel := context.WithTimeout(ctx, botChatWriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, botChatAnswer)
 	defer cancel()
 	var opened proto.OrcaBotChatOpened
 	if err := s.chatCall(ctx, "agentbot.chat.open", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(s.reg.BotID), ChatID: chat}, &opened); err != nil {
@@ -240,7 +244,7 @@ func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID p
 		}
 		b.flights[clientID] = flight
 		go func() {
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), botChatsTimeout+botChatWriteTimeout)
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), botChatsTimeout+botChatStarting)
 			defer cancel()
 			flight.receipt, flight.err = b.run(ctx, bot, clientID)
 			b.mu.Lock()
@@ -253,6 +257,8 @@ func (b *botChatStartBook) start(ctx context.Context, bot *BotSource, clientID p
 	if !sameBot(flight.bot, bot.reg) {
 		return nil, botChatFail(http.StatusConflict, BotChatConflict, "clientId was already used for another bot")
 	}
+	ctx, cancel := context.WithTimeout(ctx, botChatAnswer)
+	defer cancel()
 	select {
 	case <-flight.done:
 		return flight.receipt, flight.err
@@ -288,7 +294,7 @@ func (b *botChatStartBook) run(ctx context.Context, bot *BotSource, clientID pro
 			return nil, err
 		}
 	}
-	ctx, cancel := context.WithTimeout(ctx, botChatWriteTimeout)
+	ctx, cancel := context.WithTimeout(ctx, botChatStarting)
 	defer cancel()
 	var opened proto.OrcaBotChatOpened
 	err = bot.chatCall(ctx, "agentbot.chat.start", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(bot.reg.BotID), OperationID: clientID,

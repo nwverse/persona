@@ -51,6 +51,7 @@ type Bots struct {
 	Chats     []BotChat         // the bot's other chats
 	ChatFates []string          // what becomes of the next starts and opens of a chat (ChatLost…); "" is answered
 	Made      int               // how many chats a start made
+	Handed    []string          // the chat each start led to, whether or not its answer got back
 	ops       map[string]string // the operations taken: id → payload fingerprint
 }
 

@@ -3,6 +3,7 @@ package orcaisotest
 import (
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/orcart/orcarttest"
 )
@@ -27,7 +28,7 @@ const (
 
 // handleChats answers bots.session.start and bots.chats.open as Orca 1.4.327 does for a bot's owner: a start gives a chat
 // of the bot nobody has written in when there is one, whatever newChatId says, else a new one; opening a chat of the
-// bot's opens it again, and one of no bot's is refused.
+// bot's opens it again, and one of no bot's is refused. Starts that come at once each make one.
 func (o *Bots) handleChats() {
 	fate := func() string {
 		if len(o.ChatFates) == 0 {
@@ -60,10 +61,14 @@ func (o *Bots) handleChats() {
 		}
 		i := slices.IndexFunc(o.Chats, func(c BotChat) bool { return c.Words == "" && c.Title == "" && !c.Closed })
 		if i < 0 {
+			o.mu.Unlock() // it makes the chat without looking again: another start may be doing the same
+			time.Sleep(2 * time.Millisecond)
+			o.mu.Lock()
 			o.Made++
 			o.Chats = append(o.Chats, BotChat{ID: fmt.Sprintf("orca_new_%d", o.Made), At: 1795756300000 + int64(o.Made)})
 			i = len(o.Chats) - 1
 		}
+		o.Handed = append(o.Handed, o.Chats[i].ID)
 		return reply(fate, o.Chats[i].ID)
 	})
 	o.Fake.Handle("bots.chats.open", func(p orcarttest.Params) any {
