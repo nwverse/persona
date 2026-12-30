@@ -26,15 +26,15 @@ from .agent_trusted import (
 )
 from .guest_pace import HOLD_NOTICE_REF, GuestPace
 from .guest_rules import GuestRules
-from .hooks import delivery_id
 from .command_routes import CommandRoute
+from .hooks import CHATTER_ID, command_request, delivery_id
 from .perspective import PerspectiveConfig, build_perspective_section
 from .reaction_triggers import (
     REACTION_REQUEST_PREFIX, ChatKindConflict, ReactionTriggers, _plain, refuse_other_kind,
     resolve_consistent_chat_kind,
 )
 from .real import (
-    PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
+    PinPreparationError, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
     parse_markdown_rich_text,
 )
@@ -769,6 +769,9 @@ class Connector:
         self._reacted_done = set()
         # The user's own /commands that go to their own address instead of the assistant (hooks.Hooks), or None.
         self.hooks = None
+        self.bot_mention_wake = False
+        self._bot_identity_cache = {}
+        self._paired_bot_cache = (-1, 0.0, "")
         # Opt-in Owner Perspective guidance (disabled by default; zero change when off).
         self.perspective = PerspectiveConfig()
         # Directories no picture or file may be sent from: the program's data directory (main.py sets it).
@@ -945,6 +948,8 @@ class Connector:
             self._open_chat_ids = {}
             self._account_gen += 1
             generation = self._account_gen
+            self._bot_identity_cache.clear()
+            self._paired_bot_cache = (-1, 0.0, "")
             self._reaction_failure = None
         self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
@@ -1093,9 +1098,228 @@ class Connector:
                     self.store.record_incoming_unread(m["chat"], pos)
                     if not self._guarded_guest(m) and not self._progress_command(m, me):
                         self._maybe_auto_react(m, generation=generation)
-            if not self._maybe_hook(m, generation=generation, account=me):
-                if not self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me):
-                    self._maybe_guest_dm(m, prior_chat, generation=generation, account=me)
+            if not self._queue_bot_mention(m, prior_chat, generation=generation, account=me):
+                self._dispatch_live_request(m, prior_chat, generation=generation, account=me)
+
+    def _dispatch_live_request(self, m, prior_chat, *, generation=None, account=None):
+        if not self._maybe_hook(m, generation=generation, account=account):
+            if not self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=account):
+                self._maybe_guest_dm(m, prior_chat, generation=generation, account=account)
+
+    def _queue_bot_mention(self, m, prior_chat, *, generation=None, account=None):
+        hooks = self.hooks
+        if not (self.bot_mention_wake or (hooks and hooks.mention_targets)):
+            return False
+        if not self._generation_active(generation, account):
+            return False
+        me = self._own_fresh(m)
+        if account and me != account:
+            return False
+        if (not me or not m.get("id") or m.get("chat_kind") != "group" or m.get("chat_kind_unknown")
+                or m.get("history_only") or m.get("deleted") or m.get("recalled") or m.get("at_all")
+                or m.get("sender_type") == "bot"):
+            return False
+        ids = dict.fromkeys(str(x.get("id") or "") for x in m.get("mentions") or [] if isinstance(x, dict))
+        ids = [uid for uid in ids if uid != me and CHATTER_ID.fullmatch(uid)]
+        if not ids or self._is_outgoing(m):
+            return False
+        with self._lock:
+            gen = self._account_gen
+        worker = threading.Thread(target=self._bot_mention_worker, args=(m, me, gen, ids, prior_chat),
+                                  name="larkx-bot-mention", daemon=True)
+        with self._worker_lock:
+            if not self._closed:
+                self._workers.add(worker)
+                worker.start()
+        return True
+
+    def _bot_mention_worker(self, m, me, gen, ids, prior_chat):
+        try:
+            with self._session_lock:
+                if self._closed or not self._generation_active(gen, me):
+                    return
+                if not self._handle_bot_mention(m, me, gen, ids):
+                    self._dispatch_live_request(m, prior_chat, generation=gen, account=me)
+        except Exception as error:
+            self._log("bot mention failed: %s" % type(error).__name__)
+        finally:
+            with self._worker_lock:
+                self._workers.discard(threading.current_thread())
+
+    def _bot_mention_identities(self, ids, gen):
+        now = time.monotonic()
+        self._bot_identity_cache = {uid: entry for uid, entry in self._bot_identity_cache.items()
+                                    if entry[0] == gen and entry[1] > now}
+        missing = [uid for uid in ids if uid not in self._bot_identity_cache]
+        try:
+            found = self.backend.bot_identities(missing) if missing else {}
+        except Exception:
+            return {}
+        self._bot_identity_cache.update({uid: (gen, now + 60, found.get(uid)) for uid in missing})
+        matches = {uid: self._bot_identity_cache[uid][2] for uid in ids if self._bot_identity_cache[uid][2] is not None}
+        if len(self._bot_identity_cache) > 512:
+            self._bot_identity_cache.clear()
+        return matches
+
+    def _paired_bot(self, gen):
+        now = time.monotonic()
+        cached_gen, until, app = self._paired_bot_cache
+        if gen == cached_gen and until > now:
+            return app
+        try:
+            app = (self.hub.call("channel.feishu_bot_identity", {"contribution": ID}) or {}).get("app_id") or ""
+        except Exception:
+            app = ""
+        self._paired_bot_cache = (gen, now + 15, app)
+        return app
+
+    def _handle_bot_mention(self, m, me, gen, ids):
+        if not self._generation_active(gen, me):
+            return True
+        bots = self._bot_mention_identities(ids, gen)
+        if not bots:
+            return False
+        hooks = self.hooks
+        targets = hooks.mention_targets if hooks else {}
+        paired = self._paired_bot(gen) if self.bot_mention_wake else ""
+        deliveries, wake = {}, None
+        for bot, app in bots.items():
+            raw = mention_request(m.get("text") or "", m["mentions"], bot)
+            if not raw:
+                continue
+            question = _command_texts_for(m.get("type"), raw)[-1].strip()
+            for prefix in ("/read", "/读群"):
+                rest = command_request(question, prefix)
+                if rest is not None:
+                    question = rest
+                    break
+            if not question:
+                continue
+            for target in (app, bot):
+                if target in targets:
+                    deliveries.setdefault((bot, targets[target]), (target, app, question))
+            if paired and app == paired and wake is None:
+                wake = (bot, app, question)
+        if not wake and not deliveries:
+            return False
+        claimed, _ = self.store.claim_send("bot-mention:" + m["id"])
+        if not claimed:
+            return True
+        if not self._generation_active(gen, me):
+            return True
+        try:
+            group = self.backend.bot_chat(m["chat"])
+        except Exception as error:
+            group = {}
+            self._log("bot mention: chat_lookup_failed err=%s" % type(error).__name__)
+        open_chat = group.get("open_chat_id", "")
+        self._log("bot mention: matched wake=%s has_group=%s has_open_chat=%s" %
+                  (bool(wake), bool(group), bool(open_chat)))
+        for (bot, url), (target, app, question) in deliveries.items():
+            if not self._generation_active(gen, me):
+                return True
+            payload = self._hook_payload(m, hooks, "", question, m.get("text") or "")
+            payload.pop("command")
+            payload.update(delivery_id=delivery_id("mention|" + m["id"] + "|" + bot + "|" + target),
+                           trigger="mention", question=question, open_chat_id=open_chat, sender=me,
+                           bot={"chatter_id": bot, "app_id": app})
+            hooks.dispatch_mention(payload, url)
+        if wake and (not group or group.get("kind") == "group") and self._generation_active(gen, me):
+            self._wake_paired_bot(m, me, group, *wake, gen=gen)
+        return True
+
+    def _wake_paired_bot(self, m, me, group, bot, app, question, *, gen):
+        if self._closed or not self._generation_active(gen, me):
+            return
+        chat, open_chat = m["chat"], group.get("open_chat_id", "")
+        params = {"contribution": ID}
+        if open_chat:
+            params["open_chat_id"] = open_chat
+        try:
+            identity = self.hub.call("channel.feishu_bot_identity", params)
+        except Exception as error:
+            self._log("bot mention: hub_identity_failed err=%s" % type(error).__name__)
+            return
+        if not identity or identity.get("app_id") != app:
+            self._log("bot mention: hub_identity_rejected has_open_chat=%s" % bool(open_chat))
+            return
+        if self._closed or not self._generation_active(gen, me):
+            return
+        status = "restricted"
+        approval, permission = group.get("approval"), group.get("permission")
+        try:
+            in_chat = self.backend.bot_in_chat(chat, bot)
+            self._log("bot mention: membership in_chat=%s approval=%s permission=%s" %
+                      (bool(in_chat), approval if approval in (1, 2, "NEED_APPLY") else "unknown",
+                       permission if permission in (1, 2, "ONLY_OWNER") else "unknown"))
+            if in_chat:
+                if any(command_request(question, cmd) is not None for cmd in ("/ai", "/topics", "/话题群")):
+                    self._log("bot mention: native_command")
+                    return
+                status = "already_in_chat"
+            elif approval in (2, "NEED_APPLY"):
+                if not self._generation_active(gen, me):
+                    return
+                self.backend.invite_bot(chat, bot, me, approval=True)
+                status = "pending_approval"
+            elif permission not in (2, "ONLY_OWNER") or group.get("owner_id") == me or group.get("is_admin"):
+                if not self._generation_active(gen, me):
+                    return
+                invite_info = self.backend.invite_bot(chat, bot, me, approval=False) or {}
+                open_chat = invite_info.get("open_chat_id") or open_chat
+                for delay in (0, 0.25, 0.5, 1.0, 1.5):
+                    if self._close_event.wait(delay) or not self._generation_active(gen, me):
+                        return
+                    if self.backend.bot_in_chat(chat, bot):
+                        status = "joined"
+                        break
+                    if delay == 0.5 and self._generation_active(gen, me):
+                        self._log("bot mention: membership_retry with_pick=True")
+                        invite_info = self.backend.invite_bot(chat, bot, me, approval=False, with_pick=True) or {}
+                        open_chat = invite_info.get("open_chat_id") or open_chat
+        except Exception as error:
+            code = getattr(error, "status", "")
+            if type(code) is not int or abs(code) > 2**31 - 1:
+                code = ""
+            self._log("bot mention: membership_action_failed err=%s status=%s" % (type(error).__name__, code))
+        self._log("bot mention: membership_done status=%s" % status)
+        if self._closed or not self._generation_active(gen, me):
+            return
+        if not open_chat and status in ("joined", "already_in_chat"):
+            try:
+                refreshed = self.backend.bot_chat(chat) or {}
+                open_chat = refreshed.get("open_chat_id") or ""
+                group = {**group, **{key: value for key, value in refreshed.items() if value}}
+            except Exception as error:
+                self._log("bot mention: post_join_lookup_failed err=%s" % type(error).__name__)
+            self._log("bot mention: post_join_open_chat=%s" % bool(open_chat))
+        wake = {"app_id": app, "larkx_message_id": m["id"], "larkx_chat_id": chat, "open_chat_id": open_chat,
+                "chat_name": (group.get("name") or (self.store.chat(chat) or {}).get("name") or "")[:200],
+                "owner_is_chat_owner": bool(group.get("owner_id") and group.get("owner_id") == me),
+                "create_time_ms": round(m["at"] * 1000), "invite_status": status, "invited": status == "joined",
+                "question": question}
+        if status in ("joined", "already_in_chat"):
+            parent = self._same_chat_message(chat, m.get("parent"))
+            root = self._same_chat_message(chat, _topic_root(m))
+            if parent and not parent.get("recalled") and not parent.get("deleted"):
+                wake["quote"] = _line(parent)[:4000]
+            else:
+                parent = None
+            rows = self.store.messages(chat, m.get("position") or 0, AGENT_CONTEXT_MESSAGES)
+            before = [row for row in rows if row["id"] != m["id"] and row["at"] <= m["at"] and row["type"] != "SYSTEM"
+                      and not row.get("recalled") and not row.get("deleted")]
+            wake["context"] = "\n".join(_line(row)[:2000] for row in before)[-12000:]
+            if root and (root.get("recalled") or root.get("deleted")):
+                root = None
+            wake["images"] = self._agent_images(m, parent, root)
+        if self._closed or not self._generation_active(gen, me):
+            return
+        try:
+            self.hub.call("channel.feishu_bot_wake", {"contribution": ID, "wake": wake})
+        except Exception as error:
+            self._log("bot mention: wake_hub_failed err=%s" % type(error).__name__)
+        else:
+            self._log("bot mention: wake_hub_ok status=%s has_open_chat=%s" % (status, bool(open_chat)))
 
     def _is_excluded(self, chat_id, kind=""):
         """Whether chat_id is excluded from inbox, snapshot, archive and history by privacy configuration."""
@@ -5119,6 +5343,9 @@ class Connector:
                 done = self._claim(key)
                 if done:
                     return {"text": done}
+                with self._lock:
+                    gen = self._account_gen
+                    account = self._account_id
                 if active:
                     self._note_own_reaction(mid, kind)
                 (self.backend.react if active else self.backend.unreact)(mid, kind)
@@ -5126,7 +5353,9 @@ class Connector:
                 current = self.backend.owner_reactions([mid]).get(mid)
                 if current is None or (kind in current) != active:
                     raise RpcError("Reaction change not confirmed.")
-                self.store.set_owner_reactions(mid, current, time.time())
+                with self._lock:
+                    if account and self._signed_in and self._account_gen == gen and self._account_id == account:
+                        self.store.set_owner_reactions(mid, current, time.time(), account=account)
                 result = "Reaction added" if active else "Reaction removed"
                 self.store.finish_send(key, result)
                 return {"text": result}
@@ -5390,7 +5619,7 @@ class Connector:
                 self._log("looking for your reactions failed: %s" % type(error).__name__)
         return {"things": things}
 
-    def _read_owner_reactions(self, msgs, now, *, drop_stale=False):
+    def _read_owner_reactions(self, msgs, now, *, drop_stale=False, session=None):
         """Read the signed-in user's own reaction keys for msgs from local SQLite, refreshing stale or missing
         entries when signed in under the shared REACTION_LOOKUP_MOST cap, freshness intervals, and failure backoff.
         When drop_stale is True (inbox settlement evidence), unrefreshed stale entries are omitted; when False
@@ -5406,8 +5635,16 @@ class Connector:
         if not eligible:
             return {}
         ids = [str(m["id"]) for m in eligible]
-        known = {i: (owner_reaction_keys(types), checked_at)
-                 for i, (types, checked_at) in self.store.owner_reactions(ids).items()}
+        with self._lock:
+            account = self._account_id
+            signed_in = self._signed_in
+            gen = self._account_gen
+            if not account:
+                return {}
+            if session is not None and (gen != session[0] or account != session[1]):
+                return {}
+            known = {i: (owner_reaction_keys(types), checked_at)
+                     for i, (types, checked_at) in self.store.owner_reactions(ids, account=account).items()}
         sent = {str(m["id"]): m.get("at") or 0 for m in eligible}
         positions = {str(m["id"]): int(m.get("position") or 0) for m in eligible}
 
@@ -5417,13 +5654,11 @@ class Connector:
 
         stale = [i for i in ids if due(i)]
         lookup = getattr(self.backend, "owner_reactions", None)
-        if stale and self._signed_in and lookup:
+        if stale and signed_in and lookup:
             # The longest unread first (never read before anything), newer messages before older ones: a bounded
             # request per poll then reaches every candidate in turn instead of the same first ones each time.
             stale.sort(key=lambda i: (known.get(i, ([], 0))[1], -sent[i], -positions[i]))
             stale = stale[:REACTION_LOOKUP_MOST]
-            with self._lock:
-                gen = self._account_gen
             if self._reaction_blocked(gen, now):
                 if drop_stale:
                     for i in stale:
@@ -5431,20 +5666,27 @@ class Connector:
             else:
                 try:
                     read = lookup(stale) or {}
-                    for i in stale:
-                        types = owner_reaction_keys(read.get(i))
-                        self.store.set_owner_reactions(i, types, now)
-                        known[i] = (types, now)
-                    self._reaction_recovered(gen)
                 except Exception as e:
                     self._reaction_failed(e, gen, now)
                     if drop_stale:
                         for i in stale:
                             known.pop(i, None)
+                else:
+                    with self._lock:
+                        if not self._signed_in or self._account_gen != gen or self._account_id != account:
+                            return {}
+                        for i in stale:
+                            types = owner_reaction_keys(read.get(i))
+                            self.store.set_owner_reactions(i, types, now, account=account)
+                            known[i] = (types, now)
+                    self._reaction_recovered(gen)
         elif drop_stale:
             for i in stale:
                 known.pop(i, None)
-        return known
+        with self._lock:
+            if self._account_gen != gen or self._account_id != account:
+                return {}
+            return dict(known)
 
     def _reaction_blocked(self, gen, now):
         """Whether reaction lookups are cooling down after a failure of this session."""
@@ -5520,16 +5762,25 @@ class Connector:
         from the store, refreshed when stale (older messages less often), in one bounded request per poll that takes the
         longest unread first. Failed requests are classified and cooled down so a broken upstream does not get queried on
         every inbox poll."""
-        known = self._read_owner_reactions([m for _, msgs in asking for m in msgs], now, drop_stale=True)
+        with self._lock:
+            session = (self._account_gen, self._account_id)
+        if not session[1]:
+            return
+        known = self._read_owner_reactions(
+            [m for _, msgs in asking for m in msgs], now, drop_stale=True, session=session
+        )
         if not known:
             return
-        for thing, msgs in asking:
-            for m in msgs:
-                types = known.get(m["id"], ([], 0))[0]
-                if types:
-                    thing["owner_response"] = {"kind": "reaction", "reaction": types[0], "on": m["id"],
-                                               "position": "reaction:%s:%s" % (m["id"], types[0])}
-                    break
+        with self._lock:
+            if self._account_gen != session[0] or self._account_id != session[1]:
+                return
+            for thing, msgs in asking:
+                for m in msgs:
+                    types = known.get(m["id"], ([], 0))[0]
+                    if types:
+                        thing["owner_response"] = {"kind": "reaction", "reaction": types[0], "on": m["id"],
+                                                   "position": "reaction:%s:%s" % (m["id"], types[0])}
+                        break
 
     def _thing(self, chat, root, recent):
         if not recent:
@@ -6383,6 +6634,26 @@ class Connector:
         with self._session_lock, self._history_lock:
             return self._login_step(p)
 
+    def _invalidate_session(self, *, clear_reactions=False):
+        """Atomically fence off the active session under self._lock before sign-out or account switch."""
+        with self._lock:
+            self._signed_in = False
+            self._expired = False
+            self._link_up = False
+            self._account = ""
+            self._account_id = ""
+            self._own_chats = {}
+            self._members_cache = {}
+            self._member_counts = {}
+            self._open_chat_ids = {}
+            self._history_chats_synced_at = 0.0
+            self._account_gen += 1
+            self._bot_identity_cache.clear()
+            self._paired_bot_cache = (-1, 0.0, "")
+            self._reaction_failure = None
+            if clear_reactions:
+                self.store.clear_owner_reactions()
+
     def _login_step(self, p):
         if not p.get("step"):
             return self._new_qr()
@@ -6395,6 +6666,10 @@ class Connector:
             return self._qr_prompt(self.backend.login_qr())
         if state == "expired":
             return self._new_qr()
+        # Fence off any previously signed-in session before backend.login_finish() mutates backend auth/client,
+        # so no concurrent reaction lookup or cache write can attribute the incoming account's data to the previous one.
+        self._stop.set()
+        self._invalidate_session(clear_reactions=False)
         try:
             account, saved = self.backend.login_finish()
         except self.backend.Expired:
@@ -6422,21 +6697,9 @@ class Connector:
         self._restore_cancel.set()
         with self._session_lock, self._history_lock:
             self._stop.set()
+            self._invalidate_session(clear_reactions=True)
             self.backend.logout()
             self.hub.call(SECRETS + "delete", {"contribution": ID})
-            with self._lock:
-                self._signed_in = False
-                self._expired = False
-                self._link_up = False
-                self._account = ""
-                self._account_id = ""
-                self._own_chats = {}
-                self._members_cache = {}
-                self._member_counts = {}
-                self._open_chat_ids = {}
-                self._history_chats_synced_at = 0.0
-                self._account_gen += 1
-                self._reaction_failure = None
             self._clear_guest_progress()
             if self.guest_pace is not None:
                 self.guest_pace.forget()
@@ -6582,7 +6845,7 @@ def inbox_chat_hints(config, triage_chats, exclude_chats):
 
 def normalize_auto_react_emoji(value):
     """Feishu emoji key for opt-in auto acknowledgement reactions (defaults to OK)."""
-    s = str(value or "").strip()
+    s = value.strip() if isinstance(value, str) else ""
     return s if re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", s) else "OK"
 
 
@@ -6997,7 +7260,7 @@ def _message_line(m, owner_reactions=(), replies=None):
         meta.append("replies=%d" % replies)
     reactions = list(dict.fromkeys(
         k for k in (owner_reactions or ())
-        if isinstance(k, str) and k != TYPING_REACTION and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", k)
+        if isinstance(k, str) and re.fullmatch(r"[a-zA-Z0-9_+-]{1,64}", k)
     ))
     if reactions:
         meta.append("my_reactions=%s" % ",".join(reactions))

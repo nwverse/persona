@@ -123,6 +123,7 @@ type runnerRecord struct {
 	Lifecycle       bool                          `json:"lifecycle,omitempty"`
 	TUI             bool                          `json:"tui,omitempty"`
 	InputJournal    string                        `json:"input_journal,omitempty"`
+	InputLaunch     string                        `json:"input_launch,omitempty"`
 	CacheBase       string                        `json:"cache_base,omitempty"`
 	Gate            bool                          `json:"gate,omitempty"`
 	Leases          []larkgate.Lease              `json:"leases,omitempty"`
@@ -405,13 +406,13 @@ func (h *runnerHooks) Spawn(ctx context.Context, _ sessionhost.Snapshot) error {
 	}
 	h.once.Do(func() { close(h.spawned) })
 	<-ctx.Done()
+	if h.replaced.Load() {
+		return handover.ErrTakenOver
+	}
 	return ctx.Err()
 }
 
 func (h *runnerHooks) Rollback(_ context.Context, snap sessionhost.Snapshot, report sessionhost.Report) error {
-	if h.replaced.Load() {
-		return nil
-	}
 	log.Printf("node: runner handover generation %d rolled back at %s: %s", snap.Generation, report.FailedStage, report.Cause)
 	return nil
 }

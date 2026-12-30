@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
-	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -51,30 +50,25 @@ func recordedFallbackList() (proto.LauncherModels, []byte) {
 // the conversation.
 func TestAssistantRecoveryChoosesAFallbackThatHoldsTheConversation(t *testing.T) {
 	list, catalog := recordedFallbackList()
-	models, send, debugModels := assistantRecoveryModels, assistantRecoverySend, codexDebugModels
+	models, debugModels := assistantRecoveryModels, codexDebugModels
 	t.Cleanup(func() {
-		assistantRecoveryModels, assistantRecoverySend, codexDebugModels = models, send, debugModels
+		assistantRecoveryModels, codexDebugModels = models, debugModels
 	})
 	assistantRecoveryModels = func(context.Context, *Node, string) (proto.LauncherModels, error) { return list, nil }
 	codexDebugModels = func(context.Context, *Node, string) ([]byte, error) { return catalog, nil }
-	selected := ""
-	assistantRecoverySend = func(_ context.Context, _ *Node, _ *nodeassistant.Process, _, _ string, execution modelExecution) error {
-		selected = execution.Model
-		return nil
-	}
 	n := assistantNode(t)
 	const id = "11111111-2222-3333-4444-555555555555"
 	rollout := filepath.Join(t.TempDir(), "rollout.jsonl")
 	writeFile(t, rollout,
 		`{"timestamp":"2026-01-01T00:00:00Z","type":"session_meta","payload":{"id":"`+id+`","cwd":"/example"}}`+"\n"+
 			`{"timestamp":"2026-01-01T00:00:01Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":193884},"last_token_usage":{"input_tokens":193884},"model_context_window":1000000}}}`+"\n")
-	n.setPath(id, rollout)
+	n.localTranscripts.Paths().SetNow(id, rollout)
 	p := testProcAt(agentexec.ProcessStart{ID: id, Agent: "codex", Launcher: "codex"}, agentexec.ProcessRun{}, modelExecution{Model: "big-1m"})
 	n.processes.Register(id, "", p)
 	n.retried(p)
-	n.runAssistantRecovery(p, n.failTurn(p))
-	if selected != "wide-2m" {
-		t.Fatalf("selected %q, want wide-2m", selected)
+	attempt := n.failTurn(p)
+	if selected := attempt.Execution; !n.switchRecovery(t.Context(), p, attempt) || selected().Model != "wide-2m" {
+		t.Fatalf("selected %q, want wide-2m", selected().Model)
 	}
 }
 

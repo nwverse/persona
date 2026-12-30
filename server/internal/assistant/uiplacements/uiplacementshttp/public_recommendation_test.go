@@ -65,7 +65,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-row-origin=hidden core/navigation.conversation-row-timestamp=pinned
 			core/navigation.conversation-row-secondary-hints=pinned
 			core/navigation.conversation-row-direction-badge=hidden
-			core/navigation.conversation-create-direction=hidden`,
+			core/navigation.conversation-create-direction=hidden
+			core/navigation.conversation-direction-todo-tree=hidden`,
 		"core/navigation.sidebar-hover-card": `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=hidden
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
@@ -75,7 +76,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.sidebar-agents-pinned-chip=hidden core/navigation.sidebar-agents-display=pinned
 			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=hidden core/navigation.sidebar-terminal=pinned
 			core/navigation.sidebar-agents-archives=hidden core/navigation.sidebar-agents-mark-all-seen=hidden
-			core/navigation.sidebar-agents-snoozed=hidden`,
+			core/navigation.sidebar-agents-snoozed=hidden core/navigation.sidebar-agents-hidden=hidden`,
 		"core/navigation.sidebar-conversation-menu": `
 			core/navigation.conversation-mark-read=more core/navigation.conversation-rename=more core/navigation.conversation-group=more
 			core/navigation.conversation-move-direction=more core/navigation.conversation-compact=more core/navigation.conversation-clear=more
@@ -143,7 +144,8 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.conversation-row-origin=pinned core/navigation.conversation-row-timestamp=pinned
 			core/navigation.conversation-row-secondary-hints=pinned
 			core/navigation.conversation-row-direction-badge=hidden
-			core/navigation.conversation-create-direction=hidden`},
+			core/navigation.conversation-create-direction=hidden
+			core/navigation.conversation-direction-todo-tree=hidden`},
 		{"core/navigation.sidebar-hover-card", `
 			core/navigation.hover-preview=pinned core/navigation.hover-chips=pinned core/navigation.hover-activity=pinned
 			core/navigation.hover-machine=pinned core/navigation.hover-workspace=pinned core/navigation.hover-branch=pinned
@@ -153,7 +155,7 @@ func TestPublicRecommendationInitializesWebCatalog(t *testing.T) {
 			core/navigation.sidebar-agents-pinned-chip=pinned core/navigation.sidebar-agents-display=pinned
 			core/navigation.sidebar-agents-add=pinned core/navigation.sidebar-history=pinned core/navigation.sidebar-terminal=pinned
 			core/navigation.sidebar-agents-archives=hidden core/navigation.sidebar-agents-mark-all-seen=hidden
-			core/navigation.sidebar-agents-snoozed=hidden`},
+			core/navigation.sidebar-agents-snoozed=hidden core/navigation.sidebar-agents-hidden=hidden`},
 		{"core/navigation.sidebar-footer", "core/navigation.sidebar-spaces=pinned core/navigation.sidebar-usage=pinned"},
 		{"core/navigation.sidebar-conversation-menu", `
 			core/navigation.conversation-group=more core/navigation.conversation-mark-read=more core/navigation.conversation-compact=more

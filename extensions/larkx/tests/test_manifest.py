@@ -1,4 +1,5 @@
 import json
+import sys
 import unittest
 from pathlib import Path
 
@@ -6,8 +7,15 @@ from pathlib import Path
 class ManifestTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        path = Path(__file__).resolve().parents[1] / "persona-extension.json"
+        root = Path(__file__).resolve().parents[1]
+        src = str(root / "src")
+        if src not in sys.path:
+            sys.path.insert(0, src)
+        path = root / "persona-extension.json"
         cls.manifest = json.loads(path.read_text(encoding="utf-8"))
+
+    def test_release_version(self):
+        self.assertEqual(self.manifest["version"], "0.32.0")
 
     def test_persona_floor_supports_configuration_sections(self):
         requirement = self.manifest["engines"].get("persona", "")
@@ -62,6 +70,7 @@ class ManifestTest(unittest.TestCase):
             "auto_react_emoji": "inbox",
             "agent_reply_suffix": "channel",
             "agent_mention": "channel",
+            "bot_mention_wake": "channel",
             "agent_trusted_rules": "channel",
             "reaction_triggers": "channel",
             "guest_dm_plain": "advanced",
@@ -106,6 +115,7 @@ class ManifestTest(unittest.TestCase):
             "command_hooks": "advanced",
             "command_hook_url": "advanced",
             "command_hook_targets": "advanced",
+            "mention_hook_targets": "advanced",
             "command_hook_context": "advanced",
             "command_hook_quote": "advanced",
             "message_retention_days": "advanced",
@@ -128,6 +138,20 @@ class ManifestTest(unittest.TestCase):
                 labels = json.loads(path.read_text(encoding="utf-8"))["configuration"]["guest_dm_progress"]
                 self.assertTrue(labels["title"])
                 self.assertTrue(labels["description"])
+
+    def test_bot_mention_settings_are_localized(self):
+        properties = self.manifest["configuration"]["properties"]
+        self.assertIs(properties["bot_mention_wake"]["default"], False)
+        targets = properties["mention_hook_targets"]
+        self.assertEqual(targets["default"], [])
+        self.assertEqual(targets["items"], properties["command_hook_targets"]["items"])
+        for language in ("en", "zh-Hans", "ja"):
+            path = Path(__file__).resolve().parents[1] / "l10n" / (language + ".json")
+            settings = json.loads(path.read_text(encoding="utf-8"))["configuration"]
+            for name in ("bot_mention_wake", "mention_hook_targets"):
+                with self.subTest(language=language, name=name):
+                    self.assertTrue(settings[name]["title"])
+                    self.assertTrue(settings[name]["description"])
 
     def test_guest_reply_suffix_is_optional_and_localized(self):
         properties = self.manifest["configuration"]["properties"]
@@ -331,10 +355,11 @@ class ManifestTest(unittest.TestCase):
                 if base_field is not None:
                     self.assertEqual(config_form.value_error(base_field, cfg), "")
                 self.assertEqual(config_form.value_error(head_field, cfg), "")
-        self.assertEqual(
-            config_form.value_error(head_field, [{"emoji": "Pin", "reply_target": "source_chat"}]),
-            "",
-        )
+        for active_cfg in (
+            [{"emoji": "Pin", "reply_target": "source_chat"}],
+            [{"emoji": "Typing", "reply_target": "source_chat", "prompt": "follow up"}],
+        ):
+            self.assertEqual(config_form.value_error(head_field, active_cfg), "")
 
     def test_reaction_triggers_share_the_main_larkx_channel(self):
         channels = {c["id"]: c for c in self.manifest["contributes"]["channel"]}

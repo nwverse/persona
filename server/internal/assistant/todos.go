@@ -885,49 +885,7 @@ func (s *Service) addTodoRowLocked(ctx context.Context, row db.TodoRow) Todo {
 	return formatOwnedTodo(copyTodoLocked(t))
 }
 
-func copyTodoLocked(t *Todo) Todo {
-	out := *t
-	out.WaitState = todobook.OwnCopy(t.WaitState)
-	if t.Phase.Valid() {
-		switch {
-		case t.DoneAt != nil:
-			out.Phase, out.WaitState = assistantwire.TaskPhaseDone, nil
-		case t.ReopenedAt != nil && t.RuntimeAt.Before(*t.ReopenedAt):
-			out.Phase, out.WaitState = assistantwire.TaskPhaseWorking, nil
-		}
-	}
-	if t.PlanPending && t.DoneAt == nil && !t.StageVerified && taskview.StageIndex(t.Stage) <= taskview.StageIndex("develop") {
-		out.Stage = "plan" // approval is current, not a rollback of the stored forward-only stage
-	}
-	out.DoneAt = todobook.OwnCopy(t.DoneAt)
-	out.ReopenedAt = todobook.OwnCopy(t.ReopenedAt)
-	out.CancelledAt = todobook.OwnCopy(t.CancelledAt)
-	out.RestoredAt = todobook.OwnCopy(t.RestoredAt)
-	out.SomedayUntil = todobook.OwnCopy(t.SomedayUntil)
-	out.Spaces = make([]TodoSpace, len(t.Spaces))
-	copy(out.Spaces, t.Spaces)
-	out.After = slices.Clone(t.After)
-	out.Images = slices.Clone(t.Images)
-	out.Agents = make([]TodoAgent, len(t.Agents))
-	for i, a := range t.Agents {
-		out.Agents[i] = a
-		out.Agents[i].ReleasedAt = todobook.OwnCopy(a.ReleasedAt)
-		out.Agents[i].DismissedAt = todobook.OwnCopy(a.DismissedAt)
-	}
-	out.CriterionObservations = slices.Clone(t.CriterionObservations)
-	out.Supervision = t.Supervision.Clone() // callers may edit their copy; never the book's ledger (#36374)
-	if t.RolePipeline != nil {
-		summary := *t.RolePipeline
-		summary.Stages = slices.Clone(t.RolePipeline.Stages)
-		summary.LastSwap = todobook.OwnCopy(t.RolePipeline.LastSwap)
-		out.RolePipeline = &summary
-	}
-	out.Thread = todobook.OwnCopy(t.Thread)
-	out.Source = todobook.OwnCopy(t.Source)
-	out.ExternalRun = cloneExternalRun(t.ExternalRun)
-	out.Responsible = todolist.CloneResponsible(t.Responsible)
-	return out
-}
+func copyTodoLocked(t *Todo) Todo { return todobook.CopyTodo(t) }
 
 // formatTodo is a todo as the apps get it: no dismissed agents, the active ones first (newest link first), then those
 // that worked for it (latest released first).
@@ -938,7 +896,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	out := t
 	out.Delivery = currentDelivery(t)
 	out.Stage = t.DisplayStage(out.Delivery)
-	out.StageDone = stageDone(out) // before the wire's done_by hides a cancellation
+	out.StageDone = todobook.StageDone(out) // before the wire's done_by hides a cancellation
 	if out.Source != nil && out.Source.ReportFullReply {
 		source := *out.Source
 		source.ReportText = "" // the delivery payload is not part of the to-do list
@@ -1108,6 +1066,13 @@ func (s *Service) todoNowResult(ctx context.Context, id string) (todo Todo, foun
 	return todo, found, true, nil
 }
 
+// openWork copies the to-dos neither done nor cancelled, by id; the owner's ask rows only when withAsks is set.
+func (b *todoBook) openWork(withAsks bool) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenWork(b.todos, withAsks)
+}
+
 // resident is todoNow for a to-do already in memory. It never reads the store, so a transaction may call it.
 func (b *todoBook) resident(id string) (Todo, bool) {
 	b.mu.RLock()
@@ -1116,6 +1081,32 @@ func (b *todoBook) resident(id string) (Todo, bool) {
 		return copyTodoLocked(t), true
 	}
 	return Todo{}, false
+}
+
+// relatedToSession copies every to-do tied to session as its origin or supervisor, or through one of its bound
+// agents, open or completed. The origin visibility gate uses the copies after releasing the lock.
+func (b *todoBook) relatedToSession(session string) []Todo {
+	var related []Todo
+	b.mu.RLock()
+	for _, t := range b.todos {
+		if t == nil {
+			continue
+		}
+		matched := t.Origin == session || (t.Supervision != nil && t.Supervision.Supervisor == session)
+		if !matched {
+			for _, ag := range t.Agents {
+				if ag.SessionID == session {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
+			related = append(related, copyTodoLocked(t))
+		}
+	}
+	b.mu.RUnlock()
+	return related
 }
 
 // todosOf are the todos opened from conversation ("*": from any) as tasks; none when they can't be read. A question's

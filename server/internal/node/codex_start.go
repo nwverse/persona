@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
@@ -151,7 +152,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	if hookActive && remote {
 		return nil, fmt.Errorf("codex --remote connects to an external app-server and cannot run while %s is active", launchhook.EnvVar)
 	}
-	if err := nodekit.CodexWrapperStartRefusal(doubt, script, hookActive, codexModeIsReadOnly(mode) || execution.EnforceReadonly || execution.Visitor); err != nil {
+	if err := codexwrapper.CodexWrapperStartRefusal(doubt, script, hookActive, codexModeIsReadOnly(mode) || execution.EnforceReadonly || execution.Visitor); err != nil {
 		return nil, err
 	}
 	if execution.Source.Role == "" {
@@ -429,7 +430,7 @@ func (n *Node) startCodex(ctx context.Context, launch host.Launcher, cwd, launch
 	n.bindPaneSeen(pane, id, time.Now)
 	n.namePersonaTab(ctx, pane, id) // the tab was marked before the thread was known (personatab.go)
 	n.state.startCodex(ctx, id, n.resolveAlias, startPlaceOf(ctx, launch, pane, id), launcher, cwd, mode, execution, began, dedicatedInstructions)
-	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
+	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	reportKeep = reportToken != "" && prepared == nil
 	_ = n.refreshHosts(ctx)
 	n.joinCodexPanes(ctx)
@@ -507,7 +508,7 @@ func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) 
 	if _, managed := n.managed.Launcher(launcher); managed {
 		return "", ""
 	}
-	return nodekit.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexdiscovery.IsCLIExecutable,
+	return codexwrapper.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexdiscovery.IsCLIExecutable,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
 		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.codexCanonicalBin())
 }

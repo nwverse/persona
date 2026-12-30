@@ -19,7 +19,7 @@ views                 43   # embeds platform.Base, platform.Routes, platform.Ses
 knowledge             30   # embeds platform.Base
 topics                26   # embeds platform.Base, platform.Routes
 webpublishadapt       27   # embeds nothing
-memorydream           20   # embeds platform.Base, platform.Routes
+memorydream           19   # embeds platform.Base, platform.Routes
 agentswitch           22   # embeds nothing
 logicalhistory        22   # embeds platform.Base, platform.Routes
 convswitch            15   # embeds platform.Base, platform.Routes
@@ -93,7 +93,7 @@ ownerwords/source     4    # embeds platform.Base
 ownerwords/triage     4    # embeds platform.Base
 promisecheck          4    # embeds nothing
 todo/categories       4    # embeds platform.Base, platform.Routes
-workouts              4    # embeds platform.Base, platform.Routes
+workouts              3    # embeds platform.Base, platform.Routes
 agentprefs            3    # embeds platform.Base, platform.Routes
 appointments          3    # embeds nothing
 attachments           3    # embeds platform.Base

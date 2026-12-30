@@ -2834,7 +2834,26 @@ brotli splits its blocks elsewhere: compare more than one build before you trim 
 ## One static use keeps a whole card on the first screen (#50577)
 
 Every hand-off card in the chat loaded on demand except one rare line that used the same component directly, so 16 KB of
-source and its words came with each cold start. When the first screen is over its budget, look for such an edge before
+source and its words came with each cold start. Words do not follow their code: their entries move to
+`early-namespaces.json` by hand, and the build's log names those the first screen no longer reads (#50622). When the
+first screen is over its budget, look for such an edge before
 you split small helpers: moving a few hundred bytes of code measured anywhere from -50 to +100 B, as brotli cuts its
 blocks elsewhere, and words weigh most in Japanese. The UI governance counts a control that moves to a lazy file as new,
 so the frame with the button stayed where it was and what it says moved.
+
+## A missing field can be an answer, not a gap (#50607)
+
+Cards had a chain of stand-ins for an empty or generic title: direction, session row, to-do, folder. For a bot's card the
+hub leaves the title out on purpose, and each stand-in put it back. Before you fill in what the hub left out, ask whether
+it may have meant that, and give a surface one function for the name rather than `a || b || c` of its own: the sidebar,
+the system notification, Main chat's tray and the answered history each had one, and a fix of the chain alone would have
+missed them. Test it with a page that does know the name, and with the field going away while the card waits.
+
+## Ask the list a row is drawn from, and let the newest read win (#50839)
+
+The hover card looked its row up in the whole list of Bots. By account each section reads by itself, so the whole list can
+have the row older or not at all, and the card went back to words the row had already dropped. A lookup by id across lists
+needs the list as well. The test had one list, where both are the same: give the two different answers.
+
+One dialog guarded its own reads against a late answer, and a title kept on the side was written by every read, also those of
+another view. What more than one reader writes has to check the order itself, by when each read was asked.

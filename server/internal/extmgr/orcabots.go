@@ -128,9 +128,11 @@ func (h *Manager) orcaRoster(ctx context.Context, m *Machine) (*proto.OrcaBotRos
 	ctx, cancel := context.WithTimeout(ctx, orcaBotsTimeout)
 	defer cancel()
 	var roster proto.OrcaBotRoster
-	if err := m.call(ctx, orcaRosterMethod, map[string]any{}, &roster); err != nil {
+	if err := m.call(ctx, orcaRosterMethod, proto.OrcaBotRosterRequest{Bound: agents.BoundChats(h.cfg.Bots.Endpoints, m.cfg.ID)}, &roster); err != nil {
 		return nil, err
 	}
+	agents.LeaveOutUnsure(h.cfg.Bots.Endpoints, m.cfg.ID, &roster)
+	h.orcaBots.held.Withhold(m.cfg.ID, &roster) // by the rules of now: it may have been on its way when they changed
 	return &roster, nil
 }
 
@@ -149,7 +151,7 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 	want := map[string]agents.BotRegistration{}
 	if h.orcaBotsOn() {
 		for _, b := range roster.Bots {
-			if b.BotID != "" && !h.registeredByHand(machine, b) {
+			if b.BotID != "" && agents.BoundByHand(h.cfg.Bots.Endpoints, machine, b) == "" {
 				reg := agents.DiscoveredBot(machine, string(b.BotID), b.Name)
 				want["bot_"+reg.ID] = reg
 			}
@@ -203,19 +205,6 @@ func (h *Manager) foundOrcaBots(machine string, roster *proto.OrcaBotRoster, com
 	if added {
 		h.agentsChanged([]string{})
 	}
-}
-
-// registeredByHand: an endpoint in manager.json binds the bot on machine already, by its bot or its Home Chat's session.
-func (h *Manager) registeredByHand(machine string, b proto.OrcaBot) bool {
-	for _, e := range h.cfg.Bots.Endpoints {
-		if e.MachineID != machine {
-			continue
-		}
-		if e.BotID != "" && e.BotID == string(b.BotID) || e.SessionID != "" && e.SessionID == string(b.HomeSessionID) {
-			return true
-		}
-	}
-	return false
 }
 
 // ---- the assistant's tools ----
@@ -338,13 +327,8 @@ func (h *Manager) toolOrcaBotList(ctx context.Context, machine string) (any, err
 
 // orcaBotRowOf is b as the tools answer it.
 func (h *Manager) orcaBotRowOf(m *Machine, b proto.OrcaBot) orcaBotRow {
-	reg := agents.DiscoveredBot(m.cfg.ID, string(b.BotID), b.Name)
-	session := "bot_" + reg.ID + ":" + agents.BotSessionKey
-	for _, e := range h.cfg.Bots.Endpoints {
-		if e.MachineID == m.cfg.ID && (e.BotID == string(b.BotID) || e.SessionID != "" && e.SessionID == string(b.HomeSessionID)) {
-			session = "bot_" + e.ID + ":" + agents.BotSessionKey
-		}
-	}
+	id := cmp.Or(agents.BoundByHand(h.cfg.Bots.Endpoints, m.cfg.ID, b), agents.DiscoveredBot(m.cfg.ID, string(b.BotID), b.Name).ID)
+	session := "bot_" + id + ":" + agents.BotSessionKey
 	row := orcaBotRow{Machine: m.cfg.ID, MachineName: m.name(), Bot: string(b.BotID), Name: b.Name, Agent: b.Agent,
 		Paused: b.Paused, Specialty: b.Specialty, HomeChat: orcaHomeChat(b), NeedsYou: b.NeedsYou, Open: b.Open, Session: session}
 	if b.LastActiveMs > 0 {

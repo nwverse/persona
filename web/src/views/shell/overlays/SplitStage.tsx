@@ -20,8 +20,8 @@ import { isBackgroundSupervisor } from "../../../lib/background-supervisor";
 import { ComposerSurfaceContext } from "../../../lib/composer-collapse";
 import { conversationRoute } from "../../../lib/conversation-page";
 import { conversationTitle, newestFirst } from "../../../lib/conversations";
+import { registerDesktopCloseHandler } from "../../../lib/desktop-close";
 import { sessionTitle, shortPath, stateOf } from "../../../lib/format";
-import { toggleSidebarColumn } from "../../../lib/layout";
 import { useShownManager } from "../../../lib/manager-choice";
 import { machineWithHub } from "../../../lib/mesh";
 import { noteArchived } from "../../../lib/agent-archive-state";
@@ -30,7 +30,6 @@ import { navigate } from "../../../lib/router";
 import { composing } from "../../../lib/send-history";
 import { useAgentSessions } from "../../../lib/sessions";
 import { recordSmartSessionFocus, smartAgentOrder } from "../../../lib/smart-agent-sort";
-import { NARROW, useMedia } from "../../../lib/viewport";
 import {
   addSplitPane,
   applySplitPreset,
@@ -979,11 +978,9 @@ export function SplitStage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const pins = useStore((s) => s.pins);
   const mutes = useStore((s) => s.mutes);
   const preferTab = useHerdrTabName();
-  const narrow = useMedia(NARROW);
   const handleToggleSidebar = useCallback(() => {
-    if (narrow) onToggleSidebar();
-    else toggleSidebarColumn();
-  }, [narrow, onToggleSidebar]);
+    onToggleSidebar();
+  }, [onToggleSidebar]);
 
   const sortedSessions = useMemo(() => {
     return [...rawSessions].sort(smartAgentOrder({ pins, mutes }));
@@ -1007,6 +1004,20 @@ export function SplitStage({ onToggleSidebar }: { onToggleSidebar: () => void })
   const maximizedPane = stage.maximizedPaneId
     ? allPanes.find((p) => p.id === stage.maximizedPaneId) ?? null
     : null;
+  const stageRef = useRef(stage);
+  stageRef.current = stage;
+  useEffect(() => registerDesktopCloseHandler(() => {
+    const cur = stageRef.current;
+    const panes = collectPanes(cur.layout);
+    if (panes.length <= 1) return false;
+    const targetId =
+      (cur.maximizedPaneId && panes.some((p) => p.id === cur.maximizedPaneId) ? cur.maximizedPaneId : null) ??
+      (cur.focusedPaneId && panes.some((p) => p.id === cur.focusedPaneId) ? cur.focusedPaneId : null) ??
+      panes[panes.length - 1]?.id;
+    if (!targetId) return false;
+    closeSplitPane(targetId);
+    return true;
+  }, 10), []);
 
   // On first open: auto-seed empty panes only when no session is assigned yet.
   // Never clear an assigned target solely because it is absent from a paged sidebar snapshot
@@ -1043,7 +1054,7 @@ export function SplitStage({ onToggleSidebar }: { onToggleSidebar: () => void })
             aria-label={t("split-stage.sidebar")}
             title={t("split-stage.sidebar")}
             onClick={handleToggleSidebar}
-            className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 transition-colors hover:bg-hover hover:text-ink"
+            className="touch-hit flex size-7 shrink-0 items-center justify-center rounded-control text-ink-3 transition-colors hover:bg-hover hover:text-ink lg:hidden"
           >
             <Icon name="sidebar" size={15} />
           </button>

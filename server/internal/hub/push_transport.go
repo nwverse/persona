@@ -3,9 +3,7 @@ package hub
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
 	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
 	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/pushcrypto"
@@ -217,14 +216,24 @@ func (p *Pusher) renewGrant(d Device) (Device, error) {
 	if p.privateOnly {
 		return d, errRelayOff
 	}
-	if d.APNSToken == "" || d.Topic == "" {
-		return d, fmt.Errorf("device has no token to register")
+	var req relayproto.RegisterRequest
+	switch d.PushService {
+	case relayproto.ServiceFCM:
+		if d.PushToken == "" || d.Topic == "" {
+			return d, fmt.Errorf("device has no token to register")
+		}
+		req = relayproto.RegisterRequest{Service: relayproto.ServiceFCM, FCMToken: d.PushToken, Topic: d.Topic}
+	default:
+		if d.APNSToken == "" || d.Topic == "" {
+			return d, fmt.Errorf("device has no token to register")
+		}
+		env := d.APNSEnv
+		if env != "sandbox" {
+			env = "production"
+		}
+		req = relayproto.RegisterRequest{APNSToken: d.APNSToken, Env: env, Topic: d.Topic}
 	}
-	env := d.APNSEnv
-	if env != "sandbox" {
-		env = "production"
-	}
-	body, _ := json.Marshal(relayproto.RegisterRequest{APNSToken: d.APNSToken, Env: env, Topic: d.Topic})
+	body, _ := json.Marshal(req)
 	resp, err := p.relay.Post(d.RelayURL+"/v1/register", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return d, err
@@ -268,13 +277,77 @@ func (p *Pusher) renewGrant(d Device) (Device, error) {
 	return d, nil
 }
 
-// sealFor seals a push's payload to the device's key, stamped with when it was sealed (the phone shows only
+// postUnifiedPushLogged posts an HPKE-sealed payload directly to a device's UnifiedPush distributor endpoint,
+// retrying transient network / 429 / 5xx failures and treating 404 / 410 as a gone endpoint.
+func (p *Pusher) postUnifiedPushLogged(d Device, pushType, priority, topic string, sealed []byte, waits []time.Duration, budget time.Duration, log pushapp.CardLog) (res relayResult, err error) {
+	p.sendMu.RLock()
+	defer p.sendMu.RUnlock()
+	if !p.currentPushTarget(d) {
+		log.Record("unifiedpush", "failed", "registration_changed")
+		return res, errRegistrationChanged
+	}
+	defer func() {
+		if !res.gone && !errors.Is(err, errRegistrationChanged) {
+			p.pushedAs(d, pushType, err)
+		}
+	}()
+	var status int
+	var first error
+	tries, changed := pushapp.Retry(waits, budget, p.now(), p.now, p.sleepFor, func() bool { return p.currentPushTarget(d) }, func() bool {
+		res, status, err = p.postUnifiedPushOnce(d, pushType, priority, topic, sealed)
+		log.Response("unifiedpush", status)
+		if first == nil {
+			first = err
+		}
+		return err != nil && relayRetryable(status)
+	})
+	if changed {
+		log.Record("unifiedpush", "failed", "registration_changed")
+		return relayResult{}, errRegistrationChanged
+	}
+	switch {
+	case tries == 1:
+	case err == nil:
+		p.logf("unifiedpush %s: %s push went through on try %d, after %v", d.Name, pushType, tries, first)
+	default:
+		err = fmt.Errorf("%w (%d tries)", err, tries)
+	}
+	return res, err
+}
+
+func (p *Pusher) postUnifiedPushOnce(d Device, pushType, priority, topic string, sealed []byte) (relayResult, int, error) {
+	if p.privateOnly {
+		return relayResult{}, -1, errRelayOff
+	}
+	if !p.validUnifiedPushEndpoint(d.PushEndpoint) {
+		return relayResult{}, -1, fmt.Errorf("%w: invalid unifiedpush endpoint", errNotSent)
+	}
+	sent := time.Now()
+	gone, status, err := push.PostUnifiedPushOnce(p.unifiedPush, d.PushEndpoint, pushType, priority, topic, sealed)
+	if err != nil {
+		if status == -1 {
+			return relayResult{}, -1, fmt.Errorf("%w: %v", errNotSent, err)
+		}
+		if status > 0 {
+			return relayResult{}, status, &relayRefusal{status: status, msg: "unifiedpush"}
+		}
+		return relayResult{}, 0, err
+	}
+	if gone {
+		p.logf("unifiedpush %s: %s endpoint gone (%d)", d.Name, pushType, status)
+		return relayResult{gone: true}, status, nil
+	}
+	p.logf("unifiedpush %s: %s push accepted in %d ms", d.Name, pushType, time.Since(sent).Milliseconds())
+	return relayResult{}, status, nil
+}
+
+// sealForBytes seals a push's payload to the device's key, stamped with when it was sealed (the phone shows only
 // "New messages" for one older than a day, so a replayed old one tells nothing new). Texts too long for one push (an
 // ask_user question, a long command) are shortened until it fits: the full text is in the app.
-func (p *Pusher) sealFor(d Device, payload map[string]any) (string, error) {
+func (p *Pusher) sealForBytes(d Device, payload map[string]any) ([]byte, error) {
 	pub, err := pushcrypto.PublicKey(d.PushKey)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	stamped := make(map[string]any, len(payload)+1)
 	for k, v := range payload {
@@ -283,9 +356,13 @@ func (p *Pusher) sealFor(d Device, payload map[string]any) (string, error) {
 	stamped["iat"] = p.now().Unix()
 	plain, err := fitAlert(stamped, relayMaxPlain)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	sealed, err := pushcrypto.Seal(pub, plain)
+	return pushcrypto.Seal(pub, plain)
+}
+
+func (p *Pusher) sealFor(d Device, payload map[string]any) (string, error) {
+	sealed, err := p.sealForBytes(d, payload)
 	if err != nil {
 		return "", err
 	}
@@ -296,13 +373,7 @@ func (p *Pusher) sealFor(d Device, payload map[string]any) (string, error) {
 const relayMaxPlain = relayproto.MaxSealed/4*3 - pushcrypto.MinSealed
 
 // relayCollapseID: the relay sees a hash of the collapse id (a card's, cardCollapseID, or another push's), not the id.
-func relayCollapseID(id string) string {
-	if id == "" {
-		return ""
-	}
-	sum := sha256.Sum256([]byte(id))
-	return hex.EncodeToString(sum[:16])
-}
+func relayCollapseID(id string) string { return push.RelayCollapseID(id) }
 
 func fitAlert(payload map[string]any, most int) ([]byte, error) {
 	return pushburst.FitAlert(payload, most)

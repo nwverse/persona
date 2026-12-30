@@ -117,7 +117,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 	dir := mkdir(t, filepath.Join(home, ".claude", "projects", "-work"))
 	path := filepath.Join(dir, liveSession+".jsonl")
 	writeFile(t, path, livePromptLine("Write six lines about the sea, list the folder, then six about mountains.")+"\n")
-	n.paths[liveSession] = path
+	n.localTranscripts.Paths().SetNow(liveSession, path)
 	f, err := n.file(liveSession)
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func replyNode(t *testing.T, watched bool) (*Node, *transcript.File, string, *li
 		t.Fatal(err)
 	}
 	if watched {
-		n.watches[liveSession] = &watch{cancel: func() {}}
+		n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	}
 	return n, f, path, withLiveHub(t, n)
 }
@@ -299,7 +299,7 @@ func TestLiveReplyOnlyWhileWatched(t *testing.T) {
 	if got := ev.all(); len(got) != 0 {
 		t.Fatalf("an unwatched session was told: %q", got)
 	}
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	n.displayHook(batch(liveFirst, 1, false, "Sea 2: tides.\n"))
 	ev.wait(t, 1)
 	n.unwatch(liveSession)
@@ -470,11 +470,11 @@ func rewatch(n *Node) {
 	mu := n.pushLock(liveSession)
 	mu.Lock()
 	defer mu.Unlock()
-	if f := n.files[liveSession]; f != nil {
+	if f := n.localTranscripts.Files().Get(liveSession); f != nil {
 		_, _ = f.Refresh()
 	}
 	n.mu.Lock()
-	n.watches[liveSession] = &watch{cancel: func() {}}
+	n.watchBook.SetActive(liveSession, &watch{cancel: func() {}})
 	n.mu.Unlock()
 	n.liveRecheck(liveSession)
 }

@@ -71,7 +71,7 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 			// Opt-in urgent interrupt on a busy Antigravity runtime assistant cleanly reuses native
 			// runtime Interject preemption (steer: true + wrapped interject context, #22534).
 			if opt.Interrupt && n.runtimeAssistant(id) {
-				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.agent() == agyAgent {
+				if h, _, ok := n.runtimes.belongs(id); ok && h != nil && h.traits().companionSteer {
 					return nil
 				}
 			}
@@ -134,7 +134,7 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 	if n.isAssistantSession(id) {
 		return n.interruptAssistantTarget(id)
 	}
-	if (kind == "claude" || kind == "") && !n.canSteerClaude(id) {
+	if !n.cli(kind).steerGate(id) {
 		return a2aBusy()
 	}
 	if _, live := n.agent(id); !live {
@@ -277,7 +277,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			}
 		}
 	}
-	n.suggests.Drop(id)
+	n.listPolicy.Suggestions().Drop(id)
 	if sessionexec.IsExitCommand(text) && len(images) == 0 && !n.isAssistantSession(id) && !n.runtimeAssistant(id) {
 		return n.exitAgent(ctx, id)
 	}
@@ -601,7 +601,7 @@ func (n *Node) keys(ctx context.Context, id string, keys []string, text string) 
 	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return err
 	}
-	n.suggests.Drop(id) // whatever goes in replaces or sends it
+	n.listPolicy.Suggestions().Drop(id) // whatever goes in replaces or sends it
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		return err

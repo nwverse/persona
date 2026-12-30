@@ -184,18 +184,36 @@ export interface Segment {
 
 type FoldEnd = { seq: number; id?: string };
 
-function blockPart(id?: string) {
+// Antigravity names the blocks of one planner step and emits them after its `#0` and before its prompt notice `#1`.
+const namedBand = 1_000_000;
+const namedBlocks: readonly (readonly [string, number])[] = [["viz", 1], ["tool", 2], ["media", 3]];
+
+/** A block's place within its line as [numbered block, named block]: numbered blocks keep their numeric order and the
+ *  named ones (`#thinking`, `#text`, `#viz<k>`, `#tool<k>`, `#media<k>`) follow block 0 in the server's emission order. */
+function blockPart(id?: string): readonly [number, number] {
   // A missing through_id covers the whole line.
-  if (!id) return Number.MAX_SAFE_INTEGER;
-  const part = id.split("#")[1];
+  if (!id) return [Number.MAX_SAFE_INTEGER, 0];
+  const hash = id.lastIndexOf("#");
+  if (hash < 0) return [0, 0];
+  const part = id.slice(hash + 1);
   // A duration closes the line after its numbered content blocks.
-  if (part === "turn_duration") return Number.MAX_SAFE_INTEGER;
+  if (part === "turn_duration") return [Number.MAX_SAFE_INTEGER, 0];
   const block = Number(part);
-  return Number.isFinite(block) ? block : 0;
+  if (part !== "" && Number.isFinite(block)) return [block, 0];
+  if (part === "thinking") return [0, 1];
+  if (part === "text") return [0, 2];
+  for (const [name, band] of namedBlocks) {
+    const index = part.startsWith(name) ? Number(part.slice(name.length)) : NaN;
+    if (part.length > name.length && Number.isInteger(index) && index >= 0) return [0, band * namedBand + Math.min(index, namedBand - 1)];
+  }
+  return [0, 0];
 }
 
 function blockOrder(a: FoldEnd, b: FoldEnd) {
-  return a.seq - b.seq || blockPart(a.id) - blockPart(b.id);
+  if (a.seq !== b.seq) return a.seq - b.seq;
+  const [aBlock, aNamed] = blockPart(a.id);
+  const [bBlock, bNamed] = blockPart(b.id);
+  return aBlock - bBlock || aNamed - bNamed;
 }
 
 /** Server-side cross-turn background fold placeholder (`proto.KindFold` with `scope: "background"`). */
@@ -1241,8 +1259,8 @@ function supervisionDisposition(
       if (strictDetach ? !strictInternalEscalate(result) : (!result || receiptOf(result)?.background !== true)) return "user";
       continue;
     }
-    if (!result || name !== "task_review" && name !== "supervision_finish") continue;
-    let receipt: { background?: boolean; visibility?: string } | undefined;
+    if (!result || name !== "task_review" && name !== "supervision_finish" && name !== "interaction_answer") continue;
+    let receipt: { background?: boolean; visibility?: string; noop?: boolean; downgraded?: boolean } | undefined;
     try { receipt = JSON.parse(stripToolResultTimestampHeaders(result.text ?? "")); } catch { /* Legacy receipts carry no flags. */ }
     if (name === "task_review") {
       // A server clip marks large arguments with zz_persona_clipped while leaving stored.complete/full_size empty
@@ -1255,7 +1273,7 @@ function supervisionDisposition(
       if ((verdict === "parked" || verdict === "rework" || strictDetach) && taskReviewEscalatedToOwner(result)) return "user";
     } else {
       if (receipt?.visibility === "user") return "user";
-      silent ||= receipt?.visibility === "silent";
+      if (receipt?.noop !== true && receipt?.downgraded !== true) silent ||= receipt?.visibility === "silent";
     }
   }
   return silent ? "silent" : undefined;
@@ -1310,7 +1328,7 @@ function lastSilentFinishSeq(ordered: readonly Item[], results: ReadonlyMap<stri
     const use = useByResultId.get(it.id);
     if (use) {
       const { bareName } = readPersonaToolCall(use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(it.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.noop === true || receipt?.downgraded === true) return -1;
@@ -1369,7 +1387,7 @@ function hasCompletedSilentFinishLine(line: ChatLine): boolean {
       if (step.kind !== "tool") continue;
       if (!step.result || step.result.is_error) return false;
       const { bareName } = readPersonaToolCall(step.use);
-      if (bareName === "supervision_finish") {
+      if (bareName === "supervision_finish" || bareName === "interaction_answer") {
         try {
           const receipt = JSON.parse(stripToolResultTimestampHeaders(step.result.text ?? "")) as { visibility?: string; noop?: boolean; downgraded?: boolean };
           if (receipt?.visibility === "user" || receipt?.noop === true || receipt?.downgraded === true) return false;
@@ -1729,7 +1747,8 @@ function turnLines(t: Turn, live: boolean, results?: ReadonlyMap<string, Item>, 
         const { bareName, input } = readPersonaToolCall(step.use);
         // An in-flight silent supervision finish still owns the turn (no empty-response fallback yet). This is the
         // origin/main behavior for every turn.
-        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent";
+        if (!step.result) return bareName === "supervision_finish" && input?.visibility === "silent" ||
+          bareName === "interaction_answer" && input?.finish_silent === true;
         // The successful silent review-tool completion exemption is limited to routed internal card-review turns so a
         // normal user question that only calls a review tool keeps its original No-response/Retry outcome. An explicit
         // no-op supervision_finish receipt records no disposition, so it must not take the exemption either.

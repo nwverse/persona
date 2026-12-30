@@ -76,7 +76,7 @@ func (n *Node) assistantEditQueueRevision(ctx context.Context, id string, keep [
 
 // inputWaiting applies the bridge's word on what waits for its typing, and on the message it took back.
 func (n *Node) inputWaiting(p *nodeassistant.Process, waiting []string, withdrawn string) {
-	n.echoes.markQueuedStatus(p.ID(), p.BridgeWaits(waiting, withdrawn), false, time.Now()) // other clients drop their copy of it
+	n.echoes.MarkQueuedStatus(p.ID(), p.BridgeWaits(waiting, withdrawn), false, time.Now()) // other clients drop their copy of it
 	n.notifySessionsSoon()
 }
 
@@ -148,16 +148,4 @@ func (n *Node) assistantSendNowResult(ctx context.Context, id string) (bool, err
 		return n.assistantCodexSendNow(ctx, p)
 	}
 	return p.SendWaitingNow(ctx)
-}
-
-// writeUrgentInput writes an urgent message ahead of any normal queued inputs on a busy headless
-// Claude process while preserving all cancelled normal inputs in their original order behind it.
-// Caller must already hold n.execution().Writes().Take(id).
-func (n *Node) writeUrgentInput(ctx context.Context, p *nodeassistant.Process, in agentexec.ProcessInput) error {
-	requeued, err := p.WriteUrgent(ctx, in, tuisubmit.QueuePath(n.tuiInputPath(p.ID())))
-	if requeued {
-		n.notifySessions()
-		n.scheduleTUIInputReports(p.ID()) // what the move may have lost
-	}
-	return nodeassistant.UrgentRefused(err)
 }

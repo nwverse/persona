@@ -41,10 +41,16 @@ func isTurnOpeningUserInput(it proto.Item) bool {
 }
 
 // isTurnOriginUserItem reports whether it must be inspected for turn provenance / owner-consent checks: any
-// non-tool-result user item (text, image, wake, queued, peer, injected, task notice, etc.) or any non-user wake item
-// (e.g. Claude's system/scheduled_task_fire /loop notice).
+// non-tool-result user item (text, image, wake, queued, peer, injected, task notice, etc.) or any item
+// (regardless of Role or Kind) carrying wake/source/injected/peer provenance or non-tool-result task notice
+// provenance (e.g. Claude's system/scheduled_task_fire /loop notice, background task completion notice, or
+// wake-tagged subagent tool_result). Ordinary synchronous subagent user tool_results (ToolUseID != "", no
+// wake/source/injected/peer provenance) are excluded.
 func isTurnOriginUserItem(it proto.Item) bool {
-	if it.Wake && it.Role != "user" {
+	if it.Wake || it.Source != nil || it.Injected != nil || it.From != "" {
+		return true
+	}
+	if it.Task != nil && !(it.Role == "user" && it.Kind == proto.KindToolResult && it.ToolUseID != "") {
 		return true
 	}
 	return it.Role == "user" && it.Kind != proto.KindToolResult && it.ToolUseID == ""
@@ -115,10 +121,11 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 			if items[i].Wake && !items[i].Queued {
 				op := items[i]
 				return (&proto.TurnOrigin{
-					Complete:   true,
-					Opening:    &op,
-					UserItems:  []proto.Item{op},
-					BriefItems: extractBriefItems(items, i),
+					Complete:          true,
+					AllRoleProvenance: true,
+					Opening:           &op,
+					UserItems:         []proto.Item{op},
+					BriefItems:        extractBriefItems(items, i),
 				}).WithoutMemoryInjections()
 			}
 		}
@@ -140,10 +147,11 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 				userItems = append(userItems, it)
 			}
 			return (&proto.TurnOrigin{
-				Complete:   true,
-				Opening:    &op,
-				UserItems:  userItems,
-				BriefItems: extractBriefItems(items, i),
+				Complete:          true,
+				AllRoleProvenance: true,
+				Opening:           &op,
+				UserItems:         userItems,
+				BriefItems:        extractBriefItems(items, i),
 			}).WithoutMemoryInjections()
 		}
 	}
@@ -167,10 +175,11 @@ func ExtractTurnOrigin(items []proto.Item, reachedStart bool) *proto.TurnOrigin 
 	}
 	briefItems := extractBriefItems(items, openIdx)
 	return (&proto.TurnOrigin{
-		Complete:   true,
-		Opening:    &opening,
-		UserItems:  userItems,
-		BriefItems: briefItems,
+		Complete:          true,
+		AllRoleProvenance: true,
+		Opening:           &opening,
+		UserItems:         userItems,
+		BriefItems:        briefItems,
 	}).WithoutMemoryInjections()
 }
 

@@ -14,8 +14,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	claudedesktop "github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -78,7 +80,7 @@ func (n *Node) claudeTranscript(id string, look bool) string {
 		p = n.transcriptPath(id)
 	} else {
 		n.mu.Lock()
-		p = n.paths[id]
+		p = n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 	}
 	if p == "" || filepath.Base(p) != id+".jsonl" {
@@ -157,13 +159,13 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 			outside = claudeProc{}
 		}
 	}
-	profile := claudeTranscriptProfile(src)
+	profile := claude.TranscriptProfile(src)
 	desktop := m.surface == transcript.SurfaceDesktop || desktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
 		desktopCwd = claudedesktop.ReadIndex(n.home).About[id].Cwd
 	}
-	cwd := claudeTranscriptCwd(src, st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd)
+	cwd := claude.TranscriptCwd(src, []string{st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd}, nodeassistant.W122GuestClaudeProjectName)
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPathIn(src, nil) {
 		return "", false, refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
 	}
@@ -521,7 +523,7 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 
 // forkMade lists a new branch at once: its transcript, however short, and its first message starting it.
 func (n *Node) forkMade(newID, dst string) {
-	n.setPath(newID, dst)
+	n.localTranscripts.Paths().SetNow(newID, dst)
 	n.mu.Lock()
 	if n.forked == nil {
 		n.forked = map[string]bool{}

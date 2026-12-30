@@ -198,7 +198,7 @@ func TestHistoryRowItemsGoToTheRuntime(t *testing.T) {
 // history does not. Each row's active_at is its last record's time.
 func TestSessionsHistoryListsClaudeTranscriptsOlderThanAWeek(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
 	_ = os.MkdirAll(dir, 0o700)
 	now := time.Now()
@@ -318,7 +318,7 @@ func TestSessionsHistoryLeavesARuntimeSessionInABlockedFolderOut(t *testing.T) {
 	waitFor(t, "ready", func() bool { return len(n.runtimes.ready()) == 1 })
 	testSetBlockedAgent(n, []string{"/work/bot/*"})
 	n.mu.Lock()
-	n.kept = map[string]bool{"held": true}
+	n.listPolicy.ReplaceKeep(map[string]bool{"held": true})
 	n.mu.Unlock()
 
 	since := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)

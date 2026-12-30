@@ -91,7 +91,7 @@ func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQ
 	t.Helper()
 	n, home := testNode(t)
 	n.modes, n.driving = map[string]sessionModes{}, map[string]bool{}
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	n.hooks = newHookTurns()
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	f := &modelQueueHost{bareHost: bareHost{kind: host.Herdr}, agent: host.Agent{
@@ -100,7 +100,7 @@ func modelQueueFixture(t *testing.T, status string, record bool) (*Node, *modelQ
 	}}
 	n.hosts = host.NewRegistry(f)
 	f.setScreens(screenFixture(t, "claude-2.1.312-empty-162.txt"), screenFixture(t, "claude-2.1.312-empty-162.ansi"))
-	n.setPath(sidA, writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...))
+	n.localTranscripts.Paths().SetNow(sidA, writeTranscript(t, home, cwd, sidA, time.Now().Add(-time.Hour), finishedTurn(cwd)...))
 	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now())
 	var mu sync.Mutex
 	var puts []sessionState

@@ -181,17 +181,18 @@ func (s *Service) rearmRolePipelineTimeouts(ctx context.Context) {
 	if !s.rolePipelineOn(ctx) {
 		return
 	}
-	s.todos.mu.RLock()
-	ids := make([]string, 0, len(s.todos.todos))
-	for id := range s.todos.todos {
-		ids = append(ids, id)
-	}
-	s.todos.mu.RUnlock()
+	ids := s.todos.pipelineScanIDs()
 	for id := range rolepipeline.LoadMissing(ctx, rolePipelineStoreHost{s}, ids) {
 		if p := s.rolePipelines.Cached(id); p != nil {
 			rolepipeline.ScheduleReceiptNudge(ctx, s.roleLinks(id), p)
 		}
 	}
+}
+
+func (b *todoBook) pipelineScanIDs() []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PipelineScanIDs(b.todos)
 }
 
 // saveRolePipeline writes with compare-and-set on expected revision and returns the new revision.
@@ -866,7 +867,7 @@ func (h personalHost) TargetSessionLink(_ context.Context, m assistantwire.RoleP
 	if !found {
 		return time.Time{}, false, false
 	}
-	if cur, ok := h.s.openTodoOfAgent(string(m), string(s)); !ok || cur.ID != t.ID {
+	if cur, ok := h.s.todos.activeTodo([2]string{string(m), string(s)}); !ok || cur.ID != t.ID {
 		return time.Time{}, false, true
 	}
 	at, active := rolepipeline.ActiveLinkTime(t.Agents, func(a TodoAgent) (time.Time, bool) {
@@ -1021,6 +1022,6 @@ func (s *Service) rolePipelineTaskFacts(ctx context.Context, t Todo, now time.Ti
 func (s *Service) rolePipelineRowFacts(ctx context.Context, row listedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
 	t := row.Todo
 	state := assistantwire.ReconcileReviewState(t.Supervision.StateOf(t))
-	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: ownerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
+	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.ClosedForGood(), OwnerHeld: todobook.OwnerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
 	return task
 }

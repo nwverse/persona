@@ -303,7 +303,7 @@ func (s *Service) triageTurn(ctx context.Context, v *workView, machine string, c
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return
 	}
-	task, linked := s.openTodoOfAgent(machine, c.SessionID)
+	task, linked := s.todos.activeTodo([2]string{machine, c.SessionID})
 	if retryCandidate && w.On == proto.WaitUser && turnrecovery.OwnsTransientRetry(c, inbox, linked) {
 		w = &proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitTransient, Line: workT(s.lang(ctx), "upstream_invalid_argument_retrying"),
 			Wait: clip(oneLine(c.TurnError), 200)}
@@ -571,7 +571,7 @@ func (s *Service) reportWorkTurn1FailoverFailure(ctx context.Context, todo Todo,
 }
 
 func (s *Service) workTurn1TodoEligible(t Todo, machine, sid string) bool {
-	if t.Cancelled() || s.isLeaderSession(machine, sid) || hasOtherTaskAgent(t, machine, sid) || s.followUpsHeld(machine, sid) || s.parkedSession(machine, sid) {
+	if t.Cancelled() || s.isLeaderSession(machine, sid) || hasOtherTaskAgent(t, machine, sid) || s.todos.followUpsHeld(machine, sid) || s.todos.parkedSession(machine, sid) {
 		return false
 	}
 	st := t.Supervision.StateOf(t)

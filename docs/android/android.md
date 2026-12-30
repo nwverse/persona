@@ -585,8 +585,9 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   computer. It holds across restarts, paired hubs and a hub that lists them in no order; a pin that cannot be read keeps the
   last known ones. The computer filter, the hub group and the current assistant apply; the search
   matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
-  that wait for the user and its number counts their waiting chats, each once, so it is the tab badge's: a side chat has its
-  own row under Needs you, and a main chat none (`waitingBotsBeside`). Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
+  that wait for the user and its number is the tab badge's: a side chat has its own row under Needs you, and to these are
+  added the rows the badge counts and the list leaves to the section (`waitingBotsBeside`). A folded side chat waits in the row it is
+  folded into, and a chat the badge leaves out (muted, quiet, held, archived) is not added, though its line under the bot stays. Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
   those filtered lists and counts), as History and the Agent console's Running do.
   The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
   this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
@@ -612,11 +613,23 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
 
 - **Whose chat it is**: the header of a bot's chat is titled by the bot, and the line under it names the chat: Main chat, or the
   chat's own title, then the computer (`Session.botName`, `SessionBot.chatLabel`). Its cards say the same in Needs you, the
-  Inbox and notifications: "Helper asks you a question", then the chat. The listed session says whose and which chat it is: a card
-  keeps what it was sent with, so it still calls a replaced main chat by its old name, and an older hub's names no bot. Only for a
-  chat outside the listed page does the card's own `Interaction.bot` say it.
-  A newer hub sends a waiting card again when its chat's name changes: it is replaced where it stands (the same id and
-  `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts.
+  Inbox and notifications: "Helper asks you a question", then the chat. The listed session says whose chat it is and whether it is
+  the main one; only for a chat outside the listed page does the card's own `Interaction.bot` say it.
+- **What a card calls the chat**: the title on the hub's present card and nothing else. The hub decides what a card may say, so a
+  chat the lists name can have a card without a title, or with a general word for one ("Persona", "Claude Code"), which is dropped
+  where the card is read. The card then says the bot's name alone: no screen takes the session's title, the picker's or an earlier card's in
+  its place. `Interaction.named` and `botCardName` in `core:domain` are that rule for Needs you, the Inbox, the blank page, the request
+  form, the assistant's trays, the capsule and the headset's overview. The line of a question under its bot has the name
+  the bot's present row gives the chat (`waiting[].chatTitle`), or says "Asked in another chat": the hub takes that name back by the
+  same policy, and no session, picker, card or earlier row stands in for it. A card without a title takes it away too, for a hub that does
+  not do so in the row yet. Notifications and shortcuts show the hub's card as it is.
+  Other agents' cards are named as before.
+- **A card that comes again**: the hub sends a waiting card again when what it is called changes. It is replaced where it stands (the
+  same id and `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts. An open sheet
+  and the kept list follow it, and a notification on the shade is drawn again silently (`Notifier.retitle`), also after a
+  reconnect that missed the change. One the user has dismissed stays gone. A request is drawn by the notification settings of the
+  hub group it is from, never by the selected group's (`NotificationPreferencesSource.knownPreferences`): where those are not at hand, its
+  old title goes at once and the lock screen shows no details until that group, asked then, allows them.
 - **A new main chat**: when the bot starts another main chat, the page of the old one stays where it is, with its draft, and a
   notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
   remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
@@ -633,7 +646,7 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
   either, on any page (`AgentBots.reopening`).
 - **A chat nobody has named** (`bot.untitled`): its title is only the word its app shows, "Home" or "Grok Chat". It is dropped where
   a session or a card is read, so no list, search, rename or export takes it for a name, and `Session.displayTitle` says New chat, or
-  Earlier chat once it is closed. The app never compares titles: a chat its owner called Home keeps that name, and an older hub's
+  Earlier chat once it is closed. The app never compares a session's title: a chat its owner called Home keeps that name, and an older hub's
   titles are shown as they are. The picker shows the last words asked in such a chat, which the hub lists for it.
 - **Bot chats** (`core/conversation.bot-chats`, `ConversationHeaderAction.BotChats`): the picker of one bot's chats, **off by
   default**. **Settings › Appearance › Interface layout › Conversation header › Bot chats** puts it in the header or in ⋯. It is
@@ -750,24 +763,6 @@ Verification: `SettingsSearchTest` pins alias matching and stable destinations; 
 order, assistant switching, real-page phone home/search/empty states in every style and light/dark; model tests check
 Advanced folding and owner-aware selection. Captures produced by these tests are **Native JVM Compose renders**,
 not emulator/handset screenshots, and do not prove system dialogs, background survival or live hub transport.
-
-### One read-only About Version generation experiment (#9694)
-
-The production About group remains the unchanged handwritten `AboutSettingsPage`, including native Version/Build
-reads and `BuildCommit.parse`, short-hash presentation and full-value copy. There is no setting, experiment switch,
-new style, app route, generator initialization or runtime. `android/refract/about/README.md` owns the bounded
-Android-only consumer experiment: one shared Swift Version row, an immutable typed model, direct mapping to the
-existing `JRow` and resources, a source-pinned CLI and a deterministic regenerate-and-diff command. Its generated
-Kotlin and its model adapter live only in `:feature:settings`'s test source set; ordinary debug/release source sets
-exclude them. `AboutVersionRefractTest` calls the generated row for comparison, never as the production fallback.
-Removing the experiment leaves the original screen and behavior intact.
-
-The comparison test requires pixel-identical native/generated rows in Glass, Brief and Board, light/dark,
-en/zh-Hans/ja and standard/2x text, plus a localized missing-version fallback. Existing `AboutBuildCommitTest` and
-`AboutBuildCommitShotsTest` retain native Commit coverage. These are **Native JVM Compose component captures**, not
-emulator/handset, accessibility-service, navigation or performance evidence. The pilot makes no three-platform
-readiness, performance-parity or complete-migration claim. The CLI's second-backend schema-validation output stays
-in temporary storage; no iOS/HarmonyOS destination is created.
 
 ### Large-window Settings presentation and hardware keys
 
@@ -1835,8 +1830,8 @@ graph: only `:app` may depend on a `:module:*` project, and in `:app` only `Modu
 `:core:*` project depends on no `:feature:*`, `:platform:*` or `:app` project. Today's violations
 are in `android/module-guard-baseline.txt`, which only shrinks: a new violation fails, and so does a line that no longer
 happens. It is empty: the Inbox's shared types moved into `:core:inbox` (#13847), so `:core:data` no longer depends
-on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `lint-build` lane's tasks and its tests on their own, while the `test-core-module` lane runs
-the `:module:*` tests, the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the real-hub client check.
+on `:feature:inbox`. `scripts/ci/android.sh` runs the guard with the `build-checks` lane's tasks and its tests on their own, the `test-core-module` lane runs
+the `:module:*` tests, the `core-alone-test` and `core-alone-lint` lanes run the app's unit tests and lint with an empty module list (`-Ppersona.modules=`), and the `hub-editions` lane runs the real-hub client check.
 
 **Adding a module:**
 
