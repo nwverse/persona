@@ -15,7 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
-func (h *fakeHost) SessionPlaces(ctx context.Context, ext string, worker bool, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+func (h *fakeHost) SessionPlaces(ctx context.Context, ext string, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
 	lookup := func(machine, id string) (*db.LogicalConversation, error) {
 		var row db.LogicalConversation
 		row.MachineID, row.SessionID = machine, "work"
@@ -137,8 +137,8 @@ type movingConversationHost struct {
 	moved bool
 }
 
-func (h *movingConversationHost) SessionPlaces(ctx context.Context, ext string, worker bool, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
-	result, err := h.fakeHost.SessionPlaces(ctx, ext, worker, params)
+func (h *movingConversationHost) SessionPlaces(ctx context.Context, ext string, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	result, err := h.fakeHost.SessionPlaces(ctx, ext, params)
 	if h.moved && len(result.Items) > 0 {
 		result.Items[0].Project = "garden"
 	}
@@ -174,9 +174,9 @@ type batchConversationHost struct {
 	sizes []int
 }
 
-func (h *batchConversationHost) SessionPlaces(ctx context.Context, ext string, worker bool, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+func (h *batchConversationHost) SessionPlaces(ctx context.Context, ext string, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
 	h.sizes = append(h.sizes, len(p.IDs))
-	return h.fakeHost.SessionPlaces(ctx, ext, worker, p)
+	return h.fakeHost.SessionPlaces(ctx, ext, p)
 }
 
 func TestConversationSourceBatch(t *testing.T) {
@@ -210,15 +210,15 @@ func TestConversationProviderIsolation(t *testing.T) {
 		reads = append(reads, extmgr.MemorySourceRead{Extension: ext, SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{row}}}})
 	}
 	calls := map[string]int{}
-	lookup := func(ctx context.Context, ext string, worker bool, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	lookup := func(ctx context.Context, ext string, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
 		calls[ext]++
-		if !worker || len(p.IDs) != 1 || p.IDs[0] != "work" {
-			t.Errorf("provider=%q worker=%t ids=%v", ext, worker, p.IDs)
+		if len(p.IDs) != 1 || p.IDs[0] != "work" {
+			t.Errorf("provider=%q ids=%v", ext, p.IDs)
 		}
 		if ext != "allowed" {
 			return assistantwire.AssistantSessionPlacesResult{}, nil
 		}
-		return h.SessionPlaces(ctx, ext, worker, p)
+		return h.SessionPlaces(ctx, ext, p)
 	}
 	c := NewWithSync(h, reads, WithSessionPlaces(lookup))
 	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)

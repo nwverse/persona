@@ -35,7 +35,7 @@ func (c *Component) crossProjectSearch(ctx context.Context) bool {
 // from live host state: provider subjects and locations never grant a project.
 func (scope workerScope) visible(ctx context.Context, lookup sessionPlaceLookup, e *kb.Engine, entries []memoryapp.Entry, counts *workerRecallCounts) []workerFact {
 	counts.merged = len(entries)
-	places := lookup.conversationPlaces(ctx, entries, true)
+	places := lookup.conversationPlaces(ctx, entries)
 	withdrawn := map[string]func(string, time.Time) bool{}
 	var out []workerFact
 	for _, entry := range entries {

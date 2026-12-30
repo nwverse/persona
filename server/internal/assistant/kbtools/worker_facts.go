@@ -86,7 +86,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 	}
 }
 
-type sessionPlaceLookup func(context.Context, string, bool, assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error)
+type sessionPlaceLookup func(context.Context, string, assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error)
 
 func WithSessionPlaces(lookup sessionPlaceLookup) Option {
 	return func(c *Component) { c.sessionPlaces = lookup }
@@ -94,7 +94,7 @@ func WithSessionPlaces(lookup sessionPlaceLookup) Option {
 
 type conversationSource struct{ extension, ref string }
 
-func (lookup sessionPlaceLookup) conversationPlaces(ctx context.Context, entries []memoryapp.Entry, worker bool) map[conversationSource]assistantwire.AssistantSessionPlace {
+func (lookup sessionPlaceLookup) conversationPlaces(ctx context.Context, entries []memoryapp.Entry) map[conversationSource]assistantwire.AssistantSessionPlace {
 	ids := map[string][]wireids.SessionID{}
 	for _, entry := range entries {
 		entry.AllSources(func(ref string) bool {
@@ -108,7 +108,7 @@ func (lookup sessionPlaceLookup) conversationPlaces(ctx context.Context, entries
 	places := map[conversationSource]assistantwire.AssistantSessionPlace{}
 	for ext, refs := range ids {
 		for batch := range slices.Chunk(refs, assistantwire.AssistantSessionPlacesMost) {
-			result, err := lookup(ctx, ext, worker, assistantwire.AssistantSessionPlacesParams{IDs: batch})
+			result, err := lookup(ctx, ext, assistantwire.AssistantSessionPlacesParams{IDs: batch})
 			if err != nil {
 				return nil
 			}

@@ -217,7 +217,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	places := lookup.conversationPlaces(ctx, merged.Entries(), false)
+	places := lookup.conversationPlaces(ctx, merged.Entries())
 	for _, entry := range merged.Entries() {
 		if ctx.Err() != nil {
 			noteInjectReason(ctx, injectTimeout)
