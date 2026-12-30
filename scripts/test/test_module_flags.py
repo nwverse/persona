@@ -57,6 +57,17 @@ class Locations(dict):
         self.setdefault(mid, []).append((platform, str(path.relative_to(ROOT)), line, kind))
 
 
+def android_descriptor_id_matches(text):
+    """`override val id = "<id>"` matches in a module descriptor whose feature is `moduleFeature(id)`.
+
+    The flag is built from the same file's id property, so a literal `moduleFeature("…")` scan alone misses it
+    (TaskWorkspaceModule, VoiceModule, KnowledgeModule, ...). Returns the id regex matches for line locations.
+    """
+    if not re.search(r"override\s+val\s+feature\s*=\s*ModuleRegistry\.moduleFeature\(id\)", text):
+        return []
+    return list(re.finditer(r'override\s+val\s+id\s*=\s*"(' + ID + r')"', text))
+
+
 def web_constants(text):
     """Same-file string constants the Web passes to moduleFeature/moduleOn (HEALTH_TRACK, PERSONAL_TODOS_PAGE, ...)."""
     return {m.group(1): m.group(2) for m in
@@ -106,6 +117,10 @@ def gated():
                 found.add(m.group(1), "android", path, line_at(text, m.start()), "moduleFeature()")
             for m in re.finditer(r'["\']module\.(?!(?:kt|java|xml))(' + ID + r')["\']', text):
                 found.add(m.group(1), "android", path, line_at(text, m.start()), "module.<id> literal")
+            # A module descriptor that names its flag via the same file's `override val id`
+            # (TaskWorkspaceModule, VoiceModule, KnowledgeModule, ...): moduleFeature(id) is not a literal.
+            for m in android_descriptor_id_matches(text):
+                found.add(m.group(1), "android", path, line_at(text, m.start()), "module descriptor feature")
             if path.name == "ModuleRegistry.kt":
                 for m in re.finditer(r'^\s*[A-Za-z0-9_]+\("(' + ID + r')"\)', text, re.M):
                     found.add(m.group(1), "android", path, line_at(text, m.start()), "HubModule enum")
@@ -332,8 +347,28 @@ class ModuleFlags(unittest.TestCase):
         gated_ids = gated()
         for mid in ("mail", "health", "external-review", "personal-todos", "screen-share", "weekly-review"):
             self.assertIn(mid, gated_ids, f"the scan no longer sees {mid} on a client")
+        for mid in ("task-workspace", "voice", "knowledge-ui"):
+            sites = gated_ids.get(mid, [])
+            self.assertTrue(
+                any(platform == "android" and kind == "module descriptor feature"
+                    for platform, _path, _line, kind in sites),
+                f"{mid} Android descriptor (moduleFeature(id)) missing from the scan: {sites}",
+            )
         platforms = {site[0] for sites in gated_ids.values() for site in sites}
         self.assertEqual({"web", "android", "harmony", "apple"}, platforms)
+
+    def test_android_descriptor_feature_id_association(self):
+        source = (
+            'class VoiceModule : PersonaModule {\n'
+            '    override val id = "voice"\n'
+            '    override val feature = ModuleRegistry.moduleFeature(id)\n'
+            '}\n'
+        )
+        matches = android_descriptor_id_matches(source)
+        self.assertEqual(["voice"], [m.group(1) for m in matches])
+        self.assertEqual(2, source.count("\n", 0, matches[0].start()) + 1)
+        # Without the feature override, an id declaration alone is not a gated dependency.
+        self.assertEqual([], android_descriptor_id_matches('override val id = "voice"\n'))
 
     def test_registered_metadata_needs_the_matching_feature(self):
         source = """
