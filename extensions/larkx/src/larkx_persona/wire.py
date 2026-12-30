@@ -1,5 +1,6 @@
 """The plugin protocol's transport: one JSON message a line (Persona's docs/plugins.md, the process plugin protocol: 进程插件协议)."""
 import json
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
@@ -45,8 +46,8 @@ class Peer:
                 if msg.get("method"):
                     self._pool.submit(self._answer, msg)
                 elif msg.get("event") and msg.get("id") is None:
-                    # Server notification (e.g. extension.contributions_changed): no id, no answer.
-                    self._pool.submit(self._event, msg)
+                    # A hub notification has no id and no answer. It runs here, not in the pool, to keep their order.
+                    self._event(msg)
                 elif msg.get("id") and not msg.get("event"):
                     self._resolve(msg)
         finally:
@@ -72,14 +73,12 @@ class Peer:
         self._write(out)
 
     def _event(self, msg):
-        handler = self._handle_event
-        if handler is None:
+        if self._handle_event is None:
             return
         try:
-            handler(msg.get("event"), msg.get("params") or {})
-        except Exception:
-            # Unknown or failing events must never produce a response the hub waits on.
-            pass
+            self._handle_event(msg["event"], msg.get("params") or {})
+        except Exception as e:  # the reader must go on; the type alone says nothing private
+            print("larkx: hub event failed: %s" % type(e).__name__, file=sys.stderr, flush=True)
 
     def _resolve(self, msg):
         with self._calls_lock:

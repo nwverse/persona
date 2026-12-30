@@ -711,8 +711,8 @@ class Connector:
         # Extensions contributing to the exported outbound_sender point (ids only), and their live claim waiters.
         self._outbound_senders = []
         self._outbound_waiters = []
-        self._outbound_events = {}
-        self._outbound_results = {}
+        # The one wait for each offered ref in this process. Every delivery state change happens under the lock.
+        self._outbound_waits = {}
         self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
@@ -1377,7 +1377,7 @@ class Connector:
         """Recognize an unsuffixed copy of a message an external sender delivered.
 
         The fingerprint match is best effort; the trigger guard is the loop guarantee. A hit remembers
-        the received id in the sends ledger and wakes the delivery waiting for its report.
+        the received id in the sends ledger, confirms the delivery and wakes the wait for its report.
         """
         sender = message.get("sender")
         chat = message.get("chat")
@@ -1387,10 +1387,10 @@ class Connector:
         fingerprints = echo_fingerprints(message.get("text") or "", message.get("markdown") or "")
         if not fingerprints:
             return False
-        ref = self.store.consume_external_echo(
-            str(sender), str(chat), fingerprints, str(ident), now=time.time())
-        if ref:
-            self._delivery_echoed(ref, str(ident))
+        with self._outbound_lock:
+            ref = self.store.consume_external_echo(
+                str(sender), str(chat), fingerprints, str(ident), now=time.time())
+            self._wake_delivery(ref)
         return bool(ref)
 
     def _external_request(self, source, direct=False):
@@ -2604,21 +2604,6 @@ class Connector:
     def _outbound_summary(text):
         return " ".join((text or "").split())[:HOOK_SUMMARY_MOST]
 
-    def _offer_from_delivery(self, row):
-        offer = {
-            "ref": row["ref"],
-            "body": row["body"],
-            "chat_id": row["chat"],
-            "message_id": row["request_id"],
-            "in_thread": bool(row["in_thread"]),
-            "requested_at": rfc3339(row["requested_at"] or row["created_at"]),
-            "summary": row["summary"],
-            "deadline": rfc3339(row["deadline"]),
-        }
-        if row["open_chat_id"]:
-            offer["open_chat_id"] = row["open_chat_id"]
-        return offer
-
     def outbound_claim(self, extension_id, wait=OUTBOUND_CLAIM_WAIT_SECONDS):
         """Long-poll for one offer for the sole registered sender. Returns None after the wait."""
         wait = max(1.0, min(float(wait), OUTBOUND_CLAIM_WAIT_SECONDS))
@@ -2627,26 +2612,16 @@ class Connector:
                 raise RpcError("no outbound sender registration", "forbidden")
             waiter = {"extension": extension_id, "event": threading.Event(), "offer": None}
             self._outbound_waiters.append(waiter)
-        try:
-            if waiter["event"].wait(wait):
-                return waiter["offer"]
-            return None
-        finally:
-            with self._outbound_lock:
-                if waiter in self._outbound_waiters:
-                    self._outbound_waiters.remove(waiter)
+        waiter["event"].wait(wait)
+        with self._outbound_lock:
+            # An offer placed as the wait timed out has already taken the waiter off the list.
+            if waiter in self._outbound_waiters:
+                self._outbound_waiters.remove(waiter)
+            return waiter["offer"]
 
-    def _complete_delivery(self, ref, result):
-        event = self._outbound_events.get(ref)
-        if event is not None:
-            self._outbound_results[ref] = result
-            event.set()
-
-    def _delivery_echoed(self, ref, message_id):
-        row = self.store.outbound_delivery(ref)
-        if row and row["state"] in ("offered", "claimed", "succeeded") and row["deadline"] > time.time():
-            self.store.settle_outbound_delivery(ref, "succeeded", message_id=message_id, now=time.time())
-            self._complete_delivery(ref, {"ok": True, "message_id": str(message_id), "echo": True})
+    def _wake_delivery(self, ref):
+        if ref in self._outbound_waits:
+            self._outbound_waits[ref].set()
 
     def outbound_report(self, extension_id, params):
         ref = params.get("ref")
@@ -2656,24 +2631,20 @@ class Connector:
             if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
                 raise RpcError("no outbound sender registration", "forbidden")
             row = self.store.outbound_delivery(ref)
-            if row is None or row["extension"] != extension_id or row["state"] not in ("offered", "claimed"):
+            if row is None or row["extension"] != extension_id or row["state"] != "offered":
                 raise RpcError("delivery is unknown or closed", "not_found")
             if time.time() >= row["deadline"]:
                 raise RpcError("delivery deadline passed", "conflict")
             ok = params.get("ok") is True
             if ok:
-                message_id = params.get("message_id")
-                message_id = str(message_id)[:128] if isinstance(message_id, str) and message_id.strip() else ""
-                sent_text = params.get("text")
-                if isinstance(sent_text, str) and sent_text.strip():
-                    fingerprints = echo_fingerprints(sent_text)
-                    if fingerprints:
-                        self.store.update_delivery_fingerprint(ref, fingerprints.pop())
-                self.store.settle_outbound_delivery(ref, "succeeded", message_id=message_id, now=time.time())
-                self._complete_delivery(ref, {"ok": True, "message_id": message_id})
+                message_id, sent_text = params.get("message_id"), params.get("text")
+                message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
+                fingerprints = echo_fingerprints(sent_text) if isinstance(sent_text, str) else ()
+                self.store.settle_outbound_delivery(
+                    ref, "succeeded", message_id=message_id, fingerprint=next(iter(fingerprints), ""))
             else:
-                self.store.settle_outbound_delivery(ref, "failed", now=time.time())
-                self._complete_delivery(ref, {"ok": False})
+                self.store.settle_outbound_delivery(ref, "closed")
+            self._wake_delivery(ref)
             return {"ref": ref, "ok": ok}
 
     def _external_body_blocked(self, request, text, me):
@@ -2712,66 +2683,68 @@ class Connector:
         return False
 
     def _await_delivery(self, key, deadline):
-        event = self._outbound_events.setdefault(key, threading.Event())
-        remaining = max(0.0, deadline - time.time())
-        if event.wait(remaining):
-            return self._outbound_results.pop(key, None)
-        return None
+        """Own the registered wait for key: the confirmed send result, or None with the delivery closed."""
+        self._outbound_waits[key].wait(max(0.0, deadline - time.time()))
+        with self._outbound_lock:
+            del self._outbound_waits[key]
+            # Read the state again: a report or echo may have come in as the wait timed out.
+            row = self.store.outbound_delivery(key)
+            if row["state"] == "succeeded":
+                return row["message_id"] or EXTERNAL_SEND_RESULT
+            self.store.settle_outbound_delivery(key, "closed")
+            return None
 
-    def _external_deliver(self, key, account, request, body, root, in_thread):
-        """Offer one answer to the registered sender and wait for its report or echo.
+    def _resume_delivery(self, key, account, owner):
+        """After a restart, finish the wait an earlier process left and take over its claim.
 
-        Returns the success result, or None when larkx must send the regular suffix message. The trigger
+        Returns (True, result) like _await_delivery, or (False, None) when this process already waits for key or
+        nothing is left to wait for; the unfinished claim then stays an unknown send.
+        """
+        with self._outbound_lock:
+            row = self.store.outbound_delivery(key)
+            if row is None or row["state"] == "closed" or key in self._outbound_waits:
+                return False, None
+            self._outbound_waits[key] = threading.Event()
+            if row["state"] == "succeeded":
+                self._wake_delivery(key)
+        result = self._await_delivery(key, row["deadline"])
+        self.store.reclaim_send(key, account, owner)
+        return True, result
+
+    def _external_deliver(self, key, account, request, body, in_thread):
+        """Offer one answer to the registered sender, once per ref, and wait for its report or echo.
+
+        Returns the confirmed send result, or None when larkx must send the regular suffix message. The trigger
         check may consult member state, so it runs outside the outbound lock.
         """
-        now = time.time()
         fingerprints = echo_fingerprints(body)
         if not fingerprints:
             return None
         if self._external_body_blocked(request, body, account):
             self._log("external send skipped: body triggers a self command")
             return None
-        open_chat_id = self._cached_open_chat_id(request["chat"])
-        summary = self._outbound_summary(request.get("text") or body)
+        now = time.time()
         deadline = now + OUTBOUND_REPORT_WAIT_SECONDS
+        offer = {
+            "ref": key, "body": body, "chat_id": request["chat"], "message_id": request["id"],
+            "in_thread": bool(in_thread), "requested_at": rfc3339(request.get("at") or now),
+            "summary": self._outbound_summary(request.get("text") or body), "deadline": rfc3339(deadline),
+        }
+        open_chat_id = self._cached_open_chat_id(request["chat"])
+        if open_chat_id:
+            offer["open_chat_id"] = open_chat_id
         with self._outbound_lock:
-            if len(self._outbound_senders) != 1:
+            waiter = next((w for w in self._outbound_waiters if [w["extension"]] == self._outbound_senders), None)
+            if waiter is None or self.store.outbound_delivery(key) is not None:
                 return None
-            extension_id = self._outbound_senders[0]
-            # A concurrent call for the same ref attaches to the offer already dispatched instead of
-            # replacing its event or row. The sends claim normally serializes these calls; this keeps the
-            # delivery idempotent if a retry races the first attempt.
-            existing = self._outbound_events.get(key)
-            if existing is not None:
-                event = existing
-            else:
-                if not any(w["extension"] == extension_id for w in self._outbound_waiters):
-                    return None
-                row = {
-                    "ref": key, "account": account, "chat": request["chat"],
-                    "request_id": request.get("id") or "", "fingerprint": fingerprints.pop(),
-                    "body": body, "root": root or "", "in_thread": bool(in_thread),
-                    "requested_at": request.get("at") or now,
-                    "summary": summary, "open_chat_id": open_chat_id,
-                    "extension": extension_id, "created_at": now, "deadline": deadline,
-                }
-                self.store.create_outbound_delivery(row)
-                event = threading.Event()
-                self._outbound_events[key] = event
-                waiter = next(w for w in self._outbound_waiters if w["extension"] == extension_id)
-                waiter["offer"] = self._offer_from_delivery(row)
-                waiter["event"].set()
-        try:
-            result = self._await_delivery(key, deadline)
-        finally:
-            with self._outbound_lock:
-                if self._outbound_events.get(key) is event:
-                    self._outbound_events.pop(key, None)
-        if result and result.get("ok"):
-            return result
-        # No confirmed delivery: remove the offer and fall back to the suffix sender. A late report is then unknown.
-        self.store.delete_outbound_delivery(key)
-        return None
+            self.store.create_outbound_delivery({
+                "ref": key, "account": account, "chat": request["chat"], "fingerprint": fingerprints.pop(),
+                "extension": waiter["extension"], "created_at": now, "deadline": deadline})
+            self._outbound_waits[key] = threading.Event()
+            self._outbound_waiters.remove(waiter)
+            waiter["offer"] = offer
+            waiter["event"].set()
+        return self._await_delivery(key, deadline)
 
     def channel_send(self, p):
         """An answer for one /agent: in the chat it was written in, under it, as the user, marked as written by AI. A
@@ -2828,16 +2801,16 @@ class Connector:
                 "is_async_reply": bool(p.get("is_async_reply")),
             })
 
-        external = None
-        if (p.get("kind", "answer") == "answer"
-                and (route is None or getattr(route, "hook", None) is None)):
-            external = lambda: self._external_deliver(
-                "channel:" + ref, me, request, raw, target_root, reply_in_thread)
+        def external():
+            if route:
+                route.invalidate(self.store, request, raw)
+            return self._external_deliver("channel:" + ref, me, request, raw, reply_in_thread)
 
+        offered = p.get("kind", "answer") == "answer" and getattr(route, "hook", None) is None
         out = self._channel_out(
             "channel:" + ref, request["chat"], text, target_root,
             lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread, account=me,
-            render=render if route else None, external=external,
+            render=render if route else None, external=external if offered else None,
         )
         with self._session_lock:
             if self._signed_in and self._account_id == me:
@@ -3160,36 +3133,18 @@ class Connector:
                      render=None, external=None):
         """Keep the claim while sending and cache the confirmed message id by ref."""
         owner = secrets.token_hex(16)
-        # A restart can leave an external delivery unfinished while the hub retries the same ref. Reattach to it
-        # or abandon it and take the claim back before the regular sender runs.
-        delivery = self.store.outbound_delivery(key) if key.startswith("channel:") else None
-        if delivery is not None and delivery["account"] == account:
-            if delivery["state"] == "succeeded":
-                ident = delivery["message_id"]
-                if ident:
-                    self.store.settle_send_result(key, ident, account)
-                    return {"message_id": ident}
-                self.store.settle_send_result(key, "", account)
-                return {"external": True}
-            active = delivery["state"] in ("offered", "claimed") and delivery["deadline"] > time.time()
-            if active:
-                outcome = self._await_delivery(key, delivery["deadline"])
-                self._outbound_events.pop(key, None)
-                if outcome and outcome.get("ok"):
-                    ident = outcome.get("message_id") or delivery["message_id"]
-                    if ident:
-                        self.store.settle_send_result(key, ident, account)
-                        return {"message_id": ident}
-                    self.store.settle_send_result(key, "", account)
-                    return {"external": True}
-            self.store.delete_outbound_delivery(key)
-            if not self.store.reclaim_send(key, account, owner):
-                raise RpcError(_UNKNOWN_SEND)
-            claimed = True
-        else:
-            claimed = False
-        if not claimed:
-            claimed, result = self.store.claim_send(key, account=account, owner=owner)
+        claimed, result = self.store.claim_send(key, account=account, owner=owner)
+        external_result = None
+        if not claimed and result == "":
+            claimed, external_result = self._resume_delivery(key, account, owner)
+        elif claimed and external is not None:
+            # Waits for the external sender outside the session lock, so a slow report never blocks other
+            # handovers, message reads or sign-in handling. The account checks below run after the wait.
+            external_result = external()
+        if external_result:
+            # Confirmed out: record it whatever happened to the sign-in meanwhile.
+            self.store.finish_send(key, external_result, owner=owner)
+            result, claimed = external_result, False
         if not claimed:
             if result is None:
                 raise RpcError("无法核对原发送账号，请重新发起请求。", CANNOT_SEND)
@@ -3200,9 +3155,6 @@ class Connector:
             if result:
                 return {"message_id": result}
             raise RpcError(_UNKNOWN_SEND)
-        # Claim and wait for the external sender outside the session lock so a report delay never blocks
-        # other handovers, message reads or sign-in handling. The account checks below run after the wait.
-        external_result = external() if external is not None else None
         with self._session_lock:
             try:
                 generation = self._account_gen
@@ -3210,12 +3162,6 @@ class Connector:
                     raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
                 if chat is None:
                     chat = self._own_chat(account)
-                if external_result is not None:
-                    ident = external_result.get("message_id") or ""
-                    self.store.finish_send(key, ident or EXTERNAL_SEND_RESULT, owner=owner)
-                    if ident:
-                        return {"message_id": ident}
-                    return {"external": True}
                 result = render() if render else {}
                 if result.get("suppress") is True:
                     self.store.finish_send(key, SUPPRESSED_SEND_RESULT, owner=owner)

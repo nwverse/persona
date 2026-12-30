@@ -24,13 +24,9 @@ CREATE INDEX IF NOT EXISTS messages_topic ON messages (chat, root) WHERE root NO
 CREATE TABLE IF NOT EXISTS names (id TEXT PRIMARY KEY, name TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sends (key TEXT PRIMARY KEY, result TEXT, account TEXT, owner TEXT);
 CREATE TABLE IF NOT EXISTS outbound_deliveries (
-  ref TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, request_id TEXT NOT NULL DEFAULT '',
-  fingerprint TEXT NOT NULL, body TEXT NOT NULL DEFAULT '', root TEXT NOT NULL DEFAULT '',
-  in_thread INTEGER NOT NULL DEFAULT 0, requested_at REAL NOT NULL DEFAULT 0,
-  summary TEXT NOT NULL DEFAULT '', open_chat_id TEXT NOT NULL DEFAULT '',
-  extension TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT 'offered',
-  created_at REAL NOT NULL, deadline REAL NOT NULL, matched_at REAL NOT NULL DEFAULT 0,
-  message_id TEXT NOT NULL DEFAULT '', reported_at REAL NOT NULL DEFAULT 0);
+  ref TEXT PRIMARY KEY, account TEXT NOT NULL, chat TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  extension TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'offered', created_at REAL NOT NULL, deadline REAL NOT NULL,
+  matched_at REAL NOT NULL DEFAULT 0, message_id TEXT NOT NULL DEFAULT '');
 CREATE INDEX IF NOT EXISTS outbound_deliveries_deadline ON outbound_deliveries (deadline);
 CREATE TABLE IF NOT EXISTS pending_reactions (
   account TEXT NOT NULL, request TEXT NOT NULL, receipt TEXT NOT NULL UNIQUE, PRIMARY KEY (account, request));
@@ -588,11 +584,8 @@ class Store:
                 cur = self._db.execute("DELETE FROM messages WHERE at < ? AND (history_only = 1 OR seq <= ?)", (before_at, upto_seq))
             gone = cur.rowcount
             self._db.execute("DELETE FROM reactions WHERE id NOT IN (SELECT id FROM messages)")
-            # Matched deliveries are durably remembered in sends; unmatched expired rows must survive until the
-            # hub's same-ref retry handles them, so only keep rows younger than a day past their deadline.
-            self._db.execute(
-                "DELETE FROM outbound_deliveries WHERE matched_at > 0 OR deadline < ?",
-                (time.time() - 86400,))
+            # A kept delivery is what stops a second handover of its ref, so every state outlives the hub's retries.
+            self._db.execute("DELETE FROM outbound_deliveries WHERE deadline < ?", (time.time() - 86400,))
             self._db.execute("DELETE FROM pending_reactions WHERE request NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM guest_requests WHERE id NOT IN (SELECT id FROM messages)")
             self._db.execute("DELETE FROM trusted_requests WHERE id NOT IN (SELECT id FROM messages)")
@@ -650,77 +643,42 @@ class Store:
         self._do("INSERT OR IGNORE INTO sends (key, result, account) VALUES (?, ?, ?)", key, ident, account)
 
     def create_outbound_delivery(self, row):
-        """Persist an external-delivery offer before the sender is asked to claim it."""
-        self._do(
-            "INSERT OR REPLACE INTO outbound_deliveries"
-            " (ref, account, chat, request_id, fingerprint, body, root, in_thread, requested_at,"
-            "  summary, open_chat_id, extension, state, created_at, deadline, matched_at, message_id, reported_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'offered', ?, ?, 0, '', 0)",
-            row["ref"], row["account"], row["chat"], row.get("request_id", ""), row["fingerprint"],
-            row.get("body", ""), row.get("root", ""), 1 if row.get("in_thread") else 0,
-            row.get("requested_at", 0), row.get("summary", ""), row.get("open_chat_id", ""),
-            row.get("extension", ""), row["created_at"], row["deadline"])
+        """Persist an external-delivery offer before it is handed out. A ref is offered once."""
+        self._do("INSERT INTO outbound_deliveries (ref, account, chat, fingerprint, extension, created_at, deadline)"
+                 " VALUES (?, ?, ?, ?, ?, ?, ?)", row["ref"], row["account"], row["chat"], row["fingerprint"],
+                 row["extension"], row["created_at"], row["deadline"])
 
     def outbound_delivery(self, ref):
         return self._one("SELECT * FROM outbound_deliveries WHERE ref = ?", ref)
 
-    def settle_outbound_delivery(self, ref, state, *, message_id="", now=0):
-        """Record a report outcome; matched_at stays for the real read-back echo."""
-        self._do("UPDATE outbound_deliveries SET state = ?, message_id = ? WHERE ref = ?",
-                 state, str(message_id or ""), ref)
-
-    def delete_outbound_delivery(self, ref):
-        self._do("DELETE FROM outbound_deliveries WHERE ref = ?", ref)
-
-    def update_delivery_fingerprint(self, ref, fingerprint):
-        self._do("UPDATE outbound_deliveries SET fingerprint = ? WHERE ref = ? AND matched_at = 0",
-                 fingerprint, ref)
-
-    def settle_send_result(self, key, result, account):
-        """Record a confirmed result for a channel send whose owner process changed (restart recovery)."""
-        self._do("UPDATE sends SET result = ? WHERE key = ? AND account = ? AND result IS NULL",
-                 result, key, account)
+    def settle_outbound_delivery(self, ref, state, *, message_id="", fingerprint=""):
+        """End an offer as succeeded or closed; fingerprint replaces the offered text's when another was sent."""
+        self._do("UPDATE outbound_deliveries SET state = ?, message_id = ?,"
+                 " fingerprint = COALESCE(NULLIF(?, ''), fingerprint) WHERE ref = ? AND state = 'offered'", state, message_id, fingerprint, ref)
 
     def reclaim_send(self, key, account, owner):
-        """Take back an unfinished send claim after its external delivery was abandoned or expired."""
-        with self._lock, self._db:
-            cur = self._db.execute(
-                "UPDATE sends SET owner = ? WHERE key = ? AND account = ? AND result IS NULL",
-                (owner, key, account))
-            self._db.commit()
-            return cur.rowcount > 0
+        """Take over the unfinished claim of an earlier process once its external delivery has ended."""
+        self._do("UPDATE sends SET owner = ? WHERE key = ? AND account = ? AND result IS NULL", owner, key, account)
 
     def consume_external_echo(self, account, chat, fingerprints, message_id, *, now):
-        """Match the oldest unfinished delivery by account, chat and normalized text.
+        """Match the oldest delivery without an echo by account, chat and normalized text, and return its ref or "".
 
-        The received message id is recorded in the sends ledger so the echo stays recognized by id
-        after the delivery row is removed. Returns the matched ref, or "".
+        An offer matches until its deadline and thereby succeeds; a confirmed delivery matches however late its
+        echo is read. The received id is recorded in the sends ledger, which outlives the delivery row.
         """
-        if not fingerprints:
-            return ""
         rows = self._all(
-            "SELECT ref, fingerprint FROM outbound_deliveries"
-            " WHERE account = ? AND chat = ? AND matched_at = 0 AND deadline > ?"
-            " AND state IN ('offered', 'claimed', 'succeeded')"
-            " ORDER BY created_at ASC, rowid ASC",
+            "SELECT ref, fingerprint FROM outbound_deliveries WHERE account = ? AND chat = ? AND matched_at = 0"
+            " AND (state = 'succeeded' OR state = 'offered' AND deadline > ?) ORDER BY created_at, rowid",
             account, chat, now)
         ref = next((row["ref"] for row in rows if row["fingerprint"] in fingerprints), "")
-        if not ref:
-            return ""
-        with self._lock, self._db:
-            self._db.execute(
-                "UPDATE outbound_deliveries SET matched_at = ?, message_id = ? WHERE ref = ?",
-                (now, str(message_id or ""), ref))
-            if message_id:
+        if ref:
+            with self._lock, self._db:
                 self._db.execute(
-                    "INSERT OR IGNORE INTO sends (key, result, account) VALUES (?, ?, ?)",
-                    ("external-echo:" + str(message_id), str(message_id), account))
+                    "UPDATE outbound_deliveries SET state = 'succeeded', matched_at = ?,"
+                    " message_id = COALESCE(NULLIF(message_id, ''), ?) WHERE ref = ?", (now, message_id, ref))
+                self._db.execute("INSERT OR IGNORE INTO sends (key, result, account) VALUES (?, ?, ?)",
+                                 ("external-echo:" + message_id, message_id, account))
         return ref
-
-    def expire_outbound_deliveries(self, now):
-        """Drop rows whose deadline passed without a report or echo; the caller then self-sends."""
-        self._do("DELETE FROM outbound_deliveries WHERE deadline <= ?"
-                 " AND matched_at = 0 AND state IN ('offered', 'claimed')", now)
 
     def set_name(self, key, name):
         self._do("INSERT INTO names (id, name) VALUES (?, ?) ON CONFLICT (id) DO UPDATE SET name = excluded.name", key, name)

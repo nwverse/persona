@@ -3,7 +3,7 @@
 ## 0.30.0 - 2026-12-30
 
 - Open the `outbound_sender` extension point: an installed, enabled extension that registers at it can claim `/agent` answers through the extension HTTP API and deliver them externally without the AI-answer suffix. With zero or more than one registrant, no live claim, an `outbound_hook` route, or a body that would trigger `/agent`, a route, a command hook or a self-mention, larkx sends the reply itself with the existing suffix.
-- Persist an echo fingerprint before handing a reply over, recognize the unsuffixed read-back at every outgoing-message entry, and remember the received message id durably. An explicit failure or a missed deadline falls back to the regular suffix send; an uncertain outcome is never resent.
+- Persist an echo fingerprint before handing a reply over, recognize the unsuffixed read-back at every outgoing-message entry, and remember the received message id durably. Each reply is handed over at most once, across retries and restarts; an explicit failure or a missed deadline falls back to one regular suffix send, and a second call for a reply still in flight sends nothing.
 
 ## 0.29.0 - 2026-12-30
 

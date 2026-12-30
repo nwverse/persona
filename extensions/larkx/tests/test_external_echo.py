@@ -22,15 +22,9 @@ def echo_message(msg_id, chat, text, *, sender=ME, **extra):
     return m
 
 
-def delivery(ref="channel:r1", *, account=ME, chat="c1", text="answer", now=1_000_000.0,
-             ttl=3600, extension="example-sender", state="offered"):
-    return {
-        "ref": ref, "account": account, "chat": chat, "request_id": "request",
-        "fingerprint": echo_fingerprints(text).pop(), "body": text, "root": "request",
-        "in_thread": True, "requested_at": now, "summary": text, "open_chat_id": "",
-        "extension": extension, "created_at": now, "deadline": now + ttl,
-        "state": state,
-    }
+def delivery(ref="channel:r1", *, account=ME, chat="c1", text="answer", now=1_000_000.0, ttl=3600):
+    return {"ref": ref, "account": account, "chat": chat, "fingerprint": echo_fingerprints(text).pop(),
+            "extension": "example-sender", "created_at": now, "deadline": now + ttl}
 
 
 class EchoTextTest(unittest.TestCase):
@@ -100,13 +94,26 @@ class DeliveryStoreTest(unittest.TestCase):
         self.assertEqual("channel:r1", self.store.consume_external_echo(
             ME, "c1", echo_fingerprints("answer"), "m1", now=self.now))
 
-    def test_deadline_blocks_matching_and_expiry_deletes(self):
-        self.create(ttl=10)
-        later = self.now + 11
-        self.assertEqual("", self.store.consume_external_echo(
-            ME, "c1", echo_fingerprints("answer"), "m1", now=later))
-        self.store.expire_outbound_deliveries(later)
-        self.assertIsNone(self.store.outbound_delivery("channel:r1"))
+    def test_only_a_confirmed_delivery_matches_after_its_deadline(self):
+        for state, before, after in (("offered", True, False), ("succeeded", True, True), ("closed", False, False)):
+            for now, matches in ((self.now + 9, before), (self.now + 11, after)):
+                with self.subTest(state=state, now=now):
+                    ref = "channel:%s:%s" % (state, now)
+                    self.create(ref=ref, chat=ref, ttl=10)
+                    if state != "offered":
+                        self.store.settle_outbound_delivery(ref, state)
+                    self.assertEqual(ref if matches else "", self.store.consume_external_echo(
+                        ME, ref, echo_fingerprints("answer"), "m:" + ref, now=now))
+                    self.assertEqual(self.store.outbound_delivery(ref)["state"], "succeeded" if matches else state)
+
+    def test_an_ended_delivery_keeps_its_state_and_reported_id(self):
+        self.create()
+        self.store.settle_outbound_delivery("channel:r1", "succeeded", message_id="om_1")
+        self.store.settle_outbound_delivery("channel:r1", "closed")
+        self.store.consume_external_echo(ME, "c1", echo_fingerprints("answer"), "m1", now=self.now)
+        row = self.store.outbound_delivery("channel:r1")
+        self.assertEqual((row["state"], row["message_id"]), ("succeeded", "om_1"))
+        self.assertTrue(self.store.sent_message("m1", ME))
 
     def test_identical_text_second_message_uses_the_next_delivery(self):
         self.create(ref="channel:r1")
@@ -122,7 +129,8 @@ class DeliveryStoreTest(unittest.TestCase):
 
     def test_actual_sent_text_updates_the_fingerprint(self):
         self.create(text="planned text")
-        self.store.update_delivery_fingerprint("channel:r1", echo_fingerprints("actual").pop())
+        self.store.settle_outbound_delivery(
+            "channel:r1", "succeeded", fingerprint=echo_fingerprints("actual").pop())
         self.assertEqual("", self.store.consume_external_echo(
             ME, "c1", echo_fingerprints("planned text"), "m1", now=self.now))
         self.assertEqual("channel:r1", self.store.consume_external_echo(
@@ -139,37 +147,34 @@ class DeliveryStoreTest(unittest.TestCase):
         finally:
             reopened.close()
 
-    def test_expired_unmatched_rows_survive_prune_until_retry(self):
+    def test_every_state_is_kept_for_a_day_after_the_deadline(self):
         real_now = time.time()
-        # Expired but recent: the hub retry must still find the row and the sends claim.
-        self.store.create_outbound_delivery(delivery(
-            ref="channel:recent", now=real_now - 100, ttl=1))
-        self.store.prune(real_now + 10_000)
-        self.assertIsNotNone(self.store.outbound_delivery("channel:recent"))
-        # Older than a day past deadline: cleanup may remove it.
-        self.store.create_outbound_delivery(delivery(
-            ref="channel:old", now=real_now - 2 * 86400, ttl=1))
-        self.store.prune(real_now + 10_000)
-        self.assertIsNone(self.store.outbound_delivery("channel:old"))
+        for state in ("offered", "succeeded", "closed", "matched"):
+            for age, kept in ((100, True), (2 * 86400, False)):
+                with self.subTest(state=state, age=age):
+                    ref = "channel:%s:%d" % (state, age)
+                    self.create(ref=ref, chat=ref, now=real_now - age, ttl=1)
+                    if state == "matched":
+                        self.assertEqual(ref, self.store.consume_external_echo(
+                            ME, ref, echo_fingerprints("answer"), "m:" + ref, now=real_now - age))
+                    elif state != "offered":
+                        self.store.settle_outbound_delivery(ref, state)
+                    self.store.prune(0)
+                    self.assertEqual(self.store.outbound_delivery(ref) is not None, kept)
 
-    def test_matched_rows_are_pruned(self):
-        self.create()
-        self.store.consume_external_echo(
-            ME, "c1", echo_fingerprints("answer"), "m1", now=self.now)
-        self.store.prune(time.time() + 10_000)
-        self.assertIsNone(self.store.outbound_delivery("channel:r1"))
-
-    def test_reclaim_and_settle_send_after_restart(self):
+    def test_reclaim_takes_over_only_an_unfinished_claim(self):
         key = "channel:r1"
-        self.store.claim_send(key, account=ME, owner="old-owner")
-        self.store.create_outbound_delivery(delivery(ref=key))
-        self.assertTrue(self.store.reclaim_send(key, ME, "new-owner"))
-        self.store.settle_send_result(key, "om_1", ME)
-        self.assertEqual(self.store.send_result(key), "om_1")
+        self.store.claim_send(key, account=ME, owner="old")
+        self.store.reclaim_send(key, ME, "new")
+        self.store.finish_send(key, "om_old", owner="old")
+        self.assertEqual(self.store.send_result(key), "")
+        self.store.finish_send(key, "om_new", owner="new")
+        self.store.reclaim_send(key, ME, "later")
+        self.assertEqual(self.store.send_result(key), "om_new")
 
 
 class DeliveryRandomTest(unittest.TestCase):
-    """Seeded model of create/claim/consume/expire/report across restarts."""
+    """Seeded model of offer/report/close/echo/expiry across restarts."""
 
     def test_random_lifecycle(self):
         rng = random.Random(31337)
@@ -177,64 +182,43 @@ class DeliveryRandomTest(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         path = os.path.join(directory.name, "larkx.db")
         store = Store(path)
-        now = 2_000_000.0
-        active = {}
-        order = []
-        accounts = ("u_me", "u_other")
-        chats = ("c1", "c2")
-        texts = ("hello", "report", "hello", "same text", "/agent x")
-        ttl = 100.0
-
-        def reopen():
-            nonlocal store
-            store.close()
-            store = Store(path)
-
-        for step in range(500):
+        now, ttl = 2_000_000.0, 100.0
+        accounts, chats = ("u_me", "u_other"), ("c1", "c2")
+        texts = ("hello", "report", "same text", "/agent x")
+        rows = []  # Oldest first, which is the order echoes are matched in.
+        hits = 0
+        for step in range(1500):
             action = rng.randrange(6)
-            if action == 0 or not active:
-                ref = "r%d" % step
-                account, chat, text = rng.choice(accounts), rng.choice(chats), rng.choice(texts)
-                row = delivery(ref="channel:" + ref, account=account, chat=chat, text=text,
-                               now=now, ttl=ttl, extension="")
-                store.create_outbound_delivery(row)
-                active[ref] = [account, chat, echo_fingerprints(text).pop(), now + ttl]
-                order.append(ref)
+            account, chat, text = rng.choice(accounts), rng.choice(chats), rng.choice(texts)
+            if action == 0:
+                ref = "channel:r%d" % step
+                store.create_outbound_delivery(delivery(ref, account=account, chat=chat, text=text, now=now, ttl=ttl))
+                rows.append({"ref": ref, "key": (account, chat, text), "state": "offered",
+                             "deadline": now + ttl, "matched": False})
             elif action == 1:
-                account, chat, text = rng.choice(accounts), rng.choice(chats), rng.choice(texts)
-                msg_id = "m%d" % step
-                candidates = {
-                    "channel:" + ref for ref in order
-                    if active.get(ref) and active[ref][0] == account and active[ref][1] == chat
-                    and active[ref][2] in echo_fingerprints(text) and active[ref][3] > now
-                }
-                got = store.consume_external_echo(
-                    account, chat, echo_fingerprints(text), msg_id, now=now)
-                if candidates:
-                    self.assertIn(got, candidates)
-                    ref = got.removeprefix("channel:")
-                    active.pop(ref, None)
-                    self.assertTrue(store.sent_message(msg_id, account))
-                else:
-                    self.assertEqual("", got)
+                want = next((r for r in rows if r["key"] == (account, chat, text) and not r["matched"] and (
+                    r["state"] == "succeeded" or r["state"] == "offered" and r["deadline"] > now)), None)
+                got = store.consume_external_echo(account, chat, echo_fingerprints(text), "m%d" % step, now=now)
+                self.assertEqual(got, want["ref"] if want else "")
+                self.assertEqual(store.sent_message("m%d" % step, account), bool(want))
+                if want:
+                    want.update(state="succeeded", matched=True)
+                    hits += 1
             elif action == 2:
                 now += rng.choice((1, 50, 150))
-                store.expire_outbound_deliveries(now)
-                for ref in [r for r, row in active.items() if row[3] <= now]:
-                    active.pop(ref, None)
             elif action == 3:
-                reopen()
-                for ref in [r for r, row in active.items() if row[3] <= now]:
-                    active.pop(ref, None)
-            elif action == 4:
-                ref = rng.choice([r for r in order if r in active])
-                fp = echo_fingerprints(rng.choice(texts)).pop()
-                store.update_delivery_fingerprint("channel:" + ref, fp)
-                active[ref][2] = fp
-            else:
-                ref = rng.choice([r for r in order if r in active])
-                store.delete_outbound_delivery("channel:" + ref)
-                active.pop(ref, None)
+                store.close()
+                store = Store(path)
+            elif rows:
+                row, state = rng.choice(rows), "succeeded" if action == 4 else "closed"
+                store.settle_outbound_delivery(row["ref"], state, fingerprint=text if action == 4 else "")
+                if row["state"] == "offered":
+                    row["state"] = state
+                    if action == 4:
+                        row["key"] = row["key"][:2] + (text,)
+        for row in rows:
+            self.assertEqual(store.outbound_delivery(row["ref"])["state"], row["state"])
+        self.assertGreater(hits, 50)
         store.close()
 
 
