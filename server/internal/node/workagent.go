@@ -326,7 +326,7 @@ func (n *Node) startWorkAgentWithConfig(ctx context.Context, launch host.Launche
 	cmd := withHerdrAgent(typedHerdrAgent(launch, herdrName, shells...), rawCmd)
 	cmd = start.commandEnv(ctx, cmd, shells...)
 	cmd = n.workAgentStartCommand(ctx, launch, kind, command, cmd, shells...)
-	if cdFirst(ctx) {
+	if modelswitch.CdFirst(ctx) {
 		cmd = cdThen(cwd, cmd, shells...)
 	}
 	if mark := start.startingMark(pane); mark != nil {

@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -75,7 +76,7 @@ func (n *Node) codexArgvScriptReadonlyUnsupported(launcher string, argv []string
 	if _, managed := n.managed.Launcher(launcher); managed {
 		return false
 	}
-	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, nodekit.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex")), n.bin, codexCLIExecutable, codexPathReadonlyUnsupported,
+	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, nodekit.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex")), n.bin, codexdiscovery.IsCLIExecutable, codexPathReadonlyUnsupported,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
 		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCanonicalBin())
 }

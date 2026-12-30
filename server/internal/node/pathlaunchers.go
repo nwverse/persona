@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -251,7 +252,7 @@ func codexScriptStaticAudit(path, home string) (readonlyConflict, hasRemote, set
 	if home == "" {
 		home = userHome()
 	}
-	return nodekit.AuditCodexScriptFile(path, home, scriptMaxSize, scriptHeadSize, scriptHeadLines, codexCLIExecutable)
+	return nodekit.AuditCodexScriptFile(path, home, scriptMaxSize, scriptHeadSize, scriptHeadLines, codexdiscovery.IsCLIExecutable)
 }
 
 func scriptProbeFingerprint(path, home string) string {

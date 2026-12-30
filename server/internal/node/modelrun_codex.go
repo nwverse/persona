@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
@@ -157,7 +158,7 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 	}
 	var seen []string
 	if launch.File != "" && launch.Agent == "" {
-		if codexCLIExecutable(launch.File) {
+		if codexdiscovery.IsCLIExecutable(launch.File) {
 			bin, launch.Agent = launch.File, "codex"
 		} else {
 			sp, err := scriptProbeIn(launch.File, n.home, nil)
@@ -175,7 +176,7 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 		return "", nil, nil, refuse
 	}
 	maps.Copy(env, launch.Env)
-	if launch.File != "" && !codexCLIExecutable(launch.File) {
+	if launch.File != "" && !codexdiscovery.IsCLIExecutable(launch.File) {
 		seen = append(seen, launch.File)
 	}
 	if bin == "" && filepath.IsAbs(launch.Program) {
@@ -188,7 +189,7 @@ func (n *Node) resolveAuditedCodexRun(launch mprobe.Probe, bin, dir string) (str
 			bin = cmdrules.ResolveBareExec("codex", env["PATH"], dir)
 		}
 	}
-	finalBin, finalArgs, finalEnv, missing, refused := nodekit.PeelCodexWrapperChain(bin, env["PATH"], dir, n.home, env, launch.Args, seen, codexCLIExecutable, codexWrapperProbeFn)
+	finalBin, finalArgs, finalEnv, missing, refused := nodekit.PeelCodexWrapperChain(bin, env["PATH"], dir, n.home, env, launch.Args, seen, codexdiscovery.IsCLIExecutable, codexWrapperProbeFn)
 	if missing {
 		return "", nil, nil, errors.New("model.run: Codex executable not found")
 	}
