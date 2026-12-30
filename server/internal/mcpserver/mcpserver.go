@@ -545,6 +545,11 @@ func handle(ctx context.Context, version string, req request) (any, *rpcError) {
 			}
 			return toolResult(proto.TextResult(callFailure(ctx, err), true)), nil
 		}
+		// Preserve upstream page errors before folded calls can append schema
+		// hints to their text. Both routes now use the resolved tool name.
+		if res.IsError && compat.MCPRequiresWholeJSONPage(p.Name) {
+			return toolResult(res), nil
+		}
 		if state := sotaState(ctx); state != nil && res.IsError && state.current().gone(p.Name) {
 			res.Content = append(res.Content, proto.Content{Type: "text", Text: prompts.MCPToolGone(p.Name)})
 		}

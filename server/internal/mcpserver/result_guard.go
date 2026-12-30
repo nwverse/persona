@@ -1,11 +1,14 @@
 package mcpserver
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/toolfold"
@@ -91,6 +94,12 @@ func guardToolResultWithLimit(toolName string, res *proto.ToolResult, maxBytes i
 	if res == nil || maxBytes <= 0 || skipResultGuard(toolName) {
 		return
 	}
+	if compat.MCPRequiresWholeJSONPage(toolName) {
+		if !res.IsError {
+			guardJSONPage(res, maxBytes)
+		}
+		return
+	}
 	label := toolName
 	if label == "" {
 		label = "mcp tool"
@@ -123,5 +132,29 @@ func guardToolResultWithLimit(toolName string, res *proto.ToolResult, maxBytes i
 		if len(text) > maxBytes {
 			res.Content[i].Text = textfmt.ShapeHeadTail(text, maxBytes, label)
 		}
+	}
+}
+
+// guardJSONPage keeps the per-block budget so a separate source note stays
+// intact. Never return a subset of the records with the original continuation.
+func guardJSONPage(res *proto.ToolResult, maxBytes int) {
+	for i := range res.Content {
+		block := &res.Content[i]
+		if block.Type != "text" || len(block.Text) <= maxBytes {
+			continue
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, []byte(block.Text)); err != nil {
+			res.IsError = true
+			block.Text = fmt.Sprintf("Invalid JSON page (%d bytes, maximum %d bytes). Retry with a smaller limit or a narrower window.", len(block.Text), maxBytes)
+			continue
+		}
+		if compact.Len() <= maxBytes {
+			block.Text = compact.String()
+			continue
+		}
+		res.IsError = true
+		block.Text = fmt.Sprintf("JSON page too large (original %d bytes, compacted %d bytes, maximum %d bytes). Retry with a smaller limit or a narrower window.",
+			len(block.Text), compact.Len(), maxBytes)
 	}
 }
