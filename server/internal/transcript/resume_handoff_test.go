@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"pgregory.net/rapid"
@@ -50,6 +51,32 @@ func TestRapidHandoffPreview(t *testing.T) {
 		}
 		if strings.Contains(clip.Text, "A-visible-") && transcript.PossibleRepeatForTest(clip, "B"+body[1:]) {
 			t.Fatal("a visible difference must rule out a repeat")
+		}
+	})
+}
+
+func TestRapidPastedNotePreview(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		words := rapid.SampledFrom([]string{"", "A-visible", "日志"}).Draw(t, "words")
+		body := words + transcript.ClipNote(rapid.IntRange(1, 2<<20).Draw(t, "pasted total"))
+		full := body
+		for range rapid.IntRange(1, 3).Draw(t, "handoffs") {
+			lang := rapid.SampledFrom([]string{"zh-Hans", "English", "日本語"}).Draw(t, "language")
+			n := rapid.IntRange(25000, 70000).Draw(t, "summary bytes")
+			full = prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Language: lang, Summary: strings.Repeat("s", n)}) + full
+		}
+		clip := handoffPreview(full)
+		if clip.FullSize != len(full) || !strings.HasSuffix(clip.Text, body) {
+			t.Fatal("expected shortened handoffs and the whole message")
+		}
+		if strings.HasSuffix(body, transcript.ClipNote(len(full))) {
+			t.Skip("the pasted total equals the real one")
+		}
+		if !transcript.PossibleRepeatForTest(clip, body) || !transcript.PossibleRepeatForTest(clip, full) {
+			t.Fatal("the same message must remain a possible repeat")
+		}
+		if transcript.PossibleRepeatForTest(clip, "DIFFERENT-VISIBLE-"+strings.Repeat("x", 50000)) {
+			t.Fatal("a pasted final note is visible and must rule out a repeat")
 		}
 	})
 }

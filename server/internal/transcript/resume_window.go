@@ -58,7 +58,9 @@ func ResumeWindow(items []proto.Item, id string, hash []byte, admitted time.Time
 func possibleRepeat(clip proto.Item, full string) bool {
 	// The note can be the only text after a handoff. Both the display
 	// helper and TrimSpace can consume its leading newline.
-	clip.Text = withoutFinalNote(clip.Text)
+	if _, total, ok := finalNote(clip.Text); ok && cutTextTotal(clip, total) {
+		clip.Text = withoutFinalNote(clip.Text)
+	}
 	seen := strings.TrimSpace(DisplayUserPrompt(clip))
 	raw := strings.TrimSpace(full)
 	plain := strings.TrimSpace(StripAutomaticPromptContext(full))
@@ -120,14 +122,32 @@ func couldBeAutomatic(attrs string) bool {
 	return strings.HasPrefix(attrs, `kind="context" title="`) || strings.HasPrefix(attrs, `kind="compaction-recovery" title="`)
 }
 
+// cutTextTotal reports whether a final note naming total bytes marks a cut
+// in clip's own text. When only context blocks were shortened, the words
+// after them are whole and the user may have pasted the note.
+func cutTextTotal(clip proto.Item, total int) bool {
+	// A page cut names FullSize. The parser's earlier cut at maxTextLen names
+	// the larger source, and its note makes FullSize exceed that limit too.
+	return total == clip.FullSize || (total > maxTextLen && clip.FullSize > maxTextLen)
+}
+
 // withoutFinalNote removes only the note that ends s. A user can paste
 // text that already contains one, and what follows it is still visible.
 func withoutFinalNote(s string) string {
-	if i := strings.LastIndex(s, clipNotePrefix); i >= 0 {
-		var total int
-		if _, err := fmt.Sscanf(s[i:], clipNoteFormat, &total); err == nil && s[i:] == ClipNote(total) {
-			return s[:i]
-		}
+	if i, _, ok := finalNote(s); ok {
+		return s[:i]
 	}
 	return s
+}
+
+// finalNote finds the note that ends s and the byte count it names.
+func finalNote(s string) (start, total int, ok bool) {
+	i := strings.LastIndex(s, clipNotePrefix)
+	if i < 0 {
+		return 0, 0, false
+	}
+	if _, err := fmt.Sscanf(s[i:], clipNoteFormat, &total); err != nil || s[i:] != ClipNote(total) {
+		return 0, 0, false
+	}
+	return i, total, true
 }

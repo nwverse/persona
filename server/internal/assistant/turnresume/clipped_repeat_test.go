@@ -2,6 +2,7 @@ package turnresume
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -106,6 +107,21 @@ func TestSweepHandoffOnlyPreviewWaits(t *testing.T) {
 				body := strings.Repeat("文", 50000)
 				input := segmentrotate.RenderBoundedHandoff(lang, "", "", summary, nil, "", false, body)
 				sweepUnreadEarlier(t, input, input).expect(t, db.TurnPending, 0, 0)
+			})
+		})
+	}
+}
+
+// Only the handoff is shortened here. The note after it is the whole visible
+// message, pasted by the user, so a different latest input must resume.
+func TestSweepPastedNoteAfterHandoff(t *testing.T) {
+	pasted := transcript.ClipNote(50000)
+	for _, n := range []int{12000, 20000, 24000} {
+		t.Run(fmt.Sprint(n), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				handoff := prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Language: "zh-Hans", Summary: strings.Repeat("摘", n)})
+				sweepUnreadEarlier(t, handoff+pasted, "DIFFERENT-VISIBLE-"+strings.Repeat("x", 50000)).expect(t, db.TurnResuming, 1, 0)
+				sweepUnreadEarlier(t, handoff+pasted, pasted).expect(t, db.TurnPending, 0, 0)
 			})
 		})
 	}
