@@ -22,7 +22,7 @@ use the trial ID as the dataset and allow scoped query sharing.
 The optional `model` names an existing mental model for official session context.
 
 - Every minute, check the bound conversation including archived history. On change,
-  read all pages and pass masked text to the official Stop hook. It owns append,
+  read all pages and pass the transcript to the official Stop hook. It owns append,
   retries on replay and deduplication. The stable ID follows the logical conversation.
   A hook acknowledgement only confirms submission. Server-side failures after
   submission can require another snapshot or restart.
@@ -36,6 +36,9 @@ The host list omits participant counts and personal-project flags. The explicit
 binding is a trusted input. It cannot detect a subsequent audience change with
 unchanged identifiers. Revoke access before sharing a conversation. The message
 API excludes tool-result answers and notices. The adapter cannot recover them.
-Masked transcripts and official caches remain in the private trial directory.
-Masking covers common credential and phone formats and is not exhaustive.
+Transcripts and official caches remain in the private trial directory.
+By default, transcripts and queries are sent unchanged. Set `mask_channels` to
+`["conversation"]` to mask common credential and phone formats in both.
+The other choices (`feishu`, `email`, `document`) are reserved. Changing this
+setting does not erase previously stored text. Masking is not exhaustive.
 This experiment does not replace standing instructions or migrate existing memory.

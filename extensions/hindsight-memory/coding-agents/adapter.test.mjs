@@ -110,19 +110,41 @@ test('redact credentials and phones before official input', () => {
   for (const number of [phone, '+86' + phone, '(415) 555-0142']) assert.equal(mask(number), '[phone]')
   const clean = 'task-123456789 and token usage 19000012345678901'
   assert.equal(mask(clean), clean)
-  const raw = transcript([first, reply].map(m => ({ ...m, text: key + ' ' + phone })))
+  const raw = transcript([first, reply].map(m => ({ ...m, text: key + ' ' + phone })), mask)
   assert.ok(!raw.includes(key) && !raw.includes(phone))
 })
 
 test('offline official hook leaves only masked input and reports failure', async t => {
   const data = await mkdtemp(join(tmpdir(), 'trial-'))
   t.after(() => rm(data, { recursive: true, force: true }))
-  const api = await official({ ...config, data, project: 'work', conversation: 'root' })
+  const api = await official({ ...config, mask_channels: ['conversation'], data, project: 'work', conversation: 'root' })
   await assert.rejects(api.retain([{ ...first, text: 'password=example' }, reply]))
   const cwd = join(data, (await readdir(data))[0])
   const file = (await readdir(cwd)).find(f => /^[a-f0-9]+\.jsonl$/.test(f))
   const saved = await readFile(join(cwd, file), 'utf8')
   assert.ok(saved.includes('[key]') && !saved.includes('example'))
+})
+
+const sample = '  password=example\n(415) 555-0142  '
+
+async function hookInput(t, settings) {
+  const data = await mkdtemp(join(tmpdir(), 'channels-'))
+  t.after(() => rm(data, { recursive: true, force: true }))
+  const { hub } = fixture(list, { ...first, text: sample })
+  const plugin = adapter({ ...config, ...settings }, hub, data)
+  await assert.rejects(plugin.sync(), /Retain failed/)
+  const cwd = join(data, (await readdir(data))[0])
+  const file = (await readdir(cwd)).find(f => /^[a-f0-9]+\.jsonl$/.test(f))
+  return JSON.parse((await readFile(join(cwd, file), 'utf8')).split('\n')[0]).message.content
+}
+
+test('default sends exact conversation text', async t => {
+  assert.equal(await hookInput(t, {}), sample)
+  assert.equal(await hookInput(t, { mask_channels: ['feishu', 'email', 'document'] }), sample)
+})
+
+test('conversation selection masks the official hook input', async t => {
+  assert.equal(await hookInput(t, { mask_channels: ['conversation'] }), '  [key]\n[phone]  ')
 })
 
 test('scoped memory acknowledges only the bound dataset and owner', async () => {

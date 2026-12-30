@@ -18,15 +18,16 @@ export function mask(text) {
     .replace(/(?<!\d)(?:(?:\+?86[ -]?)?1[3-9]\d[ -]?\d{4}[ -]?\d{4}|(?:\+1[ -]?)?\(?\d{3}\)?[ -]\d{3}[ -]\d{4})(?!\d)/g, '[phone]')
 }
 
-export function transcript(messages) {
+export function transcript(messages, prepare = text => text) {
   return messages.map(({ role, text, at, truncated }) => {
     if (truncated || !['user', 'assistant'].includes(role)) throw Error('Incomplete conversation')
-    return JSON.stringify({ type: role, timestamp: at, message: { role, content: mask(text) } })
+    return JSON.stringify({ type: role, timestamp: at, message: { role, content: prepare(text) } })
   }).join('\n') + '\n'
 }
 
 // A private home per project keeps official cursors and hook caches out of real agents.
-export async function official({ data, endpoint, project, conversation, trial, model }) {
+export async function official({ data, endpoint, project, conversation, trial, model, mask_channels = [] }) {
+  const prepare = mask_channels.includes('conversation') ? mask : text => text
   const bankId = 'persona-trial-' + trial + '-' + hash(project)
   const cwd = join(data, bankId)
   const session_id = hash(conversation)
@@ -57,7 +58,7 @@ export async function official({ data, endpoint, project, conversation, trial, m
 
   return {
     async retain(messages) {
-      await writeFile(transcript_path + '.tmp', transcript(messages), { mode: 0o600 })
+      await writeFile(transcript_path + '.tmp', transcript(messages, prepare), { mode: 0o600 })
       await rename(transcript_path + '.tmp', transcript_path)
       // Official hooks also exit zero on network errors. Retry on the next scan.
       const diag = join(cwd, 'stop.jsonl')
@@ -69,7 +70,7 @@ export async function official({ data, endpoint, project, conversation, trial, m
       }
     },
     async context(query) {
-      const reply = query ? await hook('claude-hook', 'UserPromptSubmit', mask(query))
+      const reply = query ? await hook('claude-hook', 'UserPromptSubmit', prepare(query))
         : await hook('claude-sessionstart-hook', 'SessionStart')
       return reply && JSON.parse(reply).hookSpecificOutput?.additionalContext || ''
     },
@@ -81,7 +82,7 @@ export async function official({ data, endpoint, project, conversation, trial, m
       })
       try {
         await client.connect(transport, { timeout: 5000 })
-        const result = await client.callTool({ name: 'hindsight_reflect', arguments: { query: mask(query) } },
+        const result = await client.callTool({ name: 'hindsight_reflect', arguments: { query: prepare(query) } },
           undefined, { timeout: 60000 })
         return result.isError ? '' : result.content[0]?.text || ''
       } finally {

@@ -8,6 +8,8 @@
     "shared_project": {"title": "共有を許可したプロジェクトの ID"},
     "owner_conversation": {"title": "本人専用の会話 ID"},
     "since": {"title": "読み取りを許可する開始日時"},
+    "mask_channels": {"title": "マスクするチャンネル", "description": "選択すると送信前に認証情報と電話番号を隠します（初期設定は選択なし、現在は会話のみ対応）。",
+      "choices": {"conversation": "会話", "feishu": "Feishu", "email": "メール", "document": "ドキュメント"}},
     "model": {"title": "開始時に読み込むメンタルモデルの ID"}
   },
   "mcp_tools": {"hindsightmemory_reflect": {"description": "プロジェクトの過去の決定を Hindsight に問い合わせます。"}}
