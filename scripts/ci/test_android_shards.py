@@ -214,6 +214,8 @@ class ShellLaneTests(unittest.TestCase):
                         MOCK_GRADLE_LOG=str(self.log), MOCK_RUSTUP_LOG=str(self.root / "rustup-arguments"),
                         MOCK_ANDROID_HUB_LOG=str(self.hub_log),
                         PATH=str(self.root / "bin") + os.pathsep + os.environ.get("PATH", ""))
+        self.env.pop("ANDROID_CI_GRADLE_JVMARGS", None)
+        self.env.pop("ANDROID_CI_KOTLIN_JVMARGS", None)
 
     def calls(self):
         """Each Gradle invocation's arguments, in order (the mock appends one record per call)."""
@@ -273,14 +275,16 @@ class ShellLaneTests(unittest.TestCase):
                 self.assertIn("run 1.98.0 cargo --version", (self.root / "rustup-arguments").read_text())
 
     def test_optional_gradle_and_kotlin_jvmargs_overrides(self):
-        # Local runs omit JVM overrides and inherit android/gradle.properties.
+        # Local runs omit JVM overrides and inherit android/gradle.properties, even if the host exports them.
+        self.env.pop("ANDROID_CI_GRADLE_JVMARGS", None)
+        self.env.pop("ANDROID_CI_KOTLIN_JVMARGS", None)
         result = self.run_lane("--lane", "lint")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(any(arg.startswith("-Dorg.gradle.jvmargs=") or arg.startswith("-Pkotlin.daemon.jvmargs=")
                              for call in self.calls() for arg in call))
         # High-memory CI runners can override both daemon heaps via environment variables.
         self.env["ANDROID_CI_GRADLE_JVMARGS"] = "-Xmx12g -Xss2m -Dfile.encoding=UTF-8"
-        self.env["ANDROID_CI_KOTLIN_JVMARGS"] = "-Xmx8g -Xss2m"
+        self.env["ANDROID_CI_KOTLIN_JVMARGS"] = "-Xmx10g -Xss2m"
         for lane in ("lint", "build-checks", "core-only-hub"):
             with self.subTest(lane=lane):
                 result = self.run_lane("--lane", lane)
@@ -289,7 +293,7 @@ class ShellLaneTests(unittest.TestCase):
                 self.assertTrue(calls)
                 for call in calls:
                     self.assertIn("-Dorg.gradle.jvmargs=-Xmx12g -Xss2m -Dfile.encoding=UTF-8", call)
-                    self.assertIn("-Pkotlin.daemon.jvmargs=-Xmx8g -Xss2m", call)
+                    self.assertIn("-Pkotlin.daemon.jvmargs=-Xmx10g -Xss2m", call)
 
     def test_compile_release_lane_compiles_only_the_release_kotlin(self):
         # #27133's PR check: the release APK's Kotlin compile, with no NDK, Rust, checkers, tests or hub.
