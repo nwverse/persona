@@ -203,17 +203,17 @@ func (t tr) missingLabel(st *entry.SourceStatus) string {
 func (t tr) exitLabel(x string) string {
 	switch x {
 	case "A":
-		return t.s("A 每轮说明块", "A per-turn instructions")
+		return t.s("每轮说明块", "per-turn instructions")
 	case "B":
-		return t.s("B 技能", "B skills")
+		return t.s("技能", "skills")
 	case "C":
-		return t.s("C 知识库", "C knowledge base")
+		return t.s("知识库", "knowledge base")
 	case "D":
-		return t.s("D Agent 项目背景", "D agent project context")
+		return t.s("Agent 项目背景", "agent project context")
 	case "E":
-		return t.s("E 收件箱分拣和起草", "E inbox triage and drafting")
+		return t.s("收件箱分拣和起草", "inbox triage and drafting")
 	case "F":
-		return t.s("F 请示时附建议", "F suggestions on questions")
+		return t.s("请示时附建议", "suggestions on questions")
 	}
 	return x
 }

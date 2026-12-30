@@ -573,7 +573,7 @@ func (a *app) exitsSection(ctx context.Context, t tr, st *store.State) wire.Sect
 	}
 	rows = append(rows, toned(a.runtimeLine(ctx, t, st), wire.ToneNeutral))
 	return wire.Section{Title: t.s("送到助手那里了没有", "What reached the assistant"), Items: rows,
-		Footer: t.s("出口 F（请示时附「按以往会选」）是每轮说明块里的一行说明，跟着 A 走。界面和周报（G）不用等 hub。", "Exit F (\"you would usually pick…\" on questions) is a line in the per-turn block and goes with A. The page and the weekly report (G) need no hub change.")}
+		Footer: t.s("请示时附「按以往会选」是每轮说明块里的一行说明，随每轮说明块生效。界面和周报不用等 hub。", "\"You would usually pick…\" on questions is a line in the per-turn block and goes with it. The page and weekly report need no hub change.")}
 }
 
 // runtimeLine is "your assistant runs on X; the per-turn block takes effect at Y" (6.2), honest about what is not

@@ -550,22 +550,39 @@ func (a *app) entryPage(t tr, st *store.State, id string, states ...page) *wire.
 	return v
 }
 
+type evidenceRow struct {
+	ev      entry.Evidence
+	speaker string // optional precomputed visible label; never encoded into ev.Role
+	rank    int
+}
+
 func evidenceSections(t tr, st *store.State, ev []entry.Evidence, sub, title string) []wire.Section {
-	ev = append([]entry.Evidence(nil), ev...)
-	sort.SliceStable(ev, func(i, j int) bool {
-		ri, rj := evidenceRank(st, ev[i]), evidenceRank(st, ev[j])
-		if ri != rj {
-			return ri < rj
+	rows := make([]evidenceRow, len(ev))
+	for i := range ev {
+		rows[i] = evidenceRow{ev: ev[i], rank: evidenceRank(st, ev[i])}
+	}
+	return evidenceRowSections(t, st, rows, sub, title)
+}
+
+func evidenceRowSections(t tr, st *store.State, rows []evidenceRow, sub, title string) []wire.Section {
+	rows = append([]evidenceRow(nil), rows...)
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].rank != rows[j].rank {
+			return rows[i].rank < rows[j].rank
 		}
-		return ev[i].Day > ev[j].Day
+		return rows[i].ev.Day > rows[j].ev.Day
 	})
-	w := newPager(parseOffset(sub), len(ev), 20)
+	w := newPager(parseOffset(sub), len(rows), 20)
 	items := []wire.Component{}
-	if len(ev) == 0 {
+	if len(rows) == 0 {
 		items = append(items, secondary(t.s("没有原话", "No quote")))
 	}
-	for _, x := range ev[w.Offset : w.Offset+w.Limit] {
-		who := evidenceSpeaker(t, st, x)
+	for _, row := range rows[w.Offset : w.Offset+w.Limit] {
+		x := row.ev
+		who := row.speaker
+		if who == "" {
+			who = evidenceSpeaker(t, st, x)
+		}
 		source := t.sourceLabel(x.Source, "")
 		meta := strings.Join(nonEmpty(source, x.Day, who), " · ")
 		target := evidenceOpenTarget(x.Ref)
@@ -614,12 +631,6 @@ func evidenceRank(st *store.State, x entry.Evidence) int {
 func evidenceSpeaker(t tr, st *store.State, x entry.Evidence) string {
 	if x.Source == entry.SrcMemory {
 		return t.s("助手笔记（不是你的原话）", "assistant note (not your words)")
-	}
-	if x.Role == "unverified" {
-		if ownerQuoteClass(st, x) == entry.OwnerQuoteAutomated {
-			return t.s("自动派发，不是你说的", "automated dispatch, not your words")
-		}
-		return t.s("来源待核", "source unverified")
 	}
 	switch ownerQuoteClass(st, x) {
 	case entry.OwnerQuoteDirect:

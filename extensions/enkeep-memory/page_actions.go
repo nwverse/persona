@@ -458,7 +458,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		})
 		if err == nil {
 			if wantFocus {
-				toast = t.s("已加入重点人物画像（Focus）", "Promoted to Focus roster")
+				toast = t.s("已加入重点人物画像", "Promoted to Focus roster")
 			} else {
 				toast = t.s("已移出重点人物画像", "Removed from Focus roster")
 			}
@@ -721,7 +721,7 @@ func (a *app) v4Action(ctx context.Context, s *page, act string, values map[stri
 		})
 		if err == nil && n > 0 {
 			toast = t.s("记下了", "Noted")
-			if values != nil && slices.ContainsFunc(mapValues(values), func(v string) bool { return v == "wrong" || v == "unsupported" }) {
+			if values != nil && slices.ContainsFunc(mapValues(values), markedWrong) {
 				toast = t.s("记成不对：已撤出出口，留作反例", "Marked wrong: withdrawn from the exits and kept as a counter-example")
 			}
 			// Sync double-key correction events for the verdict transitions

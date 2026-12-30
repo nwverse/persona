@@ -130,7 +130,7 @@ func (a *app) portraitPage(t tr, st *store.State) *wire.View {
 			subParts := []string{t.portraitDimLabel(cl.Dimension), t.portraitSourceLabel(cl.SourceKind)}
 			if len(cl.Quotes) > 0 && strings.TrimSpace(cl.Quotes[0].Text) != "" {
 				q := cl.Quotes[0]
-				quoteMeta := strings.Join(nonEmpty(q.Source, q.Day), " ")
+				quoteMeta := strings.Join(nonEmpty(t.sourceLabel(q.Source, ""), q.Day), " ")
 				if quoteMeta != "" {
 					subParts = append(subParts, fmt.Sprintf("「%s」（%s）", short(q.Text, 80), quoteMeta))
 				} else {
@@ -331,7 +331,7 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	}
 	v.Sections = append(v.Sections, wire.Section{Title: t.s("操作", "Actions"), Items: acts})
 
-	var evidence []entry.Evidence
+	var rows []evidenceRow
 	var quoteValues []portrait.PortraitQuote
 	for _, q := range cl.Quotes {
 		if strings.TrimSpace(q.Text) == "" {
@@ -341,14 +341,43 @@ func (a *app) portraitClaimPage(t tr, st *store.State, id string, states ...page
 	}
 	resolved := portrait.ResolveQuoteEvidenceForClaim(st, *cl, quoteValues)
 	for i, q := range quoteValues {
-		ev, ok := resolved[i].Evidence, resolved[i].Found
-		if !ok {
-			ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day, Role: "unverified"}
+		matches := resolved[i].Evidence
+		row := evidenceRow{rank: 1}
+		if len(matches) == 0 {
+			row.ev = entry.Evidence{Source: q.Source, Ref: q.Ref, Day: q.Day}
+			if ownerQuoteClass(st, row.ev) == entry.OwnerQuoteAutomated {
+				row.speaker = t.s("自动派发，不是你说的", "automated dispatch, not your words")
+			} else {
+				row.speaker = t.s("来源待核", "source unverified")
+			}
+		} else {
+			row.ev = matches[0]
+			labels := map[string]bool{}
+			allDirect := true
+			for _, ev := range matches {
+				labels[evidenceSpeaker(t, st, ev)] = true
+				if ownerQuoteClass(st, ev) != entry.OwnerQuoteDirect {
+					allDirect = false
+				}
+			}
+			if len(labels) == 1 {
+				for label := range labels {
+					row.speaker = label
+				}
+				if allDirect {
+					row.rank = 0
+				}
+			} else {
+				row.speaker = t.s("来源待核", "source unverified")
+			}
+			if row.ev.Source == entry.SrcMemory {
+				row.rank = 2
+			}
 		}
-		ev.Quote, ev.QuoteRef = q.Text, ""
-		evidence = append(evidence, ev)
+		row.ev.Quote, row.ev.QuoteRef = q.Text, ""
+		rows = append(rows, row)
 	}
-	v.Sections = append(v.Sections, evidenceSections(t, st, evidence, evidenceOffset, t.s("原话出处", "Original quotes"))...)
+	v.Sections = append(v.Sections, evidenceRowSections(t, st, rows, evidenceOffset, t.s("原话出处", "Original quotes"))...)
 
 	back := page{Tab: tabFacets, Facet: string(entry.People)}
 	if len(states) > 0 {

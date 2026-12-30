@@ -130,8 +130,12 @@ func TestR3WrongReportedAndOverdueKeepWrongBadge(t *testing.T) {
 		Verdicts:   []entry.Verdict{{By: "user", Mark: "wrong", Note: "unsupported"}}}
 	a.c.St.Unlock()
 	s := page{Tab: tabPeople, Open: "card:person:lark-u2"}
-	v, raw := render(t, a, s, "zh-Hans")
-	if !strings.Contains(raw, "只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏") {
+	v, _ := render(t, a, s, "zh-Hans")
+	peopleRaw := func() string {
+		_, raw := render(t, a, page{Tab: tabPeople}, "zh-Hans")
+		return raw
+	}()
+	if !strings.Contains(peopleRaw, "只在人物关系的私人通道里用，按场景隔离，不会出现在对外草稿、派活或锁屏") {
 		t.Fatal("people privacy wording was not updated")
 	}
 	for _, id := range []string{"e-reported-wrong", "e-overdue-wrong"} {
@@ -196,6 +200,9 @@ func TestR3PortraitQuotesResolveAllEvidenceFromClick(t *testing.T) {
 	e := a.c.St.S.Entries[entryID]
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-c", "生成后才到的同句新证据"))
 	e.Evidence = append(e.Evidence, r3Automated("chats/r3-d-new", "生成后另一个出处出现同句"))
+	if a.c.St.S.SeenSessions == nil {
+		a.c.St.S.SeenSessions = map[string]*store.SeenSession{}
+	}
 	a.c.St.S.SeenSessions["machine-a/auto-cold"] = &store.SeenSession{ByPersona: true, SessionClass: entry.SessionDispatchedTask}
 	a.c.St.Unlock()
 

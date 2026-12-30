@@ -1290,7 +1290,6 @@ func hydrateQuotesForClaim(st *store.State, evIDs []string, n int) []PortraitQuo
 				Ref:      ev.Ref,
 				Day:      ev.Day,
 				Source:   ev.Source,
-				Evidence: ev,
 			}
 			if idx, dup := seenNorm[nq]; dup {
 				// Keep the higher-priority tier or newer day for the same normalized quote.
@@ -1920,11 +1919,9 @@ func EntryMayClaim(st *store.State, e *entry.Entry, lang string) bool {
 	return ok
 }
 
-// QuoteEvidenceResolution is the strict provenance lookup result for one quote.
+// QuoteEvidenceResolution contains every evidence row matching one quote.
 type QuoteEvidenceResolution struct {
-	Evidence        entry.Evidence
-	Found           bool
-	SpeakerConflict bool
+	Evidence []entry.Evidence
 }
 
 type quoteEvidenceKey struct {
@@ -1935,18 +1932,13 @@ type quoteEvidenceKey struct {
 // ResolveQuoteEvidenceForClaim resolves every quote in one claim with one traversal.
 // Unlike generation, it neither deduplicates nor filters by speaker: automated and
 // reported quotes are valid evidence. Ref and cleaned, clipped text must both match.
+// It deliberately does not classify speakers; the page renders each row and decides
+// whether their visible speaker labels agree.
 func ResolveQuoteEvidenceForClaim(st *store.State, cl PortraitClaim, quotes []PortraitQuote) []QuoteEvidenceResolution {
 	out := make([]QuoteEvidenceResolution, len(quotes))
 	if st == nil {
 		return out
 	}
-	type matchState struct {
-		found    bool
-		conflict bool
-		class    entry.OwnerQuoteClass
-		evidence entry.Evidence
-	}
-	states := make([]matchState, len(quotes))
 	byKey := map[quoteEvidenceKey][]int{}
 	for i, q := range quotes {
 		want := normalizedQuoteText(q.Text)
@@ -1969,27 +1961,10 @@ func ResolveQuoteEvidenceForClaim(st *store.State, cl PortraitClaim, quotes []Po
 				continue
 			}
 			for _, i := range byKey[quoteEvidenceKey{ref: ev.Ref, text: want}] {
-				state := &states[i]
-				if state.conflict {
-					continue
-				}
-				cls := entry.ClassifyOwnerQuote(ev, st.QuoteHint(ev.Ref), entry.ProfileStrict)
-				switch {
-				case state.found && cls != state.class:
-					state.found = false
-					state.conflict = true
-					state.evidence = entry.Evidence{}
-				case !state.found:
-					state.found = true
-					state.class = cls
-					state.evidence = ev
-				}
+				out[i].Evidence = append(out[i].Evidence, ev)
 			}
 		}
 		traversal.addMembers(cur, e)
-	}
-	for i, state := range states {
-		out[i] = QuoteEvidenceResolution{Evidence: state.evidence, Found: state.found, SpeakerConflict: state.conflict}
 	}
 	return out
 }
