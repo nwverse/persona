@@ -695,7 +695,7 @@ class ManualWorkflowTests(unittest.TestCase):
 
         changes_checkout = next(step for step in ci['changes']['steps'] if step.get('uses') == 'actions/checkout@v4')
         self.assertEqual(changes_checkout['with']['fetch-depth'], '2')
-        self.assertEqual(changes_checkout['with']['filter'], 'blob:none')
+        self.assertNotIn('filter', changes_checkout['with'])
         self.assertEqual(changes_checkout['with']['sparse-checkout-cone-mode'], 'false')
         self.assertEqual(changes_checkout['with']['persist-credentials'], 'false')
         self.assertEqual(

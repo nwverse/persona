@@ -1499,8 +1499,9 @@ def _scan_files(files, ctx):
     """Scan files in deterministic order, parallelizing large full-tree scans across worker processes."""
     workers = _scan_worker_count(len(files))
     # Fork-based ProcessPoolExecutor avoids re-importing/re-running git at module load on POSIX;
-    # fall back to in-process execution on Windows or if fork is unavailable.
-    if workers > 1 and os.name == "posix" and hasattr(os, "fork"):
+    # fall back to in-process execution on Windows, if fork is unavailable, or when loaded outside sys.modules
+    # (e.g. importlib.util.spec_from_file_location in tests, where pickling _scan_chunk_worker cannot import the module).
+    if workers > 1 and os.name == "posix" and hasattr(os, "fork") and sys.modules.get(__name__) is not None:
         try:
             import multiprocessing
             mp_ctx = multiprocessing.get_context("fork")

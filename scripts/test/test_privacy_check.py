@@ -2393,7 +2393,8 @@ class ParallelScanEquivalenceTests(unittest.TestCase):
             ctx = (str(root), ["secretbox"], set(), sources, {}, None, (), None, set(), {}, None, None, {})
             with patch.dict(os.environ, {"PERSONA_PRIVACY_JOBS": "1"}):
                 single_bad, single_hits = pc._scan_files(files, ctx)
-            with patch.dict(os.environ, {"PERSONA_PRIVACY_JOBS": "4"}):
+            with patch.dict(os.environ, {"PERSONA_PRIVACY_JOBS": "4"}), \
+                    patch.dict(sys.modules, {pc.__name__: pc}):
                 multi_bad, multi_hits = pc._scan_files(files, ctx)
             self.assertEqual(multi_bad, single_bad)
             self.assertEqual(multi_hits, single_hits)

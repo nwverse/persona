@@ -485,9 +485,13 @@ def _fetch_refspec(ref):
     return ref
 
 
-def _git_fetch(*args):
+def _git_fetch(*args, git_filter="blob:none"):
+    cmd = ["git", "-c", "protocol.version=2", "fetch", "--no-tags"]
+    if git_filter:
+        cmd.append(f"--filter={git_filter}")
+    cmd.extend(args)
     subprocess.run(
-        ["git", "-c", "protocol.version=2", "fetch", "--no-tags", "--filter=blob:none", *args],
+        cmd,
         check=True,
         stdout=sys.stderr,
         timeout=180,
@@ -504,23 +508,24 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
     head_oid = _commit_oid("HEAD")
     base_oid = _commit_oid(base)
     if base_oid is None:
-        _git_fetch("--depth=50", "origin", _fetch_refspec(base))
+        _git_fetch("--depth=50", "origin", _fetch_refspec(base), git_filter="tree:0")
         base_oid = _commit_oid(base)
     if base_oid is None:
         raise RuntimeError(f"Could not resolve base commit {base!r} after targeted fetch")
 
     if fetch_origin_main and _commit_oid("origin/main") is None:
         try:
-            _git_fetch("--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main")
+            _git_fetch("--depth=1", "origin", "+refs/heads/main:refs/remotes/origin/main", git_filter="tree:0")
         except subprocess.CalledProcessError:
             pass
 
     if not _has_merge_base(base_oid):
-        # Deepen both ends in bounded steps before falling back to single-ref unshallow.
-        for deepen in (50, 200):
+        # Deepen both ends in bounded steps using treeless fetches (commit metadata only; needed trees/blobs
+        # are fetched on demand) before falling back to single-ref unshallow.
+        for deepen in (20, 100):
             if head_oid:
-                _git_fetch(f"--deepen={deepen}", "origin", head_oid)
-            _git_fetch(f"--deepen={deepen}", "origin", _fetch_refspec(base))
+                _git_fetch(f"--deepen={deepen}", "origin", head_oid, git_filter="tree:0")
+            _git_fetch(f"--deepen={deepen}", "origin", _fetch_refspec(base), git_filter="tree:0")
             if _has_merge_base(base_oid):
                 break
         if not _has_merge_base(base_oid):
@@ -530,12 +535,12 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
             ).stdout.strip() == "true"
             extra = ["--unshallow"] if is_shallow else []
             refspecs = [r for r in dict.fromkeys([head_oid, _fetch_refspec(base)]) if r]
-            _git_fetch(*extra, "origin", *refspecs)
+            _git_fetch(*extra, "origin", *refspecs, git_filter="tree:0")
 
     if full_range and _range_hits_shallow(base_oid):
-        for deepen in (50, 200):
+        for deepen in (10, 50, 200):
             if head_oid:
-                _git_fetch(f"--deepen={deepen}", "origin", head_oid)
+                _git_fetch(f"--deepen={deepen}", "origin", head_oid, git_filter="tree:0")
             if not _range_hits_shallow(base_oid):
                 break
         if _range_hits_shallow(base_oid):
@@ -545,7 +550,7 @@ def ensure_base(base, *, full_range=False, fetch_origin_main=False):
             ).stdout.strip() == "true"
             extra = ["--unshallow"] if is_shallow else []
             refspecs = [r for r in dict.fromkeys([head_oid, _fetch_refspec(base)]) if r]
-            _git_fetch(*extra, "origin", *refspecs)
+            _git_fetch(*extra, "origin", *refspecs, git_filter="tree:0")
 
     return base_oid
 
