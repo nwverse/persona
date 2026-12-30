@@ -140,7 +140,9 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 	provider := &injectTrace{start: time.Now()}
 	semanticCtx = context.WithValue(semanticCtx, injectTraceKey{}, provider)
 	trace.branchesStarted()
-	result := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, c.host, e, reader, query, personal) })
+	result := readMainBranch(semanticCtx, func() semanticFacts {
+		return semanticMainFacts(semanticCtx, c.sessionPlaces, e, reader, query, personal)
+	})
 	reason := provider.reasonOr("")
 	state := result.state()
 	if !result.completed {
@@ -185,25 +187,19 @@ func readMainBranch[T any](ctx context.Context, read func() T) T {
 	return zero
 }
 
-type ownerMainKey struct{}
-
-// WithOwnerMain marks an authenticated main conversation for automatic recall.
-func WithOwnerMain(ctx context.Context) context.Context {
-	return context.WithValue(ctx, ownerMainKey{}, true)
-}
-
-func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
+func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
 	if reader == nil {
 		return semanticFacts{}
 	}
 	params := wire.MemoryEntriesParams{Query: query, Layers: []string{"fact"}}
 	project, leader := ctx.Value(memoryProjectKey{}).(string)
+	main := !leader && ctx.Value(ownerMainKey{}) != nil
 	if leader {
 		params.CallerScene = wire.MemoryCallerSceneOwnerLeader
 		if project != "" {
 			params.Projects = []string{project}
 		}
-	} else if ctx.Value(ownerMainKey{}) == true {
+	} else if main {
 		params.CallerScene = wire.MemoryCallerSceneOwnerMain
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
@@ -221,9 +217,7 @@ func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memo
 	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	// Any provider-accepted entry means the source was not empty even if
-	// Core sensitivity, source or visibility rules remove every candidate.
-	sourceHadEntries := len(merged.Entries()) > 0
+	places := lookup.conversationPlaces(ctx, merged.Entries())
 	for _, entry := range merged.Entries() {
 		if ctx.Err() != nil {
 			noteInjectReason(ctx, injectTimeout)
@@ -238,9 +232,13 @@ func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memo
 		}
 		shared := true
 		if entry.AllSources(func(src string) bool {
-			if id, ok := strings.CutPrefix(src, "conversation:"); ok {
-				shared = false
-				return personal && conversationAllowed(ctx, host, id, project, params.CallerScene == wire.MemoryCallerSceneOwnerMain)
+			original := src // Resolve access by project, but keep revision checks on the original source.
+			if p := places[src]; strings.HasPrefix(src, "conversation:") {
+				if p.Project == "" || !personal || !main && !leader {
+					shared = false
+					return personal && main && p.Main
+				}
+				src = "project:" + p.Project
 			}
 			kind, id, known := kb.SummarySourceEntity(src)
 			if !known {
@@ -261,7 +259,7 @@ func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memo
 			// visibleRecallEntry checks the live document grant and revision
 			// for shared coordinates. Mixed evidence is never wholly shared.
 			shared = shared && known && kind == kb.KindDoc && strings.HasPrefix(src, "shared:")
-			stamp, valid := checks.verify(e, src, text)
+			stamp, valid := checks.verify(e, original, text)
 			entry = entry.AtObservation(stamp)
 			return valid
 		}) {
@@ -275,10 +273,9 @@ func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memo
 		noteInjectReason(ctx, injectTimeout)
 		return semanticFacts{}
 	}
-	filtered := len(out) == 0 && sourceHadEntries
+	// A nonempty provider response can lose every candidate to host checks.
+	filtered := len(out) == 0 && len(merged.Entries()) > 0
 	if len(out) == 0 {
-		// Diagnostic only: the provider may have returned candidates that
-		// Core safety or visibility rules removed.
 		noteInjectReason(ctx, injectCandidatesFiltered)
 	}
 	return semanticFacts{completed: true, filtered: filtered, entries: out}
@@ -421,15 +418,15 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 	return rows[:min(len(rows), memoryapp.FactCandidates)]
 }
 
-type mainRulesKey struct{}
+type ownerMainKey struct{}
 
-// WithMainWorkingRules binds a lazy owner-only working rule reader.
-func WithMainWorkingRules(ctx context.Context, read func(context.Context) string) context.Context {
-	return context.WithValue(ctx, mainRulesKey{}, read)
+// WithOwnerMain binds the authenticated main conversation and its lazy working rule reader.
+func WithOwnerMain(ctx context.Context, read func(context.Context) string) context.Context {
+	return context.WithValue(ctx, ownerMainKey{}, read)
 }
 
 func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
-	read, _ := ctx.Value(mainRulesKey{}).(func(context.Context) string)
+	read, _ := ctx.Value(ownerMainKey{}).(func(context.Context) string)
 	if read == nil || ctx.Err() != nil {
 		return nil
 	}

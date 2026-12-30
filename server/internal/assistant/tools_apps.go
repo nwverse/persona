@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // The tools on what the hub keeps: its interaction queue (interaction_answer) and its inbox (inbox_draft), apps that
@@ -54,10 +53,6 @@ func (h kbToolsHost) Location(ctx context.Context) *time.Location { return h.s.l
 
 func (h kbToolsHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
 	return h.s.knowledge.Get(ctx)
-}
-
-func (h kbToolsHost) SessionPlaces(ctx context.Context, ids []wireids.SessionID) (assistantwire.AssistantSessionPlacesResult, error) {
-	return h.s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, ids)
 }
 
 func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }

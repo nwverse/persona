@@ -14,10 +14,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
-	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // Host is what the kb tools take from the rest of the assistant (docs/server/architecture.md "The assistant root
@@ -25,7 +23,6 @@ import (
 // open knowledge base, who is reading, the check of what a kb_update writes, what a meeting's minutes and a day's recap
 // led to, and kb_list's rank of an entry. The root's tools_apps.go implements it (kbToolsHost).
 type Host interface {
-	SessionPlaces(context.Context, []wireids.SessionID) (assistantwire.AssistantSessionPlacesResult, error)
 	// Lang is the user's language (platform.Base's).
 	Lang(ctx context.Context) i18n.Lang
 	// Location is the user's time zone, else this machine's (platform.Base's).
@@ -45,18 +42,6 @@ type Host interface {
 	RecapActionLines(ctx context.Context, id string, rc *kb.DayRecap) string
 	// ListRank is how kb_list shows an entry's importance and relevance, between brackets.
 	ListRank(importance string, relevance int) string
-}
-
-func conversationAllowed(ctx context.Context, host Host, id, project string, main bool) bool {
-	if host == nil || id == "" || !main && project == "" {
-		return false
-	}
-	places, err := host.SessionPlaces(ctx, []wireids.SessionID{wireids.SessionID(id)})
-	if err != nil || len(places.Items) != 1 {
-		return false
-	}
-	p := places.Items[0]
-	return p.Found && p.Space == "" && p.Main == main && p.Project == project
 }
 
 // Option configures explicit collaborator ports on a Component.
@@ -117,6 +102,7 @@ func WithTodoStoreIf(enabled bool, store any) Option {
 // Component is the kb tools on a Host. It holds no state.
 type Component struct {
 	host               Host
+	sessionPlaces      sessionPlaceLookup
 	workerCrossProject func(context.Context) bool
 	syncSource         syncReader
 	memorySource       any
