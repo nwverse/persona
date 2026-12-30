@@ -127,19 +127,39 @@ func made[K comparable, V any](m *map[K]V) map[K]V {
 	return *m
 }
 
-// give notes id as given to a start now; gave says whether it was, within givenFor.
-func (b *visitorStarts) give(h Host, id string) (reserved bool) {
+// give notes id as given to a start now.
+func (b *visitorStarts) give(h Host, id string) {
 	b.owners(h, func(now time.Time) bool {
-		reserved = now.Sub(b.Given[id]) <= givenFor || now.Sub(b.Stopped[id]) <= givenFor
 		return b.noteGiven(now, id)
 	})
-	return reserved
 }
 
 func (b *ownerBook) noteGiven(now time.Time, id string) bool {
 	maps.DeleteFunc(made(&b.Given), func(_ string, at time.Time) bool { return now.Sub(at) > givenFor })
 	b.Given[id] = now
 	return true
+}
+
+// noteAndSaveGivenLocked notes id as given (b.mu held) and saves the owner's book once read.
+// readErr is the error from b.readOwners(h) if already attempted in the same critical section.
+func (b *visitorStarts) noteAndSaveGivenLocked(ctx context.Context, h Host, now time.Time, id string, readErr error) {
+	if id == "" {
+		return
+	}
+	b.noteGiven(now, id)
+	err := readErr
+	if err == nil && b.read && h != nil && h.Store() != nil {
+		err = h.Store().PutSetting(context.WithoutCancel(ctx), ownersKey, b.ownerBook)
+	}
+	if err != nil && h != nil {
+		h.Logf("larkx dm: the owner's starts could not be saved: %v", err)
+	}
+}
+
+func (b *visitorStarts) isReservedLocked(now time.Time, id string) (reserved, stopped bool) {
+	stopped = !b.Stopped[id].IsZero() && now.Sub(b.Stopped[id]) <= givenFor
+	reserved = stopped || (!b.Given[id].IsZero() && now.Sub(b.Given[id]) <= givenFor)
+	return reserved, stopped
 }
 
 func (b *visitorStarts) gave(h Host, id string) (bool, error) {
@@ -150,20 +170,45 @@ func (b *visitorStarts) gave(h Host, id string) (bool, error) {
 	return ok && time.Since(at) <= givenFor, err
 }
 
-// startedAs says whether id was kept as root's for a start of root's (keepStart), and not stopped since; the books are read.
-func (b *visitorStarts) startedAs(root, id string) bool {
+// reserveStart checks both books and keeps id for root under b.mu so concurrent starts under one id serialize and a
+// refused start leaves neither book changed. When allowAgain is true (a runtime that takes the hub's id), a start
+// already kept for root and not stopped since may proceed again under id; otherwise any prior entry in book, Given or
+// Stopped refuses it.
+func (b *visitorStarts) reserveStart(ctx context.Context, h Host, root, id string, allowAgain, taken bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.book[id] == root && time.Since(b.Stopped[id]) > givenFor
+	if b.load(ctx, h) != nil || b.readOwners(h) != nil {
+		return ErrOwnershipUnavailable
+	}
+	now := time.Now()
+	reserved, stopped := b.isReservedLocked(now, id)
+	again := allowAgain && b.book[id] == root && !stopped
+	if !again && (taken || reserved || b.book[id] != "") {
+		return unconfirmed("the assigned session is already known")
+	}
+	if b.book[id] != root {
+		if err := b.keep(ctx, h, root, id); err != nil {
+			return refusedAs(ErrOwnershipUnavailable.Code, "a visitor's start is kept as theirs before it is made, and it could not be (%v); nothing was started", err)
+		}
+	}
+	b.noteAndSaveGivenLocked(ctx, h, now, id, nil)
+	return nil
 }
 
 // ownerStarting notes o, an owner's start sent now, and answers its key.
 func (b *visitorStarts) ownerStarting(h Host, o ownerStart) (key int) {
+	return b.ownerStartingWithID(h, o, "")
+}
+
+func (b *visitorStarts) ownerStartingWithID(h Host, o ownerStart, id string) (key int) {
 	b.owners(h, func(now time.Time) bool {
 		b.prune(now)
 		b.Next++
 		o.At = now
 		key, b.Owners[b.Next] = b.Next, o
+		if id != "" {
+			b.noteGiven(now, id)
+		}
 		return true
 	})
 	return key
@@ -275,11 +320,13 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	delete(p, "visitor_runtime")
 	key, agentStart := startIDField(method)
 	id, _ := p[key].(string)
-	reserved := id != "" && (root == "" || !piLauncher(p)) && s.starts.give(s.host, id)
 	if resume, _ := p["resume_session_id"].(string); resume != "" || p["guest"] != nil {
+		if id != "" && (root == "" || !piLauncher(p)) {
+			s.starts.give(s.host, id)
+		}
 		return "", nil, nil
 	} else if root == "" { // the owner's: under way on machine until it answers (KeepAnswer), or is not sent ("")
-		k := s.starts.ownerStarting(s.host, ownerStart{Machine: machine})
+		k := s.starts.ownerStartingWithID(s.host, ownerStart{Machine: machine}, id)
 		which := func(time.Time) int { return k }
 		return "", func(id string) (bool, error) { return s.starts.ownerAnswered(s.host, which, id), nil }, nil
 	} else if p == nil || root == Unsure && from == "" {
@@ -301,9 +348,6 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		launcher, ownID = cmp.Or(host, engine), true
 	}
 	given := !ownID && root != Unsure && !strings.HasPrefix(root, startedFrom) && takesGivenID(key, agentStart, agent, p)
-	if given {
-		p["visitor_runtime"] = agent
-	}
 	kind = cmp.Or(kind, agent, launcher, "claude")
 	codex := kind == "codex" && agent == "codex" && launcher == "codex" && !ownID &&
 		codexStartMethod(method)
@@ -343,16 +387,17 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		}
 		seen, missing := known(id)
 		kept, unread := s.VisitorKept(ctx, id)
-		_, owners := s.starts.gave(s.host, id)
-		if missing != nil || unread != nil || owners != nil {
+		if missing != nil || unread != nil {
 			return "", nil, ErrOwnershipUnavailable
 		}
-		// The same start asked again: it was refused before anything ran, or its answer was lost. The id is root's since the
-		// first time, so what is known under it by now is root's too.
-		again := given && s.starts.startedAs(root, id)
-		if !again && (reserved || kept != "" && kept != root || seen) {
-			return "", nil, unconfirmed("the assigned session is already known")
+		if err := s.starts.reserveStart(ctx, s.host, root, id, given, seen || kept != "" && kept != root); err != nil {
+			return "", nil, err
 		}
+		if given {
+			p["visitor_runtime"] = agent
+		}
+		p[key] = id
+		return root, known, nil
 	}
 	if agent == "pi" {
 		if known == nil {
@@ -370,14 +415,14 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		p[key] = id
 		return root, known, nil
 	}
-	p[key] = id
 	if bind {
-		if reserved || known == nil {
+		if known == nil {
 			return "", nil, ErrOwnershipUnavailable
 		}
 		if err := s.beginBinding(ctx, p, agentStart, &visitorBinding{machine: machine, root: root, given: id, known: known}); err != nil {
 			return "", nil, err
 		}
+		p[key] = id
 		if agentStart {
 			p["host"] = proto.HostAgy
 		}
@@ -389,6 +434,7 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	if err := s.keepStart(ctx, root, id); err != nil {
 		return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "a visitor's start is kept as theirs before it is made, and it could not be (%v); nothing was started", err)
 	}
+	p[key] = id
 	return root, known, nil
 }
 
@@ -961,13 +1007,30 @@ func (s *Service) keepStart(ctx context.Context, root, session string) error {
 	b := &s.starts
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if err := b.load(ctx, s.host); err != nil || b.book[session] == root {
+	if err := b.load(ctx, s.host); err != nil {
 		return err
+	}
+	now := time.Now()
+	ownersErr := b.readOwners(s.host)
+	reserved, stopped := b.isReservedLocked(now, session)
+	if b.book[session] == root {
+		if stopped {
+			return errors.New("session was stopped")
+		}
+		b.noteAndSaveGivenLocked(ctx, s.host, now, session, ownersErr)
+		return nil
 	}
 	if b.book[session] != "" {
 		return errors.New("session already belongs to a visitor")
 	}
-	return b.keep(ctx, s.host, root, session)
+	if reserved {
+		return errors.New("session id is already given")
+	}
+	if err := b.keep(ctx, s.host, root, session); err != nil {
+		return err
+	}
+	b.noteAndSaveGivenLocked(ctx, s.host, now, session, ownersErr)
+	return nil
 }
 
 // keep is called with the visitor book loaded and locked.

@@ -48,12 +48,17 @@ func (s *Service) beginBinding(ctx context.Context, p map[string]any, agentStart
 	if b.readOwners(s.host) != nil || b.load(ctx, s.host) != nil {
 		return ErrOwnershipUnavailable
 	}
+	now := time.Now()
+	if reserved, _ := b.isReservedLocked(now, start.given); reserved {
+		return ErrOwnershipUnavailable
+	}
 	if b.book[start.given] != "" || b.ownerStartingOn(start.machine) {
 		return unconfirmed("another start is using this session or has not answered yet")
 	}
 	if err := b.keep(ctx, s.host, start.root, start.given); err != nil {
 		return ErrOwnershipUnavailable
 	}
+	b.noteAndSaveGivenLocked(ctx, s.host, now, start.given, nil)
 	key := rand.Text()
 	made(&b.pending)[key] = start
 	p["visitor_bind"] = key
