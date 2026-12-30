@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -73,9 +74,7 @@ func TestInboxTodoForwardSettingDefaultOffAndToggle(t *testing.T) {
 	s, f := newQuietService(t)
 	in := newFakeInbox()
 	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.inboxReady(ctx))
 	// Default must be false.
 	if s.inboxTodoForwardOn(ctx) {
 		t.Fatal("expected inbox.todo_forward.enabled to default to false")
@@ -104,9 +103,7 @@ func TestInboxTodoForwardSettingDefaultOffAndToggle(t *testing.T) {
 		t.Fatalf("PUT /api/v1/assistant status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var view map[string]any
-	if err := json.Unmarshal(rec.Body.Bytes(), &view); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, json.Unmarshal(rec.Body.Bytes(), &view))
 	if view["inbox_todo_forward"] != true || !s.inboxTodoForwardOn(ctx) {
 		t.Fatalf("expected inbox_todo_forward=true after PUT, got %v", view["inbox_todo_forward"])
 	}
@@ -117,9 +114,7 @@ func TestInboxTodoForwardOffDoesZeroForwards(t *testing.T) {
 	s, f := newQuietService(t)
 	in := newFakeInbox()
 	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.inboxReady(ctx))
 	todo := agentTask(t, s, f)
 	setTodoPRURL(s, "https://github.com/example/repo/pull/55", todo)
 
@@ -214,9 +209,7 @@ func TestInboxTodoForwardPROverIssuePrecedenceAndTodoRepositories(t *testing.T) 
 	}
 	// Verify audit entry appended on the to-do.
 	feed, err := s.todoFeed(ctx, todoPR.ID, false)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	hasAudit := false
 	for _, fe := range feed {
 		if fe.Kind == feedRouted && strings.Contains(string(fe.Body), "https://github.com/example/repo/pull/100") && strings.Contains(string(fe.Body), TodoForwardSent) {
@@ -310,10 +303,9 @@ func TestInboxTodoForwardIdempotencyPersistedAcrossReload(t *testing.T) {
 	}
 
 	// Simulate restart: reset in-memory ledger and clear item's in-memory TodoForward, keeping persisted settings store.
-	s.inbox.forwardMu.Lock()
-	s.inbox.forwardLoaded = false
-	s.inbox.forwardLedger = nil
-	s.inbox.forwardMu.Unlock()
+	s.inbox.forwarding.Lock()
+	s.inbox.forwards = inboxlink.Receipts[inboxTodoForwardRecord]{}
+	s.inbox.forwarding.Unlock()
 	s.inbox.Hold()
 	it.TodoForward = nil
 	s.inbox.Release()
@@ -566,9 +558,7 @@ func newLedgerFailureForward(t *testing.T, prURL string) (context.Context, *Serv
 	}
 	in := newFakeInbox()
 	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.inboxReady(ctx))
 	turnInboxTodoForwardOn(t, s)
 	turnInboxSignalsOn(t, s)
 	todo := agentTask(t, s, f)
@@ -595,14 +585,10 @@ func TestInboxTodoForwardLedgerWriteFailureRetries(t *testing.T) {
 
 	// Pass 1: PutSetting fails; authoritative in-memory ledger must NOT commit and item must stay retryable.
 	s.forwardInboxToTodos(ctx)
-	key := inboxTodoForwardKey(it.ID, todo.ID)
-	s.inbox.forwardMu.Lock()
-	_, inLedger := s.inbox.forwardLedger[key]
-	inFlight := s.inbox.forwardInFlight[key]
-	s.inbox.forwardMu.Unlock()
-	if inLedger || inFlight {
-		t.Fatalf("failed ledger write must leave inLedger=false inFlight=false, got inLedger=%v inFlight=%v", inLedger, inFlight)
+	if claimed, _, err := s.claimTodoForward(ctx, it.ID, todo.ID, it.Last); err != nil || !claimed {
+		t.Fatalf("failed ledger write must leave the forward neither recorded nor in flight, got claimed=%v err=%v", claimed, err)
 	}
+	_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: it.ID, TodoID: todo.ID}, false)
 	if it.TodoForward != nil {
 		t.Fatalf("failed ledger write must not mark TodoForward committed, got %+v", it.TodoForward)
 	}
@@ -840,9 +826,7 @@ func TestInboxTodoForwardMandatoryFallbackWorksWithoutInboxSignalsAndHandlesUnac
 			t.Fatalf("failed forwarding did not persist a supervisor wake: %v", err)
 		}
 		var g superviseSignal
-		if err := row.Decode(&g); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, row.Decode(&g))
 		if e, ok := s.digestEntry(ctx, g, ""); !ok || e.Inbox == nil || e.Inbox.Item != it.ID {
 			t.Fatalf("signal did not render for supervision: %+v, %v", e, ok)
 		}
@@ -870,15 +854,9 @@ func TestInboxTodoForwardLedgerSerializedAndFailedLoadDoesNotClobber(t *testing.
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
 
-	// Failed initial load must NOT publish an empty map or mark forwardLoaded=true.
+	// Failed initial load must NOT publish an empty map or count as loaded: the next load reads the store.
 	if err := s.loadTodoForwardLedger(ctx); err == nil {
 		t.Fatal("expected loadTodoForwardLedger to fail when store Setting fails")
-	}
-	s.inbox.forwardMu.Lock()
-	loaded := s.inbox.forwardLoaded
-	s.inbox.forwardMu.Unlock()
-	if loaded {
-		t.Fatal("failed initial load must leave forwardLoaded=false")
 	}
 
 	// Once load succeeds, the pre-seeded record must be intact.
@@ -970,9 +948,7 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 		{URL: mrURL, Role: repository.LinkRoleDelivery},
 		{URL: glURL, Role: repository.LinkRoleDelivery},
 	}, repository.Catalog{}, repository.LinkProvenanceExplicit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	repoStore.repos[todo.ID] = rows
 
 	now := time.Now().UTC()
@@ -1037,9 +1013,7 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	}
 	const sharedMR = "https://git.example.com/team/app/merge_requests/878"
 	sharedRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: sharedMR, Role: repository.LinkRoleDelivery}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	repoStore.repos[todo.ID] = append(repoStore.repos[todo.ID], sharedRows...)
 	repoStore.repos[todo2.ID] = sharedRows
 	ambigItem := &record.InboxItem{
@@ -1059,9 +1033,7 @@ func TestInboxTodoForwardMultiHostMRAndSelfAuthorSemantics(t *testing.T) {
 	fallbackTodo := supervisedTodo(t, s, "Fallback MR task")
 	const fallbackMR = "https://codeberg.org/team/app/pulls/99"
 	fbRows, err := repository.MergeTaskLinkDetails(nil, []repository.LinkInput{{URL: fallbackMR}}, repository.Catalog{}, repository.LinkProvenanceExplicit)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	repoStore.repos[fallbackTodo.ID] = fbRows
 	fbItem := &record.InboxItem{
 		ID: "ext:pr99-fb", Source: "forge", Kind: "mr_review", Title: "PR #99 review", Sender: "carol",

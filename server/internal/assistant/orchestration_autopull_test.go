@@ -21,10 +21,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction/directiontest"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -143,7 +146,7 @@ func newAutopullFixtureWithKB(t *testing.T, baseNow time.Time, replenish bool, l
 	setSettings(t, s, func(v *Settings) {
 		v.MachineID, v.Main, v.Launcher, v.Zone = "server", "main1", "claude", timezone.Named("UTC")
 		v.Leaders = slices.Clone(leaders)
-		v.OrchestrationPolicy = orchestrationAutonomous
+		v.Permissions = savedtest.Autonomous(v.Permissions)
 		v.AutoSupervisionMode = supervisionModeAll
 		v.AutopullIdleDirections = &yes
 		if replenish {
@@ -335,7 +338,9 @@ func TestAutopullDisabledAndGuidedNoWake(t *testing.T) {
 		mutate    func(*fakeHub, *Settings)
 	}{
 		{"default_opt_in_false_under_autonomous", true, func(_ *fakeHub, v *Settings) { v.AutopullIdleDirections = nil }},
-		{"guided_policy_with_flag_true", true, func(_ *fakeHub, v *Settings) { v.OrchestrationPolicy = orchestrationGuided }},
+		{"guided_policy_with_flag_true", true, func(_ *fakeHub, v *Settings) {
+			v.Permissions = savedtest.Guided(v.Permissions)
+		}},
 		{"supervision_off", false, func(_ *fakeHub, v *Settings) { v.AutoSupervisionMode = supervisionModeOff }},
 		{"standby", false, func(f *fakeHub, _ *Settings) { f.hello.Assistant.Standby = true }},
 	} {
@@ -356,10 +361,12 @@ func TestAutopullDisabledAndGuidedNoWake(t *testing.T) {
 
 func TestAutopullOutcomesSupervisionMode(t *testing.T) {
 	ctx, base := context.Background(), time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
-	for _, policy := range []string{orchestrationAutonomous} {
+	for _, policy := range []string{permissions.OrchestrationAutonomous} {
 		t.Run(policy+"_ready_todo_wakes_and_suppresses_routine", func(t *testing.T) {
 			s, f, _, _ := newAutopullFixture(t, base, "lead1")
-			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy, v.AutoSupervisionMode = policy, supervisionModeOutcomes })
+			setSettings(t, s, func(v *Settings) {
+				v.Permissions, v.AutoSupervisionMode = savedtest.With(v.Permissions, "orchestration_policy", policy), supervisionModeOutcomes
+			})
 			putTestTodo(s, &Todo{ID: "t1", Title: "Add unit tests for parser", DirectionID: "lead1", CreatedAt: base})
 			if pre := s.collectSelfCheckAutopullStatus(ctx, base); pre == nil || !pre.Active || pre.ReplenishActive || pre.SupervisionMode != supervisionModeOutcomes || pre.LastSweepOutcome != assistantwire.SelfCheckAutopullNotYetSwept {
 				t.Fatalf("pre self-check = %+v", pre)
@@ -924,7 +931,7 @@ func TestAutopullQuietHoursSilentAndZeroP0Bypass(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("persona_settings tool did not finish after denial")
 	}
-	if !s.modelLedOrchestration(ctx) {
+	if !s.autonomousOrchestration(ctx) {
 		t.Fatal("denied P0 change must not take effect")
 	}
 }
@@ -1048,7 +1055,7 @@ func simulateAutopullTurnEnd(t *testing.T, s *Service, f *fakeHub, machine strin
 	}
 
 	s.fleet.done.Working(machine+"/"+ended.SessionID, now.Add(-2*time.Minute))
-	s.turnEndSeen(context.Background(), machine, ended, now, s.inOrder)
+	s.turnEndSeen(context.Background(), machine, ended, now, s.logicalHistory().InOrder)
 	waitAutopullTurnSettled(t, s, machine, ended.SessionID)
 }
 
@@ -1279,13 +1286,9 @@ func TestAutopullSessionsRPCFailClosedAndNoFleetPrevGhost(t *testing.T) {
 	t.Run("sessions_rpc_failure_fails_closed_despite_fleet_prev", func(t *testing.T) {
 		s, f, _, _ := newAutopullFixture(t, base, "lead1")
 		putTestTodo(s, &Todo{ID: "t_ready", Title: "Add parser tests", DirectionID: "lead1", CreatedAt: base})
-		s.fleet.mu.Lock()
-		s.fleet.prev = map[string]map[string]turnPrev{
-			"server": {
-				"lead1": {Status: proto.StatusIdle, Launcher: "claude", UpdatedAt: base.Add(-time.Minute)},
-			},
-		}
-		s.fleet.mu.Unlock()
+		s.fleet.list.KeepObserved(fleetinventory.Observe("server", []proto.Session{
+			{SessionID: "lead1", Status: proto.StatusIdle, Launcher: "claude", UpdatedAt: base.Add(-time.Minute)},
+		}, base, nil, fleetinventory.Previous{}, false))
 		f.sessionsFail = map[string]int{"server": 1}
 		checkAutopullTick(t, ctx, s, f, 0, 0, "sessions.list RPC failure must fail closed")
 	})
@@ -1294,13 +1297,9 @@ func TestAutopullSessionsRPCFailClosedAndNoFleetPrevGhost(t *testing.T) {
 		s, f, _, _ := newAutopullFixture(t, base, "lead1")
 		// Old task points at ghost_worker which only exists as StatusWorking in stale fleet.prev,
 		// NOT in fresh sessions.list from the node.
-		s.fleet.mu.Lock()
-		s.fleet.prev = map[string]map[string]turnPrev{
-			"server": {
-				"ghost_worker": {Status: proto.StatusWorking, Launcher: "claude", UpdatedAt: base.Add(-10 * time.Minute)},
-			},
-		}
-		s.fleet.mu.Unlock()
+		s.fleet.list.KeepObserved(fleetinventory.Observe("server", []proto.Session{
+			{SessionID: "ghost_worker", Status: proto.StatusWorking, Launcher: "claude", UpdatedAt: base.Add(-10 * time.Minute)},
+		}, base, nil, fleetinventory.Previous{}, false))
 		putTestTodo(s, &Todo{
 			ID: "t_old", Title: "Already exited worker", DirectionID: "lead1",
 			Supervision: &Supervision{Supervisor: "lead1"},
@@ -1647,7 +1646,9 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 		}{
 			{"default_false", func(_ *fakeHub, v *Settings) { v.AutopullReplenishIdleDirections = nil }, 0},
 			{"idle_false", func(_ *fakeHub, v *Settings) { v.AutopullIdleDirections = nil }, 0},
-			{"guided", func(_ *fakeHub, v *Settings) { v.OrchestrationPolicy = orchestrationGuided }, 0},
+			{"guided", func(_ *fakeHub, v *Settings) {
+				v.Permissions = savedtest.Guided(v.Permissions)
+			}, 0},
 			{"outcomes", func(_ *fakeHub, v *Settings) { v.AutoSupervisionMode = supervisionModeOutcomes }, 0},
 			{"standby", func(f *fakeHub, _ *Settings) { f.hello.Assistant.Standby = true }, 0},
 			{"all_four_on", func(_ *fakeHub, _ *Settings) {}, 1},
@@ -1702,7 +1703,7 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 		yes := true
 		setSettings(t, s2, func(v *Settings) {
 			v.MachineID, v.Main, v.Launcher, v.Leaders = "server", "main1", "claude", []string{"lead1"}
-			v.OrchestrationPolicy, v.AutoSupervisionMode = orchestrationAutonomous, supervisionModeAll
+			v.Permissions, v.AutoSupervisionMode = savedtest.Autonomous(v.Permissions), supervisionModeAll
 			v.AutopullIdleDirections, v.AutopullReplenishIdleDirections = &yes, &yes
 		})
 		s2.autopull.MarkReplenishTurn("server", "lead1", base)
@@ -1819,34 +1820,34 @@ func TestAutopullReplenishAndSelfCheckIntegration(t *testing.T) {
 		if r := s.Tool(ctx, ToolCall{Name: "notify_user", MachineID: "server", SessionID: "lead2", Arguments: json.RawMessage(`{"title":"Scan","body":"Done"}`)}); r.IsError || len(f.pushed()) != pushesBefore {
 			t.Fatalf("notify_user not suppressed: %+v", r)
 		}
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusBlocked}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusBlocked}})
 		if !s.autopullQuietTurnActive("server", "lead2") || !s.autopullReplenishTurnActive("server", "lead2") {
 			t.Fatal("StatusBlocked must preserve marks")
 		}
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone}})
 		if s.autopullReplenishTurnActive("server", "lead2") || !s.autopullQuietTurnActive("server", "lead2") {
 			t.Fatal("Done(!bg) must clear replenish and keep quiet during doneDelay")
 		}
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
 		if s.autopullQuietTurnActive("server", "lead2") {
 			t.Fatal("new turn during doneDelay must clear quietTurns")
 		}
 		s.autopull.MarkQuietTurn("server", "lead2", *now)
 		s.autopull.MarkReplenishTurn("server", "lead2", *now)
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1"}}}})
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking, WokeByTask: true}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1"}}}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusWorking, WokeByTask: true}})
 		if !s.autopullQuietTurnActive("server", "lead2") || !s.autopullReplenishTurnActive("server", "lead2") {
 			t.Fatal("WokeByTask must preserve background-held marks")
 		}
-		s.setSessions("server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusInterrupted}})
+		listRows(s, "server", []proto.Session{{SessionID: "lead2", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusInterrupted}})
 		if s.autopullQuietTurnActive("server", "lead2") || s.autopullReplenishTurnActive("server", "lead2") {
 			t.Fatal("StatusInterrupted must clear both marks")
 		}
 		s.autopull.MarkQuietTurn("server", "lead2", *now)
-		s.setSessions("server", []proto.Session{{SessionID: "main1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusIdle}})
+		listRows(s, "server", []proto.Session{{SessionID: "main1", MachineID: "server", Assistant: true, Agent: "claude", Status: proto.StatusIdle}})
 		if s.autopullQuietTurnActive("server", "lead2") {
 			t.Fatal("session disappear must prune marks")
 		}

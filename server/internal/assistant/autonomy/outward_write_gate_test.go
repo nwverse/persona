@@ -8,7 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy/taint"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -18,7 +18,7 @@ import (
 // the tool is called, while the same card without the declaration keeps the autonomous extension-write path.
 func TestHumanExternalWriteRequiresOwnerConfirmationUnderAutonomousPolicy(t *testing.T) {
 	caller := EvaluateCallerTrust(
-		NewCallerContext(settings.OrchestrationAutonomous, "srv", "main-1").
+		NewCallerContext(permissions.OrchestrationAutonomous, "srv", "main-1").
 			WithRoles(true, false, false, false),
 	)
 	if !caller.Allowed() {
@@ -239,4 +239,47 @@ func TestHumanSendProtectsInTurnToolMarkAndPreviousTurnEndedPreservesFreshViaMar
 			t.Fatal("one message noted three times was marked more than once")
 		}
 	})
+}
+
+// The gate and the write must agree: an outward write the gate lets through is one proto.AutonomousAllowed accepts, and
+// one it would refuse goes to the owner's card instead of ending with no card and nothing sent.
+func TestOutwardGateMatchesTheWrite(t *testing.T) {
+	caller := EvaluateCallerTrust(NewCallerContext("autonomous", "srv", "main-1").WithRoles(true, false, false, false))
+	full := proto.ApprovalMessagePreview{Channel: "exampleim_send", Operation: "send", TargetID: "oc_1", Body: "hello"}
+	with := func(edit func(*proto.ApprovalMessagePreview)) *proto.ApprovalMessagePreview {
+		p := full
+		edit(&p)
+		return &p
+	}
+	for name, tc := range map[string]struct {
+		preview *proto.ApprovalMessagePreview
+		edited  string
+		direct  bool
+	}{
+		"full preview":        {&full, "", true},
+		"no preview":          {nil, "", false},
+		"truncated preview":   {with(func(p *proto.ApprovalMessagePreview) { p.Truncated = true }), "", false},
+		"empty preview":       {with(func(p *proto.ApprovalMessagePreview) { p.Body = " " }), "", false},
+		"names everyone":      {with(func(p *proto.ApprovalMessagePreview) { p.Mentions = []string{"@All"} }), "", false},
+		"edit names everyone": {&full, `<at user_id="all">x</at>`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ID: "ix-parity", MachineID: "srv", SessionID: "main-1", Kind: proto.IxPermission, ToolName: "exampleim_send",
+				OutwardWrite: true, DecisionClass: proto.DecisionOutward, Summary: "Send", MessagePreview: tc.preview,
+				EditableText: tc.edited, ExpiresAt: time.Now().Add(time.Minute),
+			}
+			ix.EnforceMessagePreviewReviewFloor()
+			if got := proto.AutonomousAllowed(ix, AutonomousCardResolution(proto.IxPermission), time.Now()); got != tc.direct {
+				t.Fatalf("the write accepts an autonomous Allow = %v, want %v", got, tc.direct)
+			}
+			private := func() bool { return false }
+			if got := EvaluatePreparedCard(caller, ix, private, nil, approval.Operation{}); got.Allowed() != tc.direct {
+				t.Errorf("EvaluatePreparedCard = %v (%s), want %v", got.Allowed(), got.Reason(), tc.direct)
+			}
+			if got := EvaluateHubCard(caller, ix, false, private); got.Allowed() != tc.direct {
+				t.Errorf("EvaluateHubCard = %v (%s), want %v", got.Allowed(), got.Reason(), tc.direct)
+			}
+		})
+	}
 }

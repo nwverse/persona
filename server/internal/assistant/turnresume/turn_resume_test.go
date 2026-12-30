@@ -460,6 +460,13 @@ func (s *fakeTurnStore) TurnExecutionExists(_ context.Context, _, _, id string) 
 	_, ok := s.rows[id]
 	return ok, nil
 }
+func (s *fakeTurnStore) RecordFirstOwnerTurnInput(ctx context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
+	if err := s.RecordOwnerTurnInput(ctx, machine, session, id, epoch, hash, fp); err != nil {
+		return err
+	}
+	s.rows[id].FirstOwnerInput = true
+	return nil
+}
 func (s *fakeTurnStore) RecordOwnerTurnInput(_ context.Context, machine, session, id string, epoch int64, hash, fp []byte) error {
 	s.ownerCalls++
 	s.ownerGen++
@@ -516,6 +523,14 @@ func (s *fakeTurnStore) InterruptedTurns(ctx context.Context, started time.Time,
 	slices.SortFunc(rows, key)
 	return rows[:min(limit, len(rows))], err
 }
+func (s *fakeTurnStore) StartTurnHistoryWait(_ context.Context, t db.TurnExecution) error {
+	r := s.rows[t.ClientMsgID]
+	if r.HistoryWaitAt == nil && r.ClaimToken == t.ClaimToken && r.State == t.State && r.Attempt == t.Attempt {
+		now := time.Now()
+		r.HistoryWaitAt = &now
+	}
+	return nil
+}
 func (s *fakeTurnStore) HoldTurn(_ context.Context, t db.TurnExecution, reason string) (bool, error) {
 	r := s.rows[t.ClientMsgID]
 	if r.Reason == reason {
@@ -553,6 +568,7 @@ func claimRow(r *db.TurnExecution, token string) {
 		r.Reason = ""
 	}
 	r.Attempt++
+	r.HistoryWaitAt = nil
 	r.State, r.AutoResumeCount, r.ClaimToken = db.TurnResuming, 1, token
 }
 func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution) (bool, error) {
@@ -560,6 +576,7 @@ func (s *fakeTurnStore) ReopenRefusedTurn(_ context.Context, t db.TurnExecution)
 	if r.State != db.TurnResuming || r.ClaimToken != t.ClaimToken || r.Reason == db.TurnResumeLastTry {
 		return false, nil
 	}
+	r.HistoryWaitAt = nil
 	r.State, r.Reason, r.ClaimToken, r.UpdatedAt = db.TurnRecoverable, db.TurnResumeRefused, "", time.Now()
 	return true, nil
 }
@@ -636,7 +653,7 @@ func (h *fakeTurnHost) ReadOnlyPhysical(_ context.Context, _, method string, par
 		return json.Marshal(turnResumePage{Items: h.items})
 	case "session.item":
 		p, _ := params.(map[string]any)
-		id, _ := p["id"].(string)
+		id, _ := p["item_id"].(string)
 		if full, ok := h.fullItems[id]; ok {
 			return json.Marshal(full)
 		}

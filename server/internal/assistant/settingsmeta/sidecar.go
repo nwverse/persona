@@ -80,7 +80,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
-	add(account, basic, low, off, settings.HideDispatchedAgentsKey)
+	add(account, basic, low, on, settings.HideDispatchedAgentsKey)
 	add(account, basic, low, off, settings.MemoryTurnDisplayKey)
 	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
 	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
@@ -122,10 +122,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	assistant(advanced, medium, "int:0",
 		"supervision_batch_minutes", "relay_queue_alert_minutes",
 	)
-	assistant(advanced, high, "choice:sandbox", "readonly_mode")
-	add(account, advanced, high, "choice:default", settings.PermissionTierKey)
 	add(account, advanced, high, off, settings.LarkxGuestFullSessionUnrestrictedKey)
-	assistant(advanced, high, "choice:guided", "orchestration_policy")
 	add(account, advanced, medium, "empty:overrides", settings.CapabilityPinningKey)
 	add(account, advanced, low, "none", settings.CapabilityUsageKey)
 	assistant(advanced, medium, "int:2", "max_rework_rounds")

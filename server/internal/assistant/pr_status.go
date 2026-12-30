@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 )
@@ -104,20 +106,20 @@ func (g githubForge) PRStatus(ctx context.Context, repo string, number int) (sta
 }
 
 func (g githubForge) readPRStatus(ctx context.Context, repo string, number int, feedback *prFeedback) (stages.TodoPRStatus, error) {
-	got, fb, err := prfacts.ReadGitHubPRStatus(ctx, g.get, repo, number, feedback != nil)
+	got, fb, branch, err := prfacts.ReadTaskPR(ctx, g.get, repo, number, feedback != nil)
 	if err != nil {
 		return stages.TodoPRStatus{}, err
 	}
 	sr, ar, fc := got.SubmittedReview(), got.ActionableReview(), got.FailingCheck()
 	out := stages.TodoPRStatus{
 		Title: got.Title(), HeadOID: got.HeadOID(), BaseOID: got.BaseOID(),
-		State: got.State(), Draft: got.Draft(), Own: got.Own(),
+		Mergeable: got.Mergeable(), State: got.State(), Draft: got.Draft(), Own: got.Own(),
 		Review: got.Review(), ChangesRequestedAt: got.ChangesRequestedAt(), MergedAt: got.MergedAt(),
 		Checks: got.Checks(), Conflicts: got.Conflicts(),
 		TerminalAt: got.TerminalAt(), MergeProof: got.MergeProof(), CurrentHeadReviewed: got.CurrentHeadReviewed(),
 		SubmittedReview:  stages.PrSubmittedReview{ID: sr.ID(), SubmittedAt: sr.SubmittedAt(), State: sr.State()},
 		ActionableReview: stages.PrActionableReview{ID: ar.ID(), Author: ar.Author(), State: ar.State(), Body: ar.Body(), URL: ar.URL(), SubmittedAt: ar.SubmittedAt()},
-		FailingCheck:     stages.PrFailingCheck{ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
+		FailingCheck:     stages.PrFailingCheck{Branch: branch, ID: fc.ID(), Name: fc.Name(), Conclusion: fc.Conclusion(), URL: fc.URL(), Summary: fc.Summary(), Count: fc.Count(), Digest: fc.Digest()},
 	}
 	if feedback != nil && fb.PullPath() != "" {
 		res := prFeedback{
@@ -525,6 +527,8 @@ func (s *Service) applyPRStatus(ctx context.Context, t Todo, status stages.TodoP
 	}
 	t = current
 	claim := s.newPRStatusClaim(t, status, held)
+	// Save the forwarding plan with the observation, before Inbox can archive it.
+	claim.InboxCI = status.Own && status.Checks == "failure" && s.inboxTodoForwardOn(ctx)
 	settle := &in
 	if roleErr != nil {
 		settle = nil
@@ -617,7 +621,7 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	}
 	if !claim.ExternalOnly {
 		f := prFacts(t, status.URL)
-		if f == nil || !f.SameRuntimeFacts(status) || !s.stages().Follows(t.ID, status.URL) || excluded[normalizePRKey(status.URL)] {
+		if f == nil || !f.SameRuntimeFacts(status) || !f.FailureEpisodeAt.Equal(status.FailureEpisodeAt) || !s.stages().Follows(t.ID, status.URL) || excluded[normalizePRKey(status.URL)] {
 			if terminal {
 				return reconcileTerminalBlockers()
 			}
@@ -628,13 +632,24 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 	// status claim retries ingestion failures instead of losing the event.
 	parkedRoute := parkedPREvent(todoParking(t), status) && parkedPREvent(held, status) &&
 		todoParking(t).At.Equal(held.At)
-	if !parkedRoute && !claim.ExternalOnly {
+	if !claim.ExternalOnly && (!parkedRoute || status.Mergeable) {
 		if err := s.publishReviewConflict(ctx, t.ID, status); err != nil {
 			return err
 		}
 	}
 	inboxConflict := !parkedRoute && s.inboxTodoForwardOn(ctx) && inboxcontext.ReviewConflictPublishable(status.Own, status.State, status.Conflicts, status.HeadOID, status.BaseOID)
 	eventStatus := status
+	if prev := claim.Previous; !claim.ExternalOnly && prev != nil && prev.Own && prev.Checks == "failure" && (status.State != "open" || status.HeadOID != prev.HeadOID || status.Checks != "failure") {
+		if err := s.leaveInboxFailure(ctx, status); err != nil {
+			return err
+		}
+	}
+	if !claim.ExternalOnly && status.Own && status.State == "open" && status.HeadOID != "" && status.Checks == "failure" && inboxFilesCI(status.URL) {
+		if err := s.forwardInboxFailure(ctx, t, held, status, claim.Previous, claim.InboxCI || s.inboxTodoForwardOn(ctx)); err != nil {
+			return err
+		}
+		eventStatus.Checks = "" // The Inbox claim owns the handoff, including direct mode.
+	}
 	if inboxConflict {
 		eventStatus.Conflicts = false // Inbox owns this wake; retain the actual observed facts.
 	}
@@ -670,6 +685,11 @@ func (s *Service) applyPRStatusClaim(ctx context.Context, claim prStatusClaim) e
 				Key: prMergeSignalKeyFor(status.URL, concernGeneration(t))}))
 		}
 		wakeErr = errors.Join(wakeErr, s.enqueuePRStatusWake(ctx, g, fallback, covers...))
+	}
+	if eventStatus.Checks != status.Checks {
+		if err := s.tellNeedsUserCI(ctx, t, status, claim.Previous, func(g superviseSignal) error { wake(g); return wakeErr }); err != nil {
+			return err
+		}
 	}
 	if claim.ExternalOnly { // a PR the task only waits on: nothing goes to its Agent, the requested event wakes the park
 		_, err := s.applyExternalParkPRStatus(ctx, t, held, status, false, false, false, wake)
@@ -863,8 +883,35 @@ func otherPRStatus(ctx context.Context, h codeHost, url string) (stages.TodoPRSt
 		return stages.TodoPRStatus{}, fmt.Errorf("%s: %w", h.Name(), err)
 	}
 	return stages.TodoPRStatus{
-		State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
+		Mergeable: strings.EqualFold(st.Mergeable, "mergeable"), State: st.State, Title: st.Title, HeadOID: st.HeadSHA, Draft: st.Draft,
 		Own: st.ViewerIsAuthor != nil && *st.ViewerIsAuthor, Conflicts: strings.EqualFold(st.Mergeable, "conflicting"),
 		Review: cmp.Or(string(st.ReviewState), "pending"), Checks: cmp.Or(string(st.CIState), "none"), TerminalAt: st.TerminalAt, MergeProof: st.MergeProof,
 	}, nil
+}
+
+// A shared PR can have newer observations on another task.
+func (s *Service) stalePRWake(ctx context.Context, it *record.InboxItem) bool {
+	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
+		return false
+	}
+	url := normalizePRKey(it.Connector.URL)
+	matches := func(p stages.TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
+	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
+		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
+	})
+	if err != nil {
+		return false
+	}
+	var latest inboxcontext.LatestPR
+	for _, t := range tasks {
+		if p := t.PRStatus; p != nil && matches(*p) {
+			latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+		}
+		for _, p := range t.OtherPRs {
+			if matches(p) {
+				latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+			}
+		}
+	}
+	return latest.Stale(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt)
 }

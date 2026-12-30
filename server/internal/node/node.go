@@ -67,6 +67,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -1042,7 +1043,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 	n.state.beginLoad()
 	go func() {
 		ok := n.loadState(ctx)
-		n.noteVisitorProcesses() // of what the runtimes listed before
+		n.state.noteVisitorProcesses(n.runtimes.runsIn) // of what the runtimes listed before
 		if ok {
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -1053,7 +1054,7 @@ func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process)
 		n.resumeAdoptedFailures(ok)
 		if !ok && n.reloadState(ctx) {
 			n.persistAdoptedTasks(adopted)
-			n.noteVisitorProcesses()
+			n.state.noteVisitorProcesses(n.runtimes.runsIn)
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
 			go n.recoverTUIInputsAfterConfig(ctx)
@@ -2658,10 +2659,10 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			default:
 				return nil, fmt.Errorf("unknown guest kind %q", p.Guest.Kind)
 			}
-			if err := checkGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
+			if err := sessionassistant.CheckGuestToolsForKind(p.Guest.Kind, p.Guest.Tools); err != nil {
 				return nil, err
 			}
-			sctx = withGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
+			sctx = nodekit.WithGuestSpec(sctx, p.Guest.Tools, p.Guest.Kind, p.Guest.WebRead)
 		}
 		var round *roundResult
 		if p.SuperviseRound && p.SessionID != "" && p.NewSessionID == "" && p.Guest == nil {
@@ -3872,10 +3873,11 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 		var a struct {
 			Keep     []int    `json:"keep"`
 			Expected []string `json:"expected_queue"`
+			Revision string   `json:"expected_queue_revision"`
 		}
 		_ = json.Unmarshal(params, &a)
 		if n.isAssistantSession(p.SessionID) { // a Persona conversation's queue is claude's, over stream-json (#4342)
-			return n.assistantEditQueue(ctx, p.SessionID, a.Keep, a.Expected)
+			return n.assistantEditQueueRevision(ctx, p.SessionID, a.Keep, a.Expected, a.Revision)
 		}
 		queue, err := n.editQueue(ctx, p.SessionID, a.Keep, a.Expected)
 		return map[string]any{"queue": queue}, err
@@ -3884,7 +3886,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "session.queue.send_now": // #6088
 		send := n.sendQueuedNow
 		if n.isAssistantSession(p.SessionID) {
-			send = n.assistantSendNow // #4342
+			send = n.assistantSendNowRPC // #4342
 		}
 		if err := send(ctx, p.SessionID); err != nil {
 			n.reconcileNothingQueued(nil, "", 0, err)

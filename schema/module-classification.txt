@@ -292,6 +292,7 @@ go server/internal/assistant/dispatch/dispatchwaitwire core
 go server/internal/assistant/dispatchworkspace core
 go server/internal/assistant/dispatchworkspace/dispatchworkspaceadapt core
 go server/internal/assistant/donealert core
+go server/internal/assistant/donealert/donealerttest core
 go server/internal/assistant/duphints core
 go server/internal/assistant/durablehistory core
 go server/internal/assistant/entitylinks core
@@ -512,6 +513,7 @@ go server/internal/assistant/reconcile/relayrows core
 go server/internal/assistant/reconcile/relayrows/integration core
 go server/internal/assistant/relayfold core
 go server/internal/assistant/relayfold/integration core
+go server/internal/assistant/relayfold/quoteverify core
 go server/internal/assistant/relaypriority core
 go server/internal/assistant/relaypriority/integration core
 go server/internal/assistant/remoteimagehttp core
@@ -576,6 +578,7 @@ go server/internal/assistant/settings/integration core
 go server/internal/assistant/settings/migrate core
 go server/internal/assistant/settings/modelprose core
 go server/internal/assistant/settings/modulevalues core
+go server/internal/assistant/settings/permissions core
 go server/internal/assistant/settings/processpolicy core
 go server/internal/assistant/settings/prvalidation core
 go server/internal/assistant/settings/retired core
@@ -1211,6 +1214,7 @@ go server/internal/scriptcli core
 go server/internal/scriptnotify core
 go server/internal/secretkey core
 go server/internal/secretref core
+go server/internal/secretref/scrub core
 go server/internal/selfprofile core
 go server/internal/sessionhandoff core
 go server/internal/sessionhistory core
@@ -1303,6 +1307,7 @@ go server/scripts/pushrec core
 go server/scripts/transcribelive voice
 go server/internal/lark lark
 go server/internal/screen core
+go server/internal/screen/capture core
 go server/internal/protectedapps computer-use
 # --- Apple ------------------------------------------------------------------------------------------------------
 apple apple/AboutVersionAccessibilityHost core
@@ -1361,6 +1366,7 @@ apple apple/Packages/PersonaModuleAPI core
 apple apple/Packages/PersonaNavigationSchedules core
 apple apple/Packages/PersonaScreenCore screen-share
 apple apple/Packages/PersonaScreenKit screen-share
+apple apple/Packages/PersonaSettings core
 apple apple/Packages/PersonaSSH core
 apple apple/Packages/PersonaTerminalVT core
 apple apple/Packages/PersonaWire core

@@ -335,6 +335,11 @@ func recordObservationWithPolicy(s *State, st *store.State, hydrateEntry *entry.
 	if s == nil {
 		return res
 	}
+	// Daily, weekly and replay callers share this boundary. A summary or dispatch
+	// can be context, but cannot register a new occurrence of a personal rule.
+	if ev.Authority == entry.AuthAutomatedDispatch || ev.Source == entry.SrcMemory || strings.HasPrefix(ev.EvidenceRef, "memory/") {
+		return res
+	}
 	s.init()
 	pol = pol.Normalized()
 	ev.Text = strings.TrimSpace(ev.Text)
@@ -1760,6 +1765,26 @@ func applySupervisorConfirmation(r *LedgerRule, oldText string, oldUser bool, ol
 	}
 }
 
+func sameExecutorAllowlist(a, b []string) bool {
+	setA := make(map[string]struct{}, len(a))
+	setB := make(map[string]struct{}, len(b))
+	for _, role := range a {
+		setA[role] = struct{}{}
+	}
+	for _, role := range b {
+		setB[role] = struct{}{}
+	}
+	if len(setA) != len(setB) {
+		return false
+	}
+	for role := range setA {
+		if _, ok := setB[role]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func resolveMergeDrops(s *State, keep *LedgerRule, dropIDs []string, automatic, namedHard bool) []*LedgerRule {
 	seen := map[string]bool{}
 	var out []*LedgerRule
@@ -1805,10 +1830,16 @@ func (s *State) MergeRules(keepID string, dropIDs []string, mergedText, compactT
 	if automatic && isSupervisorOwned(keep) {
 		return nil
 	}
+	drops := resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard)
+	for _, d := range drops {
+		if !sameExecutorAllowlist(keep.Executors, d.Executors) {
+			return fmt.Errorf("merge: rules %s and %s have different who limits; set them to the same value with who first", keep.ID, d.ID)
+		}
+	}
 	mergedCount := 0
 	droppedSet := map[string]bool{}
 	var inheritedSuperseded []string
-	for _, d := range resolveMergeDrops(s, keep, dropIDs, automatic, opt.NamedHard) {
+	for _, d := range drops {
 		droppedSet[d.ID] = true
 		dropOldText, dropOldUser := d.Text, supervisorPriorUser(d)
 		dropOldStatus := d.Status

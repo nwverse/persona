@@ -67,6 +67,7 @@ const withAgent = async () => {
 beforeEach(() => {
   optInModules("health");
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   writeSidebarDerivedNav(false);
   setSidebarCollapsed(false);
   vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response("{}", { headers: { "Content-Type": "application/json" } }))));
@@ -111,7 +112,10 @@ describe("folding the whole sidebar", () => {
     const main = host.querySelector<HTMLAnchorElement>('a[aria-label="主对话"]')!;
     expect(main.closest("nav")).toBeNull();
     expect(main.compareDocumentPosition(host.querySelector("nav")!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(host.textContent).toBe(""); // icons only: no labels, no numbers
+    // icons only: no labels, no numbers (screen-reader-only names of icon buttons are not visible text)
+    const visible = host.cloneNode(true) as HTMLElement;
+    visible.querySelectorAll(".sr-only").forEach((node) => node.remove());
+    expect(visible.textContent).toBe("");
     // the rail's More lists them
     const more = host.querySelector<HTMLButtonElement>('nav button[aria-haspopup="menu"]')!;
     act(() => more.click());

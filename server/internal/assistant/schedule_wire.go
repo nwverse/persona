@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"net/http"
 	"time"
 
@@ -243,7 +244,7 @@ func (h scheduleHost) HealthWorkoutsDisabled() bool {
 
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run
-	return v.Schedules.ConclusionRelay(v.promptAutonomous())
+	return v.Schedules.ConclusionRelay(v.Permissions.SavedAutonomous())
 }
 func (h scheduleHost) MainBackgroundToNotifications(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx)
@@ -260,7 +261,7 @@ func (h scheduleHost) KeepConclusionLater(to, src, title, text, onceID string) (
 
 func (h scheduleHost) ScheduleLauncherFallback(ctx context.Context) bool {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes on every failed run
-	return v.Schedules.LauncherFallback(v.promptAutonomous())
+	return v.Schedules.LauncherFallback(v.Permissions.SavedAutonomous())
 }
 
 func (h scheduleHost) FallbackLaunchers(ctx context.Context, tier, machine string) []assistantwire.ModelBinding {
@@ -362,7 +363,7 @@ func (h scheduleHost) ValidateTaskSelections(ctx context.Context, machine string
 func (h scheduleHost) WorkEntry(k [2]string) (db.SessionWork, bool) { return h.s.workEntry(k) }
 
 func (scheduleHost) AgentState(sess proto.Session, seenAt time.Time) string {
-	return agentState(sess, seenAt)
+	return fleetstate.AgentState(sess, seenAt)
 }
 func (scheduleHost) NewGuestSessionID() string { return newGuestSessionID() }
 func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule.DelayedWait, sender, excludeID string, beforeAt, now time.Time) time.Time {
@@ -371,7 +372,7 @@ func (scheduleHost) NextFanoutSlot(actual map[string]time.Time, waits []schedule
 func (scheduleHost) SameTurn(c proto.Session, turnAt time.Time) bool { return sameTurn(c, turnAt) }
 func (scheduleHost) SendUnknown(err error) bool                      { return sendUnknown(err) }
 func (scheduleHost) StateWithBackground(host string, sess proto.Session) (string, bool) {
-	return stateWithBackground(host, sess)
+	return fleetstate.StateWithBackground(host, sess)
 }
 func (scheduleHost) WithTaskViewMemo(ctx context.Context) context.Context {
 	return withTaskViewMemo(ctx)
@@ -541,7 +542,7 @@ func (s *Service) settingsMachineID(ctx context.Context) string { return s.setti
 
 // defaultPermissionMode is the settings' permission mode for a new run.
 func (s *Service) defaultPermissionMode(ctx context.Context) string {
-	return s.settings(ctx).DefaultPermissionMode
+	return s.settings(ctx).Permissions.DefaultMode()
 }
 
 // transientTriageOn: the triage retries a turn that failed for a transient reason.

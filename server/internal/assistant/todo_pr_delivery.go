@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -45,6 +47,11 @@ func (s *Service) routePREvent(ctx context.Context, t Todo, ev prRoutedEvent, he
 	e, found, err := box.Lookup(ctx, key)
 	if err != nil {
 		return prRouteAnswer{}, err
+	}
+	if found && ev.Kind == prEventKindCIFailure && e.Transport().Kind() == todoruntime.Worker() {
+		// Only replay reconciles an in-flight transport. A duplicate observation
+		// must never make a second send while its receipt is uncertain.
+		return prRouteAnswer{}, nil
 	}
 	if !found {
 		d := prEventDelivery{Event: ev}
@@ -116,6 +123,12 @@ func (s *Service) dispatchPREvent(ctx context.Context, box todoruntime.Outbox, e
 			}
 		}
 	}
+	if valid && d.Event.Inbox && d.Event.Kind == prEventKindCIFailure {
+		valid, err = s.verifyInboxCI(ctx, box, d.Event, prFacts(t, d.Event.PRURL).FailureEpisodeAt)
+		if err != nil {
+			return prRouteAnswer{}, err
+		}
+	}
 	if !valid {
 		return prRouteAnswer{}, box.Discard(ctx, e)
 	}
@@ -185,7 +198,7 @@ func (s *Service) todoHasDeliveryAgent(t Todo, machine, session string) bool {
 func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, bool, error) {
 	ev := d.Event
 	t, ok := s.todoNow(ev.TodoID)
-	if !ok || !taskOpen(t) || ev.ParkAt.IsZero() && !s.prEventsRouteToAgentOn(ctx) {
+	if !ok || !taskOpen(t) || ev.ParkAt.IsZero() && !ev.Inbox && !s.prEventsRouteToAgentOn(ctx) {
 		return t, false, nil
 	}
 	if !ev.ParkAt.IsZero() {
@@ -201,7 +214,7 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	if delivers, err := s.stageDelivery(ctx, t.ID, ev.PRURL); !delivers {
 		return t, false, err
 	}
-	if !d.ParkAt.IsZero() {
+	if !d.ParkAt.IsZero() && ev.Kind != prEventKindCIFailure {
 		p := todoParking(t)
 		if p != nil && p.At.Equal(d.ParkAt) && externalParkPRURL(p) == triageNormalizePRURL(ev.PRURL) {
 			f := p.ExternalPR
@@ -234,7 +247,7 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	case prEventKindConflict:
 		return t, p.Conflicts, nil
 	case prEventKindCIFailure:
-		return t, p.Checks == "failure", nil
+		return t, p.Checks == "failure" && !p.FailureEpisodeAt.After(ev.CheckedAt), nil
 	case prEventKindReview:
 		return t, p.Review == "changes_requested", nil
 	}
@@ -251,7 +264,7 @@ func (s *Service) deliverPRFeedback(ctx context.Context, t Todo, ev prRoutedEven
 
 func (s *Service) queuePRFallback(ctx context.Context, t Todo, ev prRoutedEvent, answer prRouteAnswer) error {
 	if t.Supervision == nil {
-		return answer.cause
+		return s.relayUnsupervisedCI(ctx, t, ev, answer)
 	}
 	// Register the PR-channel announcement with the shared window so a concurrent Inbox parked fallback for the
 	// same head collapses onto this wake instead of raising a second supervision round (#34981). The durable wake
@@ -269,6 +282,32 @@ func (s *Service) queuePRFallback(ctx context.Context, t Todo, ev prRoutedEvent,
 		}
 	}
 	return s.enqueuePRStatusWake(ctx, g, []todoruntime.Key{answer.fallback})
+}
+
+// relayUnsupervisedCI tells the conversation an unsupervised task came from of a CI failure its Agent could not take, as
+// Inbox forwarding does. Without one the next replay tries the Agent again.
+func (s *Service) relayUnsupervisedCI(ctx context.Context, t Todo, ev prRoutedEvent, answer prRouteAnswer) error {
+	box, ok := s.todoOutbox()
+	if !ok || !ev.Inbox || ev.Kind != prEventKindCIFailure {
+		return answer.cause
+	}
+	e, found, err := box.Lookup(ctx, answer.fallback)
+	if err != nil || !found {
+		return err
+	}
+	machine, conv := s.resolveFallbackSupervisorConversation(ctx, t)
+	if machine == "" || conv == "" {
+		return errors.Join(answer.cause, box.Discard(ctx, e))
+	}
+	id := namedClientID("pr_event-fallback\n" + answer.fallback.Round())
+	if ok, why := s.relayFallbackNotice(ctx, t, machine, conv, id, ev.PRURL, answer.cause.Error(), formatPREventForAgent(t, ev)); !ok {
+		return errors.New(why)
+	}
+	next, won, err := box.Dispatch(ctx, e, todoruntime.NewTransport(todoruntime.Relay(), id, machine, conv))
+	if err != nil || !won {
+		return err
+	}
+	return box.Ack(ctx, next)
 }
 
 // enqueuePRStatusWake stores the exact existing supervisor wake as the next route of the same PR envelope.
@@ -370,4 +409,32 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 		return box.Discard(ctx, e)
 	}
 	return s.queuePRFallback(ctx, t, d.Event, answer)
+}
+
+func (s *Service) readInboxCI(ctx context.Context, match []string) (stages.TodoPRStatus, error) {
+	forge, ok := s.forge().(prStatusForge)
+	if !ok {
+		return stages.TodoPRStatus{}, errors.New("CI verification unavailable")
+	}
+	number, _ := strconv.Atoi(match[2])
+	return forge.PRStatus(ctx, match[1], number)
+}
+
+func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev prRoutedEvent, episode time.Time) (bool, error) {
+	match := ciPRURL.FindStringSubmatch(ev.PRURL)
+	if match == nil {
+		return true, nil
+	}
+	latest, err := s.readInboxCI(ctx, match)
+	if err != nil || latest.HeadOID != ev.HeadSHA {
+		return false, err
+	}
+	if latest.Checks == "success" && ev.ActivityKey != "" {
+		return false, box.ResolveActivity(ctx, ev.ActivityKey, ev.CheckedAt)
+	}
+	latest.FailureEpisodeAt = episode
+	if again := prfacts.CIFailureEpisode(ev.EventID); again.After(episode) {
+		latest.FailureEpisodeAt = again // another task saw the recovery before it
+	}
+	return latest.State == "open" && latest.Checks == "failure" && prFailureEvent(latest, ev.TodoID, false, nil).EventID == ev.EventID, nil
 }

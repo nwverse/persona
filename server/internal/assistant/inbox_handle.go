@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -120,7 +121,7 @@ func (s *Service) deliverPending(ctx context.Context) {
 // inboxProcessingSource tags hub-generated Inbox processing prompts and handling notes so unattended permission
 // checks recognize them as non-owner provenance while ProtectUserMessage keeps pasted blocks owner-authored.
 func inboxProcessingSource() *proto.MessageSource {
-	return &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"}
+	return inboxcontext.ProcessingSource()
 }
 
 func inboxProcessingPrompt(turn, text string) string {
@@ -357,7 +358,7 @@ func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
 				return true
 			}
 			_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
-			return errors.Is(err, errAgentStateUnknown) || (err == nil && backgroundRunning(c))
+			return errors.Is(err, errAgentStateUnknown) || (err == nil && todoruntime.BackgroundRunning(c))
 		})
 }
 

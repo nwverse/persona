@@ -420,7 +420,7 @@ func TestStyleInstructionsNeverInjected(t *testing.T) {
 	fd.add("server", "server")
 	nodes := &styleNodes{fleetDevs: fd}
 	s.devs = nodes
-	m, _ := s.fleetMachine("server")
+	m, _ := s.fleetMachineByID("server", false)
 	var list []proto.Session
 	for id := range rows {
 		if o, cwd := origins[id], m.AssistantCwd(); id != "gone" {
@@ -603,7 +603,7 @@ func TestGuidedSlimPreparesMainPolicyWithoutChangingAuthority(t *testing.T) {
 	full := mustSupervisionRole(t, supervisionrole.RoleMain())
 	for _, slim := range []bool{false, true, false} {
 		setSettings(t, s, func(v *Settings) {
-			v.OrchestrationPolicy = orchestrationGuided
+			v.Permissions = savedtest.Guided(v.Permissions)
 			v.Prompt.Turn(promptprofile.RuntimeSlimKey, slim)
 		})
 		if _, err := s.prepare(t.Context(), "server"); err != nil {
