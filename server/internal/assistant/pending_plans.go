@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -112,23 +113,17 @@ func (s *Service) supersededBy(ctx context.Context, p *TaskPlan, task PlanTask) 
 		return nil
 	}
 	t, ok, err := s.todo(ctx, id)
-	if err != nil || !ok || t.PlanID == p.ID || t.failedStart() {
+	if err != nil || !ok || t.PlanID == p.ID || t.FailedStart() {
 		return nil
 	}
-	if !t.closedForGood() && (s.todosConfig(ctx).AllowMultiAgentReuseOn() || !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+	if !t.ClosedForGood() && (s.todosConfig(ctx).AllowMultiAgentReuseOn() || !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
 		row, ok := s.nodeSession(a.MachineID, a.SessionID)
-		return ok && a.active() && a.StartError == "" && a.LinkedAt.After(p.CreatedAt) &&
+		return ok && a.Active() && a.StartError == "" && a.LinkedAt.After(p.CreatedAt) &&
 			(row.Status == proto.StatusWorking || row.State == proto.StateWorking || row.State == proto.StateNeedsYou)
 	})) {
 		return nil
 	}
 	return dispatchmatch.CoveredBy(s.makeOverlapMatch(ctx, 0, assistantwire.PlanOverlapCertaintyConfirmed, true, t).overlap, true)
-}
-
-func todoHasStartedAgent(todo Todo) bool {
-	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
-		return a.StartError == "" && a.SessionID != ""
-	})
 }
 
 func (s *Service) republishTodoPlan(ctx context.Context, todo Todo) {
@@ -150,7 +145,13 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 	cp := *p
 	copied := false
 	irreversible := p.State == planOpen && planOwnerStep(p.Tasks) == ownerStepIrreversible
-	s.todos.mu.RLock()
+	ids := make([]string, 0, len(p.Tasks))
+	for _, task := range p.Tasks {
+		if task.TodoID != "" {
+			ids = append(ids, task.TodoID)
+		}
+	}
+	recovered := s.todos.recoveredStarts(ids)
 	for i, task := range p.Tasks {
 		changed := false
 		if irreversible && task.Schedule != "" {
@@ -166,14 +167,10 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 			}
 		}
 		if task.TodoID != "" && (task.Error != "" || task.ErrorCode != "" || task.WorkspaceError != nil || task.Start != nil) {
-			if todo := s.todos.todos[task.TodoID]; todo != nil {
-				closedClean := todo.DoneAt != nil && !todo.failedStart()
-				openClean := todo.DoneAt == nil && todo.StartError == "" && (todoHasStartedAgent(*todo) || todo.Supervision.state(*todo) == reviewParked || todo.Supervision.state(*todo) == reviewNeedsUser)
-				if closedClean || openClean {
-					task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
-					task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
-					changed = true
-				}
+			if recovered[task.TodoID] {
+				task.Error, task.ErrorCode, task.ErrorArgs = "", "", nil
+				task.WorkspaceError, task.RetryWith, task.Start = nil, nil, nil
+				changed = true
 			}
 		}
 		if !changed {
@@ -185,7 +182,6 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 		}
 		cp.Tasks[i] = task
 	}
-	s.todos.mu.RUnlock()
 	s.populatePlanPrerequisites(ctx, &cp, &copied)
 	if space, known := s.conversationSpace(ctx, p.Conversation); known {
 		cp.Space = space
@@ -196,6 +192,12 @@ func (s *Service) planPresentation(ctx context.Context, p *TaskPlan, live bool) 
 		cp.Start = s.planStartPresentation(ctx, &cp)
 	}
 	return &cp
+}
+
+func (b *todoBook) recoveredStarts(ids []string) map[string]bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.RecoveredStarts(b.todos, ids)
 }
 
 // planStartPresentation keeps Start These Directly tied to a rule Start can actually remember. The start authorization

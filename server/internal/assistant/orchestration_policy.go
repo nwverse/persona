@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"sync"
@@ -430,18 +431,15 @@ func (s *Service) setOrchestrationPolicy(ctx context.Context, raw json.RawMessag
 	}), nil
 }
 
-func validMaxReworkRounds(n int) bool { return n >= 1 && n <= maxTotalReworkRounds }
-func effectiveMaxReworkRounds(n int) int {
-	return autonomy.EffectiveMaxReworkRounds(n, maxReworkRounds, maxTotalReworkRounds)
-}
+func validMaxReworkRounds(n int) bool { return n >= 1 && n <= todobook.MaxTotalReworkRounds }
 func maxReworkRoundsOf(v Settings) int {
-	return effectiveMaxReworkRounds(autonomy.ReworkRounds(v.Permissions.SavedPolicy(), v.MaxReworkRounds))
+	return todobook.EffectiveMaxReworkRounds(autonomy.ReworkRounds(v.Permissions.SavedPolicy(), v.MaxReworkRounds))
 }
 func (s *Service) maxReworkRounds(ctx context.Context) int { return maxReworkRoundsOf(s.settings(ctx)) }
 
 func (s *Service) setMaxReworkRounds(ctx context.Context, raw json.RawMessage) (*ownChange, error) {
 	before := s.maxReworkRounds(ctx)
-	next, unchanged, savedMsg, cardFn, err := autonomy.MaxReworkRoundsChange(raw, before, maxTotalReworkRounds, maxReworkRoundsKey, s.store() != nil)
+	next, unchanged, savedMsg, cardFn, err := autonomy.MaxReworkRoundsChange(raw, before, todobook.MaxTotalReworkRounds, maxReworkRoundsKey, s.store() != nil)
 	if err != nil || unchanged {
 		return &ownChange{summary: savedMsg}, err
 	}
@@ -531,6 +529,24 @@ func (s *Service) runtimeLeadEligible(ctx context.Context, id string) bool {
 	return seat.IsSpace() || seat.IsDirection() && s.validateSupervisorLead(ctx, id) == nil
 }
 
+func (b *todoBook) backlogCandidates(self, excludeTodoID, taskDir string, leaders []string, now time.Time) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.BacklogCandidates(b.todos, self, excludeTodoID, taskDir, leaders, now)
+}
+
+func (b *todoBook) busyTasks() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.BusyTasks(b.todos)
+}
+
+func (b *todoBook) patrolTasks() []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PatrolTasks(b.todos)
+}
+
 func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTodoID string) ([]Todo, int, int) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, 0, 0
@@ -545,18 +561,7 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		taskProject = strings.TrimSpace(d.Project)
 	}
 	leaders := s.settings(ctx).Leaders
-	s.todos.mu.RLock()
-	var candidates []Todo
-	for _, todo := range s.todos.todos {
-		if todo == nil || todo.ID == excludeTodoID || todo.DoneAt != nil || todo.Cancelled() || todo.isConcern() || todo.StartError != "" ||
-			(todo.SomedayUntil != nil && todo.SomedayUntil.After(now)) || todoHasActiveAgent(*todo) ||
-			(todo.Supervision != nil && (todo.Supervision.parking() != nil || todo.Supervision.State == reviewNeedsUser || todo.Supervision.Waits != nil)) ||
-			!todoMatchesSupervisorDirection(*todo, self, taskDir, leaders) {
-			continue
-		}
-		candidates = append(candidates, copyTodoLocked(todo))
-	}
-	s.todos.mu.RUnlock()
+	candidates := s.todos.backlogCandidates(self, excludeTodoID, taskDir, leaders, now)
 	var ready []Todo
 	for _, todo := range candidates {
 		if readiness, err := s.readTodoReadiness(ctx, todo, PlanTask{}, false); err == nil && readiness.ready() {
@@ -596,7 +601,7 @@ func (s *Service) supervisorBacklogHint(ctx context.Context, self, closedTodoID 
 }
 
 func (s *Service) supervisorBacklogHintOnWait(ctx context.Context, self, todoID, verdict string) string {
-	if !s.autonomousOrchestration(ctx) || strings.TrimSpace(self) == "" || (verdict != reviewParked && verdict != reviewNeedsUser) {
+	if !s.autonomousOrchestration(ctx) || strings.TrimSpace(self) == "" || (verdict != todobook.ReviewParked && verdict != todobook.ReviewNeedsUser) {
 		return ""
 	}
 	ready, active, capLimit := s.collectSupervisorBacklog(ctx, self, todoID)
@@ -617,13 +622,9 @@ func (s *Service) scheduledWorkQueueBlock(ctx context.Context, sessionID string)
 	}
 	_ = s.ensureTodosLoaded(ctx)
 	var active []autonomy.WorkQueueItem
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !directionIdle(todo) && todoHasActiveAgent(*todo) {
-			active = append(active, autonomy.NewWorkQueueItem(todo.ID, todo.Title, "", "", 48).WithTimestamp(todo.CreatedAt))
-		}
+	for _, t := range s.todos.busyTasks() {
+		active = append(active, autonomy.NewWorkQueueItem(t.ID, t.Title, "", "", 48).WithTimestamp(t.CreatedAt))
 	}
-	s.todos.mu.RUnlock()
 	autonomy.SortWorkQueueItems(active)
 	var queued []autonomy.WorkQueueItem
 	for _, p := range s.queueCandidatePlans(ctx) {
@@ -693,20 +694,12 @@ func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []str
 		name string
 	}
 	targets := map[string]target{}
-	var todos []Todo
-	s.todos.mu.RLock()
-	for _, todo := range s.todos.todos {
-		if todo != nil && todo.DoneAt == nil && !todo.Cancelled() && !todo.isConcern() && !isAskTodo(todo.ID) &&
-			strings.TrimSpace(todo.MergedInto) == "" && effectiveTodoItemType(*todo, false) != db.ItemTypePersonal {
-			todos = append(todos, *todo)
-		}
-	}
-	s.todos.mu.RUnlock()
+	todos := s.todos.patrolTasks()
 	candidates := make([]autonomy.PatrolCandidate, 0, len(todos))
 	for _, t := range todos {
 		ownerless := t.StartError == "" && (t.SomedayUntil == nil || !t.SomedayUntil.After(now)) && !todoHeld(t, cfg)
 		halfMoved, dirName := false, ""
-		if dir, sup := t.DirectionID, supervisorOf(t); dir != "" && dir != cfg.Main && slices.Contains(cfg.Leaders, dir) && sup != "" && sup != dir && !todoHasActiveAgent(t) {
+		if dir, sup := t.DirectionID, supervisorOf(t); dir != "" && dir != cfg.Main && slices.Contains(cfg.Leaders, dir) && sup != "" && sup != dir && !todobook.TodoHasActiveAgent(t) {
 			to, seen := targets[dir]
 			if !seen {
 				d, known, loaded := s.directions().Snapshot(ctx, dir)

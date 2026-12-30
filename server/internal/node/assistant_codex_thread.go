@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -63,7 +64,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if err := c.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managedLauncher, managedEnv, c.Call)
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, managedEnv, c.Call)
 	if err != nil {
 		return err
 	}
@@ -222,7 +223,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 			return nodekit.ErrVisitorMismatch
 		}
 		if st, ok := n.state.get(id); ok && st.SegmentOperation != "" && st.AwaitingFirstMessage {
-			return missingSegmentGeneration(ctx)
+			return nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
 		}
 		if link.ResumeHome != "" {
 			return errors.New("Codex returned a different thread on resume")
@@ -302,17 +303,12 @@ func (n *Node) checkCodexAssistantPick(ctx context.Context, id, mode, effort str
 		}
 		return nil
 	}
-	execution := p.Runs()
-	if mode != "" && (p.StartedWith().Guest || p.StartedWith().Visitor || p.Origin() == originInbox || execution.IsRouter() || (execution.IsMain || st.IsMain) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)) {
-		return nodeassistant.CodexPermissionUnavailable(ctx)
-	}
-	if err := p.Codex().CheckModelEffort(execution.Model, effort); err != nil {
-		return err
-	}
-	if mode == proto.ModeBypass || mode == proto.ModeDefault || mode == "" && effort != "" {
-		return p.Codex().SetAssistantPermission(ctx, mode, effort, execution.Model)
-	}
-	return nil
+	return p.PickCodex(ctx, mode, effort, func(execution modelswitch.Execution) bool { return n.codexMainBarred(ctx, execution, st, p) })
+}
+
+// codexMainBarred: the main conversation's write boundary leaves no permission mode to pick.
+func (n *Node) codexMainBarred(ctx context.Context, execution modelswitch.Execution, st sessionState, p *nodeassistant.Process) bool {
+	return (execution.IsMain || st.IsMain) && n.codexBoundaryApplies(ctx, p.StartedWith().WritePolicy)
 }
 
 // deliverCodex starts an idle thread or sends a follow-up to the active thread.
@@ -324,7 +320,7 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 	if err != nil {
 		return err
 	}
-	wireText := n.attachOriginalImageNotes(text, images)
+	wireText := n.attachSavedOriginalImageNotes(text, paths, images, !c.Process().StartedWith().Guest && !c.Process().StartedWith().Visitor)
 	inputRaw := nodeassistant.W123BuildCodexInput(live, wireText, skills, paths)
 	var input []map[string]any
 	if err := json.Unmarshal(inputRaw, &input); err != nil {

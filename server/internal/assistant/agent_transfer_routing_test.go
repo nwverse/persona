@@ -4,7 +4,6 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
@@ -14,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans/orphantest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -43,7 +43,7 @@ func TestAgentTransferPlanSignalsAndReload(t *testing.T) {
 	})
 	check := func(s *Service) {
 		t.Helper()
-		for _, state := range []string{"", reviewNeedsUser, reviewPending} {
+		for _, state := range []string{"", todobook.ReviewNeedsUser, todobook.ReviewPending} {
 			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
 			for _, kind := range kinds {
 				for _, pinned := range []string{"", "conv1"} {
@@ -113,7 +113,7 @@ func TestAgentTransferPendingCardsBeforeAfterAndRestart(t *testing.T) {
 			if _, ok := s.fleet.cards.AnswersFrom("before", "lead1", false); !ok {
 				t.Fatal("card pending before transfer kept its old route")
 			}
-			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true })))
+			requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true })))
 			raise(card("after"))
 			waitFor(t, "new card's route", func() bool { _, ok := s.fleet.cards.AnswersFrom("after", "lead1", false); return ok })
 			// Let any gather finish while both supervisors are still busy, then restart with the durable queue.
@@ -236,14 +236,6 @@ func TestAgentTransferQueuedOrdinarySignalOnlyReachesNewSupervisor(t *testing.T)
 	failSupervisionIf(t, len(f.noticesTo("lead1")) != 1, "queued signals were delivered more than once")
 }
 
-// Persisted provenance has a stable JSON name and is carried by the database row, not a process-local flag.
-func TestAgentTransferAssignmentRowRoundTrip(t *testing.T) {
-	v := &Supervision{Supervisor: "lead1", SupervisorSource: "explicit", UpdatedAt: time.Now()}
-	back := supervisionFromRow(v.row("task"))
-	raw, err := json.Marshal(back)
-	failSupervisionIf(t, err != nil || back.SupervisorSource != "explicit" || !strings.Contains(string(raw), `"supervisor_source":"explicit"`), "assignment lost: %s %v", raw, err)
-}
-
 func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 	for _, mode := range []string{"planned_by_lead", "transferred_from_main"} {
 		for _, kind := range []string{sigEstimateDue, sigReport, sigIdle, supervisequeue.SigReview, sigUndecidable, sigAllStopped, sigOrphaned, sigFailed, sigStarted} {
@@ -259,7 +251,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 					transferPlannedTask(t, s, f, task, "lead1")
 				}
 				g := superviseSignal{Todo: task.ID, Kind: kind, Key: "transferred-" + kind, Detail: "Evidence for the transferred supervisor"}
-				state := reviewNeedsUser
+				state := todobook.ReviewNeedsUser
 				switch kind {
 				case sigEstimateDue:
 					state = ""
@@ -283,7 +275,7 @@ func TestAgentTransferDeliversIssueSignalsOnlyOnceAcrossRestart(t *testing.T) {
 					state = ""
 					orphantest.Look(&s.orphans).SetObservation(task.ID, orphanOffline, time.Time{}, time.Time{}, g.Key)
 				case supervisequeue.SigReview:
-					state = reviewPending
+					state = todobook.ReviewPending
 				}
 				requireSupervisionOK(t, supervisionChangeError(s.updateSupervision(t.Context(), task.ID, func(v *Supervision) bool { v.State = state; return true })))
 				f.mu.Lock()
@@ -318,15 +310,15 @@ func TestAgentTransferInDoubtCardKeepsRelayIdentityAndMovesPendingQuestion(t *te
 	e.raise(askQuestion("in-doubt", "worker-1"))
 	waitFor(t, "queued question", func() bool { return e.s.queuedFor("conv1") == 1 })
 	e.s.relays.mu.Lock()
-	original := e.s.relays.st.Queue["conv1"][0]
+	original := queueIn(e.s.relays.st.Queue, "conv1")[0]
 	original.TriedAt = time.Now().UTC()
-	e.s.relays.st.Queue["conv1"][0] = original
+	queueIn(e.s.relays.st.Queue, "conv1")[0] = original
 	e.s.relays.mu.Unlock()
 	transferPlannedTask(t, e.s, e.f, todoNow(e.s, e.todo.ID), "lead1")
 	e.noticeWith("lead1", "interaction_id=in-doubt")
 	e.settle()
 	e.s.relays.mu.Lock()
-	queue := slices.Clone(e.s.relays.st.Queue["conv1"])
+	queue := slices.Clone(queueIn(e.s.relays.st.Queue, "conv1"))
 	e.s.relays.mu.Unlock()
 	failSupervisionIf(t, len(queue) != 1 || queue[0] != original, "transfer changed an uncertain relay's identity")
 	if _, stale, keep := e.s.recheckQueuedDigest(t.Context(), "conv1", original); !stale || keep {

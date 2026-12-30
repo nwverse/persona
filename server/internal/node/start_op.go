@@ -346,7 +346,7 @@ func (n *Node) settleSessionStart(ctx context.Context, method string, p *session
 	}
 	// A Persona-managed provider whose secrets this computer has not fetched yet: fetched before anything runs it
 	// (managed.go; the manager refuses one out of this computer's scope).
-	if name := managedUser(method, p.Launcher, ""); name != "" {
+	if name := nodekit.ManagedUser(method, p.Launcher, ""); name != "" {
 		if err := n.ensureManaged(ctx, name); err != nil {
 			return nil, release, err
 		}
@@ -955,7 +955,7 @@ func (n *Node) reviewOwner() *Node {
 }
 
 func (n *Node) askCodexReview(ctx context.Context, ix proto.Interaction) proto.Resolution {
-	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.keeper() != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
+	res, ok, err := nodeassistant.AskResumableWith(ctx, ix, n.handsOn != nil, time.Until(ix.ExpiresAt), nodeclient.ResumeRetry, time.Now,
 		func(ctx context.Context, ix proto.Interaction) (proto.Resolution, bool, error) {
 			if owner := n.reviewOwner(); owner != nil {
 				return owner.askOnce(ctx, ix)

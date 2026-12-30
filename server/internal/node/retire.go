@@ -392,9 +392,7 @@ func (n *Node) verifyRetireActivityGuardLocked(ctx context.Context, id string, g
 		} else if guard.ExpectedRev > 0 {
 			return false, refusal(notRetirable, "session activity version could not be verified", nil)
 		} else {
-			n.mu.Lock()
-			lastRev := n.lastRevs[id]
-			n.mu.Unlock()
+			lastRev := n.inventory.Rev(id)
 			if lastRev != guard.ExpectedRev {
 				return false, refusal(notRetirable, "session activity version changed", nil)
 			}
@@ -919,7 +917,7 @@ func (n *Node) transcriptMeta(p string) (start, cwd, title string, ok bool) {
 }
 
 func (n *Node) claudePinsOtherProfile(launcher, profile string) bool {
-	m, hasManaged := n.managedLauncher(launcher)
+	m, hasManaged := n.managed.Launcher(launcher)
 	managedDir, hasDir := "", false
 	if hasManaged {
 		managedDir, hasDir = providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]

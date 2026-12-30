@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { startupMatcher } from "./startup-keys";
 import startup from "./startup-namespaces.json";
+import early from "./early-namespaces.json";
 import modelIdMessages from "./locales/en/lib-model-id.json";
 import emptyResponseMessages from "./locales/en/chat-empty-response.json";
 import hubSettingsMessages from "./locales/en/settings-hubsettings.json";
@@ -362,8 +363,11 @@ describe("startupMatcher", () => {
       expect(configured(`conversation-menu.${key}`), key).toBe(false);
     }
 
-    for (const key of ["start_cause_", "handoff_wake_"]) {
-      expect(configured(`assistant-tasks.${key}`), key).toBe(true);
+    // a hand-off's card and why a task did not start (#50622): with the card, ahead of the rest of the words
+    const withCard = startupMatcher(early);
+    for (const key of ["handoff_wake_active", "handoff_gone", "handoff_closed", "start_cause_offline", "start_failed", "start_failed_short", "start_failed_details"]) {
+      expect(configured(`assistant-tasks.${key}`), key).toBe(false);
+      expect(withCard(`assistant-tasks.${key}`), key).toBe(true);
     }
     for (const key of ["plan_start", "plan_waiting", "today_title", "workspace", "perm_inherited", "dispatch_reason_first", "review_title", "calendar_added", "reminder_added", "on_iphone"]) {
       expect(configured(`assistant-tasks.${key}`), key).toBe(false);
@@ -375,6 +379,16 @@ describe("startupMatcher", () => {
     expect(startup).not.toContain("chat-delegate.review_group_");
     expect(configured("chat-delegate.review_group_same")).toBe(false);
     expect(configured("chat-delegate.review_group_mixed")).toBe(false);
+  });
+
+  it("keeps immediate Escape feedback ready and leaves settings and popover copy to their chunks", () => {
+    const configured = startupMatcher(startup);
+    expect(configured("chat-chatview.escape_again")).toBe(true);
+    for (const key of ["settings-shortcutsettings.escape", "settings-shortcutsettings.escape_hint",
+      "sidebar.nav_history_hint_back_to", "sidebar.nav_history_hint_forward_to",
+      "lib-connection.detail_online", "lib-connection.detail_no_network", "lib-connection.detail_restarting"]) {
+      expect(configured(key), key).toBe(false);
+    }
   });
 
   it("keeps settings-labs copy off the first screen", () => {

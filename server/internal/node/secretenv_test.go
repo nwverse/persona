@@ -29,7 +29,7 @@ const handoffTestValue = "synthetic-handoff-value-5b1e9d"
 func handoffTestNode() *Node {
 	n := launchKeyTestNode()
 	n.secrets = newSecretStage()
-	n.keeperState = newAssistantKeeper() // resident: only such a node takes hand-offs
+	residentOf(n) // resident: only such a node takes hand-offs
 	return n
 }
 
@@ -306,9 +306,8 @@ func TestSecretStartCommand(t *testing.T) {
 func withListedLaunchers(t *testing.T, list []proto.Launcher, scripts map[string]string) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.list, launcherCache.scripts = list, scripts
-	launcherCache.Unlock()
+	tkSetDiscoveryList(list)
+	tkSetDiscoveryScripts(scripts)
 }
 
 // A launcher script on PATH and a function or alias of the login shell take a hand-off too (#20563, owner decision
@@ -392,7 +391,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 	if caps := (&Node{}).capabilities(); slices.Contains(caps, nodeproto.SecretEnv) || !slices.Contains(caps, nodeproto.SecretRun) {
 		t.Fatalf("one connection's node: %v", caps)
 	}
-	if caps := (&Node{keeperState: newAssistantKeeper()}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
+	if caps := (&Node{handsOn: newResidentShare().kept}).capabilities(); !slices.Contains(caps, nodeproto.SecretEnv) {
 		t.Fatalf("a resident node: %v", caps)
 	}
 }
@@ -400,7 +399,7 @@ func TestSecretEnvOnlyFromAResidentNode(t *testing.T) {
 // A node that serves one connection takes no hand-off: it would forget what it hides with that connection.
 func TestSecretStageNeedsAResidentNode(t *testing.T) {
 	n := handoffTestNode()
-	n.keeperState = nil
+	n.handsOn = nil
 	if _, err := n.secretStageCall(json.RawMessage(`{"check":true}`)); err == nil || !strings.Contains(err.Error(), "resident") {
 		t.Fatalf("one connection's node: %v", err)
 	}

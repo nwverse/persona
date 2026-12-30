@@ -28,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
@@ -327,7 +328,7 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			return nil, planInvalid{err}
 		}
 		if strings.TrimSpace(task.Cwd) == "" && !task.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *task) && !task.scratchWorkspace() && !task.spaceWorkspace() {
-			return nil, planInvalid{errors.New("title, prompt and cwd are required")}
+			return nil, planInvalid{errors.New("title, prompt and cwd are required (or set workspace: \"scratch\")")}
 		}
 		if p.Tasks[i].Machine != "" {
 			if err := s.resolveTaskWorkspace(ctx, &p.Tasks[i]); err != nil {
@@ -808,7 +809,7 @@ func (s *Service) failPlanSupervision(ctx context.Context, todo Todo, t *PlanTas
 // if the scope changed between accepting the card and preparing dispatch.
 func (s *Service) supervisePlanTask(ctx context.Context, id, supervisor string, t *PlanTask) error {
 	_, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		if v.assigned() {
+		if v.Assigned() {
 			supervisor = v.Supervisor // a transfer that won before this write stays authoritative
 		} else if s.supervisionRoleOf(ctx, supervisor).IsLeader() || s.liveSideSupervisor(ctx, supervisor) {
 			v.SupervisorSource = "plan"
@@ -878,7 +879,7 @@ func (s *Service) reusableTodo(ctx context.Context, conversation, id string, tak
 	if err != nil {
 		return nil, err
 	}
-	if t.closedForGood() {
+	if t.ClosedForGood() {
 		return nil, taskapp.NotReusable(id, "it is already done")
 	}
 	if err := s.heldByStart(ctx, t, taking); err != nil {
@@ -905,12 +906,12 @@ func (s *Service) heldByStart(ctx context.Context, t Todo, taking bool) error {
 		reusing, inFlight = s.tasks.starts.TakeoverStatus(t.ID)
 		inFlight = inFlight || s.rolePipelines.StartingFor(t.ID)
 	}
-	idle := t.Origin != "" && !todoHasActiveAgent(t)
+	idle := t.Origin != "" && !todobook.TodoHasActiveAgent(t)
 	var why string
 	if p, i, err := s.currentPlanAssignment(ctx, t); err == nil {
 		pt, r := p.Tasks[i], cmp.Or(p.Tasks[i].Start, &StartRemedy{})
 		why = startfailure.PlanRefusal(inFlight, pt.RequestGate != "" || s.planRequestGate(pt) != "", idle && pt.startAttempt != nil, idle && pt.reconnectQueued(),
-			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.failedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries)
+			t.Supervision != nil && r.State == remedying && (!r.Until.IsZero() || t.FailedStart()), pt.Queue != nil, r.Attempt, startRemedyRetries)
 	} else if idle && !errors.Is(err, errTaskNotInPlan) {
 		return err
 	}
@@ -1004,7 +1005,7 @@ func (s *Service) claimTodoTakeover(id string) (taskapp.StartClaim, error) {
 func activeAgentLinks(agents []TodoAgent) taskapp.AgentLinks {
 	var links taskapp.AgentLinks
 	for _, a := range agents {
-		if a.active() {
+		if a.Active() {
 			links = append(links, taskapp.NewAgentLink(a.MachineID, a.SessionID, a.LinkedAt, a.Cwd))
 		}
 	}
@@ -1013,7 +1014,7 @@ func activeAgentLinks(agents []TodoAgent) taskapp.AgentLinks {
 
 func (t PlanTask) hasOtherAgent(todo Todo) bool {
 	return slices.ContainsFunc(todo.Agents, func(a TodoAgent) bool {
-		return a.active() && !t.stopped.Contains(a.MachineID, a.SessionID, a.LinkedAt)
+		return a.Active() && !t.stopped.Contains(a.MachineID, a.SessionID, a.LinkedAt)
 	})
 }
 
@@ -1081,7 +1082,7 @@ func (s *Service) takeTodoForTask(ctx context.Context, planID, conversation stri
 		}
 	} else if err := s.releaseStoppedAgents(ctx, id, stopped); err != nil {
 		return Todo{}, taskapp.StartClaim{}, err
-	} else if cur, ok := s.todoNow(id); ok && cur.failedStart() {
+	} else if cur, ok := s.todoNow(id); ok && cur.FailedStart() {
 		// A failed start taken up through todo_id is open again, its error cleared, as a Retry reopens it: the new
 		// agent works on it, and it is not counted closed meanwhile (#10365). Another assistant sharing the store
 		// that reopened it first is starting it again itself: not a second agent.
@@ -1115,7 +1116,7 @@ func (s *Service) stopContinuedAgent(ctx context.Context, a TodoAgent, sess prot
 func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]TodoAgent, error) {
 	var stopped []TodoAgent
 	for _, a := range todo.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
 		other := s.ActiveTodoOf(a.MachineID, a.SessionID)
@@ -1145,7 +1146,7 @@ func (s *Service) stopContinuedTaskAgents(ctx context.Context, todo Todo) ([]Tod
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
 		if err := taskapp.StopContinuedTaskAgent(ctx, todo.ID, a.MachineID, a.SessionID,
-			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.state(todo) == reviewTimedOut,
+			taskapp.AgyCompanionIDRe.MatchString(a.SessionID), todo.Supervision != nil && todo.Supervision.StateOf(todo) == reviewTimedOut,
 			sess, hasSess, liveRow, isStopped, listed, listErr,
 			s.sessionUnresolvedApproval,
 			func() error {
@@ -1420,7 +1421,7 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 		}
 		return
 	}
-	restoreStage := t.Queue != nil && !t.roleInitial && t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx)
+	restoreStage := t.ReuseTodo == "" && t.RolePipeline != nil && t.RolePipeline.Enabled && s.rolePipelineOn(ctx) && (t.Queue != nil || !t.roleInitial)
 	if startsWithPersonalAgent(t) || restoreStage {
 		todo, ok := s.todoNow(t.TodoID)
 		if !ok {
@@ -1439,11 +1440,15 @@ func (s *Service) runPlanTaskStart(planID, conversation string, i int, t PlanTas
 			}
 			return
 		}
-		msg := s.roleStageMessage(ctx, todo, p, p.Current)
-		if restoreStage && !startsWithPersonalAgent(t) {
-			msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+		if retry && p.Current == 0 && (t.Launcher != "" || t.Tier == "") {
+			t.rolePrompt, t.roleInitial = rolepipeline.StageMessage(p, 0, string(s.lang(ctx)), t.Title, t.Prompt), true
+		} else if !t.roleInitial || p.Current != 0 {
+			msg := s.roleStageMessage(ctx, todo, p, p.Current)
+			if restoreStage && !startsWithPersonalAgent(t) {
+				msg = rolepipeline.StageMessage(p, p.Current, string(s.lang(ctx)), t.Title, t.Prompt)
+			}
+			s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
 		}
-		s.prepareRolePlanStart(ctx, &t, p.Stages[p.Current], msg)
 	}
 	if t.Due == "" && t.DueSource == "" && t.TodoID != "" {
 		if todo, ok := s.todoNow(t.TodoID); ok && todoDueString(todo) == "" && supervisorOf(todo) != "" {
@@ -1993,7 +1998,7 @@ func pickDedicatedWorkspaceTodo(ctx context.Context, s *Service, todos []Todo, m
 			wsDir, ok := p.Tasks[idx].dedicatedWorkspaceDir()
 			return s.effectiveBoardMachine(p.Tasks[idx].Machine), wsDir, ok
 		},
-		func(t Todo) bool { return t.DoneAt == nil || t.failedStart() },
+		func(t Todo) bool { return t.DoneAt == nil || t.FailedStart() },
 		func(t Todo) time.Time { return t.UpdatedAt },
 		func(visit func(int, *TaskPlan, int)) error {
 			reads := s.planReads()
@@ -2055,12 +2060,12 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 	if cur.Origin == "" {
 		return nil, false, errTaskNotRetryable
 	}
-	if !with.failedAt.IsZero() && (cur.DoneAt == nil || !cur.DoneAt.Equal(with.failedAt) || !cur.failedStart()) {
+	if !with.failedAt.IsZero() && (cur.DoneAt == nil || !cur.DoneAt.Equal(with.failedAt) || !cur.FailedStart()) {
 		view, err := s.todoView(ctx, todoID)
 		return view, false, err
 	}
 	if cur.DoneAt == nil {
-		if with.answer == "" && with.launcher == "" && with.model == "" && !todoHasActiveAgent(cur) {
+		if with.answer == "" && with.launcher == "" && with.model == "" && !todobook.TodoHasActiveAgent(cur) {
 			if p, i, err := s.currentPlanAssignment(ctx, cur); err == nil {
 				pt := p.Tasks[i]
 				if pt.reconnectQueued() {
@@ -2095,7 +2100,7 @@ func (s *Service) retryTaskStart(ctx context.Context, todoID string, with retryW
 		view, err := s.continueTask(ctx, cur)
 		return view, false, err
 	}
-	failed := cur.failedStart() && !s.todoSuperseded(cur)
+	failed := cur.FailedStart() && !s.todoSuperseded(cur)
 	var st taskapp.StartClaim
 	busy := s.tasks.starts.TaskStartOnWay(todoID)
 	if failed {
@@ -2401,7 +2406,7 @@ func (s *Service) reconcileBeforeManualRetry(ctx context.Context, planID string,
 	}
 
 	for _, a := range cur.Agents {
-		if !a.active() {
+		if !a.Active() {
 			continue
 		}
 		if _, presence, serr := s.sessionState(ctx, a.MachineID, a.SessionID); presence == sessionPresenceUnknown {
@@ -2459,7 +2464,7 @@ var continueHold = 30 * time.Second
 // one is on its way, or before the agent took it up, answer the todo as it is, as does a task with no agent cut off.
 // The agent's machine offline is refused.
 func (s *Service) continueTask(ctx context.Context, cur Todo) (json.RawMessage, error) {
-	if cur.Supervision != nil && cur.Supervision.state(cur) == reviewTimedOut {
+	if cur.Supervision != nil && cur.Supervision.StateOf(cur) == reviewTimedOut {
 		return s.continueTimedOut(ctx, cur)
 	}
 	cut := cutAgent(s.taskAgents(ctx, cur))

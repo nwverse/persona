@@ -704,7 +704,7 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	if s, ok := h.store.(extension.Store); ok {
 		store = s
 	}
-	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
+	reg := extension.NewRegistry(ps.root, store, hubSealer{h}, h.build.Number, storage.ReconnectOption(h.opts.ManagerID), extension.WithInitialInstallEnabled(extension.InstallEnabled(h.store, db.ModulesSettingKey, h.isModuleAlias, modapi.WithImpliedOff)))
 	for _, p := range ps.reg.List() { // hub.json's
 		_ = reg.AddHubJSON(p.Manifest, p.Legacy, p.Record.Enabled)
 	}
@@ -742,12 +742,13 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	// Current and retired app-drawn IDs stay reserved; the hub separately gives its own packs precedence.
 	reg.Reserve("looks", extension.BuiltinLooks...)
 	reg.Reserve("looks", extension.RetiredLookIDs...)
-	// The hub's own assistant tool names are reserved under mcp_tools; the registry also refuses every family of
-	// them (extension/mcp_tools.go), so an extension cannot declare ask_more beside ask_user or kb_newthing beside
-	// kb_search.
-	reg.Reserve("mcp_tools", prompts.ToolNames()...)
-	// Reserved mcp_tools names stay host-managed offers; the same generic claim also lets a verified successor take
-	// what it is declared for. The composition supplies the declarations and source rule.
+	// Reserve the claimed host catalog even when an offer has no prompt file.
+	reg.Reserve(mcpToolsPoint, prompts.ToolNames()...)
+	if policy := h.opts.ClaimedModule; policy != nil && h.opts.HostTools != nil {
+		for _, tool := range h.opts.HostTools(string(policy.Contract().ID)) {
+			reg.Reserve(mcpToolsPoint, string(tool.ID))
+		}
+	}
 	reg.HostClaim, reg.MayRemove = h.successorRule().HostClaim(h.hostManagedToolName), syncsucc.RemovalGate(h.store)
 	// No agent_sources id is reserved: the hub has no personal agents source of its own (extension_agents.go).
 	h.addModulePrograms(reg)             // computer, browser and iPhone control (builtin_program_registry.go)

@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/secretref"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -776,20 +777,26 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		return out, err, true
 	case "session.watch":
 		defer n.enterRuntimeForeground(h)()
-		attempt := n.runtimes.watch(h, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
+		attempt, ok := n.hubWatches().Watch(h.serial, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
+		if !ok {
+			return nil, sessionexec.ErrStaleGeneration, true
+		}
 		params := map[string]any{"session_id": p.SessionID, "since_seq": p.SinceSeq}
 		if p.History != "" {
 			params["history"] = p.History
 		}
 		_, err := call("session.watch", params)
 		if err != nil {
-			n.runtimes.watchFailed(h, p.SessionID, attempt.token)
+			attempt.Failed()
 		}
 		return okResult(err), err, true
 	case "session.unwatch":
 		defer n.enterRuntimeForeground(h)()
-		n.runtimes.unwatch(p.SessionID)
-		if n.runtimes.clearLive(p.SessionID) {
+		book := n.hubWatches()
+		if !book.Unwatch(p.SessionID) {
+			return nil, sessionexec.ErrStaleGeneration, true
+		}
+		if book.EndLive(p.SessionID) {
 			n.pushLive(p.SessionID, nil)
 		}
 		_, err := call("session.unwatch", map[string]any{"session_id": p.SessionID})
@@ -1012,7 +1019,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 			var after echoAfter
 			if opts.ClientMsgID != "" {
-				after = echoAfter{seq: n.runtimes.lastPushed(p.SessionID), in: echoInRuntime}
+				after = echoAfter{seq: n.hubWatches().Cursor(p.SessionID), in: echoInRuntime}
 				if n.runtimeTranscript(p.SessionID) != "" { // its items are the transcript's: its copy comes after its end
 					after = n.echoBase(p.SessionID)
 				}
@@ -1477,7 +1484,7 @@ func isRPCError(err error) bool { return runtimeextras.IsRPCError(err) }
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
 	if h != nil {
-		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, nodekit.RedactSecrets)
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, secretref.MaskFreeText)
 	}
 }
 

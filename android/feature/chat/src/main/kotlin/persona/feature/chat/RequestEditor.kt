@@ -19,6 +19,7 @@ import persona.core.contracts.api.*
 import persona.core.designsystem.PersonaTheme
 import persona.core.domain.sort.canAnswerInteraction
 import persona.core.domain.sort.fromSide
+import persona.core.domain.sort.named
 import persona.core.domain.answer.*
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -132,21 +133,24 @@ fun RequestEditor(
     onAnswer: (AnswerAction, AnswerDraft, Boolean) -> Unit,
 ) {
     val context = LocalContext.current.applicationContext
-    // A side session's own card in its parent's chat (#7944) follows that side's capabilities and title.
+    // A side session's own card in its parent's chat (#7944) follows that side's capabilities and title; a bot's keeps its own title.
     val side = LocalChatChildren.current?.sides?.takeIf { request.fromSide }?.firstOrNull { it.key == request.sessionKey }
     val requestBlock = resolveRequestApprovalBlockedReason(request, blockedReason)
     val stoppedWork = requestBlock != null && request.isManagerWorkCard
-    val shown = if (!request.foldedUnder.isNullOrBlank() && request.sessionTitle.isNullOrBlank())
-        request.copy(sessionTitle = side?.displayTitle
+    val card = request.named(side)
+    val shown = if (!request.foldedUnder.isNullOrBlank() && (request.sessionTitle.isNullOrBlank() || card.bot != null))
+        request.copy(sessionTitle = (if (card.bot != null) card.sessionTitle else side?.displayTitle)
             ?: stringResource(if (request.fromSide) R.string.chat_side_session_untitled else R.string.chat_subagent_untitled)) else request
     val services = remember(context) { EntryPointAccessors.fromApplication(context, RequestEditorServices::class.java) }
     val store = remember(services) { services.requestDrafts() }
     val local by store.storage.collectAsStateWithLifecycle()
     val version by store.version.collectAsStateWithLifecycle()
     val storageScope = local?.scope
-    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607).
+    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607), and so does another
+    // name of the chat that asks or of its bot, which is no part of what is asked (RequestDraftJournal).
     val draftRequest = remember(request) {
-        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null)
+        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null,
+            sessionTitle = null, bot = null)
     }
     var transient by remember(storageScope, draftRequest) { mutableStateOf(AnswerDraft()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle

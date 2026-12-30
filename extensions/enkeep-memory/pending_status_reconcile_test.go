@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,45 +76,126 @@ func TestOverviewPendingSummaryUsesEffectiveLiveDeltaState(t *testing.T) {
 	old := dispEntry("entry-live-wrong", "2026-12-01")
 	old.Status = entry.Candidate
 	a, st := newDispositionApp(t, map[string]*entry.Entry{old.ID: old})
-	if _, _, err := st.LiveDelta().Append(store.LiveDeltaEvent{
-		Kind: store.LiveDeltaMarkWrong, At: "2026-12-30T12:00:00Z", Day: "2026-12-30",
-		TargetIDs: []string{old.ID}, EvidenceIDs: []string{old.ID}, MarkedBy: "user", Reason: "synthetic wrong",
-	}); err != nil {
-		t.Fatal(err)
+	appendDelta := func(ev store.LiveDeltaEvent) {
+		t.Helper()
+		if _, _, err := st.LiveDelta().Append(ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	markWrong := func(id string) {
+		appendDelta(store.LiveDeltaEvent{
+			Kind: store.LiveDeltaMarkWrong, At: "2026-12-30T12:04:00Z", Day: "2026-12-30",
+			TargetIDs: []string{id}, EvidenceIDs: []string{id}, MarkedBy: "user", Reason: "synthetic wrong",
+		})
+	}
+	markWrong(old.ID)
+	observe := func(e *entry.Entry, at string) {
+		t.Helper()
+		appendDelta(store.LiveDeltaEvent{
+			Kind: store.LiveDeltaFastObserve, At: at, Day: "2026-12-30",
+			Entry: e, FastHot: true,
+		})
 	}
 	fresh := dispEntry("entry-live-fresh", "2026-12-02")
 	fresh.Status = entry.Candidate
-	if _, _, err := st.LiveDelta().Append(store.LiveDeltaEvent{
-		Kind: store.LiveDeltaFastObserve, At: "2026-12-30T12:01:00Z", Day: "2026-12-30",
-		Entry: fresh, FastHot: true,
-	}); err != nil {
-		t.Fatal(err)
+	observe(fresh, "2026-12-30T12:01:00Z")
+
+	overviewLine := func() string {
+		t.Helper()
+		var b strings.Builder
+		a.writeV05OverviewStatus(&b)
+		for _, part := range strings.Split(b.String(), "\n") {
+			if strings.HasPrefix(part, "Pending corrections:") {
+				return part
+			}
+		}
+		t.Fatalf("pending status line missing")
+		return ""
 	}
-	var b strings.Builder
-	a.writeV05OverviewStatus(&b)
-	line := ""
-	for _, part := range strings.Split(b.String(), "\n") {
-		if strings.HasPrefix(part, "Pending corrections:") {
-			line = part
+	listIDs := func() []string {
+		t.Helper()
+		raw, err := a.correctionListTool(json.RawMessage(`{"state":"pending","limit":50}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var listed struct {
+			Items []struct {
+				CorrectionID string `json:"correction_id"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(raw), &listed); err != nil {
+			t.Fatal(err)
+		}
+		ids := make([]string, 0, len(listed.Items))
+		for _, item := range listed.Items {
+			ids = append(ids, item.CorrectionID)
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	standingIDs := func() []string {
+		t.Helper()
+		res, _, err := a.memoryPage(memsrc.Params{Contribution: memorySourceID, Limit: 500, AsOfDay: "2026-12-30"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ids []string
+		for _, e := range res.Entries {
+			if e.Standing && strings.HasPrefix(e.Text, "[当场纠正]") { // i18n-ignore
+				ids = append(ids, e.ID)
+			}
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	overviewIDs := func() []string {
+		t.Helper()
+		a.memCacheMu.RLock()
+		defer a.memCacheMu.RUnlock()
+		var ids []string
+		for _, c := range a.memCache.exitCands {
+			if c.Pending {
+				ids = append(ids, c.ID)
+			}
+		}
+		slices.Sort(ids)
+		return ids
+	}
+	assertIDs := func(label string, got, want []string) {
+		t.Helper()
+		if !slices.Equal(got, want) {
+			t.Fatalf("%s pending IDs=%v, want %v", label, got, want)
 		}
 	}
-	if !strings.Contains(line, "total=1 sent=1 blocked=0") {
-		t.Fatalf("pending status line=%q full=%s", line, b.String())
+
+	if line := overviewLine(); !strings.Contains(line, "total=1 sent=1 blocked=0") {
+		t.Fatalf("initial pending status line=%q", line)
 	}
-	raw, err := a.correctionListTool(json.RawMessage(`{"state":"pending","limit":50}`))
-	if err != nil {
-		t.Fatal(err)
+	want := []string{fresh.ID}
+	assertIDs("list", listIDs(), want)
+	assertIDs("standing", standingIDs(), want)
+	assertIDs("overview", overviewIDs(), want)
+
+	staleEff := a.effectiveState(st.S)
+	later := dispEntry("entry-live-later", "2026-12-03")
+	later.Status = entry.Candidate
+	observe(later, "2026-12-30T12:02:30Z")
+	cands, _ := a.exitTracesOnEffective(staleEff)
+	var staleIDs []string
+	for _, c := range cands {
+		if c.Pending {
+			staleIDs = append(staleIDs, c.ID)
+		}
 	}
-	var listed struct {
-		Total int `json:"total"`
-		Items []struct {
-			CorrectionID string `json:"correction_id"`
-		} `json:"items"`
+	slices.Sort(staleIDs)
+	assertIDs("already-effective state", staleIDs, want)
+
+	markWrong(fresh.ID)
+	markWrong(later.ID)
+	if line := overviewLine(); !strings.Contains(line, "total=0 sent=0 blocked=0") {
+		t.Fatalf("after mark-wrong pending status line=%q", line)
 	}
-	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
-		t.Fatal(err)
-	}
-	if listed.Total != 1 || len(listed.Items) != 1 || listed.Items[0].CorrectionID != fresh.ID {
-		t.Fatalf("list total=%d items=%+v, overview must describe only %s", listed.Total, listed.Items, fresh.ID)
-	}
+	assertIDs("list after mark-wrong", listIDs(), nil)
+	assertIDs("standing after mark-wrong", standingIDs(), nil)
+	assertIDs("overview after mark-wrong", overviewIDs(), nil)
 }

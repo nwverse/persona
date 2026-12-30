@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -138,7 +139,7 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 // ownerAnswerLink finds the task link represented by c, including a listed companion/alias row.
 func ownerAnswerLink(t Todo, c proto.Session) (TodoAgent, bool) {
 	return agentdelivery.SelectDecisionLink(t.Agents, c, func(a TodoAgent) (string, string, time.Time, bool, bool) {
-		return a.MachineID, a.SessionID, a.LinkedAt, a.active(), a.DismissedAt != nil
+		return a.MachineID, a.SessionID, a.LinkedAt, a.Active(), a.DismissedAt != nil
 	}, sessionNamesID)
 }
 
@@ -159,7 +160,7 @@ func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text str
 	_, _, replyDigest := taskapp.DecisionReplyImagesFromContext(ctx)
 	return agentdelivery.PrepareUnlistedDecision(t.Agents,
 		func(a TodoAgent) (string, string, bool) {
-			return a.MachineID, a.SessionID, a.active() && agentdelivery.IsAGYDecisionAddress(a.SessionID)
+			return a.MachineID, a.SessionID, a.Active() && agentdelivery.IsAGYDecisionAddress(a.SessionID)
 		},
 		func(a TodoAgent, addr proto.Session) context.Context { return s.withDecisionLink(ctx, t.ID, addr, a) },
 		func(sid string) string {
@@ -169,7 +170,7 @@ func (s *Service) rememberUnlistedDecision(ctx context.Context, t Todo, text str
 
 func (s *Service) otherRunningOwnerAnswerAgent(ctx context.Context, t Todo, c proto.Session) *TodoAgent {
 	idx, ok := agentdelivery.OtherRunningAgent(t.Agents, c,
-		func(a TodoAgent) (string, string, bool) { return a.MachineID, a.SessionID, !a.active() },
+		func(a TodoAgent) (string, string, bool) { return a.MachineID, a.SessionID, !a.Active() },
 		sessionNamesID, func(mid, sid string) (proto.Session, bool) {
 			row, _, ok := s.resolveTaskSession(ctx, mid, sid)
 			return row, ok
@@ -217,11 +218,13 @@ func (s *Service) verifyOwnerAnswerRelinkLocked(ctx context.Context, todoID stri
 }
 func (s *Service) verifyDecisionEntityOwned(ctx context.Context, todoID string, c proto.Session, entity string, wantLinkedAt time.Time, temp ...time.Time) bool {
 	addrs := agentdelivery.DecisionEntityAddresses(s.decisionRecipientSessions(ctx, c.MachineID), c.MachineID, c.SessionID, entity, c.Aliases()...)
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	cur := s.todos.todos[todoID]
-	return cur != nil && agentdelivery.VerifyDecisionEntityOwned(c.MachineID, c.SessionID, addrs, wantLinkedAt, cur.DoneAt == nil, cur.Agents,
-		func(v func(bool, []TodoAgent) bool) { s.visitOtherTodosLocked(todoID, v) }, todoLinkMeta, temp...)
+	return s.todos.decisionEntityOwned(todoID, c.MachineID, c.SessionID, addrs, wantLinkedAt, temp...)
+}
+
+func (b *todoBook) decisionEntityOwned(todoID, machine, session string, addresses []string, wantLinkedAt time.Time, temp ...time.Time) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.DecisionEntityOwned(b.todos, todoID, machine, session, addresses, wantLinkedAt, temp...)
 }
 func (s *Service) visitOtherTodosLocked(skip string, visit func(bool, []TodoAgent) bool) {
 	for oid, other := range s.todos.todos {
@@ -246,7 +249,7 @@ func (s *Service) preflightUnlistedRefusal(ctx context.Context, t Todo, a *accep
 	pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
 	link, linked := ownerAnswerLink(t, pinned)
 	am, ok := s.device(ctx, pinned.MachineID)
-	if err != nil || !found || !linked || link.SessionID != r.ProbeSession || !link.active() || !r.MatchesLink(link.LinkedAt) ||
+	if err != nil || !found || !linked || link.SessionID != r.ProbeSession || !link.Active() || !r.MatchesLink(link.LinkedAt) ||
 		!ok || !am.Reachable || s.otherRunningOwnerAnswerAgent(ctx, t, pinned) != nil {
 		return false, err
 	}

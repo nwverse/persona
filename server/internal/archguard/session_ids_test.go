@@ -254,6 +254,7 @@ func nonTestGoFilesIn(dir string) ([]string, error) {
 // start (the hub's guard, hubSessionGuards; the manager's own: KeepStart and Starting, larkxdm/visitor_starts.go). An id
 // made anywhere else fails until it is listed; one listed that makes none any more fails too.
 var nodeIDMints = map[string]string{
+	"claudeCLI.openEmpty": "a cleared session's fresh Claude Code session: session.clear (the hub: carry)",
 	// A session's id.
 	"claudeStart.Start": "a terminal agent's session started under the node's id when none is given: session.start and session.start.work " +
 		"(the hub asks agents.start_params; the manager's own: KeepStart), panes.agent (the hub: carry), a side chat's start (session.fork: " +
@@ -268,8 +269,7 @@ var nodeIDMints = map[string]string{
 	"orcaBridgeLocal.StartID":  "an Orca chat's session for a start that names no usable id: session.start in that engine (agents.start_params; KeepStart)",
 	"Node.forkWith": "a branch or side chat of a Claude Code session: session.fork (the hub: carry, which asks agents.forks and reports the " +
 		"start's end), assistant.aside when the manager gave no id (the manager's own: KeepStart)",
-	"Node.forkRuntime":           "a branch of a runtime's Claude conversation: session.fork (carry)",
-	"Node.restartClearedSession": "a cleared session's fresh Claude Code session: session.clear (the hub: carry)",
+	"Node.forkRuntime": "a branch of a runtime's Claude conversation: session.fork (carry)",
 	"claudeCLI.startLeg": "the other engine's session a switch to it starts: the message carrying out a switch that waits (session.send " +
 		"with apply_switch: the hub's carrying, an owner's start under way until it is refused or for ownerStartingFor; the manager's " +
 		"agent_switch sends switch_now, which the node refuses for the other engine). The session it makes names the one it came from " +
@@ -288,7 +288,7 @@ var nodeIDMints = map[string]string{
 	"Node.runtimeAsk":              "a runtime's question's key",
 	"Node.sendCodexDesktop":        "a message's client id",
 	"Node.sourceClaudeSettingsFor": "a settings file's name",
-	"Node.spawnClaudeWithOS":       "an interactive bridge launch that owns stdin inputs, not a session",
+	"Node.startClaude":             "an interactive bridge launch that owns stdin inputs, not a session",
 	"RuntimeHost.runOrcaBridge":    "an Orca bridge connection's instance",
 	"channelStartBook.call":        "a channel start's lease",
 	"Node.sendCodexInput":          "a queued message's client id",
