@@ -412,6 +412,7 @@ func (b *Bridge) refresh(ctx context.Context) {
 	}
 	b.mu.Unlock()
 	b.noteRows(rows)
+	b.keepOwn()
 	if raw, err := json.Marshal(rows); err == nil && string(raw) != b.pushed {
 		// unlisted_transcripts: none. The bridge lists the chats Orca closed itself (orcaClosedRow), so none of their
 		// Claude transcripts is left to the node as an ordinary session, which a Resume would open in a terminal.

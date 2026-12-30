@@ -409,7 +409,14 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 	b.told.chats = now
 	b.told.mu.Unlock()
 	for home, bot := range now {
-		if before[home].State == proto.OrcaBotStateWorking && bot.State != proto.OrcaBotStateWorking {
+		closed := before[home].State != proto.OrcaBotStateUnknown && bot.State == proto.OrcaBotStateUnknown
+		if closed { // a new Home Chat may have taken its place: it has no turn yet, so it is among the tabs alone
+			b.mu.Lock()
+			b.tabsAt = time.Time{}
+			b.mu.Unlock()
+			b.refreshNow()
+		}
+		if closed || before[home].State == proto.OrcaBotStateWorking && bot.State != proto.OrcaBotStateWorking {
 			b.bots.mu.Lock()
 			b.bots.at = time.Time{}
 			b.bots.mu.Unlock()

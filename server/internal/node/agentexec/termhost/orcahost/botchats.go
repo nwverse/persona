@@ -82,7 +82,7 @@ func (s *BotChats) Handle(ctx context.Context, method string, raw json.RawMessag
 		if err != nil {
 			return nil, botChatError(err)
 		}
-		return b.showChat(ctx, req.BotID, req.ChatID, chat)
+		return b.showChat(ctx, req.ChatID, chat)
 	case "agentbot.chat.start":
 		if req.OperationID == "" || len(req.OperationID) > 200 {
 			return nil, agentBotRPCError("invalid", "invalid bot chat request")
@@ -91,7 +91,7 @@ func (s *BotChats) Handle(ctx context.Context, method string, raw json.RawMessag
 		if err != nil {
 			return nil, err
 		}
-		return b.showChat(ctx, req.BotID, chat, chat)
+		return b.showChat(ctx, chat, chat)
 	}
 	return nil, agentBotRPCError("invalid", "unsupported bot method")
 }
@@ -283,14 +283,20 @@ func (b *Bridge) sessions() map[string]string {
 	return out
 }
 
-// showChat is the answer for chat, a chat of bot's that Orca has just opened as the Orca session orca: it is listed at once,
+// showChat is the answer for chat, a chat of a bot's that Orca has just opened as the Orca session orca: it is listed at once,
 // not at the bridge's next looks at the tabs and the bots, as an open chat of the bot's own, so that it does not first
 // fold under the Home Chat like a run.
-func (b *Bridge) showChat(ctx context.Context, bot, chat, orca proto.OrcaRef) (*proto.OrcaBotChatOpened, error) {
+func (b *Bridge) showChat(ctx context.Context, chat, orca proto.OrcaRef) (*proto.OrcaBotChatOpened, error) {
 	ctx, cancel := context.WithTimeout(ctx, botChatListed)
 	defer cancel()
+	b.bots.mu.Lock()
+	if b.bots.own == nil {
+		b.bots.own = map[string]time.Time{}
+	}
+	b.bots.own[string(orca)] = b.now()
+	b.bots.mu.Unlock()
 	for {
-		session, owned := b.listsBotChat(bot, string(orca))
+		session, owned := b.listsBotChat(string(orca))
 		if session != "" && owned {
 			return &proto.OrcaBotChatOpened{ChatID: chat, SessionID: wireids.SessionID(session)}, nil
 		}
@@ -306,9 +312,9 @@ func (b *Bridge) showChat(ctx context.Context, bot, chat, orca proto.OrcaRef) (*
 	}
 }
 
-// listsBotChat is the session the open chat orca is listed under, "" while it is not, and whether it is known for one of
-// bot's own chats. What is missing is read at the next refresh.
-func (b *Bridge) listsBotChat(bot proto.OrcaRef, orca string) (session string, owned bool) {
+// listsBotChat is the session the open chat orca is listed under, "" while it is not, and whether it is kept apart as one
+// of a bot's own chats, which waits for the bots to be read once. What is missing is read at the next refresh.
+func (b *Bridge) listsBotChat(orca string) (session string, owned bool) {
 	b.mu.Lock()
 	for persona, listed := range b.orcaOf {
 		if listed == orca && !b.closed[persona] {
@@ -321,7 +327,7 @@ func (b *Bridge) listsBotChat(bot proto.OrcaRef, orca string) (session string, o
 	b.mu.Unlock()
 	b.bots.mu.Lock()
 	defer b.bots.mu.Unlock()
-	owned = b.bots.meta.botIDFor(orca) == bot && b.bots.homes != nil && b.bots.homes.keep[session]
+	owned = b.bots.homes != nil && b.bots.homes.keep[session]
 	if session != "" && !owned {
 		b.bots.at = time.Time{}
 	}

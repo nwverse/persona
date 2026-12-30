@@ -239,9 +239,40 @@ func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMe
 		if bots == nil {
 			bots = new(orcaBridgeState) // it has no bridge, and says so
 		}
-		return bots.chats.Handle(ctx, method, raw, orcaClient(), bots.running(), n.publishedSessions)
+		got, err := bots.chats.Handle(ctx, method, raw, orcaClient(), bots.running(), n.publishedSessions)
+		if opened, ok := got.(*proto.OrcaBotChatOpened); ok && err == nil {
+			n.showOwnChat(ctx, opened.SessionID.String())
+		}
+		return got, err
 	}
 	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
+}
+
+// orcaChatShown is how long showOwnChat waits.
+const orcaChatShown = 3 * time.Second
+
+// showOwnChat waits until the list sent to the hub has session as a row of its own: it is answered with next, and an app
+// that goes there finds it, neither unknown nor folded under the bot's Home Chat as a run.
+func (n *Node) showOwnChat(ctx context.Context, session string) {
+	ctx, cancel := context.WithTimeout(ctx, orcaChatShown)
+	defer cancel()
+	for {
+		select {
+		case <-n.notifySessionsSoon():
+		case <-ctx.Done():
+			return
+		}
+		for s := range n.publishedSessions {
+			if s.SessionID == session && s.ParentAgentID() == "" {
+				return
+			}
+		}
+		select {
+		case <-time.After(50 * time.Millisecond):
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // publishedSessions are the sessions the node last listed to its hub.

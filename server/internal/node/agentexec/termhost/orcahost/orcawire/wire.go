@@ -174,6 +174,8 @@ type BotQuestion struct {
 	Key     string     `json:"key"` // the item and its question's event
 	Bot     string     `json:"bot"`
 	Attempt int        `json:"attempt,omitempty"`
+	Card    string     `json:"card,omitempty"`    // the id of the card it has on the phone, the same when it is asked for again
+	Session string     `json:"session,omitempty"` // the Persona session that card is on
 	Done    bool       `json:"done,omitempty"`
 	Reached bool       `json:"reached,omitempty"` // settled as the bot has the owner's answer, not handed back or expired
 	Failed  string     `json:"failed,omitempty"`
