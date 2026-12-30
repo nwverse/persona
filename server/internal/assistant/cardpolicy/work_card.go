@@ -213,17 +213,21 @@ var ruleUserWorkHeaders = []string{
 	"assistant-agents_work.header_model",
 }
 
-// RuleUserWorkCard reports whether ix is a manager-raised rule work card that only the user can unblock
-// (wake cap reached, usage limit after automatic continues or without a reset time, invalid-argument stop,
-// model fallback unavailable, or non-transient model error). When hasWork is true, work is the card's matching
-// SessionWork entry and decides authoritatively (excluding closeout statement cards). Without a matching work
-// entry, localized rule headers identify the card.
+// RuleUserWorkCard reports whether ix is a manager-raised rule work card that only the user can unblock:
+// wake cap reached, usage limit (no reset time without automatic resume, or still hit after maxLimitContinues
+// automatic continues), invalid-argument stop, model fallback unavailable, or non-transient model error.
+//
+// When hasWork is true, work is the card's matching SessionWork entry (same interaction ID) and decides
+// authoritatively, excluding closeout statement cards (Closeout != nil) and link-attached auth cards
+// (Link != nil; authorization-link cards with external login URLs go straight to the owner via
+// OwnerAuthLinkQuestion rather than parking on the ladder). Without a matching SessionWork entry, localized
+// rule headers (header_wakes, header_limit, header_model) identify the card, while header_auth is excluded.
 func RuleUserWorkCard(ix proto.Interaction, hasWork bool, work proto.WorkState) bool {
 	if !MayBeRuleUserWorkCard(ix) {
 		return false
 	}
 	if hasWork {
-		return work.By == "rule" && work.On == proto.WaitUser && work.Closeout == nil
+		return work.By == "rule" && work.On == proto.WaitUser && work.Closeout == nil && work.Link == nil
 	}
 	header := strings.TrimSpace(ix.Questions[0].Header)
 	if header == "" {
@@ -240,6 +244,8 @@ func RuleUserWorkCard(ix proto.Interaction, hasWork bool, work proto.WorkState) 
 }
 
 // RuleUserWorkCardFor checks RuleUserWorkCard using lookup for ix's machine and canonical machine fallback.
+// Only a SessionWork entry whose interactionID matches ix.ID decides via work state; missing or mismatched
+// entries fall back to localized rule headers.
 func RuleUserWorkCardFor(ix proto.Interaction, canonicalMachine string, lookup func(machine, session string) (interactionID string, work proto.WorkState, ok bool)) bool {
 	if !MayBeRuleUserWorkCard(ix) {
 		return false

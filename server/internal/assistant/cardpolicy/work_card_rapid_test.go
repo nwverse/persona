@@ -66,6 +66,9 @@ func TestRapidRuleUserWorkCardClassification(t *testing.T) {
 		if rapid.Bool().Draw(t, "hasCloseout") {
 			work.Closeout = &proto.Closeout{Status: proto.CloseoutBlocked, Unblock: "user"}
 		}
+		if rapid.Bool().Draw(t, "hasLink") {
+			work.Link = &proto.WorkLink{URL: "https://example.com/auth/login"}
+		}
 
 		got := cardpolicy.RuleUserWorkCard(ix, hasWork, work)
 		mayBe := cardpolicy.MayBeRuleUserWorkCard(ix)
@@ -82,7 +85,7 @@ func TestRapidRuleUserWorkCardClassification(t *testing.T) {
 		case !eligible:
 			want = false
 		case hasWork:
-			want = work.By == "rule" && work.On == proto.WaitUser && work.Closeout == nil
+			want = work.By == "rule" && work.On == proto.WaitUser && work.Closeout == nil && work.Link == nil
 		default:
 			want = slices.Contains(ruleHeaders, strings.TrimSpace(header))
 		}

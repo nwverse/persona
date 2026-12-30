@@ -188,6 +188,7 @@ func TestRuleUserWorkCard(t *testing.T) {
 		{name: "work entry model error zh", ix: workIx(i18n.T(i18n.ZhHans, "assistant-agents_work.header_model")), hasWork: true, work: ruleWork, want: true},
 		{name: "work entry closeout excluded", ix: workIx(""), hasWork: true, work: closeoutWork, want: false},
 		{name: "work entry closeout with model header still excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_model")), hasWork: true, work: closeoutWork, want: false},
+		{name: "work entry link excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_auth")), hasWork: true, work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, By: "rule", Link: &proto.WorkLink{URL: "https://example.com/auth/login"}}, want: false},
 		{name: "work entry non-wait-user excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), hasWork: true, work: proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, By: "rule"}, want: false},
 		{name: "work entry model excluded", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), hasWork: true, work: modelWork, want: false},
 		{name: "no work header_wakes en", ix: workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes")), want: true},
@@ -215,6 +216,21 @@ func TestRuleUserWorkCard(t *testing.T) {
 		return "", proto.WorkState{}, false
 	}) {
 		t.Fatal("RuleUserWorkCardFor did not resolve canonical machine entry")
+	}
+	// Mismatched interactionID must not use the newer session entry; it falls back to localized headers.
+	staleWakes := workIx(i18n.T(i18n.En, "assistant-agents_work.header_wakes"))
+	staleWakes.MachineID, staleWakes.SessionID = "mac", "s1"
+	if !RuleUserWorkCardFor(staleWakes, "mac", func(string, string) (string, proto.WorkState, bool) {
+		return "other_card", closeoutWork, true
+	}) {
+		t.Fatal("RuleUserWorkCardFor should fall back to localized rule header when work entry ID does not match")
+	}
+	stalePlain := workIx("")
+	stalePlain.MachineID, stalePlain.SessionID = "mac", "s1"
+	if RuleUserWorkCardFor(stalePlain, "mac", func(string, string) (string, proto.WorkState, bool) {
+		return "other_card", ruleWork, true
+	}) {
+		t.Fatal("RuleUserWorkCardFor must not treat a mismatched work entry as authoritative")
 	}
 	if AsksForInput(workIx(""), func(string) bool { return true }) {
 		t.Fatal("statement work card with canned options should not ask for input")

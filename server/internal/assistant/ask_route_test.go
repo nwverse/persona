@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/archive"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
@@ -1074,10 +1075,10 @@ func TestAgentSupervisedPlanStaysInAppWithoutOwnerPush(t *testing.T) {
 // With leaders configured, a quiet task of the main conversation's still has its card go to the main conversation
 // first; past its time the card stays there, reminded: a quiet task's card is never pushed unless the main
 // conversation escalates it.
-func TestQuietTaskAskIsNotPushedOnTimeout(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
+func addQuietTask(t *testing.T, e *routeEnv, sid string) Todo {
+	t.Helper()
 	ctx := context.Background()
-	w := proto.Session{SessionID: "worker-3", MachineID: "mac", Title: "整理材料", Cwd: "/code/doc", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}
+	w := proto.Session{SessionID: sid, MachineID: "mac", Title: "整理材料", Cwd: "/code/doc", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}
 	list := append(append([]proto.Session(nil), e.agents...), w)
 	e.sessions("mac", list...)
 	e.f.setSessions("mac", list...)
@@ -1087,9 +1088,14 @@ func TestQuietTaskAskIsNotPushedOnTimeout(t *testing.T) {
 	}
 	e.s.superviseTodo(ctx, quiet.ID, "conv1", nil, 0)
 	mustDo(t, e.s.linkTodoAgent(ctx, quiet.ID, "mac", w.SessionID, w.Title, w.Cwd, "claude"))
+	return quiet
+}
+
+func TestQuietTaskAskIsNotPushedOnTimeout(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	addQuietTask(t, e, "worker-3")
 	e.raise(askQuestion("ix1", "worker-3"))
-	n := e.noticeWith("conv1", "interaction_id=ix1")
-	if !strings.Contains(n, "signal=ask") {
+	if n := e.noticeWith("conv1", "interaction_id=ix1"); !strings.Contains(n, "signal=ask") {
 		t.Fatalf("the main conversation's message:\n%s", n)
 	}
 	e.s.askTick(time.Now().Add(2 * askHoldFor))
@@ -1106,17 +1112,14 @@ func TestQuietTaskAskIsNotPushedOnTimeout(t *testing.T) {
 // A card the assistant is deciding on for the user (agents.delegate) is not the supervisor's to escalate: the
 // delegation tells the user itself, once.
 func TestEscalateLeavesADelegatedCard(t *testing.T) {
-	e := newRouteEnv(t, nil, true)
-	on := true
+	e, on, release := newRouteEnv(t, nil, true), true, make(chan struct{})
 	e.f.mu.Lock()
 	e.f.hello.Agents.Delegate.Enabled = &on
 	e.f.mu.Unlock()
-	release := make(chan struct{})
 	e.s.delegateHook = func(context.Context, DelegateParams) (DelegateResult, error) {
 		<-release
 		return DelegateResult{Ask: &proto.Delegate{Reason: "要你定"}}, nil
 	}
-	// Waiting for the user's decision already: its cards are not routed.
 	if _, _, err := e.s.updateSupervision(context.Background(), e.todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
@@ -1132,40 +1135,26 @@ func TestEscalateLeavesADelegatedCard(t *testing.T) {
 		t.Fatalf("pushed %d times", n)
 	}
 }
-
 func TestAskEscalatePreservesLongMultiParagraphReason(t *testing.T) {
-	database := todoTestDB(t)
-	e := newRouteEnv(t, database, true)
-	ix := askPermission("ix_long", "worker-1")
+	e, ix := newRouteEnv(t, todoTestDB(t), true), askPermission("ix_long", "worker-1")
 	_ = e.raise(ix)
 	_ = e.noticeWith("lead1", "interaction_id=ix_long")
-	para1 := "Context: " + strings.Repeat("a", 150)
-	para2 := "Decision needed: " + strings.Repeat("b", 150)
-	rawReason := "  " + para1 + "\r\n\r\n\r\n  " + para2 + "  \n"
-	wantReason := para1 + "\n\n" + para2
+	para1, para2 := "Context: "+strings.Repeat("a", 150), "Decision needed: "+strings.Repeat("b", 150)
+	rawReason, wantReason := "  "+para1+"\r\n\r\n\r\n  "+para2+"  \n", para1+"\n\n"+para2
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": rawReason, "recommend": "Allow"}); err != nil {
 		t.Fatalf("ask_escalate failed: %v", err)
 	}
 	waitFor(t, "the push", func() bool { return e.pushesOf("ix_long") == 1 })
-	shown := e.lastShown("ix_long")
-	if shown.Delegate == nil || shown.Delegate.Reason != wantReason {
+	if shown := e.lastShown("ix_long"); shown.Delegate == nil || shown.Delegate.Reason != wantReason {
 		t.Fatalf("escalated reason = %q, want %q", shown.Delegate, wantReason)
 	}
 }
 
-// newSideRouteEnv sets up a cross-machine environment where the assistant home
-// machine ("server") hosts main ("conv1"), optional leader ("lead1"), and a
-// live side conversation ("side1"), while workers run on a separate execution
-// machine ("worker-box").
 func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *proto.Session) (*routeEnv, Todo) {
 	t.Helper()
-	e := newRouteEnv(t, nil, leaders)
-	ctx := context.Background()
+	e, ctx := newRouteEnv(t, nil, leaders), context.Background()
 	e.f.known["side1"] = true
-	convs := []proto.Session{
-		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
-	}
+	convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, {SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
 	if sideSession != nil {
 		convs = append(convs, *sideSession)
 	}
@@ -1185,7 +1174,6 @@ func newSideRouteEnv(t *testing.T, leaders bool, source string, sideSession *pro
 	mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "worker-box", worker.SessionID, worker.Title, worker.Cwd, "claude"))
 	return e, todoNow(e.s, todo.ID)
 }
-
 func remoteAskPermission(id, session string) proto.Interaction {
 	ix := askPermission(id, session)
 	ix.MachineID = "worker-box"
@@ -1199,7 +1187,6 @@ func remoteAskQuestion(id, session string) proto.Interaction {
 func remoteAskPlan(id, session string) proto.Interaction {
 	return proto.Interaction{ID: id, MachineID: "worker-box", SessionID: session, Kind: proto.IxPlan, ToolName: "ExitPlanMode", Plan: "1. Update route logic\n2. Run tests", CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().Add(time.Hour).UTC()}
 }
-
 func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 	liveSide := func() *proto.Session {
 		return &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
@@ -1230,26 +1217,18 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 	t.Run("without_leaders_assigned_cross_machine", func(t *testing.T) {
 		e, todo := newSideRouteEnv(t, false, "plan", liveSide())
 		ctx := context.Background()
-
-		// Cross-machine permission card routes to side1 with home=server.
 		perm := remoteAskPermission("ix_side_perm", "remote-worker-1")
-		ladder, todoID, home, ok := e.s.askLadder(ctx, perm)
-		if !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
+		if ladder, todoID, home, ok := e.s.askLadder(ctx, perm); !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
 			t.Fatalf("askLadder(permission) = (%v, %q, %q, %v), want ([side1], %q, server, true)", ladder, todoID, home, ok, todo.ID)
 		}
 		permDone := e.raise(perm)
-		pn := e.noticeWith("side1", "interaction_id="+perm.ID)
-		if !strings.Contains(pn, "signal=ask") {
+		if pn := e.noticeWith("side1", "interaction_id="+perm.ID); !strings.Contains(pn, "signal=ask") {
 			t.Fatalf("side1 permission notice lacks signal=ask:\n%s", pn)
 		}
 		e.settle()
-		if len(e.f.noticesTo("conv1")) != 0 {
-			t.Fatalf("main conversation received side1 permission notice: %q", e.f.noticesTo("conv1"))
+		if len(e.f.noticesTo("conv1")) != 0 || e.pushesOf(perm.ID) != 0 || !e.lastShown(perm.ID).Delegating {
+			t.Fatalf("main=%q pushed=%d delegating=%v", e.f.noticesTo("conv1"), e.pushesOf(perm.ID), e.lastShown(perm.ID).Delegating)
 		}
-		if e.pushesOf(perm.ID) != 0 || !e.lastShown(perm.ID).Delegating {
-			t.Fatalf("routed permission pushed=%d delegating=%v", e.pushesOf(perm.ID), e.lastShown(perm.ID).Delegating)
-		}
-		// Assigned side task parks reminders on side1 rather than escalating to main.
 		e.s.askTick(time.Now().Add(2 * askHoldFor))
 		if r := e.noticeWith("side1", "再交给你处理"); !strings.Contains(r, "interaction_id="+perm.ID) {
 			t.Fatalf("side1 did not receive quiet reminder:\n%s", r)
@@ -1264,16 +1243,12 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		if r := answerOf(t, permDone); r.Allow == nil || !*r.Allow || r.AnsweredBy != proto.AnsweredByAssistant {
 			t.Fatalf("permission resolution = %+v, want assistant allow", r)
 		}
-
-		// Cross-machine question card routes to side1 and can be answered by side1.
 		q := remoteAskQuestion("ix_side_q", "remote-worker-1")
-		ladder, todoID, home, ok = e.s.askLadder(ctx, q)
-		if !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
+		if ladder, todoID, home, ok := e.s.askLadder(ctx, q); !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
 			t.Fatalf("askLadder(question) = (%v, %q, %q, %v), want ([side1], %q, server, true)", ladder, todoID, home, ok, todo.ID)
 		}
 		qDone := e.raise(q)
-		qn := e.noticeWith("side1", "interaction_id="+q.ID)
-		if !strings.Contains(qn, "signal=ask") {
+		if qn := e.noticeWith("side1", "interaction_id="+q.ID); !strings.Contains(qn, "signal=ask") {
 			t.Fatalf("side1 question notice lacks signal=ask:\n%s", qn)
 		}
 		if _, err := runJSON(t, e.s, "side1", "interaction_answer", map[string]any{"machine": "worker-box", "session_id": "remote-worker-1", "interaction_id": q.ID, "answers": map[string]any{"用哪个分支？": "feat/x"}, "reason": "Feature branch"}); err != nil {
@@ -1286,8 +1261,6 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		if len(e.f.noticesTo("conv1")) != 0 {
 			t.Fatalf("main conversation received side1 question notice: %q", e.f.noticesTo("conv1"))
 		}
-
-		// side1 can escalate a routed card to the owner, without waking Main.
 		escPerm := remoteAskPermission("ix_side_esc", "remote-worker-1")
 		escDone := e.raise(escPerm)
 		e.noticeWith("side1", "interaction_id="+escPerm.ID)
@@ -1300,14 +1273,12 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		allow := true
 		mustDo(t, e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}))
 		answerOf(t, escDone)
-
-		// Without leaders configured, an agent's plan still goes to its supervisor; six-class owner cards stay out.
 		plan := remoteAskPlan("ix_side_plan_nolead", "remote-worker-1")
 		if ladder, _, _, ok := e.s.askLadder(ctx, plan); !ok || !slices.Equal(ladder, []string{"side1"}) {
 			t.Fatalf("askLadder(plan) without leaders = %v %v, want [side1]", ladder, ok)
 		}
 		delPerm := remoteAskPermission("ix_side_delete_nolead", "remote-worker-1")
-		delPerm.ToolInput, delPerm.Summary = nil, "delete production data" // Use the deletion summary, not the fixture's unrelated git push command.
+		delPerm.ToolInput, delPerm.Summary = nil, "delete production data"
 		if _, _, _, ok := e.s.askLadder(ctx, delPerm); ok {
 			t.Fatal("askLadder routed six-class delete permission when assistant.leaders is empty")
 		}
@@ -1316,17 +1287,13 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		e, todo := newSideRouteEnv(t, true, "plan", liveSide())
 		ctx := context.Background()
 		for _, ix := range []proto.Interaction{remoteAskPermission("ix_side_l_perm", "remote-worker-1"), remoteAskQuestion("ix_side_l_q", "remote-worker-1"), remoteAskPlan("ix_side_l_plan", "remote-worker-1")} {
-			ladder, todoID, home, ok := e.s.askLadder(ctx, ix)
-			if !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
+			if ladder, todoID, home, ok := e.s.askLadder(ctx, ix); !ok || !slices.Equal(ladder, []string{"side1"}) || todoID != todo.ID || home != "server" {
 				t.Fatalf("askLadder(%s) = (%v, %q, %q, %v), want ([side1], %q, server, true)", ix.Kind, ladder, todoID, home, ok, todo.ID)
 			}
 		}
-
-		// End-to-end plan approval handled by side1 without waking main or lead1.
 		plan := remoteAskPlan("ix_side_plan_live", "remote-worker-1")
 		planDone := e.raise(plan)
-		pn := e.noticeWith("side1", "interaction_id="+plan.ID)
-		if !strings.Contains(pn, "signal=ask") {
+		if pn := e.noticeWith("side1", "interaction_id="+plan.ID); !strings.Contains(pn, "signal=ask") {
 			t.Fatalf("side1 plan notice lacks signal=ask:\n%s", pn)
 		}
 		e.settle()
@@ -1339,8 +1306,6 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 		if r := answerOf(t, planDone); r.Approve == nil || !*r.Approve || r.AnsweredBy != proto.AnsweredByAssistant {
 			t.Fatalf("plan resolution = %+v, want assistant approval", r)
 		}
-
-		// Existing leader-supervised task still routes to lead1 (unassigned in newRouteEnv -> [lead1, conv1]).
 		if ladder, _, _, ok := e.s.askLadder(ctx, askPermission("ix_existing_lead", "worker-1")); !ok || !slices.Equal(ladder, []string{"lead1", "conv1"}) {
 			t.Fatalf("leader task ladder = (%v, %v), want [lead1 conv1]", ladder, ok)
 		}
@@ -1382,33 +1347,21 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 				tc.setup(t, e)
 			}
 			ctx := context.Background()
-			for _, ix := range []proto.Interaction{
-				remoteAskPermission("ix_fb_perm_"+tc.name, "remote-worker-1"),
-				remoteAskQuestion("ix_fb_q_"+tc.name, "remote-worker-1"),
-				remoteAskPlan("ix_fb_plan_"+tc.name, "remote-worker-1"),
-			} {
-				ladder, todoID, home, ok := e.s.askLadder(ctx, ix)
-				if !ok || !slices.Equal(ladder, tc.want) || todoID != todo.ID || home != "server" {
+			for _, ix := range []proto.Interaction{remoteAskPermission("ix_fb_perm_"+tc.name, "remote-worker-1"), remoteAskQuestion("ix_fb_q_"+tc.name, "remote-worker-1"), remoteAskPlan("ix_fb_plan_"+tc.name, "remote-worker-1")} {
+				if ladder, todoID, home, ok := e.s.askLadder(ctx, ix); !ok || !slices.Equal(ladder, tc.want) || todoID != todo.ID || home != "server" {
 					t.Fatalf("askLadder(%s) = (%v, %q, %q, %v), want (%v, %q, server, true)", ix.Kind, ladder, todoID, home, ok, tc.want, todo.ID)
 				}
 			}
 		})
 	}
-
 	t.Run("transient_home_machine_disconnect", func(t *testing.T) {
 		for _, tc := range []struct {
-			name   string
-			source string
-			want   []string
-		}{
-			{name: "assigned_preserves_side", source: "plan", want: []string{"side1"}},
-			{name: "unassigned_falls_back_to_main", source: "", want: []string{"conv1"}},
-		} {
+			name, source string
+			want         []string
+		}{{"assigned_preserves_side", "plan", []string{"side1"}}, {"unassigned_falls_back_to_main", "", []string{"conv1"}}} {
 			t.Run(tc.name, func(t *testing.T) {
 				side := &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 				e, todo := newSideRouteEnv(t, false, tc.source, side)
-				// Clear cached home-machine sessions and mark the home machine down to simulate
-				// a transient home-machine disconnect (so s.session misses and s.device reports offline).
 				e.sessions("server")
 				e.f.setSessions("server")
 				e.f.mu.Lock()
@@ -1424,26 +1377,19 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 					return map[string]any{"ok": false}, nil
 				})
 				ctx := context.Background()
-				for _, ix := range []proto.Interaction{
-					remoteAskPermission("ix_disc_perm_"+tc.name, "remote-worker-1"),
-					remoteAskQuestion("ix_disc_q_"+tc.name, "remote-worker-1"),
-				} {
-					ladder, todoID, home, ok := e.s.askLadder(ctx, ix)
-					if !ok || !slices.Equal(ladder, tc.want) || todoID != todo.ID || home != "server" {
+				for _, ix := range []proto.Interaction{remoteAskPermission("ix_disc_perm_"+tc.name, "remote-worker-1"), remoteAskQuestion("ix_disc_q_"+tc.name, "remote-worker-1")} {
+					if ladder, todoID, home, ok := e.s.askLadder(ctx, ix); !ok || !slices.Equal(ladder, tc.want) || todoID != todo.ID || home != "server" {
 						t.Fatalf("askLadder(%s) = (%v, %q, %q, %v), want (%v, %q, server, true)", ix.Kind, ladder, todoID, home, ok, tc.want, todo.ID)
 					}
 				}
 			})
 		}
 	})
-
 	t.Run("unassigned_side_escalates_to_main_on_timeout", func(t *testing.T) {
 		side := &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 		e, todo := newSideRouteEnv(t, false, "", side)
-		ctx := context.Background()
 		perm := remoteAskPermission("ix_side_unassigned", "remote-worker-1")
-		ladder, todoID, home, ok := e.s.askLadder(ctx, perm)
-		if !ok || !slices.Equal(ladder, []string{"side1", "conv1"}) || todoID != todo.ID || home != "server" {
+		if ladder, todoID, home, ok := e.s.askLadder(context.Background(), perm); !ok || !slices.Equal(ladder, []string{"side1", "conv1"}) || todoID != todo.ID || home != "server" {
 			t.Fatalf("askLadder = (%v, %q, %q, %v), want ([side1 conv1], %q, server, true)", ladder, todoID, home, ok, todo.ID)
 		}
 		e.raise(perm)
@@ -1453,25 +1399,16 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			t.Fatalf("main was told before askHoldFor expired: %q", e.f.noticesTo("conv1"))
 		}
 		e.s.askTick(time.Now().Add(2 * askHoldFor))
-		mn := e.noticeWith("conv1", "interaction_id="+perm.ID)
-		if !strings.Contains(mn, "signal=ask") {
+		if mn := e.noticeWith("conv1", "interaction_id="+perm.ID); !strings.Contains(mn, "signal=ask") {
 			t.Fatalf("main did not receive escalated ask notice:\n%s", mn)
 		}
 	})
-
 	t.Run("self_ask_guard_never_waits_on_side_conversation", func(t *testing.T) {
 		side := &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 		e, todo := newSideRouteEnv(t, true, "plan", side)
 		ctx := context.Background()
 		mustDo(t, e.s.linkTodoAgent(ctx, todo.ID, "server", "side1", "Side self", assistantHome, "claude"))
-		for _, ix := range []proto.Interaction{
-			selfPermission("ix_side_self_perm", "side1"),
-			{
-				ID: "ix_side_self_q", MachineID: "server", SessionID: "side1", Kind: proto.IxQuestion,
-				Questions: []proto.Question{{Question: "Proceed?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}},
-				CreatedAt: now, ExpiresAt: now.Add(time.Hour),
-			},
-		} {
+		for _, ix := range []proto.Interaction{selfPermission("ix_side_self_perm", "side1"), {ID: "ix_side_self_q", MachineID: "server", SessionID: "side1", Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "Proceed?", Options: []proto.QuestionOption{{Label: "Yes"}, {Label: "No"}}}}, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}} {
 			if ladder, _, _, ok := e.s.askLadder(ctx, ix); ok {
 				if slices.Contains(ladder, "side1") {
 					t.Fatalf("askLadder(%s) returned self in ladder: %v", ix.Kind, ladder)
@@ -1480,11 +1417,9 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			}
 		}
 	})
-
 	t.Run("archive_handover_transfers_pending_side_ask_to_main", func(t *testing.T) {
 		side := &proto.Session{SessionID: "side1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
 		e, _ := newSideRouteEnv(t, false, "plan", side)
-		ctx := context.Background()
 		perm := remoteAskPermission("ix_side_handover", "remote-worker-1")
 		e.raise(perm)
 		e.noticeWith("side1", "interaction_id="+perm.ID)
@@ -1493,9 +1428,8 @@ func TestAskSideConversationFallbacksAndEdgeCases(t *testing.T) {
 			t.Fatalf("main received notice before archive handover: %q", e.f.noticesTo("conv1"))
 		}
 		markArchived(e, "side1")
-		e.s.handOverArchivedSide(ctx, "side1")
-		mn := e.noticeWith("conv1", "interaction_id="+perm.ID)
-		if !strings.Contains(mn, "signal=ask") {
+		e.s.handOverArchivedSide(context.Background(), "side1")
+		if mn := e.noticeWith("conv1", "interaction_id="+perm.ID); !strings.Contains(mn, "signal=ask") {
 			t.Fatalf("main did not receive handed-over ask after side archive:\n%s", mn)
 		}
 	})
@@ -1516,20 +1450,16 @@ func TestAskEscalateUnknownTaskEchoesTheRawID(t *testing.T) {
 }
 
 func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t *testing.T) {
-	database := newHeldRestartStore()
+	database, ctx := newHeldRestartStore(), context.Background()
 	e := newRouteEnv(t, database, true)
-	ctx := context.Background()
-
 	perm := askPermission("ix-perm-1", "worker-1")
 	perm.CanAttachReceipt = true
 	ansPerm := e.raise(perm)
 	e.watchAttribution(perm.ID, nil, 0)
-	sent, err := e.s.answeredApproval(ctx, e.todo.ID, "lead1", perm, true, e.s.handedTo("lead1"), "safe read command")
-	if err != nil || !sent {
+	if sent, err := e.s.answeredApproval(ctx, e.todo.ID, "lead1", perm, true, e.s.handedTo("lead1"), "safe read command"); err != nil || !sent {
 		t.Fatalf("answeredApproval: sent=%v err=%v", sent, err)
 	}
 	_ = answerOf(t, ansPerm)
-
 	dialog := func(id string, d screen.Dialog) proto.Interaction {
 		now := time.Now().UTC()
 		return proto.Interaction{ID: id, MachineID: "mac", SessionID: "worker-1", Kind: proto.IxScreen, CreatedAt: now, ExpiresAt: now.Add(time.Hour), Dialog: &d}
@@ -1540,24 +1470,19 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 		t.Fatalf("answeredScreen permission: %v", err)
 	}
 	_ = answerOf(t, ansScreenPerm)
-
 	if list, err := database.ListTodoDecisions(ctx, e.todo.ID, false); err != nil || len(list) != 0 {
 		t.Fatalf("permission approvals should not pollute todo_decisions: list=%+v err=%v", list, err)
 	}
-
 	screenQ := dialog("ix-screen-q", screen.Dialog{Question: "Which schema layout should we keep?", Options: []screen.Option{{Key: "1", Label: "Normalized"}, {Key: "2", Label: "Denormalized"}}})
 	ansScreenQ := e.raise(screenQ)
 	if err := e.s.answeredScreen(ctx, e.todo.ID, "lead1", screenQ, screenQ.Dialog.Options[0], "fits existing queries"); err != nil {
 		t.Fatalf("answeredScreen question: %v", err)
 	}
 	_ = answerOf(t, ansScreenQ)
-
 	qIx := askQuestion("ix-askuser-1", "worker-1")
 	qIx.ToolName, qIx.TodoID = "AskUserQuestion", wireids.TodoID(e.todo.ID)
 	e.s.cardDecisions(ctx, qIx, proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}, "resolved")
-
-	list, err := database.ListTodoDecisions(ctx, e.todo.ID, false)
-	if err != nil || len(list) != 2 || (list[0].SourceMessage != "ix-screen-q" && list[1].SourceMessage != "ix-screen-q") || (list[0].SourceMessage != "ix-askuser-1" && list[1].SourceMessage != "ix-askuser-1") {
+	if list, err := database.ListTodoDecisions(ctx, e.todo.ID, false); err != nil || len(list) != 2 || (list[0].SourceMessage != "ix-screen-q" && list[1].SourceMessage != "ix-screen-q") || (list[0].SourceMessage != "ix-askuser-1" && list[1].SourceMessage != "ix-askuser-1") {
 		t.Fatalf("expected IxScreen + AskUserQuestion decisions, got list=%+v err=%v", list, err)
 	}
 }
@@ -1566,8 +1491,8 @@ func TestPermissionApprovalDoesNotPolluteTodoDecisionsWhileAskUserQuestionDoes(t
 // run out; ordinary parked cards keep staying with their supervisor (#35336).
 func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 	now := time.Now().UTC()
-	wakeWork := func() proto.WorkState {
-		w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "CI checks", TurnAt: now, At: now}
+	wakeWork := func(wait string) proto.WorkState {
+		w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: wait, TurnAt: now, At: now}
 		if _, ok := turnrecovery.ActOnWakeLimit(&w, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop)); !ok {
 			t.Fatal("ActOnWakeLimit did not produce a rule card")
 		}
@@ -1583,31 +1508,38 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 	invalidArgWork := func() proto.WorkState {
 		return turnrecovery.InvalidArgumentStoppedWork("zh-Hans", "HTTP 400 invalid argument", answerLabel("zh-Hans", answerHandled), answerLabel("zh-Hans", answerSkip), now, now)
 	}
-	tickPastReminders := func(e *routeEnv, start time.Time, id string) {
+	parkedAtCap := func(e *routeEnv, start time.Time, id string) {
 		e.noticeWith("lead1", "interaction_id="+id)
 		for step := 1; step <= 1+askRemindMax; step++ {
 			e.s.askTick(start.Add(time.Duration(2*step) * askHoldFor))
 			e.settle()
 		}
+	}
+	tickPastReminders := func(e *routeEnv, start time.Time, id string) {
+		parkedAtCap(e, start, id)
 		if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || e.pushesOf(id) != 0 || !e.lastShown(id).Delegating {
 			t.Fatalf("before exhaustion: reminded=%d pushes=%d delegating=%v", len(workEventsOf(e.s, "ask_quiet_reminded")), e.pushesOf(id), e.lastShown(id).Delegating)
 		}
 		e.s.askTick(start.Add(time.Duration(2*(2+askRemindMax)) * askHoldFor))
 		e.settle()
 	}
+	raiseRule := func(e *routeEnv, w proto.WorkState, id string) proto.Interaction {
+		ix := managerWorkCard(&w, id, "worker-1")
+		e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: w, InteractionID: id})
+		e.raise(ix)
+		return ix
+	}
 	for _, tc := range []struct {
 		name  string
 		work  func() proto.WorkState
 		quiet bool
-	}{{"wake_cap", wakeWork, false}, {"usage_limit", limitWork, false}, {"invalid_argument", invalidArgWork, false}, {"quiet_mode_grading", wakeWork, true}} {
+	}{{"wake_cap", func() proto.WorkState { return wakeWork("CI checks") }, false}, {"usage_limit", limitWork, false}, {"invalid_argument", invalidArgWork, false}, {"quiet_mode_grading", func() proto.WorkState { return wakeWork("CI checks") }, true}} {
 		t.Run(tc.name, func(t *testing.T) {
-			e, w, id, start := newRouteEnv(t, nil, true), tc.work(), "work_"+tc.name, time.Now()
+			e, id, start := newRouteEnv(t, nil, true), "work_"+tc.name, time.Now()
 			if tc.quiet {
 				pushQuietFor(t, e.s, true)
 			}
-			ix := managerWorkCard(&w, id, "worker-1")
-			e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: w, InteractionID: id})
-			e.raise(ix)
+			raiseRule(e, tc.work(), id)
 			tickPastReminders(e, start, id)
 			waitFor(t, "rule work card escalated to user", func() bool { s, ok := e.shown(id); return ok && !s.Delegating && e.pushesOf(id) == 1 })
 			shown := e.lastShown(id)
@@ -1662,14 +1594,9 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 			}
 			return mem.PutSetting(ctx, key, v)
 		}}
-		e, w, id, start := newRouteEnv(t, st, true), wakeWork(), "work_race", time.Now()
-		e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: w, InteractionID: id})
-		e.raise(managerWorkCard(&w, id, "worker-1"))
-		e.noticeWith("lead1", "interaction_id="+id)
-		for step := 1; step <= 1+askRemindMax; step++ {
-			e.s.askTick(start.Add(time.Duration(2*step) * askHoldFor))
-			e.settle()
-		}
+		e, id, start := newRouteEnv(t, st, true), "work_race", time.Now()
+		raiseRule(e, wakeWork("CI checks"), id)
+		parkedAtCap(e, start, id)
 		tickDone := make(chan struct{})
 		go func() { defer close(tickDone); e.s.askTick(start.Add(time.Duration(2*(2+askRemindMax)) * askHoldFor)) }()
 		<-entered
@@ -1686,12 +1613,8 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 		t.Run("restart_"+waitText, func(t *testing.T) {
 			st := newHeldRestartStore()
 			e, start := newRouteEnv(t, st, true), time.Now()
-			w := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: waitText, TurnAt: now, At: now}
-			turnrecovery.ActOnWakeLimit(&w, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop))
 			id := "work_restart_" + strings.ReplaceAll(strings.ReplaceAll(waitText, " ", "_"), "?", "_q")
-			ix := managerWorkCard(&w, id, "worker-1")
-			e.s.putWork(t.Context(), db.SessionWork{MachineID: "mac", SessionID: "worker-1", TurnAt: w.TurnAt, Work: w, InteractionID: id})
-			e.raise(ix)
+			ix := raiseRule(e, wakeWork(waitText), id)
 			tickPastReminders(e, start, id)
 			waitFor(t, "initial push", func() bool { return e.pushesOf(id) == 1 })
 			settleService(t, e.s)
@@ -1708,14 +1631,86 @@ func TestRuleWorkCardsEscalateAfterSupervisorRemindersRunOut(t *testing.T) {
 			if _, held := s2.fleet.cards.AnswersFrom(id, "lead1", false); held || e.pushesOf(id) != 1 || e.lastShown(id).Delegating {
 				t.Fatalf("after restart (%q): held=%v pushes=%d delegating=%v", waitText, held, e.pushesOf(id), e.lastShown(id).Delegating)
 			}
-			w2 := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitExternal, Wait: "other check?", TurnAt: now, At: now}
-			turnrecovery.ActOnWakeLimit(&w2, 6, 6, now, "zh-Hans", answerLabel("zh-Hans", answerWait), answerLabel("zh-Hans", answerStop))
+			w2 := wakeWork("other check?")
 			fresh := managerWorkCard(&w2, id+"_fresh", "worker-1")
 			pendCard(s2, cardbooktest.Card{Ix: fresh})
-			routed := s2.routeAsk(fresh)
-			if _, held := s2.fleet.cards.AnswersFrom(fresh.ID, "lead1", false); !routed || !held {
-				t.Fatalf("fresh rule card with new ID: routed=%v held=%v", routed, held)
+			if routed := s2.routeAsk(fresh); !routed {
+				t.Fatal("fresh rule card with new ID was not routed")
+			}
+			if _, held := s2.fleet.cards.AnswersFrom(fresh.ID, "lead1", false); !held {
+				t.Fatal("fresh rule card with new ID not held by lead1")
 			}
 		})
 	}
+	for _, handoff := range []string{"climb_task", "transfer"} {
+		t.Run("interleaved_"+handoff, func(t *testing.T) {
+			entered, release, armed, blocked, mem := make(chan struct{}), make(chan struct{}), new(atomic.Bool), new(atomic.Bool), newFleetMem()
+			st := &fleetOver{fleetMem: mem, setting: func(ctx context.Context, key string, out any) (bool, error) {
+				if key == escalatedAsksKey {
+					if !armed.Load() {
+						return false, errors.New("defer load until askTick")
+					}
+					if blocked.CompareAndSwap(false, true) {
+						close(entered)
+						<-release
+					}
+				}
+				return mem.Setting(ctx, key, out)
+			}}
+			e, id, start := newRouteEnv(t, st, true), "work_"+handoff, time.Now()
+			raiseRule(e, wakeWork("CI checks"), id)
+			parkedAtCap(e, start, id)
+			armed.Store(true)
+			tickAt, tickDone := start.Add(time.Duration(2*(2+askRemindMax))*askHoldFor), make(chan struct{})
+			go func() { defer close(tickDone); e.s.askTick(tickAt) }()
+			<-entered
+			if handoff == "climb_task" {
+				if up, _ := e.s.fleet.cards.ClimbTask("lead1", []string{id}, cardbook.NewLadder("server", []string{"server"}, []string{"conv1"}), tickAt.Add(time.Second)); len(up) != 1 || up[0].To != "conv1" {
+					t.Fatalf("ClimbTask = %+v", up)
+				}
+			} else if tr := e.s.fleet.cards.Transfer("conv1", tickAt.Add(time.Second), func(todo, from string, _ proto.Interaction) string {
+				if from == "lead1" {
+					return todo
+				}
+				return ""
+			}); len(tr.Moves) != 1 || tr.Moves[0].To != "conv1" {
+				t.Fatalf("Transfer = %+v", tr.Moves)
+			}
+			close(release)
+			<-tickDone
+			e.settle()
+			if todo, held := e.s.fleet.cards.AnswersFrom(id, "conv1", false); !held || todo != e.todo.ID || !e.lastShown(id).Delegating || e.pushesOf(id) != 0 || len(workEventsOf(e.s, "ask_rule_escalated")) != 0 {
+				t.Fatalf("%s stolen: held=%v todo=%q delegating=%v pushes=%d events=%d", handoff, held, todo, e.lastShown(id).Delegating, e.pushesOf(id), len(workEventsOf(e.s, "ask_rule_escalated")))
+			}
+		})
+	}
+	t.Run("quiet_task_rule_vs_ordinary_and_manual", func(t *testing.T) {
+		e, ctx, start := newRouteEnv(t, nil, true), t.Context(), time.Now()
+		quiet := addQuietTask(t, e, "worker-quiet")
+		if !e.s.quietSession("mac", "worker-quiet") || e.s.quietModeOn(ctx) {
+			t.Fatalf("precondition: quietSession=%v quietMode=%v", e.s.quietSession("mac", "worker-quiet"), e.s.quietModeOn(ctx))
+		}
+		w, ruleID, ordID := wakeWork("CI checks"), "work_quiet_rule", "ix_quiet_ord"
+		e.s.putWork(ctx, db.SessionWork{MachineID: "mac", SessionID: "worker-quiet", TurnAt: w.TurnAt, Work: w, InteractionID: ruleID})
+		e.raise(managerWorkCard(&w, ruleID, "worker-quiet"))
+		e.raise(askQuestion(ordID, "worker-quiet"))
+		e.noticeWith("conv1", "interaction_id="+ruleID)
+		for step := 1; step <= askRemindMax; step++ {
+			e.s.askTick(start.Add(time.Duration(2*step) * askHoldFor))
+			e.settle()
+		}
+		e.s.askTick(start.Add(time.Duration(2*(1+askRemindMax)) * askHoldFor))
+		waitFor(t, "quiet task rule card pushes like manual", func() bool { return e.pushesOf(ruleID) == 1 })
+		e.settle()
+		if e.lastShown(ruleID).PushLevel != assistantwire.LevelP1 || e.lastShown(ruleID).Delegating || len(workEventsOf(e.s, "ask_rule_escalated")) != 1 || e.pushesOf(ordID) != 0 || !e.lastShown(ordID).Delegating {
+			t.Fatalf("quiet before manual: rule=(%s del=%v pushes=%d) ord=(del=%v pushes=%d)", e.lastShown(ruleID).PushLevel, e.lastShown(ruleID).Delegating, e.pushesOf(ruleID), e.lastShown(ordID).Delegating, e.pushesOf(ordID))
+		}
+		if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": quiet.ID, "reason": "manual parity"}); err != nil {
+			t.Fatalf("manual ask_escalate on quiet task: %v", err)
+		}
+		waitFor(t, "quiet task manual escalate pushes", func() bool { return e.pushesOf(ordID) == 1 })
+		if e.lastShown(ordID).PushLevel != assistantwire.LevelP1 || e.lastShown(ordID).Delegating {
+			t.Fatalf("quiet manual escalate: %+v", e.lastShown(ordID))
+		}
+	})
 }

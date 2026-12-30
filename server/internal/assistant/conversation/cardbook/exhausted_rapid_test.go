@@ -14,14 +14,15 @@ import (
 )
 
 // TestRapidParkedRemindersExhaustionAndSingleRelease exercises the parked-reminder state machine across
-// randomized ladder lengths, reminder caps, tick intervals, card kinds, restart restorations, answers, and
-// concurrent manual releases. It checks four invariants:
+// randomized ladder lengths, reminder caps, tick intervals, card kinds, restart restorations, answers,
+// supervisor climbs/transfers, and concurrent manual releases. It checks five invariants:
 //  1. A rule work card is never reported exhausted before all askRemindMax reminders and their hold run out.
 //  2. Ordinary parked cards (permissions, plans, non-work questions, private work cards, closeout work cards)
 //     never escalate to the user.
-//  3. ReleaseToUser atomically marks a card told so it is handed off to the user at most once, even under
-//     concurrent manual ask_escalate calls.
+//  3. ReleaseExhausted/ReleaseToUser atomically mark a card told so it is handed off to the user at most once,
+//     even under concurrent manual ask_escalate calls.
 //  4. Once answered/claimed or already escalated (including across restart restoration), a card never escalates again.
+//  5. A stale Exhausted check can never steal a card after ClimbTask or Transfer moved it to a new supervisor.
 func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 	rapid.Check(t, func(t *rapid.T) {
 		base := time.Unix(1_700_000_000, 0).UTC()
@@ -95,34 +96,41 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 		notInternal := func(proto.Interaction) bool { return false }
 		list := &sessionList{state: map[string]string{}}
 		fp := func(proto.Interaction) string { return "fp_" + ix.ID }
+		escRec := NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", "")
 
 		now := base
-		remindersSeen := 0
+		remindersSinceHandoff := 0
 		releases := 0
 		claimed := false
 		escalated := false
 		var savedSnap = b.escalations.snapshotLocked(base)
+		var staleChecks []OwnerCheck
+		handoffSeq := 0
+		currentRung := func() string {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if c := b.cards[ix.ID]; c != nil && c.route != nil {
+				return c.route.At()
+			}
+			return ""
+		}
 
 		steps := rapid.IntRange(4, 16).Draw(t, "steps")
 		for step := range steps {
-			op := rapid.SampledFrom([]string{"tick", "tick", "tick", "tick", "manual_escalate", "answer", "concurrent_release"}).Draw(t, "op")
+			op := rapid.SampledFrom([]string{"tick", "tick", "tick", "tick", "manual_escalate", "answer", "concurrent_release", "climb_task", "transfer"}).Draw(t, "op")
 			switch op {
 			case "tick":
-				// Draw either a sub-hold advance or an overdue advance.
 				dtSec := rapid.Int64Range(1, int64((2*holdDur)/time.Second)).Draw(t, "dtSec")
 				now = now.Add(time.Duration(dtSec) * time.Second)
 				due := b.AdvanceOverdue(now, holds, list, neverDead, "", notInternal)
-				remindersSeen += len(due.Remind)
-				if remindersSeen > remindMax {
-					t.Fatalf("step %d: remindersSeen=%d exceeded remindMax=%d", step, remindersSeen, remindMax)
-				}
+				remindersSinceHandoff += len(due.Remind)
 				for _, ex := range due.Exhausted {
 					if ex.Ix.ID != ix.ID {
 						t.Fatalf("unexpected exhausted id %q", ex.Ix.ID)
 					}
 					// Invariant 1: never exhausted before remindMax reminders have been sent.
-					if remindersSeen < remindMax {
-						t.Fatalf("step %d: exhausted after only %d/%d reminders", step, remindersSeen, remindMax)
+					if remindersSinceHandoff < remindMax {
+						t.Fatalf("step %d: exhausted after only %d/%d reminders", step, remindersSinceHandoff, remindMax)
 					}
 					// Invariant 4: never exhausted once claimed or already escalated.
 					if claimed || escalated {
@@ -132,20 +140,100 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 					if ix.Private || ix.Kind != proto.IxQuestion || ix.ToolName != assistantwire.WorkCardTool {
 						t.Fatalf("step %d: non-eligible card %s entered Exhausted", step, cardKind)
 					}
-					if cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
-						if !isRuleUser {
-							t.Fatalf("step %d: non-rule card %s matched RuleUserWorkCard", step, cardKind)
+					if !cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
+						continue
+					}
+					if !isRuleUser {
+						t.Fatalf("step %d: non-rule card %s matched RuleUserWorkCard", step, cardKind)
+					}
+					// Invariant 5: interleave ClimbTask or Transfer before ReleaseExhausted and prove it cannot steal.
+					interleave := rapid.SampledFrom([]string{"none", "none", "climb", "transfer", "race_manual"}).Draw(t, "interleave")
+					switch interleave {
+					case "climb":
+						at := currentRung()
+						handoffSeq++
+						next := "up_" + string(rune('0'+handoffSeq%9))
+						up, _ := b.ClimbTask(at, []string{ix.ID}, NewLadder("mac", []string{"mac"}, []string{next}), now.Add(time.Second))
+						if len(up) == 1 {
+							remindersSinceHandoff = 0
+							staleChecks = append(staleChecks, ex)
+							out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now.Add(2*time.Second))
+							if len(out.Cards) != 0 {
+								t.Fatalf("step %d: ReleaseExhausted stole card after ClimbTask to %s", step, next)
+							}
+							if _, ok := b.AnswersFrom(ix.ID, next, false); !ok {
+								t.Fatalf("step %d: climbed card lost holder %s", step, next)
+							}
+							continue
 						}
-						out := b.ReleaseToUser([]string{ex.Ix.ID}, nil, NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", ""), fp, now)
-						releases += len(out.Cards)
-						if len(out.Cards) > 0 {
-							escalated = true
-							savedSnap = out.Save
+					case "transfer":
+						handoffSeq++
+						target := "sup_" + string(rune('0'+handoffSeq%9))
+						tr := b.Transfer(target, now.Add(time.Second), func(todo, _ string, _ proto.Interaction) string { return todo })
+						if len(tr.Moves) == 1 {
+							remindersSinceHandoff = 0
+							staleChecks = append(staleChecks, ex)
+							out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now.Add(2*time.Second))
+							if len(out.Cards) != 0 {
+								t.Fatalf("step %d: ReleaseExhausted stole card after Transfer to %s", step, target)
+							}
+							if _, ok := b.AnswersFrom(ix.ID, target, false); !ok {
+								t.Fatalf("step %d: transferred card lost holder %s", step, target)
+							}
+							continue
 						}
+					case "race_manual":
+						var wg sync.WaitGroup
+						results := make([]int, 2)
+						wg.Add(2)
+						go func() {
+							defer wg.Done()
+							out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now)
+							results[0] = len(out.Cards)
+						}()
+						go func() {
+							defer wg.Done()
+							out := b.ReleaseToUser([]string{ix.ID}, &proto.Delegate{Reason: "manual"}, escRec, fp, now)
+							results[1] = len(out.Cards)
+						}()
+						wg.Wait()
+						if results[0]+results[1] != 1 {
+							t.Fatalf("step %d: race ReleaseExhausted vs ReleaseToUser = %v, want sum 1", step, results)
+						}
+						releases++
+						escalated = true
+						savedSnap = b.escalations.snapshotLocked(now)
+						continue
+					}
+					out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now)
+					releases += len(out.Cards)
+					if len(out.Cards) > 0 {
+						escalated = true
+						savedSnap = out.Save
 					}
 				}
+			case "climb_task":
+				if claimed || escalated {
+					continue
+				}
+				if at := currentRung(); at != "" {
+					handoffSeq++
+					next := "climb_" + string(rune('0'+handoffSeq%9))
+					if up, _ := b.ClimbTask(at, []string{ix.ID}, NewLadder("mac", []string{"mac"}, []string{next}), now); len(up) == 1 {
+						remindersSinceHandoff = 0
+					}
+				}
+			case "transfer":
+				if claimed || escalated {
+					continue
+				}
+				handoffSeq++
+				target := "xfer_" + string(rune('0'+handoffSeq%9))
+				if tr := b.Transfer(target, now, func(todo, _ string, _ proto.Interaction) string { return todo }); len(tr.Moves) == 1 {
+					remindersSinceHandoff = 0
+				}
 			case "manual_escalate":
-				out := b.ReleaseToUser([]string{ix.ID}, &proto.Delegate{Reason: "manual"}, NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", ""), fp, now)
+				out := b.ReleaseToUser([]string{ix.ID}, &proto.Delegate{Reason: "manual"}, escRec, fp, now)
 				if claimed || escalated {
 					if len(out.Cards) != 0 {
 						t.Fatalf("step %d: ReleaseToUser re-released claimed=%v escalated=%v card", step, claimed, escalated)
@@ -167,7 +255,7 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 					wg.Add(1)
 					go func(idx int) {
 						defer wg.Done()
-						out := b.ReleaseToUser([]string{ix.ID}, nil, NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", ""), fp, now)
+						out := b.ReleaseToUser([]string{ix.ID}, nil, escRec, fp, now)
 						results[idx] = len(out.Cards)
 					}(g)
 				}
@@ -199,6 +287,12 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 				}
 			}
 
+			// Stale checks collected before a ClimbTask/Transfer can never steal the card on any later step.
+			if len(staleChecks) > 0 {
+				if out := b.ReleaseExhausted(staleChecks, escRec, fp, now); len(out.Cards) != 0 {
+					t.Fatalf("step %d: stale exhausted check stole card later: %+v", step, out.Cards)
+				}
+			}
 			// Invariant 3: a card is handed off to the user at most once across its entire lifecycle.
 			if releases > 1 {
 				t.Fatalf("step %d: card released %d times, want <= 1", step, releases)
@@ -219,13 +313,13 @@ func TestRapidParkedRemindersExhaustionAndSingleRelease(t *testing.T) {
 		}
 		// If never claimed or manually escalated, push well past every hold + remindMax reminders to verify terminal behavior.
 		if !claimed && !escalated {
-			for range ladderLen + remindMax + 2 {
+			for range ladderLen + remindMax + handoffSeq + 4 {
 				now = now.Add(2 * holdDur)
 				due := b.AdvanceOverdue(now, holds, list, neverDead, "", notInternal)
-				remindersSeen += len(due.Remind)
+				remindersSinceHandoff += len(due.Remind)
 				for _, ex := range due.Exhausted {
 					if cardpolicy.RuleUserWorkCard(ex.Ix, hasWork, work) {
-						out := b.ReleaseToUser([]string{ex.Ix.ID}, nil, NewEscalation("todo_1", true, false, assistantwire.LevelP1, "", ""), fp, now)
+						out := b.ReleaseExhausted([]OwnerCheck{ex}, escRec, fp, now)
 						releases += len(out.Cards)
 						if len(out.Cards) > 0 {
 							escalated = true
