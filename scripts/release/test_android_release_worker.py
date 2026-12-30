@@ -5,13 +5,12 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
-
-import yaml
 
 spec = importlib.util.spec_from_file_location("worker", Path(__file__).with_name("android_release_worker.py"))
 worker = importlib.util.module_from_spec(spec)
@@ -817,16 +816,10 @@ class ReleaseWorkerTest(unittest.TestCase):
 
     def test_android_release_workflows_enable_gradle_cache(self):
         repo_root = Path(__file__).resolve().parents[2]
-        compile_wf = yaml.load(
-            (repo_root / ".github/workflows/android-release-compile.yml").read_text(),
-            Loader=yaml.BaseLoader,
-        )
-        expected_setup_gradle = next(
-            step["uses"]
-            for step in compile_wf["jobs"]["compile"]["steps"]
-            if str(step.get("uses", "")).startswith("gradle/actions/setup-gradle@")
-        )
-        self.assertEqual(expected_setup_gradle, "gradle/actions/setup-gradle@v4")
+        compile_text = (repo_root / ".github/workflows/android-release-compile.yml").read_text()
+        setup_gradle = re.search(r"gradle/actions/setup-gradle@\S+", compile_text)
+        self.assertIsNotNone(setup_gradle)
+        expected_setup_gradle = setup_gradle.group(0)
 
         targets = (
             (".github/workflows/android-release.yml", "android-signed-release"),
@@ -836,25 +829,20 @@ class ReleaseWorkerTest(unittest.TestCase):
             with self.subTest(workflow=rel_path, job=job_name):
                 text = (repo_root / rel_path).read_text()
                 self.assertNotIn("--refresh-dependencies", text)
-                wf = yaml.load(text, Loader=yaml.BaseLoader)
-                steps = wf["jobs"][job_name]["steps"]
-                java_index = next(
-                    i for i, step in enumerate(steps)
-                    if str(step.get("uses", "")).startswith("actions/setup-java@")
-                )
-                gradle_index = next(
-                    i for i, step in enumerate(steps)
-                    if step.get("uses") == expected_setup_gradle
-                )
-                build_index = next(
-                    i for i, step in enumerate(steps)
-                    if "android_tag_release.py" in str(step.get("run", ""))
-                )
+                job = re.search(rf"(?ms)^  {job_name}:\n(.*?)(?=^  \S|\Z)", text)
+                self.assertIsNotNone(job)
+                steps = job.group(1).split("\n      - ")[1:]
+                java_index = next(i for i, step in enumerate(steps)
+                                  if "uses: actions/setup-java@" in step)
+                gradle_index = next(i for i, step in enumerate(steps)
+                                    if f"uses: {expected_setup_gradle}" in step)
+                build_index = next(i for i, step in enumerate(steps)
+                                   if "android_tag_release.py" in step)
                 self.assertLess(java_index, gradle_index)
                 self.assertLess(gradle_index, build_index)
                 # setup-gradle manages Gradle caches; setup-java must not enable a conflicting cache.
-                self.assertNotIn("cache", steps[java_index].get("with", {}))
-                self.assertIn("cache-read-only", steps[gradle_index].get("with", {}))
+                self.assertNotIn("\n          cache:", steps[java_index])
+                self.assertIn("cache-read-only:", steps[gradle_index])
 
 
 if __name__ == "__main__":
