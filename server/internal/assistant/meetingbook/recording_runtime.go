@@ -17,6 +17,13 @@ type Connections interface {
 	ConnectionIDs(context.Context) (map[string]bool, error)
 }
 
+// CandidateRun is what the host asks of one run of the recording program.
+type CandidateRun interface {
+	Connections
+	CandidateEnhancementTransport
+	CandidateRoomToolTransport
+}
+
 // RecordingRuntime is the only process-wide answer to "is recording present, and which run of its program may write".
 // One run may, once it was activated, and only until it ends.
 type RecordingRuntime struct {
@@ -33,6 +40,9 @@ type RecordingRuntime struct {
 	runID         string
 	generation    uint64
 	ready         bool
+
+	// captureBarrier is set only by tests to pause after the identity check; it is nil in production.
+	captureBarrier func()
 }
 
 // NewRecordingRuntime is the recording of a manager that started with the module on or off. compiled is
@@ -80,15 +90,6 @@ func (r *RecordingRuntime) Ports() *Ports {
 	return r.ports
 }
 
-func (r *RecordingRuntime) SetConnections(connections Connections) {
-	if r == nil {
-		return
-	}
-	r.mu.Lock()
-	r.connections = connections
-	r.mu.Unlock()
-}
-
 // SetCandidateReady is called only by the generation-bound Manager coordinator after verification. Changing run id
 // always revokes readiness first; a stale callback cannot mark the replacement ready.
 func (r *RecordingRuntime) SetCandidateReady(runID string, generation uint64, ready bool) {
@@ -105,15 +106,20 @@ func (r *RecordingRuntime) SetCandidateReady(runID string, generation uint64, re
 	r.ready = ready
 }
 
-// BindCandidateRun installs the current verified run identity without opening admission.
-func (r *RecordingRuntime) BindCandidateRun(runID string, generation uint64) {
+// BindCandidateRun makes run the current one, without opening admission, if it is live. live is asked under the lock that
+// binds: an activation that comes late takes nothing from the run after it.
+func (r *RecordingRuntime) BindCandidateRun(runID string, generation uint64, run CandidateRun, live func() bool) bool {
 	if r == nil {
-		return
+		return false
 	}
 	r.mu.Lock()
-	r.runID, r.generation = runID, generation
-	r.ready = false
-	r.mu.Unlock()
+	defer r.mu.Unlock()
+	if !live() {
+		return false
+	}
+	r.runID, r.generation, r.ready = runID, generation, false
+	r.connections, r.enhancement, r.roomTools = run, run, run
+	return true
 }
 
 func (r *RecordingRuntime) RunIdentity() (runID string, generation uint64) {
@@ -126,31 +132,56 @@ func (r *RecordingRuntime) RunIdentity() (runID string, generation uint64) {
 }
 
 // BindCandidateCapture attaches the bridge built for exactly the current run. A stale bridge is closed and rejected.
+// The identity check and the exchange run in one critical section: the runtime lock is taken first, then the capture
+// lock in the same order everywhere, and the retired bridge is closed only after both are released.
 func (r *RecordingRuntime) BindCandidateCapture(runID string, generation uint64, bridge CaptureBridgePort) error {
 	if r == nil || bridge == nil {
 		return errors.New("candidate capture bridge is unavailable")
 	}
 	r.mu.Lock()
+	facade := r.captureFacade
+	facade.mu.Lock()
 	match := r.runID == runID && runID != "" && r.generation == generation
+	var retired *candidateCaptureBridge
+	if match {
+		if r.captureBarrier != nil {
+			r.captureBarrier()
+		}
+		retired = facade.swapLocked(bridge)
+	}
+	facade.mu.Unlock()
 	r.mu.Unlock()
 	if !match {
 		closeCaptureBridge(bridge)
 		return errors.New("candidate capture run identity does not match the current generation")
 	}
-	r.captureFacade.swap(bridge)
+	if retired != nil {
+		closeCaptureBridge(retired.port)
+	}
 	return nil
 }
 
-// ClearCandidateCapture detaches a matching exited run. A late old exit cannot clear the replacement's bridge.
+// ClearCandidateCapture detaches a matching exited run. A late old exit cannot clear the replacement's bridge: the
+// identity check and the detach are one critical section with BindCandidateRun and BindCandidateCapture.
 func (r *RecordingRuntime) ClearCandidateCapture(runID string, generation uint64) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
+	facade := r.captureFacade
+	facade.mu.Lock()
 	match := r.runID == runID && r.generation == generation
-	r.mu.Unlock()
+	var retired *candidateCaptureBridge
 	if match {
-		r.captureFacade.clear()
+		if r.captureBarrier != nil {
+			r.captureBarrier()
+		}
+		retired = facade.clearLocked()
+	}
+	facade.mu.Unlock()
+	r.mu.Unlock()
+	if retired != nil {
+		closeCaptureBridge(retired.port)
 	}
 }
 
