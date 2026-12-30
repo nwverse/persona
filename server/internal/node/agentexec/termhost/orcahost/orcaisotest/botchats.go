@@ -1,6 +1,7 @@
 package orcaisotest
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"time"
@@ -111,7 +112,8 @@ func (o *Bots) chatRows(all bool) (rows []botChat) {
 func (o *Bots) chatTabs() (tabs []any) {
 	for _, c := range o.Chats {
 		if !c.Closed {
-			tabs = append(tabs, orcarttest.Params{"type": "agent-session", "sessionId": c.ID, "agent": "claude", "title": c.Title})
+			tabs = append(tabs, orcarttest.Params{"type": "agent-session", "sessionId": c.ID, "agent": "claude",
+				"title": cmp.Or(c.Title, "Claude Chat")}) // what its tab says while nobody has named it
 		}
 	}
 	return tabs

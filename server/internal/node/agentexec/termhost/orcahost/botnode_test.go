@@ -47,7 +47,7 @@ func (n *nodeOfBridge) call(method string, req proto.OrcaBotChatRequest, out any
 func TestNodeBotsListsAStartedChatApart(t *testing.T) {
 	h, o := startBotsBridge(t, nil, func(o *orcaisotest.Bots) { o.Question, o.Status = "", "working" })
 	n := &nodeOfBridge{t: t, h: h, o: o, bots: new(orcahost.NodeBots)}
-	ended := n.bots.Runs(h.bridge, "inst")
+	ended := n.bots.Runs(h.bridge)
 	parent := func(session string) (under string, listed bool) {
 		rows, _ := n.list()
 		i := slices.IndexFunc(rows, func(s proto.Session) bool { return s.SessionID == session })
@@ -61,11 +61,14 @@ func TestNodeBotsListsAStartedChatApart(t *testing.T) {
 	if err := n.call("agentbot.roster", proto.OrcaBotChatRequest{}, &roster); err != nil || !roster.Chats {
 		t.Fatalf("roster %+v %v", roster, err)
 	}
-	var folded sync.Map
+	var folded, named sync.Map
 	h.onRows(func(rows []proto.Session) {
 		for _, s := range rows {
 			if s.ParentAgentID() != "" {
 				folded.Store(s.SessionID, true)
+			}
+			if s.Bot() != nil && !s.Bot().Untitled {
+				named.Store(s.SessionID, s.Title)
 			}
 		}
 	})
@@ -79,6 +82,9 @@ func TestNodeBotsListsAStartedChatApart(t *testing.T) {
 	if _, was := folded.Load(opened.SessionID.String()); was {
 		t.Error("a list before the answer folded it as a run")
 	}
+	if title, was := named.Load(opened.SessionID.String()); was {
+		t.Errorf("a list had %q for a name somebody gave it", title)
+	}
 	var chats proto.OrcaBotChats
 	if err := n.call("agentbot.chats", proto.OrcaBotChatRequest{BotID: orcaisotest.BotID}, &chats); err != nil ||
 		!slices.ContainsFunc(chats.Chats, func(c proto.OrcaBotChat) bool { return c.Automatic && c.SessionID == orcaisotest.BotRunUUID }) {
@@ -91,25 +97,5 @@ func TestNodeBotsListsAStartedChatApart(t *testing.T) {
 	}
 	if err := n.call("agentbot.chats", proto.OrcaBotChatRequest{BotID: orcaisotest.BotID}, &chats); rpcErrCode(err) != "unsupported" {
 		t.Errorf("chats without a bridge: %v", err)
-	}
-}
-
-// A card names a bot only on the word of the bridge that runs: any other runtime could pass for one in the Inbox.
-func TestOnlyTheBridgeNamesACardsBot(t *testing.T) {
-	var bots orcahost.NodeBots
-	said := &proto.BotRef{ID: "bot-1", Name: " Helper "}
-	if got := bots.CardBot("inst", said); got != nil {
-		t.Errorf("without a bridge: %+v", got)
-	}
-	ended := bots.Runs(nil, "inst")
-	for instance, want := range map[string]*proto.BotRef{"inst": {ID: "bot-1", Name: "Helper"}, "other": nil, "": nil} {
-		if got := bots.CardBot(instance, said); !got.Equal(want) {
-			t.Errorf("runtime %q: %+v, want %+v", instance, got, want)
-		}
-	}
-	bots.Runs(nil, "next") // it began before the last one's end was noted
-	ended()
-	if bots.CardBot("next", said) == nil || bots.CardBot("inst", said) != nil {
-		t.Error("the end of one bridge ended the next")
 	}
 }

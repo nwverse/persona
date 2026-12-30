@@ -376,14 +376,50 @@ type botsTold struct {
 	mu    sync.Mutex
 	chats map[string]proto.OrcaBot
 	list  string
+	open  map[string]bool // the chats open in the bots' home folders, by Orca session
+}
+
+// opensBotChat: trees have a chat open in a bot's home folder that the last refresh did not have open there. It may be the
+// new Home Chat. Only its tab's title tells that from a chat the bot started, and only the tabs that the one it replaced is
+// closed: with the tabs of a moment ago it would fold under that one.
+func (b *Bridge) opensBotChat(trees []Worktree) bool {
+	meta := b.bots.botMeta()
+	b.told.mu.Lock()
+	defer b.told.mu.Unlock()
+	return slices.ContainsFunc(trees, func(w Worktree) bool {
+		return meta.botHome(w) && slices.ContainsFunc(w.Agents, func(a orcart.AgentRow) bool {
+			orca, ok := orcart.SessionOf(a.PaneKey)
+			return ok && !b.told.open[orca]
+		})
+	})
+}
+
+// botHome: w is a bot's home folder, by Orca's mark on it or, from an Orca without that, by the bots' list.
+func (m *botChatMeta) botHome(w Worktree) bool {
+	_, _, known := m.folderBot(w.Path)
+	return w.BotHome || known
 }
 
 // tellBots has the manager read the bots again when what their chats say of them is not what it was at the last call: a
 // bot's Home Chat, what its chats are doing and, once they rest, its last words. While a bot works its words change with
 // every line; the manager sees them at its next look or when the bot is done. A bot that has just come to rest may have
-// left its owner a question, so the bots' items are read right away and not at the next orcaBotsPoll.
+// left its owner a question, so the bots' items are read right away and not at the next orcaBotsPoll. So they are when one
+// of their chats was opened or closed: it stands beside the Home Chat then or folds under it, and a question asked in it
+// is answered there or in the Home Chat (OrcaBotWaiting.Closed).
 func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
-	meta := b.bots.botMeta()
+	meta, open := b.bots.botMeta(), map[string]bool{}
+	for _, c := range chats {
+		if meta.botHome(c.tree) {
+			open[c.orca] = true
+		}
+	}
+	b.told.mu.Lock()
+	moved := !maps.Equal(b.told.open, open)
+	b.told.open = open
+	b.told.mu.Unlock()
+	if moved {
+		b.bots.readSoon()
+	}
 	if meta == nil {
 		return
 	}
@@ -417,12 +453,10 @@ func (b *Bridge) tellBots(chats []orcaChat, orcaOf map[string]string) {
 			b.refreshNow()
 		}
 		if closed || before[home].State == proto.OrcaBotStateWorking && bot.State != proto.OrcaBotStateWorking {
-			b.bots.mu.Lock()
-			b.bots.at = time.Time{}
-			b.bots.mu.Unlock()
+			b.bots.readSoon()
 		}
 	}
-	if !maps.EqualFunc(before, now, func(a, b proto.OrcaBot) bool { return reflect.DeepEqual(a, b) }) {
+	if moved || !maps.EqualFunc(before, now, func(a, b proto.OrcaBot) bool { return reflect.DeepEqual(a, b) }) {
 		b.local.BotsChanged()
 	}
 }

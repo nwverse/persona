@@ -3254,3 +3254,9 @@ message by what it says and when, not by its place or number, and let one in dou
   lost. `TestRapidOrcaItemAnswerLifecycle` found both within seconds of the change that broke them.
 - Two states of a row a moment apart are not one update for an app: the hub sends the first at once and the next about a
   second later. A new row has to be right in the first list that has it.
+- Three reads that each have their own pace (the workspaces every 1.5 s, the tabs every 5 s, the bots' list every 20 s) meet
+  in one row, so a new Home Chat was listed folded under the one it replaced, by the oldest of the three. State what must
+  hold for any mix of them (the open Home Chat never folds) and test that with a property, not one order of events. Then
+  let a change seen by the fast read make the slow ones due.
+- A field added to a type inside `Session` needs its line in `proto/session_wire.go` too. Without it every row silently
+  takes the slow encoder. `go test ./internal/proto` says so, the tests of the package that sets the field do not.

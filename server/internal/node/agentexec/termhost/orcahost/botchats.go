@@ -91,6 +91,7 @@ func (s *BotChats) Handle(ctx context.Context, method string, raw json.RawMessag
 		if err != nil {
 			return nil, err
 		}
+		b.bots.noteStarted(req.BotID, string(chat))
 		return b.showChat(ctx, chat, chat)
 	}
 	return nil, agentBotRPCError("invalid", "unsupported bot method")

@@ -73,7 +73,7 @@ func (h *rpcBridge) foldedLocked() []proto.Session {
 	for _, row := range h.rows {
 		s := proto.Session{SessionID: string(row.SessionID), Title: row.Title, Cwd: row.Cwd, Status: row.Status, Host: proto.EngineOrca, UpdatedAt: row.UpdatedAt}
 		if row.Bot != nil {
-			s.SetBot(&proto.BotRef{ID: proto.BotID(row.Bot.ID), Name: row.Bot.Name, Home: row.Bot.Home})
+			s.SetBot(&proto.BotRef{ID: proto.BotID(row.Bot.ID), Name: row.Bot.Name, Home: row.Bot.Home, Untitled: row.Bot.Untitled})
 		}
 		list = append(list, s)
 	}

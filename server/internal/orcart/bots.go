@@ -118,23 +118,31 @@ func (c *Client) BotHome(ctx context.Context, botID proto.OrcaRef) (session prot
 // left empty while it has none), and answers the Orca sessions of all its open chats, the Home Chat and the side chats
 // its owner started. Closed chats (earlier Home Chats) are neither.
 func (c *Client) BotChats(ctx context.Context, bot *proto.OrcaBot) ([]proto.OrcaRef, error) {
-	open, _, err := c.BotChatTitles(ctx, bot)
+	open, _, _, err := c.BotChatTitles(ctx, bot)
 	return open, err
 }
 
-func (c *Client) BotChatTitles(ctx context.Context, bot *proto.OrcaBot) ([]proto.OrcaRef, map[proto.OrcaRef]string, error) {
-	chats, err := c.botChats(ctx, bot.BotID)
+// BotChatTitles is BotChats with the names Orca has for the open chats, and all the chats it has none for, closed ones
+// too: what it shows for one of these ("Home", "<Agent> Chat") is a word of its own that nobody chose.
+func (c *Client) BotChatTitles(ctx context.Context, bot *proto.OrcaBot) (open []proto.OrcaRef, titles map[proto.OrcaRef]string, untitled []proto.OrcaRef, err error) {
+	chats, err := c.botChatsWith(ctx, bot.BotID, map[string]any{"all": true})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	bot.HomeSessionID, bot.HomeTitle, bot.LastActiveMs = "", "", 0
-	open := []proto.OrcaRef{}
-	titles := map[proto.OrcaRef]string{}
+	open = []proto.OrcaRef{}
+	titles = map[proto.OrcaRef]string{}
 	for _, ch := range chats {
-		if ch.Closed || ch.ID == "" {
+		if ch.ID == "" {
 			continue
 		}
 		ref := proto.OrcaRef(ch.ID)
+		if strings.TrimSpace(ch.Title) == "" {
+			untitled = append(untitled, ref)
+		}
+		if ch.Closed {
+			continue
+		}
 		open = append(open, ref)
 		if title := strings.TrimSpace(ch.Title); title != "" {
 			titles[ref] = title
@@ -143,11 +151,7 @@ func (c *Client) BotChatTitles(ctx context.Context, bot *proto.OrcaBot) ([]proto
 			bot.HomeSessionID, bot.HomeTitle, bot.LastActiveMs = ref, ch.Title, ch.LastActivityAt
 		}
 	}
-	return open, titles, nil
-}
-
-func (c *Client) botChats(ctx context.Context, botID proto.OrcaRef) ([]botChat, error) {
-	return c.botChatsWith(ctx, botID, map[string]any{})
+	return open, titles, untitled, nil
 }
 
 func (c *Client) botChatsWith(ctx context.Context, botID proto.OrcaRef, params map[string]any) ([]botChat, error) {

@@ -28,6 +28,10 @@ type BotRef struct {
 	ID   BotID  `json:"id"`
 	Name string `json:"name"`
 	Home bool   `json:"home"`
+	// Untitled: the row's title is a word Orca shows for a chat it has no name for.
+	Untitled bool `json:"untitled,omitempty"`
+	// Named: somebody gave the chat the title of its row, as the book has it (BookEntry.Named); for the bridge alone.
+	Named bool `json:"-"`
 }
 
 // CapOffer says whether a session row withdraws one of the capabilities the Orca bridge declared in runtime.hello.
@@ -162,6 +166,8 @@ type BookEntry struct {
 	Bot   string `json:"bot,omitempty"`
 	Home  bool   `json:"home,omitempty"`
 	Named string `json:"named,omitempty"`
+	// Untitled: Title is only what Orca showed for a chat of a bot's that it had no name for (BotRef.Untitled).
+	Untitled bool `json:"untitled,omitempty"`
 	// Updated is the chat's last change (epoch ms), Seen when the bridge last saw it open in Orca.
 	Updated int64 `json:"updated,omitempty"`
 	Seen    int64 `json:"seen"`

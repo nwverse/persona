@@ -262,8 +262,8 @@ func NewBots(t *testing.T) *Bots {
 		defer o.mu.Unlock()
 		home, all := "Home", p["all"] == true
 		chats := []botChat{{ID: o.Home, Title: &home, LastActivityAt: 1795756238978, Home: true, Closed: o.NoHome}}
-		if o.Home != BotHome {
-			chats = append(chats, botChat{ID: BotHome, Title: &home, LastActivityAt: 1795756000000, Home: true, Closed: true})
+		if o.Home != BotHome && all { // Orca takes the name "Home" back from a chat that is no longer the Home Chat
+			chats = append(chats, botChat{ID: BotHome, LastActivityAt: 1795756000000, Closed: true})
 		}
 		return botChatsReply{Bot: "Helper", Chats: append(chats, o.chatRows(all)...)}
 	})
