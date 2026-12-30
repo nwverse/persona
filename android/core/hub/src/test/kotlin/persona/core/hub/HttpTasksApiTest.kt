@@ -445,7 +445,7 @@ class HttpTasksApiTest {
         } finally { choice.reset(); choice.forgetItems() }
     }
 
-    @Test fun aTailReadBringsTheLatestCardsAndEveryPendingPageFromOneOwner() = runBlocking {
+    @Test fun aTailReadBringsTheLatestCardsAndThenEachPendingPageFromOneOwner() = runBlocking {
         val choice = persona.core.contracts.api.AssistantManagerChoice
         try {
             MockWebServer().use { server ->
@@ -460,12 +460,19 @@ class HttpTasksApiTest {
                     "pending_cursor":"more /+?&=","plans":{"one":{"id":"one","state":"open"}},"task_cards":[{"id":"card-one"}]}"""))
                 server.enqueue(MockResponse().setBody("""{"items":[],"pending_items":[{"id":"p2","conversation":"conversation/one","kind":"plan","ref":"two"}],
                     "pending_cursor":"","plans":{"two":{"id":"two","state":"open"}},"task_cards":[{"id":"card-two"}]}"""))
-                val tail = requireNotNull(api.feedPages("conversation/one").tail())
+                val reader = api.feedPages("conversation/one")
+                val tail = requireNotNull(reader.tail())
                 assertEquals("2026-11-11T08:00:00Z", tail.oldest)
                 assertEquals(listOf("n1", "n2"), tail.page.items.map { it.id })
-                assertEquals(listOf("p1", "p2"), tail.page.pendingItems.map { it.id })
-                assertEquals(setOf("one", "two"), tail.page.plans.keys)
-                assertEquals(listOf("card-one", "card-two"), tail.page.taskCards?.map { it.id })
+                assertEquals(listOf("p1"), tail.page.pendingItems.map { it.id })
+                assertEquals(setOf("one"), tail.page.plans.keys)
+                assertEquals(listOf("card-one"), tail.page.taskCards?.map { it.id })
+                assertEquals(1, server.requestCount) // the next page is asked for once this one was weighed
+                val more = requireNotNull(reader.tail(tail.page.pendingCursor))
+                assertEquals(listOf("p2"), more.page.pendingItems.map { it.id })
+                assertEquals(setOf("two"), more.page.plans.keys)
+                assertEquals("", more.page.pendingCursor)
+                assertNull(more.oldest)
                 val first = server.takeRequest()
                 // Neither `since` nor `paginate`, which the hub refuses beside a tail selector.
                 assertEquals(setOf("manager", "tail"), first.requestUrl?.queryParameterNames)
@@ -516,25 +523,23 @@ class HttpTasksApiTest {
         } finally { choice.reset(); choice.forgetItems() }
     }
 
-    /** The hub sends null for the task cards of a page it could not work them out for; the next page may have its own. */
-    @Test fun aTailPageWithoutTaskCardsDoesNotLoseTheOnesOfOthers() = runBlocking {
+    /** The hub sends null for the task cards of a page it could not work them out for, and names no open plans or says nothing of them. */
+    @Test fun aTailPageTellsNoneFromNotSaid() = runBlocking {
         val choice = persona.core.contracts.api.AssistantManagerChoice
         try {
             MockWebServer().use { server ->
                 val api = api(server)
                 choice.noteRoster(persona.core.contracts.api.ManagerRoster(
                     listOf(persona.core.contracts.api.HubManager("assistant", online = true, feedTail = true)), "assistant"))
-                fun page(cards: String, next: String) = MockResponse().setBody(
-                    """{"items":[],"watermark":"2026-11-11T10:00:00Z","pending_items":[],"pending_cursor":"$next","task_cards":$cards}""")
-                for ((pages, expected) in listOf(
-                    listOf("null", """[{"id":"p2"}]""") to listOf("p2"),
-                    listOf("""[{"id":"p1"}]""", "null", """[{"id":"p3"}]""") to listOf("p1", "p3"),
-                    listOf("null", "[]") to emptyList(),
-                    listOf("null", "null") to null,
-                )) {
-                    pages.forEachIndexed { n, cards -> server.enqueue(page(cards, if (n == pages.lastIndex) "" else "next$n")) }
-                    assertEquals(expected, requireNotNull(api.feedPages("conversation").tail()).page.taskCards?.map { it.id })
-                }
+                val reader = api.feedPages("conversation")
+                server.enqueue(MockResponse().setBody("""{"items":[],"watermark":"2026-11-11T10:00:00Z","pending_cursor":"next","task_cards":null}"""))
+                val first = requireNotNull(reader.tail()).page
+                assertNull(first.taskCards)
+                assertNull(first.pendingPlanIds)
+                server.enqueue(MockResponse().setBody("""{"items":[],"pending_cursor":"","task_cards":[{"id":"p2"}],"pending_plan_ids":[]}"""))
+                val next = requireNotNull(reader.tail(first.pendingCursor)).page
+                assertEquals(listOf("p2"), next.taskCards?.map { it.id })
+                assertEquals(emptyList<String>(), next.pendingPlanIds)
             }
         } finally { choice.reset(); choice.forgetItems() }
     }

@@ -1,6 +1,7 @@
 package persona.core.domain.tasks
 
 import java.lang.management.ManagementFactory
+import java.lang.ref.WeakReference
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneOffset
@@ -24,9 +25,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.AssistantFeedEvent
+import persona.core.contracts.AssistantTaskCard
 import persona.core.contracts.AssistantTrayEvent
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
+import persona.core.contracts.JsonCodec
 import persona.core.contracts.ServerEvent
 import persona.core.contracts.TaskPlanEvent
 import persona.core.contracts.TaskPlan
@@ -42,7 +45,9 @@ import persona.core.contracts.generated.ConversationTrayEpoch
 /** Reading a large feed: one read at a time, the latest cards first, and never more of it held than the text budget. */
 class FeedTailTest {
     /** A hub with [cards], oldest first: ordinary reads page through them, a tail read has the newest and the open ones. */
-    private class Hub(cards: List<FeedItem>, private val tail: Int? = 3, private val page: Int = 500) : TasksApi {
+    private class Hub(
+        cards: List<FeedItem>, private val tail: Int? = 3, private val page: Int = 500, private val pendingPage: Int = 100,
+    ) : TasksApi {
         /** When each card was last written: reads after a time have those too, at their old place. */
         private val written = HashMap<String, Instant>()
         private var clock = after(cards)
@@ -67,6 +72,8 @@ class FeedTailTest {
         var fail = false
         var failure: () -> Throwable = { IllegalStateException("offline") }
         var plans = emptyMap<String, TaskPlan>()
+        /** On the main conversation: what it says of all open plans. */
+        var pendingPlans: List<String>? = null
         var tray: ConversationTray? = null
         var todos = emptyList<Todo>()
         /** Holds back the to-dos. */
@@ -75,12 +82,16 @@ class FeedTailTest {
         /** The cursor whose page does not come. */
         var refused: String? = null
 
+        /** Another hub behind the same address. */
+        var replacedBy: Hub? = null
+
         override fun feedPages(conversation: String): FeedPageReader {
+            replacedBy?.let { return it.feedPages(conversation) }
             val captured = owner
             return object : FeedPageReader {
                 override val owner = captured
                 override suspend fun read(since: String?, cursor: String?) = answer { range(since, cursor) }
-                override suspend fun tail() = latest()
+                override suspend fun tail(cursor: String?) = latest(cursor)
             }
         }
 
@@ -90,19 +101,25 @@ class FeedTailTest {
             val range = cards.filter { since == null || maxOf(time(it), written[it.id] ?: Instant.MIN) > Instant.parse(since) }
             val next = (cursor?.toInt() ?: 0) + page
             return FeedResponse(range.drop(next - page).take(page), plans = plans, tray = tray,
+                pendingPlanIds = pendingPlans.takeIf { cursor == null },
                 watermark = clock.toString().takeIf { tail != null && since != null && cursor == null },
                 nextCursor = if (next < range.size) "$next" else "")
         }
 
-        private suspend fun latest(): FeedTail? {
+        private suspend fun latest(cursor: String?): FeedTail? {
             if (tail == null) return null
-            asked += "tail"
+            if (cursor == null) asked += "tail"
             return answer {
                 val open = todos.filter { it.done == null }.map { it.id }
                 val timeline = cards.filter { it.kind !in setOf("receipt", "report", "review") }
                 val page = timeline.takeLast(tail)
                 val pending = cards.filter { it !in page && (it.isOpenDraft() || plans[it.ref]?.isPendingStart == true || it.ref in open) }
-                FeedTail(FeedResponse(page, plans = plans, watermark = clock.toString(), pendingItems = pending),
+                val next = (cursor?.toInt() ?: 0) + pendingPage
+                val shown = pending.drop(next - pendingPage).take(pendingPage)
+                val more = if (next < pending.size) "$next" else ""
+                if (cursor != null) FeedTail(FeedResponse(plans = plans, pendingItems = shown, pendingCursor = more), null)
+                else FeedTail(FeedResponse(page, plans = plans, watermark = clock.toString(), pendingItems = shown, pendingCursor = more,
+                    pendingPlanIds = pendingPlans),
                     page.firstOrNull()?.at.takeIf { page.size < timeline.size }).also { afterTail() }
             }
         }
@@ -616,6 +633,244 @@ class FeedTailTest {
         assertEquals(listOf("d1") + (10..20).map { "d$it" }, store.ids())
     }
 
+    /** Drafts of 10 million characters on 20 pages: each page is weighed, and what does not fit let go of, before the next is asked for. */
+    @Test fun openCardsAreWeighedPageByPage() {
+        val drafts = (0 until 2_000).map { n -> largeDraft("w$n", now.minusSeconds(200_000L - n)) }
+        val latest = days(19..20)
+        val read = FeedPages(4_000_000, 10, OpenWork(true, emptySet(), emptySet(), emptySet()) { null })
+        read.addTail(FeedResponse(latest), 1)
+        for (page in drafts.chunked(100)) {
+            read.addTail(FeedResponse(pendingItems = page), 1)
+            assertTrue("${read.chars}", read.chars <= 4_000_000)
+        }
+        assertEquals(2_000, read.pending.size)
+
+        // Made as they are asked for, and seen here only by weak references.
+        val alive = ArrayList<WeakReference<FeedItem>>()
+        var most = 0
+        val hub = object : TasksApi by Hub(latest) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override val owner = "assistant"
+                override suspend fun read(since: String?, cursor: String?) = FeedResponse(latest, watermark = now.toString(), nextCursor = "")
+                override suspend fun tail(cursor: String?): FeedTail {
+                    val page = cursor?.toInt() ?: 0
+                    if (page > 10) {
+                        System.gc()
+                        most = maxOf(most, alive.count { it.get() != null })
+                    }
+                    val open = drafts(page)
+                    open.mapTo(alive) { WeakReference(it) }
+                    return FeedTail(FeedResponse(if (page == 0) latest else emptyList(), watermark = now.toString(), pendingItems = open,
+                        pendingCursor = if (page < 19) "${page + 1}" else ""), day(19).at)
+                }
+
+                private fun drafts(page: Int) = (0 until 100).map { n -> largeDraft("w${page * 100 + n}", now.minusSeconds(200_000L - page * 100 - n)) }
+            }
+        }
+        val store = store(hub)
+        store.open()
+        val held = store.feeds.value.getValue("c")
+        assertTrue("${held.sumOf(::feedTextChars)}", held.sumOf(::feedTextChars) in 3_900_000..4_000_000)
+        assertEquals("w1999", held.last { it.kind == "message" }.id)
+        // What fits, and no more than the pages just read beside it.
+        assertTrue("$most drafts of 5,000 characters", most in 700..1_000)
+    }
+
+    /** A page the hub could not work the task cards out for says nothing of those on others. */
+    @Test fun taskCardsOfAnyTailPageAreKept() {
+        val hub = object : TasksApi by Hub(days(1..3)) {
+            override fun feedPages(conversation: String) = object : FeedPageReader {
+                override suspend fun read(since: String?, cursor: String?) = FeedResponse(nextCursor = "")
+                override suspend fun tail(cursor: String?) = FeedTail(when (cursor) {
+                    null -> FeedResponse(days(1..3), watermark = now.toString(), pendingCursor = "two")
+                    "two" -> FeedResponse(pendingCursor = "three", taskCards = listOf(AssistantTaskCard("p2")))
+                    else -> FeedResponse(pendingCursor = "")
+                }, null)
+            }
+        }
+        val store = store(hub)
+        store.open()
+        assertEquals(listOf("p2"), store.taskCards.value["c"]?.map { it.id })
+    }
+
+    /** What another manager had said of a conversation is not part of it any more, however old or open it is. */
+    @Test fun aConversationThatMovedHoldsNothingOfTheManagerBefore() = runBlocking {
+        for (tail in listOf(null, 3)) {
+            val plan = day(9).copy(kind = "plan", ref = "p")
+            val hub = Hub(listOf(plan, draft(10), day(11)), tail).apply { plans = mapOf("p" to TaskPlan("p", "c", state = "open")) }
+            hub.tray = tray("before", 9)
+            val store = store(hub)
+            store.open()
+            assertEquals(listOf("d9", "d10", "d11"), store.ids())
+            hub.owner = "other"
+            hub.cards = listOf(day(12))
+            hub.plans = emptyMap()
+            hub.tray = null
+            // Until that one answers there is nothing else to show; a failed answer says nothing.
+            hub.fail = true
+            store.load("c")
+            assertEquals(listOf("d9", "d10", "d11"), store.ids())
+            hub.fail = false
+            // An event of the new one tells, without anything else asking.
+            hub.gate = CompletableDeferred()
+            connection.events.emit(AssistantFeedEvent("c", day(12)))
+            assertEquals(1, hub.waiting)
+            connection.events.emit(AssistantFeedEvent("c", day(13)))
+            hub.gate?.complete(Unit)
+            assertEquals(listOf("d12", "d13"), store.ids())
+            assertEquals(emptySet<String>(), store.plans.value.keys)
+            assertEquals(null, store.trays.value["c"])
+        }
+    }
+
+    /** The other manager may have the same cards, by the same ids: they are its own copies then. */
+    @Test fun aConversationThatMovedWithItsCardsShowsTheNewManagersCopies() {
+        val hub = Hub(listOf(draft(9), day(10)))
+        val store = store(hub)
+        store.open()
+        hub.owner = "other"
+        hub.cards = listOf(draft(9, "sent_at"), day(10))
+        hub.plans = mapOf("p" to TaskPlan("p", "c", state = "open"))
+        store.load("c")
+        assertEquals(listOf("d9", "d10"), store.ids())
+        assertFalse(store.feeds.value.getValue("c").first().canSend)
+        assertEquals(setOf("p"), store.plans.value.keys)
+    }
+
+    /** Two conversations tell of one plan, and their answers overtake each other. */
+    @Test fun anAnswerForOneConversationDoesNotOpenAPlanAnotherSaysIsSettled() {
+        fun plan(state: String) = mapOf("p" to TaskPlan("p", "c", state = state))
+        for (first in listOf("main", "c")) {
+            val hubs = listOf("main", "c").associateWith { Hub(listOf(day(2).copy(kind = "plan", ref = "p")), tail = null) }
+            val api = object : TasksApi by hubs.getValue("c") {
+                override fun feedPages(conversation: String) = hubs.getValue(conversation).feedPages(conversation)
+            }
+            val store = store(api)
+            val (early, late) = hubs.getValue(first) to hubs.getValue(if (first == "main") "c" else "main")
+            early.plans = plan("open")
+            early.gate = CompletableDeferred()
+            store.load(first)
+            assertEquals(1, early.waiting)
+            late.plans = plan("dismissed")
+            store.load(if (first == "main") "c" else "main")
+            assertEquals("dismissed", store.plans.value["p"]?.state)
+            early.gate?.complete(Unit)
+            assertEquals("dismissed", store.plans.value["p"]?.state)
+            // Asked for first and worked out last: a settled plan counts whenever it comes.
+            val other = store(api)
+            hubs.values.forEach { it.plans = plan("dismissed") }
+            early.gate = CompletableDeferred()
+            other.load(first)
+            late.plans = plan("open")
+            other.load(if (first == "main") "c" else "main")
+            assertEquals("open", other.plans.value["p"]?.state)
+            early.gate?.complete(Unit)
+            assertEquals("dismissed", other.plans.value["p"]?.state)
+        }
+    }
+
+    /** The main conversation names every open plan of its manager: none is something else than not saying. */
+    @Test fun aPlanTheHubNoLongerNamesIsNotOpenAnyMore() {
+        fun decode(raw: String) = JsonCodec.decodeFromString(FeedResponse.streamingSerializer(), raw)
+        val tail = decode("""{"items":[],"pending_plan_ids":["p"],"plans":{"p":{"id":"p","conversation":"side","state":"open"}},"watermark":"2026-11-11T10:00:00Z"}""")
+        val none = decode("""{"items":[],"plans":{},"pending_plan_ids":[]}""")
+        val unsaid = decode("""{"items":[],"plans":{}}""")
+        assertEquals(emptyList<String>(), none.pendingPlanIds)
+        assertEquals(null, unsaid.pendingPlanIds)
+        for ((range, expected) in listOf(none to emptySet(), unsaid to setOf("p"))) {
+            var answer = unsaid
+            var gate: CompletableDeferred<Unit>? = null
+            val hub = object : TasksApi by Hub(emptyList()) {
+                override fun feedPages(conversation: String) = object : FeedPageReader {
+                    override val owner = if (conversation == "elsewhere") "other" else "assistant"
+                    override suspend fun tail(cursor: String?) = FeedTail(if (conversation == "c") tail else unsaid.copy(watermark = tail.watermark), null)
+                    override suspend fun read(since: String?, cursor: String?): FeedResponse {
+                        if (conversation == "c") return answer
+                        val state = tail.plans.getValue("p")
+                        gate?.await()
+                        return if (conversation == "side") tail else tail.copy(plans = mapOf("theirs" to state.copy(id = "theirs", conversation = "elsewhere")))
+                    }
+                }
+            }
+            // Within one read the range is the later answer.
+            answer = range
+            val fresh = store(hub)
+            fresh.open()
+            assertEquals(expected, fresh.plans.value.keys)
+            // And in a later one. What another manager said is not this one's to take back.
+            answer = unsaid
+            val store = store(hub)
+            store.load("elsewhere")
+            store.open()
+            assertEquals(setOf("theirs", "p"), store.plans.value.keys)
+            gate = CompletableDeferred()
+            store.load("side") // on its way with the plan still open
+            answer = range
+            store.load("c")
+            assertEquals(expected + "theirs", store.plans.value.keys)
+            gate.complete(Unit)
+            assertEquals(expected + "theirs", store.plans.value.keys)
+        }
+    }
+
+    /** The to-dos were read once, and are asked for again as the feed is read: only that answer tells of the new task. */
+    @Test fun aRunningTasksCardIsKeptThoughTheToDosReadBeforeDoNotHaveIt() {
+        for (tail in listOf(null, 3)) for (kind in listOf("task", "start_remedy")) for (asked in listOf(true, false)) {
+            val cards = listOf(task(1, "running").copy(kind = kind)) + days(2..20, textChars = 900)
+            val hub = Hub(cards, tail, page = 7)
+            val store = store(hub, chars = 10_000)
+            store.reloadTodos()
+            assertTrue(store.todosReady.value)
+            hub.todos = listOf(Todo(id = "running", title = "t"))
+            hub.todoGate = CompletableDeferred()
+            if (asked) store.reloadTodos()
+            store.open()
+            hub.todoGate?.complete(Unit)
+            val expected = listOf("d1", if (tail == null) "d11" else "d18")
+            assertEquals(expected, store.ids().take(2))
+            store.load("c")
+            assertEquals(expected, store.ids().take(2))
+        }
+    }
+
+    /** The newest card was large and is not any more: the older ones that did not fit do now. */
+    @Test fun olderCardsComeOnceThereIsRoomForThem() = runBlocking {
+        for (event in listOf(false, true)) {
+            val before = (-186..20).map { day(it, textChars = if (it < -179) 900 else 19_900) }
+            val hub = Hub(before, tail = 200)
+            val store = store(hub)
+            store.open()
+            store.loadEarlierFeed("c", null)
+            assertEquals(204, store.ids().size)
+            val asked = hub.asked.size
+            store.loadEarlierFeed("c", null)
+            assertEquals(asked, hub.asked.size)
+            val small = day(20, textChars = 100)
+            hub.cards = before.dropLast(1) + small
+            if (event) connection.events.emit(AssistantFeedEvent("c", small)) else store.load("c")
+            assertEquals(hub.cards, store.feeds.value["c"])
+            assertTrue(store.feeds.value.getValue("c").sumOf(::feedTextChars) <= 4_000_000)
+        }
+    }
+
+    /** The time of a hub's answer counts over the connection it came by: another one may reach a hub that has other cards. */
+    @Test fun aNewConnectionDoesNotGoOnFromTheTimeOfTheOneBefore() {
+        val hub = Hub(days(1..10))
+        val store = store(hub)
+        connection.state.value = ConnectionState.Online
+        store.open()
+        store.loadEarlierFeed("c", null)
+        connection.state.value = ConnectionState.WaitingForNetwork
+        val other = Hub(days(1..10) + day(10).copy(id = "replacement"))
+        hub.replacedBy = other
+        connection.state.value = ConnectionState.Online
+        assertEquals(listOf<String?>("tail", before(9)), other.asked)
+        // What was held from before the new range goes on from it.
+        assertEquals((1..10).map { "d$it" } + "replacement", store.ids())
+        store.load("c")
+        assertEquals(time(day(10)).plusSeconds(1).toString(), other.asked.last())
+    }
+
     /** The page calls this on the thread it draws with, however many cards there are. */
     @Test fun askingForAReadLooksAtNoCards() {
         val hub = Hub((0 until 30_000).map { card("n$it", now.minusSeconds(40_000L - it)) } + draft(21), tail = null)
@@ -694,6 +949,8 @@ class FeedTailTest {
             if (field != null) put(field, now.toString())
         })
         fun tray(epoch: String, rev: Int) = ConversationTray(epoch = ConversationTrayEpoch(epoch), rev = rev)
+        fun largeDraft(id: String, at: Instant) = FeedItem(id, "c", at.toString(), "message", "example:$id",
+            body = buildJsonObject { put("draft", "x".repeat(5_000)) })
         fun task(n: Int, id: String) = day(n).copy(kind = "task", ref = id)
     }
 }

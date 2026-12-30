@@ -35,10 +35,11 @@ import persona.core.contracts.api.TasksApi
 /**
  * The feed's reads against a model of the hub, over fixed random sequences of what can happen in any order: cards written
  * and changed at either end, answers that take their time or fail, a connection that comes and goes with the events sent
- * meanwhile lost, and a page that is opened, scrolled back, refreshed and closed. [Hub] is the specification: it answers as
- * docs/protocol/protocol.md says and knows nothing of [TasksStore].
+ * meanwhile lost, a page that is opened, scrolled back, refreshed and closed, a conversation that moves to another manager,
+ * and the main conversation, which tells of the same plans. [Hub] is the specification: it answers as docs/protocol/protocol.md
+ * says and knows nothing of [TasksStore].
  *
- * After every step one read at most is on its way, no more is held than the budget, and nothing that was seen as settled
+ * After every step one read of a conversation at most is on its way, no more is held than the budget, and nothing that was seen as settled
  * waits for the user again. Once all is quiet the conversation holds what the hub has.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -67,16 +68,18 @@ class FeedModelTest {
     }
 
     /** The hub's side: its cards, when each was written, and the answers it gives. */
-    private class Hub(private val tail: Boolean, private val page: Int, private val tailSize: Int) : TasksApi {
+    private class Hub(private val tail: Boolean, private val page: Int, private val tailSize: Int, private val pendingPage: Int) : TasksApi {
         class Card(val item: FeedItem, val written: Instant, val filed: Boolean = false)
 
         val cards = LinkedHashMap<String, Card>()
         val plans = HashMap<String, Pair<TaskPlan, Instant>>()
         val tasks = LinkedHashMap<String, Boolean>()
         var clock: Instant = START
-        /** Answers worked out and still on their way. */
-        val onTheirWay = ArrayDeque<CompletableDeferred<Unit>>()
-        val todosKnown = CompletableDeferred<Unit>()
+        /** Answers worked out and still on their way, each with its conversation. */
+        val onTheirWay = ArrayList<Pair<String, CompletableDeferred<Unit>>>()
+        val todosOnTheirWay = ArrayDeque<CompletableDeferred<Unit>>()
+        /** Whose the conversation is. */
+        var owner = "assistant"
 
         fun shown(card: Card): FeedItem = if (!card.filed) card.item else
             card.item.copy(body = JsonObject((card.item.body as JsonObject) + buildJsonObject { put("filed_at", START.toString()) }))
@@ -85,8 +88,21 @@ class FeedModelTest {
 
         private fun plansOf(items: List<FeedItem>) = items.mapNotNull { plans[it.ref]?.first }.associateBy { it.id }
 
-        override fun feedPages(conversation: String) = object : FeedPageReader {
+        /** The main conversation has no cards of its own here, and names every open plan. */
+        private fun mainPage(tail: Boolean, continued: Boolean = false): FeedResponse {
+            val open = plans.values.map { it.first }.filter { it.isPendingStart }.associateBy { it.id }
+            return FeedResponse(plans = if (continued) emptyMap() else open, pendingPlanIds = open.keys.toList().takeUnless { continued },
+                watermark = clock.toString().takeIf { tail })
+        }
+
+        override fun feedPages(conversation: String) = if (conversation == "main") object : FeedPageReader {
             override val owner = "assistant"
+            override suspend fun read(since: String?, cursor: String?) =
+                arrive("main", mainPage(tail && since != null).copy(nextCursor = ""))
+            override suspend fun tail(cursor: String?) = if (tail) arrive("main", FeedTail(mainPage(tail = true), null)) else null
+        } else object : FeedPageReader {
+            override val owner = this@Hub.owner
+            private var waiting = emptyList<FeedItem>()
             private var range = emptyList<FeedItem>()
 
             override suspend fun read(since: String?, cursor: String?): FeedResponse {
@@ -100,18 +116,25 @@ class FeedModelTest {
                 }
                 // Later pages go on through the same cards, each as it is by then.
                 val next = (cursor?.toInt() ?: 0) + page
-                val items = range.drop(next - page).take(page).map { shown(cards.getValue(it.id)) }
+                val items = range.drop(next - page).take(page).mapNotNull { cards[it.id]?.let(::shown) }
                 val answer = FeedResponse(items, plans = plansOf(items), watermark = watermark, nextCursor = if (next < range.size) "$next" else "")
-                return arrive(answer)
+                return arrive("c", answer)
             }
 
-            override suspend fun tail(): FeedTail? {
+            override suspend fun tail(cursor: String?): FeedTail? {
                 if (!tail) return null
+                val next = (cursor?.toInt() ?: 0) + pendingPage
+                if (cursor != null) {
+                    val more = waiting.drop(next - pendingPage).take(pendingPage).mapNotNull { cards[it.id]?.let(::shown) }.filter(::waits)
+                    return arrive("c", FeedTail(FeedResponse(plans = plansOf(more), pendingItems = more, pendingCursor = if (next < waiting.size) "$next" else ""), null))
+                }
                 val timeline = all().filter { it.item.kind != "receipt" }
                 val latest = timeline.takeLast(tailSize)
                 val items = latest.map(::shown)
-                val pending = all().filter { it !in latest && waits(it.item) }.map(::shown)
-                return arrive(FeedTail(FeedResponse(items, plans = plansOf(items + pending), watermark = clock.toString(), pendingItems = pending),
+                waiting = all().filter { it !in latest && waits(it.item) }.map { it.item }
+                val pending = waiting.take(pendingPage).map { shown(cards.getValue(it.id)) }
+                return arrive("c", FeedTail(FeedResponse(items, plans = plansOf(items + pending), watermark = clock.toString(), pendingItems = pending,
+                    pendingCursor = if (next < waiting.size) "$next" else ""),
                     items.firstOrNull()?.at.takeIf { latest.size < timeline.size }))
             }
         }
@@ -124,17 +147,18 @@ class FeedModelTest {
             else -> false
         }
 
-        private suspend fun <T> arrive(answer: T): T {
+        private suspend fun <T> arrive(conversation: String, answer: T): T {
             val gate = CompletableDeferred<Unit>()
-            onTheirWay += gate
-            assertEquals("reads on their way", 1, onTheirWay.size)
+            onTheirWay += conversation to gate
+            assertEquals("reads on their way", 1, onTheirWay.count { it.first == conversation })
             gate.await()
             return answer
         }
 
         override suspend fun todos(): List<Todo> {
-            todosKnown.await()
-            return tasks.map { (id, done) -> Todo(id = id, title = id, doneAt = clock.toString().takeIf { done }) }
+            val answer = tasks.map { (id, done) -> Todo(id = id, title = id, doneAt = clock.toString().takeIf { done }) }
+            CompletableDeferred<Unit>().also { todosOnTheirWay += it }.await()
+            return answer
         }
 
         override suspend fun feed(conversation: String, since: String?): FeedResponse = error("unused")
@@ -157,7 +181,7 @@ class FeedModelTest {
 
     private class World(seed: Int, tail: Boolean) {
         private val random = Random(seed)
-        private val hub = Hub(tail, page = random.nextInt(3, 9), tailSize = random.nextInt(1, 7))
+        private val hub = Hub(tail, page = random.nextInt(3, 9), tailSize = random.nextInt(1, 7), pendingPage = random.nextInt(1, 5))
         private val connection = Connection()
         private val dispatcher = StandardTestDispatcher()
         private var uncaught: Throwable? = null
@@ -195,16 +219,19 @@ class FeedModelTest {
                 in 33..38 -> settleTask()
                 in 39..60 -> answer()
                 in 61..64 -> answer(fail = true)
-                in 65..69 -> connect(connection.state.value != ConnectionState.Online)
-                in 70..77 -> note("load") { store.load("c") }
+                in 65..68 -> connect(connection.state.value != ConnectionState.Online)
+                69 -> if (random.nextInt(4) == 0) move()
+                in 70..74 -> note("load") { store.load("c") }
+                in 75..77 -> note("load main") { store.load("main") }
                 in 78..80 -> note("load whole") { store.load("c", whole = true) }
-                in 81..88 -> {
+                in 81..83 -> resize()
+                in 84..88 -> {
                     val through = hub.all().randomOrNull(random)?.item?.at?.takeIf { random.nextInt(4) > 0 }
                     note("earlier $through") { store.loadEarlierFeed("c", through?.let(Instant::parse)) }
                 }
                 in 89..90 -> if (open) note("close") { store.releaseConversation("c"); open = false }
-                in 91..95 -> if (!open) open()
-                96 -> note("to-dos") { hub.todosKnown.complete(Unit) }
+                in 91..94 -> if (!open) open()
+                in 95..96 -> hub.todosOnTheirWay.removeFirstOrNull()?.let { note("to-dos") { it.complete(Unit) } }
                 // A closed conversation is forgotten once another was used after it.
                 in 97..98 -> note("elsewhere") { tell(AssistantFeedEvent("other", FeedItem("o${ids++}", "other", hub.clock.toString(), "note"))) }
                 else -> Unit
@@ -269,6 +296,22 @@ class FeedModelTest {
             }
         }
 
+        /** Another manager has the conversation now, and not every card of it. */
+        private fun move() = note("move") {
+            hub.owner = "manager ${hub.clock}"
+            for (item in hub.cards.values.map { it.item }) if (random.nextInt(3) == 0) {
+                hub.cards.remove(item.id)
+                if (item.kind == "plan") hub.plans.remove(item.ref)
+            }
+        }
+
+        /** One of the cards the page has: an event of an older one shows that one alone, before the ones held without a hole. */
+        private fun resize() {
+            val shown = held().mapTo(HashSet()) { it.id }
+            val item = hub.cards.values.map { it.item }.filter { it.kind == "note" && it.id in shown }.randomOrNull(random) ?: return
+            put(item.copy(body = buildJsonObject { put("text", "x".repeat(random.nextInt(0, 900))) }))
+        }
+
         private fun settleDraft() {
             val card = hub.cards.values.filter { it.item.kind == "message" && !it.filed && hub.waits(it.item) }.randomOrNull(random) ?: return
             val item = card.item
@@ -293,8 +336,8 @@ class FeedModelTest {
         }
 
         private fun answer(fail: Boolean = false) {
-            val gate = hub.onTheirWay.removeFirstOrNull() ?: return
-            note(if (fail) "refuse" else "answer") {
+            val (conversation, gate) = hub.onTheirWay.randomOrNull(random)?.also { hub.onTheirWay -= it } ?: return
+            note((if (fail) "refuse " else "answer ") + conversation) {
                 if (fail) gate.completeExceptionally(IllegalStateException("offline")) else gate.complete(Unit)
             }
         }
@@ -304,7 +347,7 @@ class FeedModelTest {
             dispatcher.scheduler.advanceUntilIdle()
             uncaught?.let { throw it }
             val held = held()
-            assertTrue("one read at a time", hub.onTheirWay.size <= 1)
+            assertTrue("one read at a time", hub.onTheirWay.size <= 2)
             assertEquals("order", held.sortedWith(compareBy({ Instant.parse(it.at) }, { it.id })).map { it.id }, held.map { it.id })
             assertEquals("once each", held.size, held.map { it.id }.toSet().size)
             assertTrue("${held.sumOf(::feedTextChars)} of $budget", held.size == 1 || held.sumOf(::feedTextChars) <= budget)
@@ -322,28 +365,31 @@ class FeedModelTest {
         private fun drain() {
             run()
             var answers = 0
-            while (hub.onTheirWay.isNotEmpty()) {
-                check(answers++ < 500) { "it goes on reading" }
+            while (hub.onTheirWay.isNotEmpty() || hub.todosOnTheirWay.isNotEmpty()) {
+                check(answers++ < 800) { "it goes on reading" }
                 answer()
+                hub.todosOnTheirWay.removeFirstOrNull()?.complete(Unit)
                 run()
             }
         }
 
         fun settle() {
             log += "settle"
-            hub.todosKnown.complete(Unit)
             connect(false)
             connect(true)
             if (!open) open()
             store.loadEarlierFeed("c", null)
             drain()
             store.load("c")
+            store.load("main")
             drain()
 
             val all = hub.all()
             val held = held()
             val ids = held.map { it.id }.toSet()
             assertEquals("copies", all.filter { it.item.id in ids }.map(hub::shown), held)
+            assertEquals("open plans", hub.plans.values.map { it.first.id to it.first.isPendingStart }.filter { it.second }.map { it.first }.toSet(),
+                store.plans.value.values.filter { it.isPendingStart }.map { it.id }.toSet())
             for (item in held) if (item.kind == "plan") assertEquals(hub.plans.getValue(requireNotNull(item.ref)).first, store.plans.value[item.ref])
             if (!overBudget) return assertEquals("everything fits", all.map { it.item.id }, held.map { it.id })
             // Over the budget the newest ones are there without a hole, and before them only what is open or was when it came.
@@ -357,12 +403,14 @@ class FeedModelTest {
 
         /** The open cards, by what the hub or the page has, may fill the budget alone: then the oldest of them go too. */
         private fun mayBeCrowded(held: List<FeedItem>): Boolean {
-            val shownOpen = held.filterTo(HashSet()) { item ->
+            val shown = held.mapTo(HashSet()) { it.id }
+            // Also those not held: the to-dos the page has may be old ones, by which more tasks run than do.
+            val shownOpen = hub.cards.values.map { it.item }.filterTo(HashSet()) { item ->
                 when (item.kind) {
-                    "message" -> item.canSend
+                    "message" -> item.id in shown && item.canSend
                     "plan" -> store.plans.value[item.ref]?.isPendingStart == true
                     "note" -> false
-                    else -> !store.todosReady.value || store.todos.value.any { it.id == item.ref && it.done == null }
+                    else -> (item.id in shown && !store.todosReady.value) || store.todos.value.any { it.id == item.ref && it.done == null }
                 }
             }.map { it.id }
             val sizes = hub.cards.values.associateWith { feedTextChars(hub.shown(it)) }
@@ -372,8 +420,8 @@ class FeedModelTest {
 
     private companion object {
         const val STEPS = 120
-        /** Sequences from longer runs that found something: a closed conversation forgotten while its first read was on its way. */
-        val FOUND = listOf(30_967)
+        /** Sequences from longer runs that each found a defect of its own. */
+        val FOUND = listOf(30_967, 11_597, 12_099, 59_751, 1_213, 5_010_649, 5_030_105)
         val START: Instant = Instant.parse("2026-11-01T00:00:00Z")
     }
 }

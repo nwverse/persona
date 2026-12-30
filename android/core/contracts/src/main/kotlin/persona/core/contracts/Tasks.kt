@@ -878,6 +878,11 @@ data class FeedResponse(
     @SerialName("pending_items") val pendingItems: List<FeedItem> = emptyList(),
     /** Where [pendingItems] goes on; empty at its end. */
     @SerialName("pending_cursor") val pendingCursor: String? = null,
+    /**
+     * On the main conversation: every plan of this manager that waits for its start, whatever its conversation. Empty: none
+     * does. Null: the hub did not say (an older one, another conversation, or a later page).
+     */
+    @SerialName("pending_plan_ids") val pendingPlanIds: List<String>? = null,
 ) {
     companion object {
         /**

@@ -1328,18 +1328,35 @@ range is the later answer, so of a card or plan in both its copy counts. Only a 
 asked for a tail; a start that has no roster yet reads it first. Any other manager sends its whole feed, oldest first. Older cards
 come as the page loads the messages around them, or as a task from before is opened (`loadEarlierFeed`).
 
-Later reads go on from the hub's `watermark`, taken as it is once every page of its range is in, and kept for the manager it
-came from. An older manager gives none: there the newest card a read brought stands in, never one an event brought. An answer
-that was asked for before the connection was lost, or for another manager, is thrown away whole and asked for again. What an
-event or an action on this phone changed while a read was on its way stays as it is. `filed_at` comes with no change to a card
+One read takes at most 64 pages of a range, whatever the manager, and at most 64 more of a tail's open cards. A read that needs
+more fails and shows nothing of what it brought: a whole feed of more pages than that from a manager without tail reads, but also
+a latest range that long, such as 32,000 small cards made within one day. The cards held before stay.
+
+Later reads go on from the hub's `watermark`, taken as it is once every page of its range is in, and kept for the manager and
+the connection it came from: after a reconnect the conversation gets a first read again, as the hub's times may have changed. An
+older manager gives none: there the newest card a read brought stands in, never one an event brought, also after a reconnect. An
+answer that was asked for before the connection was lost, or for another manager, is thrown away whole and asked for again. What
+an event or an action on this phone changed while a read was on its way stays as it is. `filed_at` comes with no change to a card
 (#5693), so every read covers the unsent drafts held: through the tail, or from the oldest of them on.
 
+A conversation that moves to another manager is read again, and that manager's first answer takes the place of everything the one
+before had brought, cards and plans alike. Until it arrives the old cards are still shown.
+
+Plans are shared by all conversations, whose reads overtake each other. Of two copies the one asked for later counts, and a plan
+known to be started or dismissed is not opened by an answer that was on its way by then. Open plans that the hub no longer has go:
+those missing from a later `pending_plan_ids` of the same manager (an empty list means none; a page without the field says
+nothing), and those of a conversation missing from its tail. A manager that sends neither takes no plan away.
+
 The text budget is 4,000,000 characters. It holds for what a conversation has and, separately, for each read while its pages go
-by (`FeedPages`), so up to twice that is in memory until the read is taken in, plus the page being decoded. The oldest cards
-go first. Unsent drafts, open plans and what belongs to running tasks go only when they fill the budget alone, again the oldest
-first. The newest card always stays, even one larger than the budget. A newer copy that does not fit takes the older copy held
-with it. A task's card may be let go of before the to-dos are read; if the task turns out to run, the feed is read again and the
-card stays. Older cards are fetched as far as there is room; those beyond it are not shown, however far the page scrolls back.
+by (`FeedPages`), a tail's pages of open cards included, so up to twice that is in memory until the read is taken in, plus the
+page being decoded. The oldest cards go first. Unsent drafts, open plans and what belongs to running tasks go only when they fill
+the budget alone, again the oldest first. On purpose the newest card always stays, even one larger than the budget: a feed is
+never empty because its latest card is large, so one such card is what a conversation can hold beyond the budget. A newer copy
+that does not fit takes the older copy held with it. A task's card may be let go of before the to-dos are read. If a list of
+to-dos asked for after that has the task running, the feed is read again and the card stays.
+
+Older cards are fetched as far as there is room; those beyond it are not shown, however far the page scrolls back. When a card
+gets smaller or goes, the room is counted again and older cards that now fit are fetched, if the page still wants them.
 
 When its page closes, the feed is also cut to its newest 2,000 cards at once, not with its next card, which may never come. Feeds
 nobody reads share those 4,000,000 characters and number at most 24; the least recently used are forgotten first. The main chat

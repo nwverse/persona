@@ -63,7 +63,6 @@ import persona.core.contracts.draftPlaceholder
 import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.FeedPageReader
-import persona.core.contracts.api.FeedTail
 import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.LauncherRetryUnsupportedException
 import persona.core.contracts.api.PhoneQuickResults
@@ -299,7 +298,10 @@ class TasksStore(
     val plans: StateFlow<Map<String, TaskPlan>> = _plans.asStateFlow()
     private val _feeds = MutableStateFlow<Map<String, List<FeedItem>>>(emptyMap())
     private val feedLock = Any()
-    /** What events and actions here changed, by [cardKey], [planKey] and [trayKey]: a read on its way has it as it was before. */
+    /**
+     * What events and actions here changed, by [cardKey], [planKey] and [trayKey], and what else a read has to know of:
+     * [toldKey] and [readPlanKey]. A read on its way has it as it was before.
+     */
     private val feedChanges = ChangeLog(maxFeedVersions)
     private val feedChars = mutableMapOf<String, Long>()
     /** The conversations with a feed, least recently used first. */
@@ -314,6 +316,13 @@ class TasksStore(
     private val feedReads = HashMap<String, FeedAsk>()
     /** Counts lost connections: what was asked for over an earlier one is not kept, but asked for again. */
     private var feedConnection = 0L
+    /**
+     * Whose cards a conversation holds, or held when it was forgotten: its plans stay. One that moved to another manager
+     * keeps them until that one's first answer.
+     */
+    private val feedOwners = HashMap<String, String?>()
+    /** Whose read brought a plan, and when it was asked for. No entry: an event or an action did. */
+    private val planReads = HashMap<String, PlanRead>()
     /** Up to where the hub has told of each conversation's feed. No entry: it was not read, or has been forgotten. */
     private val feedMarks = mutableMapOf<String, FeedMark>()
     /**
@@ -323,12 +332,20 @@ class TasksStore(
     private val feedFloors = mutableMapOf<String, Instant>()
     /** The cards the hub named as open when it was last asked: a to-do that is not read yet does not make them old ones. */
     private val feedPending = mutableMapOf<String, Set<String>>()
-    /** Tasks whose cards were let go of since the to-dos were last read: that may have been before they told of the task. */
-    private val feedDoubtfulTasks = mutableMapOf<String, Set<String>>()
+    /**
+     * Tasks whose cards were let go of, by conversation, each with the last read of the to-dos asked for by then: that one
+     * may not have the task yet. Only a later one says that it does not run ([readRunningTasksAgain]).
+     */
+    private val feedDoubtfulTasks = mutableMapOf<String, Map<String, Long>>()
+    /** The last read of the to-dos that was answered, by its [todoReadGeneration]. */
+    private var todosReadThrough = 0L
     /** How far back an open conversation's page wants its cards ([loadEarlierFeed]); [Instant.MIN]: from the start. */
     private val earlierWanted = mutableMapOf<String, Instant>()
-    /** Conversations whose cards before the floor cannot be had: they do not fit the text budget, or are too many pages. */
-    private val earlierOutOfReach = mutableSetOf<String>()
+    /**
+     * Conversations whose cards before the floor did not fit, and the room in the text budget that is worth another try;
+     * [Long.MAX_VALUE]: they are too many pages.
+     */
+    private val earlierNeeds = mutableMapOf<String, Long>()
     val feeds: StateFlow<Map<String, List<FeedItem>>> = _feeds.asStateFlow()
     private val _taskCards = MutableStateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>>(emptyMap())
     val taskCards: StateFlow<Map<String, List<persona.core.contracts.AssistantTaskCard>>> = _taskCards.asStateFlow()
@@ -376,6 +393,7 @@ class TasksStore(
     /** A plan as an event or an action here has it: newer than what a read on its way brings. */
     private fun changedPlan(plan: TaskPlan) = synchronized(feedLock) {
         feedChanges.note(planKey(plan.id))
+        planReads.remove(plan.id)
         putPlans(mapOf(plan.id to plan))
     }
 
@@ -592,6 +610,7 @@ class TasksStore(
                     publishTodoHistory()
                     todosReady.value = true
                 }
+                synchronized(feedLock) { todosReadThrough = readTicket }
                 readRunningTasksAgain()
                 val hasTodoSendState = connection.currentHello.value?.hello?.todoSendState == 1
                 val reconciled = answerDeliveryTracker.reconcileWithTodos(
@@ -623,6 +642,8 @@ class TasksStore(
                         publishTodoHistory()
                         todosReady.value = true
                     }
+                    synchronized(feedLock) { todosReadThrough = readTicket }
+                    readRunningTasksAgain()
                     remember()
                     todoReadVersion.value = readTicket
                 }
@@ -1286,10 +1307,11 @@ class TasksStore(
 
     /**
      * Up to where [owner]'s hub has told of a feed: the next read is after [since] (null: from the start). [byHub]: the
-     * hub's own time for that, taken as it is. An older hub gives none, and the newest card a read brought stands in: never
-     * one an event brought, as others from before it may have been missed.
+     * hub's own time for that, taken as it is; only over the same [connection], as another one may reach a hub whose times
+     * do not go on from it. An older hub gives none, and the newest card a read brought stands in: never one an event
+     * brought, as others from before it may have been missed.
      */
-    private class FeedMark(val owner: String?, val since: String?, val byHub: Boolean) {
+    private class FeedMark(val owner: String?, val since: String?, val byHub: Boolean, val connection: Long) {
         val at: Instant? = AssistantLines.time(since)
     }
 
@@ -1300,6 +1322,11 @@ class TasksStore(
     private class FeedRead(
         val conversation: String, val owner: String?, val connection: Long, val changes: Long, val cuts: Int?, val mark: FeedMark?, val complete: Boolean,
     )
+
+    private class PlanRead(val owner: String?, val asked: Long)
+
+    /** The [pages] a tail read has begun, and from when on its range goes ([oldest]; null: from the feed's start). */
+    private class LatestCards(val pages: FeedPages, val oldest: Instant?)
 
     /**
      * Where a read starts: [since] (null: the feed's start), or with [first] at the latest cards. [olderDrafts]: unsent
@@ -1379,7 +1406,7 @@ class TasksStore(
     private fun beginFeedRead(conversation: String, owner: String?): FeedRead {
         val mark = feedMarks[conversation]?.takeIf { it.owner == owner && !needsWholeFeed(conversation) }
         return FeedRead(conversation, owner, feedConnection, feedChanges.begin(), feedCuts[conversation], mark,
-            complete = mark != null && conversation in loaded.value && !cards.needsFullSnapshot(conversation))
+            complete = mark != null && (!mark.byHub || mark.connection == feedConnection) && conversation in loaded.value && !cards.needsFullSnapshot(conversation))
     }
 
     private fun requireCurrent(read: FeedRead) = synchronized(feedLock) {
@@ -1410,15 +1437,14 @@ class TasksStore(
             val mark = read.mark.takeIf { read.complete && !whole }
             val (held, floor) = synchronized(feedLock) { _feeds.value[conversation].orEmpty() to feedFloors[conversation] }
             var start = feedStart(mark, held, floor)
-            val tail = if (start.first || start.olderDrafts) reader.tail() else null
-            requireCurrent(read)
+            val tail = if (start.first || start.olderDrafts) readFeedTail(reader, read) else null
             // Without a tail read the drafts from before the floor are asked about like the others, from the first one on.
             if (tail == null && start.olderDrafts) start = feedStart(mark, held, floor = null)
             first = start.first
-            // Only times before the tail's own cards: what it left out of them (receipts and reports) comes with the range.
-            val oldest = AssistantLines.time(tail?.oldest)?.let { minOf(it, clock.instant() - latestFeedDay).minusMillis(1) }
+            val oldest = tail?.oldest
             val since = if (start.first) oldest?.toString() else start.since
-            val pages = readFeedRange(reader, read, since, tail, maxFeedTextChars)
+            val pages = tail?.pages ?: feedPages(read, maxFeedTextChars)
+            readFeedRange(reader, read, since, pages)
             synchronized(feedLock) {
                 requireCurrent(read)
                 val had = feedMarks[conversation]
@@ -1427,29 +1453,39 @@ class TasksStore(
                     if (conversation in activeConversations || conversation in feedReaders) throw StaleFeedReadException()
                     return false
                 }
+                val plans = plansToTake(read, pages)
+                val moved = if (movedFrom(read)) leaveOwner(read) else null
                 cards.clearFullSnapshotNeeded(conversation)
-                putSnapshots(read, pages)
+                putSnapshots(read, pages, plans)
                 pages.tray?.let { tray ->
                     val outrun = feedChanges.changedSince(read.changes, trayKey(conversation)) && _trays.value[conversation]?.epoch != tray.epoch
                     if (!outrun) keepTray(conversation, tray)
                 }
-                tail?.let { feedPending[conversation] = it.page.pendingItems.mapTo(HashSet(), FeedItem::id) }
+                if (tail != null) {
+                    feedPending[conversation] = pages.pending
+                    // A tail read has every open plan of the conversation, also one whose card is not held here any more.
+                    dropPlans { id, plan -> plan.conversation == conversation && plan.isPendingStart && id !in pages.plans && !changedSince(read.changes, id) }
+                }
                 // Only a first or whole read brings back what was let go of. What went while it was on its way it does not.
                 val complete = start.first && read.cuts == feedCuts[conversation]
                 if (complete) fullFeedReads.remove(conversation)
                 // It reaches what the hub had told of before: with the cards held from before it, one unbroken feed.
-                val joined = had != null && had === read.mark && had.at?.let { oldest?.isAfter(it) } == false
-                val gone = if (tail == null) emptySet() else goneBefore(read, if (start.first) oldest else floor, start.first && !joined, pages)
+                val joined = moved == null && had != null && had === read.mark && had.at?.let { oldest?.isAfter(it) } == false
+                val gone = moved ?: if (tail == null) emptySet() else goneBefore(read, if (start.first) oldest else floor, start.first && !joined, pages)
                 val heldFrom = feedFloors[conversation]
                 val begins = if (start.first && !(complete && joined)) oldest else listOf(heldFrom, AssistantLines.time(since)).let { ends ->
                     if (null in ends) null else ends.filterNotNull().min()
                 }
                 // What an event brought and pushed out again while this was on its way does not come back with it.
                 val from = listOfNotNull(begins, heldFrom.takeIf { it != floor }).maxOrNull()
-                if (start.first) earlierOutOfReach.remove(conversation)
-                received(joining(read, pages, from), read, gone + madeRoom(read, pages, from))
+                if (start.first) earlierNeeds.remove(conversation)
+                val joining = joining(read, pages, from)
+                // An older card was changed, maybe to a smaller one: there may be room for it now.
+                if (joining.size < pages.items.size && earlierNeeds[conversation] != Long.MAX_VALUE) earlierNeeds.remove(conversation)
+                received(joining, read, gone + madeRoom(read, pages, from), moved != null)
+                noteNoRoom(conversation, pages)
                 val newest = pages.items.lastOrNull()?.at
-                val next = FeedMark(read.owner, pages.watermark ?: newest, byHub = pages.watermark != null)
+                val next = FeedMark(read.owner, pages.watermark ?: newest, byHub = pages.watermark != null, read.connection)
                 if (start.first) {
                     // Cut or forgotten meanwhile: a card an event had brought may be gone with it, and is not in what was read.
                     if (complete) feedMarks[conversation] = next else feedMarks.remove(conversation)
@@ -1469,25 +1505,65 @@ class TasksStore(
             synchronized(feedLock) { feedChanges.end(read.changes) }
         }
         readRunningTasksAgain()
+        askAboutDoubtfulTasks(conversation)
         return true
+    }
+
+    /** Called holding [feedLock]: whether the cards the conversation of [read] holds are another manager's. */
+    private fun movedFrom(read: FeedRead): Boolean =
+        read.conversation in feedOwners && feedOwners[read.conversation] != read.owner
+
+    /**
+     * Called holding [feedLock], with the first answer of the manager [read]'s conversation moved to: lets go of what the one
+     * before had. The ids of the cards that go: all but those the new one has told of meanwhile.
+     */
+    private fun leaveOwner(read: FeedRead): Set<String> {
+        val conversation = read.conversation
+        val gone = _feeds.value[conversation].orEmpty().filterNot { feedChanges.changedSince(read.changes, toldKey(read.owner, it.id)) }
+        val refs = gone.mapNotNullTo(HashSet()) { item -> item.ref.takeIf { item.kind == "plan" } }
+        dropPlans { id, plan ->
+            (plan.conversation == conversation || id in refs) && planReads[id]?.owner != read.owner && !feedChanges.changedSince(read.changes, planKey(id))
+        }
+        _taskCards.update { it - conversation }
+        if (!feedChanges.changedSince(read.changes, trayKey(conversation))) _trays.update { it - conversation }
+        feedOwners[conversation] = read.owner
+        feedPending.remove(conversation)
+        feedDoubtfulTasks.remove(conversation)
+        return gone.mapTo(HashSet()) { it.id }
+    }
+
+    /** Called holding [feedLock]: whether the plan [id] was changed here, or told of by a read, since [asked]. */
+    private fun changedSince(asked: Long, id: String): Boolean =
+        feedChanges.changedSince(asked, planKey(id)) || feedChanges.changedSince(asked, readPlanKey(id))
+
+    /** Called holding [feedLock]: takes out the plans that no longer hold. An answer from before does not bring one back. */
+    private fun dropPlans(which: (String, TaskPlan) -> Boolean) {
+        val gone = _plans.value.filter { (id, plan) -> which(id, plan) }.keys
+        if (gone.isEmpty()) return
+        for (id in gone) {
+            planReads.remove(id)
+            feedChanges.note(readPlanKey(id))
+        }
+        _plans.update { it - gone }
     }
 
     /**
      * Called holding [feedLock]: the cards held up to [before], where a tail read's range begins, that no longer hold. It
      * names every open one, so an unsent message card it left out was dealt with; and when the range does not reach the
      * cards held ([broken]), what became of any of them is not known: they are read again when the page gets there
-     * ([loadEarlierFeed]). A card an event brought meanwhile stays.
+     * ([loadEarlierFeed]). What an event brought meanwhile stays, except a settled card on the far side of such a gap.
      */
     private fun goneBefore(read: FeedRead, before: Instant?, broken: Boolean, pages: FeedPages): Set<String> {
         if (before == null) return emptySet()
         val named = pages.items.mapTo(HashSet()) { it.id }
+        val work = openWork(read.conversation)
         val gone = _feeds.value[read.conversation].orEmpty().filter { item ->
             AssistantLines.time(item.at)?.isAfter(before) == false && item.id !in named &&
-                !feedChanges.changedSince(read.changes, cardKey(item.id)) && (broken || item.isUnsentMessage())
+                if (feedChanges.changedSince(read.changes, cardKey(item.id))) broken && !work.holds(item) else broken || item.isUnsentMessage()
         }
         val settled = gone.mapNotNullTo(HashSet()) { item -> item.ref.takeIf { item.kind == "plan" && it !in pages.plans } }
-        if (settled.isNotEmpty()) _plans.update { all ->
-            all.filterNot { (id, plan) -> id in settled && plan.isPendingStart && !feedChanges.changedSince(read.changes, planKey(id)) }
+        if (settled.isNotEmpty()) dropPlans { id, plan ->
+            id in settled && plan.isPendingStart && !changedSince(read.changes, id)
         }
         return gone.mapTo(HashSet()) { it.id }
     }
@@ -1514,18 +1590,54 @@ class TasksStore(
         val floor = listOfNotNull(from, cut).maxOrNull()
         if (floor == null) feedFloors.remove(conversation) else feedFloors[conversation] = floor
         if (cut == null) return emptySet()
-        earlierOutOfReach.add(conversation)
-        noteDoubtfulTasks(conversation, pages.doubtfulTasks)
         val work = openWork(conversation)
-        return _feeds.value[conversation].orEmpty().filter { item ->
-            !feedChanges.changedSince(read.changes, cardKey(item.id)) &&
-                (item.id in pages.outdated || (AssistantLines.time(item.at)?.isAfter(cut) == false && !work.holds(item)))
-        }.mapTo(HashSet()) { it.id }
+        // One that an event changed meanwhile goes with its neighbours, too.
+        val (before, after) = _feeds.value[conversation].orEmpty().partition { AssistantLines.time(it.at)?.isAfter(cut) == false }
+        val gone = before.filterNot(work::holds)
+        noteDoubtfulTasks(conversation, pages.doubtfulTasks + gone.mapNotNull(work::mayWait))
+        return (before + after).filter { it.id in pages.outdated && !feedChanges.changedSince(read.changes, cardKey(it.id)) }
+            .plus(gone).mapTo(HashSet()) { it.id }
+    }
+
+    /** Called holding [feedLock], after the cards of [pages] were taken in: how much room those before them take. */
+    private fun noteNoRoom(conversation: String, pages: FeedPages) {
+        if (pages.cut != null && pages.cut == feedFloors[conversation]) earlierNeeds[conversation] = pages.cutChars
     }
 
     /** Called holding [feedLock]. */
-    private fun putSnapshots(read: FeedRead, pages: FeedPages) {
-        putPlans(pages.plans.filterKeys { !feedChanges.changedSince(read.changes, planKey(it)) })
+    private fun room(conversation: String): Long = maxFeedTextChars - (feedChars[conversation] ?: 0L)
+
+    /** Called holding [feedLock]: whether cards before the floor are worth asking for, as far as is known. */
+    private fun hasRoomForEarlier(conversation: String): Boolean = earlierNeeds[conversation]?.let { room(conversation) >= it } != false
+
+    /**
+     * Called holding [feedLock]. Plans are the same ones in every conversation, whose reads overtake each other: of two
+     * copies the one asked for later counts, except that a plan found settled is not open again in an answer that was on its
+     * way by then.
+     */
+    private fun plansToTake(read: FeedRead, pages: FeedPages): Map<String, TaskPlan> = pages.plans.filter { (id, plan) ->
+        val asked = pages.planAsked(id)
+        val open = pages.pendingPlans
+        when {
+            feedChanges.changedSince(if (plan.isPendingStart) read.changes else asked, planKey(id)) -> false
+            plan.isPendingStart && open != null && id !in open && asked < pages.pendingPlansAsked -> false
+            !plan.isPendingStart || !feedChanges.changedSince(asked, readPlanKey(id)) -> true
+            else -> _plans.value[id]?.isPendingStart == true && planReads[id]?.let { it.asked < asked } == true
+        }
+    }
+
+    /** Called holding [feedLock]. A plan the hub no longer names among the open ones is gone; [plans] are the ones to take in. */
+    private fun putSnapshots(read: FeedRead, pages: FeedPages, plans: Map<String, TaskPlan>) {
+        val open = pages.pendingPlans
+        if (open != null) dropPlans { id, plan ->
+            plan.isPendingStart && id !in open && ownerOf(plan) == read.owner && !changedSince(pages.pendingPlansAsked, id)
+        }
+        for (id in plans.keys) {
+            planReads[id] = PlanRead(read.owner, pages.planAsked(id))
+            feedChanges.note(readPlanKey(id))
+        }
+        putPlans(plans)
+        if (planReads.size > maxPlans * 2) planReads.keys.retainAll(_plans.value.keys)
         pages.taskCards?.takeIf { it.isNotEmpty() }?.let { cards ->
             _taskCards.update { held ->
                 val merged = held[read.conversation].orEmpty().associateByTo(LinkedHashMap()) { it.id }
@@ -1536,24 +1648,58 @@ class TasksStore(
         cards.snapshot(read.conversation, pages.views, pages.viewActions, pages.viewBlocks.toList())
     }
 
-    /** The cards after [since] (null: from the start) on top of [tail]'s, page by page; no further than [until]. */
-    private suspend fun readFeedRange(
-        reader: FeedPageReader, read: FeedRead, since: String?, tail: FeedTail?, maxChars: Long, until: Instant? = null,
-    ): FeedPages {
-        val pages = synchronized(feedLock) {
-            val pending = tail?.page?.pendingItems?.mapTo(HashSet(), FeedItem::id)
-            FeedPages(maxChars, maxPlans, openWork(read.conversation, pending), _feeds.value[read.conversation].orEmpty().mapTo(HashSet()) { it.id }, until)
+    /** Called holding [feedLock]: whose [plan] is; null: not known. */
+    private fun ownerOf(plan: TaskPlan): String? = planReads[plan.id].let { read ->
+        if (read != null) read.owner else plan.conversation.takeIf { it.isNotBlank() }?.let { api.feedPages(it).owner }
+    }
+
+    /** [pending]: takes the ids of the cards the hub names as open, when it is just being asked. */
+    private fun feedPages(read: FeedRead, maxChars: Long, until: Instant? = null, pending: MutableSet<String>? = null): FeedPages = synchronized(feedLock) {
+        val held = _feeds.value[read.conversation].orEmpty().mapTo(HashSet()) { it.id }
+        FeedPages(maxChars, maxPlans, openWork(read.conversation, pending), held, until, pending ?: HashSet())
+    }
+
+    /**
+     * The latest cards and every open one, weighed page by page as they come; null: there is no such read. The range
+     * after it begins before the timeline cards here, as they come without receipts and reports.
+     */
+    private suspend fun readFeedTail(reader: FeedPageReader, read: FeedRead): LatestCards? {
+        var asked = askedNow()
+        var tail = reader.tail()
+        requireCurrent(read)
+        if (tail == null) return null
+        val oldest = AssistantLines.time(tail.oldest)?.let { minOf(it, clock.instant() - latestFeedDay).minusMillis(1) }
+        val pages = feedPages(read, maxFeedTextChars, pending = HashSet())
+        var next = tail.page.pendingCursor
+        pages.addTail(tail.page, asked)
+        val seen = HashSet<String>()
+        while (!next.isNullOrEmpty()) {
+            if (seen.size >= maximumFeedPages) throw FeedPageLimitException()
+            check(seen.add(next)) { "Repeated feed cursor" }
+            asked = askedNow()
+            tail = null // Weighed: what was let go of is not to wait here for the next page.
+            tail = checkNotNull(reader.tail(next)) { "Tail read ended early" }
+            requireCurrent(read)
+            pages.addTail(tail.page, asked)
+            next = tail.page.pendingCursor
         }
-        tail?.page?.let(pages::add)
+        return LatestCards(pages, oldest)
+    }
+
+    private fun askedNow(): Long = synchronized(feedLock) { feedChanges.ask() }
+
+    /** Adds the cards after [since] (null: from the start) to [pages], page by page; no further than [until]. */
+    private suspend fun readFeedRange(reader: FeedPageReader, read: FeedRead, since: String?, pages: FeedPages, until: Instant? = null) {
         val seen = HashSet<String>()
         var cursor: String? = null
         repeat(maximumFeedPages) {
+            val asked = askedNow()
             val page = reader.read(since, cursor)
             requireCurrent(read)
-            pages.add(page)
+            pages.add(page, asked)
             val next = page.nextCursor
-            if (next.isNullOrEmpty()) return pages // Missing: an older hub; empty: explicit EOF, even on a full page.
-            if (until != null && page.items.any { item -> AssistantLines.time(item.at)?.isAfter(until) == true }) return pages
+            if (next.isNullOrEmpty()) return // Missing: an older hub; empty: explicit EOF, even on a full page.
+            if (until != null && page.items.any { item -> AssistantLines.time(item.at)?.isAfter(until) == true }) return
             check(seen.add(next)) { "Repeated feed cursor" }
             cursor = next
         }
@@ -1566,55 +1712,74 @@ class TasksStore(
         val (read, floor, wanted) = synchronized(feedLock) {
             val floor = feedFloors[conversation] ?: return false
             val wanted = earlierWanted[conversation]?.takeIf { it <= floor } ?: return false
-            if (conversation !in activeConversations || conversation !in loaded.value || conversation in earlierOutOfReach) return false
+            if (conversation !in activeConversations || conversation !in loaded.value || !hasRoomForEarlier(conversation)) return false
             Triple(beginFeedRead(conversation, reader.owner), floor, wanted)
         }
         try {
             if (!read.complete) return false.also { load(conversation) }
             // A day at least, so that scrolling back does not ask for every few messages.
             val since = if (wanted == Instant.MIN) null else minOf(wanted, floor - latestFeedDay).minusMillis(1)
-            val (held, chars) = synchronized(feedLock) { _feeds.value[conversation].orEmpty() to (feedChars[conversation] ?: 0L) }
+            val (held, free) = synchronized(feedLock) { _feeds.value[conversation].orEmpty() to room(conversation) }
             // The few held from that time come again with the others.
             val again = held.asSequence().takeWhile { AssistantLines.time(it.at)?.isAfter(floor) != true }
                 .filter { since == null || AssistantLines.time(it.at)?.isAfter(since) == true }.sumOf(::feedTextChars)
-            val room = maxFeedTextChars - chars + again
-            if (room <= 0) return false.also { synchronized(feedLock) { earlierOutOfReach.add(conversation) } }
-            val pages = readFeedRange(reader, read, since?.toString(), tail = null, room, until = floor)
+            val room = free + again
+            if (room <= 0) return false.also { synchronized(feedLock) { earlierNeeds[conversation] = free + 1 } }
+            val pages = feedPages(read, room, until = floor)
+            readFeedRange(reader, read, since?.toString(), pages, until = floor)
             synchronized(feedLock) {
                 requireCurrent(read)
                 // Cut, closed or forgotten meanwhile: these cards no longer join the ones held.
                 if (feedFloors[conversation] != floor || conversation !in activeConversations) return true
-                putSnapshots(read, pages)
+                putSnapshots(read, pages, plansToTake(read, pages))
+                earlierNeeds.remove(conversation)
                 received(joining(read, pages, since), read, madeRoom(read, pages, since))
+                noteNoRoom(conversation, pages)
+                // Not one more fitted into what was free: only more than that is worth another try.
+                if (feedFloors[conversation] == floor) earlierNeeds[conversation] = maxOf(earlierNeeds[conversation] ?: 0L, free + 1)
             }
         } catch (error: Throwable) {
             if (error is CancellationException) currentCoroutineContext().ensureActive()
             if (error is StaleFeedReadException) throw error
             // Asked again as the page scrolls on, except for a range that has too many pages each time.
-            if (error is FeedPageLimitException) synchronized(feedLock) { earlierOutOfReach.add(conversation) }
+            if (error is FeedPageLimitException) synchronized(feedLock) { earlierNeeds[conversation] = Long.MAX_VALUE }
             return false
         } finally {
             synchronized(feedLock) { feedChanges.end(read.changes) }
         }
+        askAboutDoubtfulTasks(conversation)
         return true
     }
 
     /** Called holding [feedLock]. */
     private fun noteDoubtfulTasks(conversation: String, tasks: Set<String>) {
-        if (tasks.isNotEmpty()) feedDoubtfulTasks[conversation] = feedDoubtfulTasks[conversation].orEmpty() + tasks
+        if (tasks.isEmpty()) return
+        val asked = todoReadGeneration.get()
+        feedDoubtfulTasks[conversation] = feedDoubtfulTasks[conversation].orEmpty() + tasks.associateWith { asked }
+    }
+
+    /** A task no read of the to-dos has told of may be newer than all of them: they are read once more. */
+    private fun askAboutDoubtfulTasks(conversation: String) {
+        if (!todosReady.value) return // They are on their way or asked for as the connection is there.
+        val doubtful = synchronized(feedLock) { feedDoubtfulTasks[conversation]?.keys.orEmpty() }
+        if (doubtful.isNotEmpty() && !_todos.value.mapTo(HashSet()) { it.id }.containsAll(doubtful)) reloadTodos()
     }
 
     /**
      * Where the card of a task that runs by the to-dos read last was let go of before that was known, the feed is read
-     * again, which keeps it now. For a conversation that is not open, that is done as it opens.
+     * again, which keeps it now. For a conversation that is not open, that is done as it opens. A task they do not have
+     * stays in doubt until they were asked for after its card went.
      */
     private fun readRunningTasksAgain() {
         if (!todosReady.value) return
         val again = synchronized(feedLock) {
             if (feedDoubtfulTasks.isEmpty()) return
             val open = _todos.value.mapNotNullTo(HashSet()) { todo -> todo.id.takeIf { todo.done == null } }
-            val running = feedDoubtfulTasks.filterValues { tasks -> tasks.any(open::contains) }.keys.toSet()
-            feedDoubtfulTasks.clear()
+            val running = feedDoubtfulTasks.filterValues { tasks -> tasks.keys.any(open::contains) }.keys.toSet()
+            for ((conversation, tasks) in feedDoubtfulTasks.toMap()) {
+                val left = tasks.filter { (task, asked) -> task !in open && asked >= todosReadThrough }
+                if (left.isEmpty()) feedDoubtfulTasks.remove(conversation) else feedDoubtfulTasks[conversation] = left
+            }
             fullFeedReads += running
             running.filter { it in activeConversations }
         }
@@ -1717,9 +1882,16 @@ class TasksStore(
         var left = chars
         var start = 0
         var cut: Instant? = null
+        var cutChars = 0L
         fun letGo(item: FeedItem) {
-            left -= feedTextChars(item)
-            AssistantLines.time(item.at)?.let { at -> if (cut?.isBefore(at) != false) cut = at }
+            val size = feedTextChars(item)
+            left -= size
+            AssistantLines.time(item.at)?.let { at ->
+                if (cut?.isBefore(at) != false) {
+                    cut = at
+                    cutChars = size
+                }
+            }
             if (open) work.mayWait(item)?.let(doubtful::add)
         }
         while (start < items.size - 1 && (left > maxFeedTextChars || (!open && items.size - start > maxFeedItemsPerConversation))) {
@@ -1729,8 +1901,14 @@ class TasksStore(
         while (left > maxFeedTextChars && waiting.isNotEmpty()) letGo(waiting.removeFirst())
         feedChars[conversation] = left.coerceAtLeast(0L)
         cut?.let { at ->
-            if (feedFloors[conversation]?.isBefore(at) != false) feedFloors[conversation] = at
-            if (open) earlierOutOfReach.add(conversation)
+            val needs = earlierNeeds[conversation]
+            if (feedFloors[conversation]?.isBefore(at) != false) {
+                feedFloors[conversation] = at
+                if (open && needs != Long.MAX_VALUE) earlierNeeds[conversation] = cutChars
+            } else if (needs != null) {
+                // One from before the floor went, too: smaller than the one there, it may be the first to fit again.
+                earlierNeeds[conversation] = if (needs == Long.MAX_VALUE) needs else minOf(needs, cutChars)
+            }
         }
         noteDoubtfulTasks(conversation, doubtful)
         if (!open && start > 0) {
@@ -1743,7 +1921,7 @@ class TasksStore(
     /** Called holding [feedLock]: the last page or the last reader without one left [conversation]. */
     private fun feedClosed(conversation: String) {
         earlierWanted.remove(conversation)
-        earlierOutOfReach.remove(conversation)
+        earlierNeeds.remove(conversation)
         val held = _feeds.value[conversation] ?: return
         val next = LinkedHashMap(_feeds.value)
         next[conversation] = boundedFeed(conversation, held, feedChars[conversation] ?: held.sumOf(::feedTextChars))
@@ -1795,11 +1973,21 @@ class TasksStore(
         }
     }
 
-    /** Takes [items] in: from an event or an action here, or what [read] brought, with the ids of the cards that are [gone]. */
-    private fun received(items: List<FeedItem>, read: FeedRead? = null, gone: Set<String> = emptySet()) = synchronized(feedLock) {
+    /**
+     * Takes [items] in: from an event or an action here, or what [read] brought, with the ids of the cards that are [gone].
+     * [moved]: from another manager than the cards held, so that only what that one told of meanwhile is newer.
+     */
+    private fun received(
+        items: List<FeedItem>, read: FeedRead? = null, gone: Set<String> = emptySet(), moved: Boolean = false,
+    ) = synchronized(feedLock) {
         // A response captured before a write or live update cannot resurrect a dismissed draft or undo an Undo.
-        val current = if (read == null) items else items.filter { !feedChanges.changedSince(read.changes, cardKey(it.id)) }
-        if (read == null) items.forEach { feedChanges.note(cardKey(it.id)) }
+        val current = if (read == null) items else items.filter {
+            !feedChanges.changedSince(read.changes, if (moved) toldKey(read.owner, it.id) else cardKey(it.id))
+        }
+        if (read == null) items.forEach {
+            feedChanges.note(cardKey(it.id))
+            if (it.conversation !in feedOwners) feedOwners[it.conversation] = api.feedPages(it.conversation).owner
+        } else feedOwners[read.conversation] = read.owner
         // A live card's creation item carries the card as it was then: drawn even if its assistant_view was missed.
         current.filter { it.kind == "view" }.forEach { item ->
             ((item.body as? JsonObject)?.get("view"))?.let { cards.view(item.conversation, it) }
@@ -1828,8 +2016,28 @@ class TasksStore(
         if (current.any { it.kind == "task" || it.kind == "receipt" }) reloadTodos()
     }
 
+    /** A card an event brought: whose it is by then goes by the manager that sent it. */
+    private fun told(item: FeedItem) {
+        val (moved, room) = synchronized(feedLock) {
+            val owner = api.feedPages(item.conversation).owner
+            feedChanges.note(toldKey(owner, item.id))
+            received(listOf(item))
+            val shown = item.conversation in activeConversations
+            val read = shown || item.conversation in feedReaders
+            (read && feedOwners[item.conversation] != owner) to
+                (shown && item.conversation in earlierNeeds && item.conversation in earlierWanted && hasRoomForEarlier(item.conversation))
+        }
+        if (moved) load(item.conversation)
+        // It may have become smaller.
+        else if (room) askFeed(item.conversation, FeedAsk(earlier = true))
+    }
+
     private fun cardKey(id: String) = "card/$id"
+    /** A card that [owner] sent an event of. */
+    private fun toldKey(owner: String?, id: String) = "told/$owner/$id"
     private fun planKey(id: String) = "plan/$id"
+    /** A plan that a read brought or took out. */
+    private fun readPlanKey(id: String) = "read-plan/$id"
     private fun trayKey(conversation: String) = "tray/$conversation"
 
     fun tasksOf(conversation: String): List<Todo> = _todos.value.filter { it.origin == conversation }
@@ -3040,7 +3248,7 @@ class TasksStore(
                     is persona.core.contracts.SessionsListEvent -> agentLookup.refresh()
                     is AssistantFeedEvent -> {
                         api.noteFeedOwner(e.item, e.manager)
-                        received(listOf(e.item))
+                        told(e.item)
                         if (e.item.kind == "task") ensureTodo(e.item.ref, e.item.todoWriteSeq)
                         e.item.plan?.let(::ensurePlanTodos)
                     }

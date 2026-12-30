@@ -32,13 +32,16 @@ fun interface FeedPageReader {
     /** Whose feed this reads; null: the transport does not tell. */
     val owner: String? get() = null
 
-    /** The newest cards and all open ones, in a bounded read; null: [owner] is not known to have such a read. */
-    suspend fun tail(): FeedTail? = null
+    /**
+     * The newest cards and the first page of all open ones; null: [owner] is not known to have such a read. With [cursor],
+     * the page's `pending_cursor`, the next page of the open ones: each is for the caller to weigh before it asks for more.
+     */
+    suspend fun tail(cursor: String? = null): FeedTail? = null
 }
 
 /**
- * The newest cards of a conversation, as [FeedPageReader.tail] read them. [page] is the hub's answer with every page of its
- * pending set; [oldest] is the time of the timeline's oldest card in it, null when the timeline has none before those.
+ * One page of [FeedPageReader.tail]. [oldest] is the time of the timeline's oldest card in it, null when the timeline has none
+ * before those, and on a later page.
  */
 data class FeedTail(val page: FeedResponse, val oldest: String?)
 

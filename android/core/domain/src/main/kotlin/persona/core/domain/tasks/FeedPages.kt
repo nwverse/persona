@@ -95,6 +95,9 @@ internal class ChangeLog(private val limit: Int) {
 
     fun begin(): Long = now.also { reading += it }
 
+    /** A time of its own for one request of a read: what was noted before it is older than the answer. */
+    fun ask(): Long = ++now
+
     fun end(read: Long) { reading.remove(read) }
 
     fun changedSince(read: Long, key: String): Boolean = (changed[key] ?: 0L) > read
@@ -107,7 +110,9 @@ internal class ChangeLog(private val limit: Int) {
  *
  * Pages are added in the order they were read, the tail's first: of a card, a plan or a view that comes twice the later
  * copy counts. [held]: the ids of the cards the conversation has already. [until]: cards after this time are not wanted.
- * Without it the read reaches the feed's end, whose newest card always stays, however large.
+ * Without it the read reaches the feed's end, whose newest card always stays, however large; with it older cards are being
+ * fetched, and never take the place of an open one of [held]. [named]: takes the ids of the
+ * cards a tail read names as open, which [work] goes by.
  */
 internal class FeedPages(
     private val maxChars: Long,
@@ -115,6 +120,7 @@ internal class FeedPages(
     private val work: OpenWork,
     private val held: Set<String> = emptySet(),
     private val until: Instant? = null,
+    private val named: MutableSet<String> = HashSet(),
 ) {
     private class Place(val at: Instant, val id: String) : Comparable<Place> {
         override fun compareTo(other: Place): Int = at.compareTo(other.at).let { if (it != 0) it else id.compareTo(other.id) }
@@ -124,7 +130,12 @@ internal class FeedPages(
     private val ordinary = TreeMap<Place, Card>()
     /** Those that came up to be let go of and still wait for something. */
     private val waiting = TreeMap<Place, Card>()
+    /** Those of them the conversation has, while older cards are fetched. */
+    private val kept = TreeMap<Place, Card>()
     private val places = HashMap<String, Place>()
+
+    /** The ids of the cards the hub named as open. */
+    val pending: Set<String> get() = named
 
     /** What the cards held here cost. */
     var chars = 0L
@@ -132,6 +143,9 @@ internal class FeedPages(
 
     /** The time of the last card let go of: the read holds every card of its range after it. Null: every card. */
     var cut: Instant? = null
+        private set
+    /** What that card costs. */
+    var cutChars = 0L
         private set
     /** Cards the conversation has whose newer copy was let go of: the copy it has no longer holds. */
     val outdated = HashSet<String>()
@@ -141,6 +155,13 @@ internal class FeedPages(
     var watermark: String? = null
         private set
     val plans = LinkedHashMap<String, TaskPlan>()
+    /** When the page that has a plan was asked for ([ChangeLog.ask]). */
+    private val plansAsked = HashMap<String, Long>()
+    /** Every plan of the manager that waits for its start; null: no page said. */
+    var pendingPlans: Set<String>? = null
+        private set
+    var pendingPlansAsked = 0L
+        private set
     var taskCards: LinkedHashMap<String, AssistantTaskCard>? = null
         private set
     val views = LinkedHashMap<String, JsonElement>()
@@ -151,14 +172,37 @@ internal class FeedPages(
 
     /** The cards held, once each, oldest first. */
     val items: List<FeedItem>
-        get() = (ordinary.entries + waiting.entries).sortedBy { it.key }.map { it.value.item }
+        get() = (ordinary.entries + waiting.entries + kept.entries).sortedBy { it.key }.map { it.value.item }
 
-    fun add(page: FeedResponse) {
+    fun planAsked(id: String): Long = plansAsked[id] ?: 0L
+
+    /** A page of the tail read, asked for at [asked]: its open plans, like its open cards, go on over its later pages. */
+    fun addTail(page: FeedResponse, asked: Long) {
+        page.pendingItems.mapTo(named, FeedItem::id)
+        page.pendingPlanIds?.let { ids ->
+            if (pendingPlans == null) pendingPlansAsked = asked
+            pendingPlans = pendingPlans.orEmpty() + ids
+        }
+        take(page, asked)
+    }
+
+    /** A page of the range, asked for at [asked]. The plans it says are open are all of them. */
+    fun add(page: FeedResponse, asked: Long = 0L) {
+        page.pendingPlanIds?.let { ids ->
+            pendingPlans = ids.toSet()
+            pendingPlansAsked = asked
+        }
+        take(page, asked)
+    }
+
+    private fun take(page: FeedResponse, asked: Long) {
         page.plans.forEach { (id, plan) ->
             plans.remove(id)
             plans[id] = plan
+            plansAsked[id] = asked
         }
         boundPlans(plans, maxPlans)
+        if (plansAsked.size > plans.size) plansAsked.keys.retainAll(plans.keys)
         page.taskCards?.let { cards -> mergeTaskCards(taskCards ?: LinkedHashMap<String, AssistantTaskCard>().also { taskCards = it }, cards) }
         views += page.views
         viewActions += page.viewActions
@@ -173,7 +217,7 @@ internal class FeedPages(
     private fun put(item: FeedItem) {
         val place = Place(AssistantLines.time(item.at) ?: Instant.EPOCH, item.id)
         if (until != null && place.at > until) return
-        places.put(item.id, place)?.let { old -> (ordinary.remove(old) ?: waiting.remove(old))?.let { chars -= it.chars } }
+        places.put(item.id, place)?.let { old -> (ordinary.remove(old) ?: waiting.remove(old) ?: kept.remove(old))?.let { chars -= it.chars } }
         val card = Card(item, feedTextChars(item))
         ordinary[place] = card
         chars += card.chars
@@ -186,10 +230,13 @@ internal class FeedPages(
             val next = ordinary.firstEntry()?.takeIf { it.key !== newest }
             if (next != null) {
                 ordinary.remove(next.key)
-                if (work.holds(next.value.item, plans[next.value.item.ref])) waiting[next.key] = next.value else letGo(next.key, next.value)
+                if (work.holds(next.value.item, plans[next.value.item.ref])) {
+                    (if (until != null && next.key.id in held) kept else waiting)[next.key] = next.value
+                } else letGo(next.key, next.value)
             } else {
-                val oldest = waiting.firstEntry()?.takeIf { it.key !== newest } ?: return
-                waiting.remove(oldest.key)
+                val from = if (waiting.isEmpty()) kept else waiting
+                val oldest = from.firstEntry()?.takeIf { it.key !== newest } ?: return
+                from.remove(oldest.key)
                 letGo(oldest.key, oldest.value)
             }
         }
@@ -200,7 +247,10 @@ internal class FeedPages(
     private fun letGo(place: Place, card: Card) {
         places.remove(place.id)
         chars -= card.chars
-        if (cut?.isBefore(place.at) != false) cut = place.at
+        if (cut?.isBefore(place.at) != false) {
+            cut = place.at
+            cutChars = card.chars
+        }
         if (place.id in held) outdated += place.id
         work.mayWait(card.item)?.let(doubtfulTasks::add)
     }

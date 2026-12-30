@@ -148,8 +148,6 @@ private val PRE_HANDLER_WRITE_CODES = setOf("tasks_contracts_unavailable")
 internal const val FeedFullFeature = "feed_full"
 /** The timeline cards a tail read asks for: a few screens of a busy conversation (the hub allows 500). */
 private const val FeedTailItems = 200
-/** A page holds 100 open plans, drafts or tasks; more than this many pages is a cursor that does not end. */
-private const val FeedTailPendingPages = 64
 
 private val JsonMediaType = "application/json".toMediaType()
 
@@ -2531,7 +2529,7 @@ class HttpTasksApi internal constructor(
                 }
             }
 
-            override suspend fun tail() = feedTail(conversation, owner)
+            override suspend fun tail(cursor: String?) = feedTail(conversation, owner, cursor)
         }
     }
 
@@ -2549,29 +2547,13 @@ class HttpTasksApi internal constructor(
         return roster?.manager(owner)?.feedTail == true
     }
 
-    private suspend fun feedTail(conversation: String, owner: String): persona.core.contracts.api.FeedTail? {
+    private suspend fun feedTail(conversation: String, owner: String, cursor: String?): persona.core.contracts.api.FeedTail? {
+        if (!cursor.isNullOrEmpty()) return persona.core.contracts.api.FeedTail(readFeedTail(conversation, owner, "pending_cursor" to cursor), null)
         if (!hasFeedTail(owner)) return null
         val first = readFeedTail(conversation, owner, "tail" to FeedTailItems.toString())
         // Rolled back since the roster was read: it ignores the parameter and answers with its ordinary window.
         if (first.watermark.isNullOrEmpty()) return null
-        val pending = first.pendingItems.toMutableList()
-        val plans = first.plans.toMutableMap()
-        // Null as long as no page could say: the hub leaves the cards out of an answer it could not work them out for.
-        var taskCards = first.taskCards
-        val seen = HashSet<String>()
-        var cursor = first.pendingCursor
-        while (!cursor.isNullOrEmpty()) {
-            check(seen.size < FeedTailPendingPages && seen.add(cursor)) { "Pending feed page limit exceeded" }
-            val page = readFeedTail(conversation, owner, "pending_cursor" to cursor)
-            pending += page.pendingItems
-            plans += page.plans
-            page.taskCards?.let { taskCards = taskCards.orEmpty() + it }
-            cursor = page.pendingCursor
-        }
-        return persona.core.contracts.api.FeedTail(
-            first.copy(pendingItems = pending, plans = plans, taskCards = taskCards),
-            oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() },
-        )
+        return persona.core.contracts.api.FeedTail(first, oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() })
     }
 
     @OptIn(ExperimentalSerializationApi::class)

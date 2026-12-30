@@ -480,6 +480,11 @@ event may have brought, hid the cards missed before it. Keep one lane, one place
 hub's own time to go on from. Test it with random sequences against a model of the hub, and give that model what the hub has:
 one without plans, to-dos or a time of change apart from a card's own time passed 200,000 sequences with all of this in place.
 
+The next model had all that, but one manager and nothing shared between conversations, and passed as many. What it left out was
+where the next defects were: plans that two conversations both bring need an order across their reads, a hub's time holds for
+one connection to one manager, and a list of what is open also says what is not. A note that something might be missing may only
+be crossed out by an answer asked for after it was made, and "there is no room" has to be asked again when something shrinks.
+
 A projection change also changes what the cursor names (#25102). A failed transition must keep the former list and its cursor.
 An item absent from a smaller projection can still exist, so preserve its draft until a read can establish whether it changed.
 Budget nested JSON per row and the whole response separately. A long list of ordinary rows can exceed the structural limit
