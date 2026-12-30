@@ -93,6 +93,54 @@ func TestConflictEpisodeReceipt(t *testing.T) {
 	}
 }
 
+func TestConflictCanceledCleanReplay(t *testing.T) {
+	const url = "https://github.com/example/repo/pull/17"
+	for _, tc := range []struct {
+		name   string
+		offset int
+		want   bool
+	}{
+		{"delayed", 1, false},
+		{"retry", 2, false},
+		{"equal to cancellation", 3, false},
+		{"fresh", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, st := t.Context(), conflictReceipts{}
+			at := func(i int) time.Time { return time.Unix(int64(i), 0).UTC() }
+			publish := func(i int, base string, want bool) {
+				t.Helper()
+				event := connector.InboxThing{Kind: "review_conflict", Last: "head", HeadOID: "head", Thread: "thread", At: at(i)}
+				added, err := PublishSynthetic(ctx, st, url+"\nhead", base, event, func(connector.InboxThing) error { return nil })
+				if err != nil || added != want {
+					t.Fatalf("conflict at %d added=%t want=%t err=%v", i, added, want, err)
+				}
+			}
+			clean := func(i int) {
+				t.Helper()
+				if err := ObserveClean(ctx, st, url, "head", "base", at(i)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			publish(0, "base", true)
+			clean(2)
+			publish(3, "base", false)
+
+			// Reload only the serialized settings before another worker reports.
+			data, err := json.Marshal(st)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st = nil
+			if err := json.Unmarshal(data, &st); err != nil {
+				t.Fatal(err)
+			}
+			clean(tc.offset)
+			publish(5, "next", tc.want)
+		})
+	}
+}
+
 func TestConflictSameTimeDisagreement(t *testing.T) {
 	at := time.Now()
 	for _, firstClean := range []bool{true, false} {
@@ -147,4 +195,20 @@ func TestScopedConflictRecoveryReceipt(t *testing.T) {
 	}
 	publish(true, false)
 	publish(false, false)
+}
+
+func TestConflictNewHeadWithoutState(t *testing.T) {
+	at := time.Now()
+	var latest LatestPR
+	latest.Observe("", "b", false, true, at.Add(time.Second))
+	stale := func(head string) bool {
+		return latest.Stale(t.Context(), nil, "review_conflict", "url", head, at)
+	}
+	if !stale("a") || stale("b") || stale("") {
+		t.Fatal("only the previous conflict head should be rejected")
+	}
+	latest.Observe("", "a", false, true, at.Add(time.Second))
+	if stale("a") {
+		t.Fatal("equal-time disagreement cannot disprove the conflict")
+	}
 }

@@ -45,7 +45,7 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 	l.book.Step(func(b *ledger.Step) {
 		it := b.Of(f.ref)
 		ok = it != nil && b.Item(f.snap.ID) == it && it.Last == f.snap.Last && !it.ExternallyRouted() && !it.CommandFYI() &&
-			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
+			!it.VisibilityExcluded && (f.snap.Open() && it.Open() || waited && f.snap.NowKey() == record.NowDoneMuted && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
 }
