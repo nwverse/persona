@@ -970,7 +970,11 @@ export function earlyCatalogBytes(dir: string, catalogs: [string, string][]): Pr
 // clean Linux Node v22.16.0 build measures en 488,880 B, ja 490,621 B, zh-Hans 489,509 B. Move the ceiling to
 // measured ja plus the standard 10 B room: 488,938 -> 490,631 (+1,693). Accounting only; the counting rule is
 // unchanged.
-export const FIRST_SCREEN_BUDGET = 490_631;
+// 2026-12-30 standalone descriptor helper relocation and main copy growth: moving defineModule into
+// core/module-flags keeps module-host out of main.tsx's pre-App entry closure (its code stays in app-first), while
+// the trilingual copy added on main after the #49941 ceiling measures ja 490,805 B. Accounting only; the counting rule
+// is unchanged. Ceiling moves to measured ja plus the standard 10 B room: 490,631 -> 490,815 (+184).
+export const FIRST_SCREEN_BUDGET = 490_815;
 // The hash in a built file's name: the 8 characters of Rollup's [hash] (url-safe base64) between "-" and the
 // extension, as vite.config.ts names every chunk and asset ("assets/[name]-[hash].js", "[name]-[hash][extname]").
 const NAME_HASH = /-([A-Za-z0-9_-]{8})\.[^./]+$/;

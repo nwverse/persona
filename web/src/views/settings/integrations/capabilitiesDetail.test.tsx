@@ -981,6 +981,10 @@ describe("Unified capability detail lifecycle, migrated configs, contributions &
     let capabilityItem: {
       effective?: { next_action?: string; provider_missing?: boolean };
     } | null = null;
+    // Read through a function so control-flow narrowing across the fetch closure does not collapse the type.
+    const readCapabilityItem = (): {
+      effective?: { next_action?: string; provider_missing?: boolean };
+    } | null => capabilityItem;
     vi.stubGlobal("fetch", vi.fn(async (input: string) => {
       const url = new URL(input, "http://hub.example.com");
       requestedPaths.push(url.pathname);
@@ -1025,8 +1029,8 @@ describe("Unified capability detail lifecycle, migrated configs, contributions &
     await settle();
 
     if (enabled && !loaded) {
-      expect(capabilityItem?.effective?.next_action).toBe("restart");
-      expect(capabilityItem?.effective?.provider_missing).toBe(true);
+      expect(readCapabilityItem()?.effective?.next_action).toBe("restart");
+      expect(readCapabilityItem()?.effective?.provider_missing).toBe(true);
       expect(host.querySelector('[data-testid="detail-module-restart-button"]')).not.toBeNull();
     }
 
