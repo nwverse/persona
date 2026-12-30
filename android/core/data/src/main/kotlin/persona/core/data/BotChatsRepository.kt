@@ -36,7 +36,8 @@ class BotChatsRepository(
         chat.sessionId?.let { SessionKey(target.machineId, it) } ?: api.open(target, chat.chatId)
 
     override suspend fun create(target: BotTarget): SessionKey = synchronized(starting) {
-        starting[target] ?: CompletableDeferred<SessionKey>().also { answer ->
+        // One that has ended is not joined: a tap right after a failure asks again.
+        starting[target]?.takeUnless { it.isCompleted } ?: CompletableDeferred<SessionKey>().also { answer ->
             starting[target] = answer
             scope.launch(Dispatchers.IO) {
                 try {
@@ -56,13 +57,15 @@ class BotChatsRepository(
 
     private suspend fun start(target: BotTarget): SessionKey {
         if (target.kept(OneShotOperationKind.BotChatUnresolved) != null) throw BotChatUnresolved()
-        val claim = journal.claim(OneShotOperationKind.BotChat, target.machineId, target.place).operation
+        val (claim, firstAttempt) = journal.claim(OneShotOperationKind.BotChat, target.machineId, target.place)
         try {
             return api.create(target, claim.id)
         } catch (failure: Exception) {
             when (hubCodedFailure(failure)?.status) {
-                // Refused: that id is done, and nothing came of it.
-                400, 403, 404 -> withContext(NonCancellable) { journal.forget(claim) }
+                // Refused at its first attempt: that id is done, and nothing came of it. After an attempt nobody knows the end
+                // of, a refusal says only what holds now (the computer is away, a permission changed): the chat may be there,
+                // so the id stays, for this bot alone, until the user tries it again.
+                400, 403, 404 -> if (firstAttempt) withContext(NonCancellable) { journal.forget(claim) }
                 // That id is done too. The mark comes first, so nothing can start by itself in between.
                 409 -> {
                     withContext(NonCancellable) {

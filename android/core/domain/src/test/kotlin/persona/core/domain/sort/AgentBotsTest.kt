@@ -82,7 +82,7 @@ class AgentBotsTest {
         assertEquals(emptyList<BotQuestion>(), away.questions)
     }
 
-    @Test fun theFilterCountsEachWaitingBotOnce() {
+    @Test fun theFilterCountsEachWaitingChatOnce() {
         val main = asking.copy(botId = "b-1")
         val side = bot("Painter", AgentBotStatus.NeedsYou).copy(botId = "b-2", waiting = listOf(sideQuestion))
         val approval = bot("Installer", AgentBotStatus.NeedsYou).copy(botId = "b-3")
@@ -92,6 +92,10 @@ class AgentBotsTest {
         assertEquals(3, waitingBotsBeside(listOf(main, side, approval), emptySet(), sessions))
         assertEquals("another computer's bot of the same id is another bot", 1,
             waitingBotsBeside(listOf(approval.copy(machineId = "laptop")), rows, sessions))
+        // Its main chat asks beside its side chat: the row of the one does not stand for the other.
+        val both = side.copy(waiting = listOf(sideQuestion, sideQuestion.copy(id = "q2"), BotQuestion("q3", sessionId = "home")))
+        assertEquals(1, waitingBotsBeside(listOf(both), rows, sessions))
+        assertEquals("a chat that asks twice is one", 2, waitingBotsBeside(listOf(both), emptySet(), sessions))
     }
 
     @Test fun likeNamedBotsAreToldApartAndASessionsBotIsFoundByItsId() {

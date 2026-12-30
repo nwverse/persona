@@ -74,11 +74,12 @@ internal class FakeBotChats(chats: List<BotChat> = emptyList(), var canCreate: B
     override suspend fun create(target: BotTarget): SessionKey {
         creates++
         if (unresolved) throw BotChatUnresolved()
-        if (!pending) { pending = true; started++ }
+        val firstAttempt = !pending
+        if (firstAttempt) { pending = true; started++ }
         gate?.await()
         failure?.let {
             val status = (it as? HubCodedFailure)?.status
-            if (status in listOf(400, 403, 404)) pending = false
+            if (firstAttempt && status in listOf(400, 403, 404)) pending = false
             if (status != 409) throw it
             pending = false; unresolved = true
             throw BotChatUnresolved(it)

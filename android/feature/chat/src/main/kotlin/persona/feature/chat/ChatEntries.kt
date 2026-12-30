@@ -396,8 +396,8 @@ fun ChatDestination(
                         if (historyReadOnly) onHistoryBack?.invoke()
                         navigator.navigate(ChatRoute(it.machineId, it.sessionId))
                     },
-                    bots = wiring?.bots?.let { ChatBotBindings(it, wiring?.botChats) { chat, side ->
-                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent, side = side))
+                    bots = wiring?.bots?.let { ChatBotBindings(it, wiring?.botChats) { chat ->
+                        navigator.navigate(ChatRoute(chat.machineId, chat.sessionId, persona.core.navigation.ConversationKind.Agent, side = true))
                     } },
                     decisionSource = route.decisionSource,
                     onOpenDecisionSource = if (historyOnly) null else ({ chat, toolUseId ->

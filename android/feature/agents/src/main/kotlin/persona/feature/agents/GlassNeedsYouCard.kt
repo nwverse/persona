@@ -110,7 +110,7 @@ internal fun glassRequestAskLine(request: Interaction, res: Resources, permissio
         ?: request.summary?.takeIf(String::isNotBlank)
         ?: request.screen.orEmpty())
         .replace(GlassAskWhitespace, " ").trim().takeIf(String::isNotEmpty)
-    "question" -> request.quickQuestion()?.question?.takeIf { it.isNotBlank() }
+    "question" -> request.quickQuestion()?.question?.let { if (request.format == "markdown") markdownPreview(it) else it }?.takeIf { it.isNotBlank() }
         ?: markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
     else -> markdownPreview(request.cardSummary(res)).lineSequence().firstOrNull()
 }

@@ -28,3 +28,12 @@ fun replacedHome(shown: Session, bots: List<AgentBot>, sessions: List<Session>):
     val listed = sessions.asSequence().filter { it.machineId == shown.machineId && it.bot?.id == owner.id && it.bot?.home == true }.map(Session::key)
     return (sequenceOf(bots.owning(shown)?.chat) + listed).filterNotNull().firstOrNull { it != shown.key }
 }
+
+/**
+ * Whether a question asked in [chat] is answered in the bot's main chat now: the hub says that chat is closed, and the app the
+ * bot lives in then takes the answer to the main one. An open chat takes its own answers, and so does a card that is no
+ * question of the bot's. The question and the session must both say so, or nothing may be promised: a closed chat that is
+ * opened again is a live session at once, while its question is called closed for up to half a minute more.
+ */
+fun AgentBot.handsOver(chat: Session): Boolean =
+    !chat.isLive && questions.any { it.closed && !it.terminalOnly && !it.ask.isNullOrBlank() && chatOf(it) == chat.key }

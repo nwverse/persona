@@ -72,7 +72,8 @@ interface BotChats {
 
     /**
      * Starts a chat with the bot, or finishes the start that has no answer yet: a second call while one runs joins it,
-     * and a failure, a lost answer, a reconnect or a restart of the app keep the start's identity until [accepted].
+     * and a failure, a lost answer, a reconnect or a restart of the app keep the start's identity until [accepted]. A
+     * refusal ends the start only at its first attempt: after one without an answer it does not tell that no chat was made.
      * Throws [BotChatUnresolved], now and on every later call, once the hub cannot tell what became of it.
      */
     suspend fun create(target: BotTarget): SessionKey

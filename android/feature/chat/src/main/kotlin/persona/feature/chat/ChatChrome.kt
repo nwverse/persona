@@ -523,7 +523,7 @@ internal fun ChatHeader(
     val target = bot?.target
     if (dialog == "bot-chats" && row != null && target != null && bots?.chats != null) BotChatsSheet(
         row, target, bots.chats, session?.key, online, onDismiss = { dialog = null },
-        onOpen = { chat, side -> dialog = null; bots.onOpen(chat, side) },
+        onOpen = { chat -> dialog = null; bots.onOpen(chat) },
     )
 }
 

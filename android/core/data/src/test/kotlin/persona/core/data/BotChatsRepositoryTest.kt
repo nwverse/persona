@@ -142,6 +142,43 @@ class BotChatsRepositoryTest {
         assertEquals(3, hub.asked.map { it.second }.toSet().size)
     }
 
+    @Test fun aRefusalAfterAnUnknownAttemptKeepsTheIdForThatBotAlone() = scoped { scope ->
+        for (unknown in listOf(IOException("cut off"), SocketTimeoutException("timeout"), Coded(502))) for (status in listOf(400, 403, 404)) {
+            val hub = Hub()
+            val disk = temporary.newFolder()
+            val chats = BotChatsRepository(hub, journal(disk), scope)
+            hub.answer = { throw unknown }
+            assertTrue(runCatching { chats.create(target) }.isFailure)
+            // The computer is away or a permission changed: that does not tell that the chat was never made.
+            hub.answer = { throw Coded(status) }
+            assertEquals(status, (runCatching { chats.create(target) }.exceptionOrNull() as Coded).status)
+            assertEquals(BotChatStart.Unconfirmed, chats.earlier(target))
+            assertEquals("a refusal is not tried again by itself", 2, hub.asked.size)
+            // The app is started again, and so is the bot's computer.
+            hub.answer = {}
+            val next = BotChatsRepository(hub, journal(disk), scope)
+            assertEquals(BotChatStart.Unconfirmed, next.earlier(target))
+            assertEquals("another computer's bot has nothing to finish", null, next.earlier(target.copy(machineId = "laptop")))
+            assertEquals("nor has another pairing", null, BotChatsRepository(hub, journal(temporary.newFolder()), scope).earlier(target))
+            assertEquals(SessionKey("studio", "chat-1"), next.create(target))
+            assertEquals("one id, one bot, one computer", 1, hub.asked.toSet().size)
+            assertEquals(1, hub.chats)
+            next.accepted(target)
+            assertEquals("the next tap is another chat", SessionKey("studio", "chat-2"), next.create(target))
+        }
+    }
+
+    @Test fun anUnknownAttemptThatEndsUnresolvedIsOver() = scoped { scope ->
+        val hub = Hub()
+        val chats = BotChatsRepository(hub, journal(temporary.newFolder()), scope)
+        for (failure in listOf(IOException("cut off"), Coded(404), Coded(409))) {
+            hub.answer = { throw failure }
+            assertTrue(runCatching { chats.create(target) }.isFailure)
+        }
+        assertEquals(BotChatStart.Unresolved, chats.earlier(target))
+        assertEquals("one id until it was over", 1, hub.asked.toSet().size)
+    }
+
     @Test fun aPageThatGoesAwayNeitherStopsTheStartNorRepeatsIt() = scoped { scope ->
         val hub = Hub()
         val chats = BotChatsRepository(hub, journal(temporary.newFolder()), scope)

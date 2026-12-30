@@ -46,14 +46,14 @@ class BotChatsSheetTest {
     private var shown by mutableStateOf(true)
     private var bot by mutableStateOf(helper)
     private val layout = botChatsLayout()
-    private val opened = mutableListOf<Pair<SessionKey, Boolean>>()
+    private val opened = mutableListOf<SessionKey>()
     private val tester by lazy { StateRestorationTester(rule) }
 
     private fun show(current: String = "home1") {
         tester.setContent {
             PersonaTheme(reduceMotion = true) { CompositionLocalProvider(LocalUIPlacementState provides layout) {
                 if (shown) BotChatsSheet(bot, requireNotNull(bot.target), chats, SessionKey("box", current), online,
-                    onDismiss = { shown = false }, onOpen = { chat, side -> opened += chat to side; shown = false }, now = now)
+                    onDismiss = { shown = false }, onOpen = { chat -> opened += chat; shown = false }, now = now)
             } }
         }
         rule.waitForIdle()
@@ -81,13 +81,13 @@ class BotChatsSheetTest {
     @Test fun aTapOpensThatVeryChatAndTheOneOnScreenOnlyClosesTheSheet() {
         show()
         tap("Paint")
-        assertEquals(listOf(SessionKey("box", "side1") to false), opened)
+        assertEquals(listOf(SessionKey("box", "side1")), opened)
         rule.runOnIdle { shown = true }
         tap("Automatic runs"); tap("Look around")
-        assertEquals("a run is a page of its own, not its main chat's", SessionKey("box", "run1") to true, opened.last())
+        assertEquals("a run is a page of its own, not its main chat's", SessionKey("box", "run1"), opened.last())
         rule.runOnIdle { shown = true }
         tap("Closed"); tap("Sketch")
-        assertEquals(SessionKey("box", "opened-c6") to true, opened.last())
+        assertEquals(SessionKey("box", "opened-c6"), opened.last())
         assertEquals("only the closed one was asked of the computer", listOf("c6"), chats.opened)
         rule.runOnIdle { shown = true }
         tap("Main chat")
@@ -113,7 +113,7 @@ class BotChatsSheetTest {
         repeat(2) { val _ = runCatching { rule.onNodeWithText("New chat").performClick() } }
         rule.runOnIdle { chats.gate!!.complete(Unit) }
         rule.waitForIdle()
-        assertEquals(listOf(SessionKey("box", "made-1") to false), opened)
+        assertEquals(listOf(SessionKey("box", "made-1")), opened)
         assertEquals(1, chats.creates)
         assertFalse("the page has it: the next one is another chat", chats.pending)
     }
@@ -127,7 +127,7 @@ class BotChatsSheetTest {
         rule.runOnIdle { shown = false }; rule.waitForIdle()
         rule.runOnIdle { chats.failure = null; shown = true }; rule.waitForIdle()
         tap("Try the new chat again")
-        assertEquals(listOf(SessionKey("box", "made-1") to false), opened)
+        assertEquals(listOf(SessionKey("box", "made-1")), opened)
         assertEquals(1, chats.started)
     }
 
@@ -147,7 +147,7 @@ class BotChatsSheetTest {
         gone("Try the new chat again")
         assertEquals(1, chats.creates)
         tap("Start another")
-        assertEquals(listOf(SessionKey("box", "made-2") to false), opened)
+        assertEquals(listOf(SessionKey("box", "made-2")), opened)
     }
 
     @Test fun noFailureShowsWhatTheHubSaidToItself() {
@@ -169,13 +169,30 @@ class BotChatsSheetTest {
         tap("New chat")
         rule.onNodeWithText("Retry").assertIsDisplayed()
         rule.onNodeWithText("New chat").assertIsEnabled()
-        // A try that never came back and is refused later is done as well.
+        assertEquals(emptyList<Any>(), opened)
+    }
+
+    @Test fun aRefusalAfterALostAnswerLeavesTheSameStartToTheUser() {
         chats.failure = IOException("dropped")
+        show()
+        val before = chats.lists
         tap("New chat")
+        assertEquals("the list is read again: the chat may be in it", before + 1, chats.lists)
         chats.failure = Refused(404)
         tap("Try the new chat again")
-        rule.onNodeWithText("New chat").assertIsEnabled()
-        assertEquals(emptyList<Any>(), opened)
+        gone("New chat")
+        rule.onNodeWithText("The new chat isn't confirmed yet. Trying again finishes that one and never starts a second.").assertIsDisplayed()
+        // Its permission is taken for a while: nothing to tap, and nothing asked for by itself, not after a restart either.
+        chats.canCreate = false
+        rule.runOnIdle { online = false }; rule.waitForIdle(); rule.runOnIdle { online = true }; rule.waitForIdle()
+        gone("Try the new chat again")
+        tester.emulateSavedInstanceStateRestore(); rule.waitForIdle()
+        chats.canCreate = true; chats.failure = null
+        rule.runOnIdle { online = false }; rule.waitForIdle(); rule.runOnIdle { online = true }; rule.waitForIdle()
+        assertEquals("only the two taps asked", 2, chats.creates)
+        tap("Try the new chat again")
+        assertEquals(listOf(SessionKey("box", "made-1")), opened)
+        assertEquals(1, chats.started)
     }
 
     @Test fun pickingItFromTheListSettlesAnUnclearStart() {
@@ -184,7 +201,7 @@ class BotChatsSheetTest {
         tap("New chat")
         chats.failure = null
         tap("Compare the two sources and list every difference")
-        assertEquals(SessionKey("box", "side2") to false, opened.single())
+        assertEquals(SessionKey("box", "side2"), opened.single())
         assertFalse(chats.unresolved)
     }
 
@@ -197,8 +214,25 @@ class BotChatsSheetTest {
         rule.waitForIdle()
         rule.runOnIdle { chats.gate!!.complete(Unit) }
         rule.waitForIdle()
-        assertEquals(listOf(SessionKey("box", "made-1") to false), opened)
+        assertEquals(listOf(SessionKey("box", "made-1")), opened)
         assertEquals(1, chats.started)
+    }
+
+    @Test fun aStartKeptOverARestartIsNotMadeWhereTheHubNoLongerOffersOne() {
+        online = false
+        show()
+        rule.runOnIdle { online = true }; rule.waitForIdle()
+        chats.gate = CompletableDeferred()
+        chats.failure = Refused(502)
+        row("New chat").performClick(); rule.waitForIdle()
+        // The app comes back to a hub that is read-only for it: the list is read, and nothing more is asked for.
+        chats.canCreate = false
+        tester.emulateSavedInstanceStateRestore(); rule.waitForIdle()
+        rule.runOnIdle { chats.gate!!.complete(Unit) }; rule.waitForIdle()
+        assertEquals("only the tap asked", 1, chats.creates)
+        assertEquals(emptyList<Any>(), opened)
+        gone("New chat")
+        rule.onNodeWithText("Start new chats with this bot in Orca.").assertIsDisplayed()
     }
 
     @Test fun anAnswerAfterThePickerWasLeftMovesNobody() {
@@ -217,7 +251,7 @@ class BotChatsSheetTest {
         // It is still that start: coming back finishes it.
         rule.runOnIdle { chats.gate = null; shown = true }; rule.waitForIdle()
         tap("Try the new chat again")
-        assertEquals(listOf(SessionKey("box", "made-1") to false), opened)
+        assertEquals(listOf(SessionKey("box", "made-1")), opened)
         assertEquals(1, chats.started)
     }
 

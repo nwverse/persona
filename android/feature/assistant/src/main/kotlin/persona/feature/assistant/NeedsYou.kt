@@ -26,6 +26,7 @@ import persona.core.designsystem.icons.PhIcons
 import persona.core.domain.answer.firstQuestionPrompt
 import persona.core.domain.inbox.InboxItem
 import persona.core.domain.inbox.orderHubInbox
+import persona.core.domain.plainMarkdown
 import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.NeedsYouRow
 import persona.core.domain.sort.sideHome
@@ -114,10 +115,7 @@ fun needsYou(
         NeedsYouLine.Agent(request.homeKey, request.id, request.kind, request.toolName,
             who = if (request.homeKey in foldedHomes) agentName(null, null, bySession[request.homeKey])
                 else agentName(request, bySession[request.homeKey]),
-            what = oneLine(
-                if (request.kind == "question" && request.answerInApp != null) request.firstQuestionPrompt() ?: request.headline.shown
-                else request.headline.shown,
-            ),
+            what = request.what(),
             side = request.sideHome, contextView = request.contextView.takeIf { request.kind == "question" })
     }
     val all: List<NeedsYouLine> = agents + inboxLines(messages)
@@ -138,12 +136,7 @@ fun needsYouBySession(rows: List<NeedsYouRow>, sessions: List<Session>, messages
         val session = bySession[row.key]
         NeedsYouLine.Agent(row.key, card?.id.orEmpty(), card?.kind ?: "screen", card?.toolName,
             who = card?.botName(session) ?: agentName(card?.sessionTitle?.takeIf { card.foldedUnder.isNullOrBlank() }, card?.cwd, session),
-            what = card?.let {
-                oneLine(
-                    if (it.kind == "question" && it.answerInApp != null) it.firstQuestionPrompt() ?: it.headline.shown
-                    else it.headline.shown,
-                )
-            }.orEmpty(),
+            what = card?.what().orEmpty(),
             row = row.id, terminal = card == null, side = card?.sideHome,
             contextView = card?.contextView.takeIf { card?.kind == "question" })
     }
@@ -185,6 +178,12 @@ private fun agentName(title: String?, cwd: String?, session: Session?): String =
         ?: session?.title?.trim()?.takeIf { it.isNotEmpty() && it != "Claude Code" }
         ?: (cwd ?: session?.cwd)?.trimEnd('/')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
         .orEmpty()
+
+/** What a card asks, on one line; a question sent as Markdown (a bot's always is) without its marks. */
+private fun Interaction.what(): String {
+    val words = if (kind == "question" && answerInApp != null) firstQuestionPrompt() ?: headline.shown else headline.shown
+    return oneLine(if (kind == "question" && format == "markdown") plainMarkdown(words) else words)
+}
 
 private fun oneLine(text: String): String = text.replace(Regex("\\s+"), " ").trim()
 

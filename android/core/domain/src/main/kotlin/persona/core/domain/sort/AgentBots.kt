@@ -47,12 +47,14 @@ fun List<AgentBot>.owning(session: Session): AgentBot? =
     session.bot?.id?.takeIf(String::isNotEmpty)?.let { id -> firstOrNull { it.botId == id && it.machineId == session.machineId } }
 
 /**
- * How many of the [waiting] bots have no row among the sessions that wait, [rows]: those the Needs you filter adds to
- * them. A bot whose side chat asks has that chat's row, so the two are one; its main chat has none beside the section.
+ * How many chats of the [waiting] bots have no row among the sessions that wait, [rows]: those the Needs you filter adds to
+ * them, so its number is the tab badge's. A side chat that asks has a row of its own; the main chat has none beside the
+ * section. A bot whose waiting chats the hub does not name counts once, unless a chat of its has a row.
  */
-fun waitingBotsBeside(waiting: List<AgentBot>, rows: Set<SessionKey>, sessions: Map<SessionKey, Session>): Int = waiting.count { bot ->
-    rows.none { key -> key == bot.chat || bot.waiting.any { bot.chatOf(it) == key } ||
-        bot.botId != null && key.machineId == bot.machineId && sessions[key]?.bot?.id == bot.botId }
+fun waitingBotsBeside(waiting: List<AgentBot>, rows: Set<SessionKey>, sessions: Map<SessionKey, Session>): Int = waiting.sumOf { bot ->
+    val asking = bot.waiting.mapNotNullTo(HashSet(), bot::chatOf)
+    if (asking.isNotEmpty()) asking.count { it !in rows }
+    else if (rows.any { key -> key == bot.chat || bot.botId != null && key.machineId == bot.machineId && sessions[key]?.bot?.id == bot.botId }) 0 else 1
 }
 
 /** Bots another one shares its name with: only their rows say which computer they are on. */

@@ -6,9 +6,11 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.Interaction
+import persona.core.contracts.Question
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.domain.inbox.InboxItem
+import persona.core.domain.sort.AgentPreferences
 import persona.core.domain.sort.needsYouRows
 import persona.core.domain.sort.needsYouWaiting
 
@@ -45,6 +47,15 @@ class ShellNeedsYouTest {
         assertFalse(two.terminal)
         // A card on no session keeps its own id, which opens it on Agents (needsYouRoute).
         assertEquals("loose", (lines[2] as NeedsYouLine.Agent).requestId)
+    }
+
+    @Test fun aQuestionSentAsMarkdownReadsAsPlainWords() {
+        val asked = "**Roll back first?**\n\nThe `login` page is blank."
+        val bots = card("q", "side", "2026-11-12T08:00:00Z", kind = "question").copy(format = "markdown", terminalOnly = true, answerIn = "orca", questions = listOf(Question(asked)))
+        fun lines(request: Interaction) = needsYouBySession(needsYouRows(listOf(request), emptyList()), emptyList(), emptyList()).map { it.what } +
+            needsYou(listOf(request), emptyList(), AgentPreferences(), emptyList()).lines.map { it.what }
+        assertEquals(List(2) { "Roll back first? The login page is blank." }, lines(bots))
+        assertEquals("one sent as plain text keeps its own marks", List(2) { "Is `**` a glob?" }, lines(bots.copy(format = null, questions = listOf(Question("Is `**` a glob?")))))
     }
 
     @Test fun asManyAsFitThreeAtMostOneAtLeast() {

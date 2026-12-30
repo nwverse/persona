@@ -134,7 +134,7 @@ internal class BotChatsModel(private val chats: BotChats, private val target: Bo
 @Composable
 internal fun BotChatsSheet(
     bot: AgentBot, target: BotTarget, chats: BotChats, current: SessionKey?, online: Boolean,
-    onDismiss: () -> Unit, onOpen: (chat: SessionKey, side: Boolean) -> Unit, now: Instant = remember { Instant.now() },
+    onDismiss: () -> Unit, onOpen: (SessionKey) -> Unit, now: Instant = remember { Instant.now() },
 ) {
     val model = remember(chats, target) { BotChatsModel(chats, target) }
     val scope = rememberCoroutineScope()
@@ -151,7 +151,9 @@ internal fun BotChatsSheet(
         // Nothing may suspend between the answer and the page taking it: a rotation here would forget the start's id and
         // ask for a second chat.
         creating = false
-        if (made != null) { open(made, false); model.accepted() }
+        if (made != null) { open(made); model.accepted() }
+        // It may be there although its answer is not: the list is read again to look at.
+        else if (model.start == BotChatStart.Unconfirmed) scope.launch { model.load() }
     }
     // An open chat the hub's list has no session for yet: it cannot be opened, and is there a moment later.
     val unlisted = model.list?.chats?.any { !it.closed && !it.reachable } == true
@@ -163,7 +165,7 @@ internal fun BotChatsSheet(
         key(chat.chatId) {
             BotChatRow(chat, bot, current, now, busy = model.opening != null || creating, opening = model.opening == chat.chatId, online = online) {
                 if (chat.sessionId != null && chat.sessionId == current?.sessionId) onDismiss()
-                else scope.launch { model.open(chat)?.let { open(it, chat.closed || chat.automatic) } }
+                else scope.launch { model.open(chat)?.let { open(it) } }
             }
         }
     }

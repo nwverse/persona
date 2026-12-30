@@ -88,14 +88,14 @@ class BotChatsShotsTest {
             Column(Modifier.fillMaxSize().background(PersonaTheme.palette.background), verticalArrangement = Arrangement.spacedBy(Tokens.Space.m)) {
                 for (session in sessions) ChatHeader(session, Machine("box", "MacBook", online = true), sessions, chrome, null, false,
                     onBack = {}, onOpenSession = {}, onConnectionDetails = {}, onOverlay = {})
-                BotHomeReplacedNotice("Release helper", {})
+                BotHomeReplacedNotice("Release helper") {}
             }
         }
         everyLook("bot-header")
     }
 
     private fun picker(chats: FakeBotChats) = show {
-        BotChatsSheet(helper.copy(name = "Release helper"), requireNotNull(helper.target), chats, SessionKey("box", "home1"), online = true, onDismiss = {}, onOpen = { _, _ -> }, now = now)
+        BotChatsSheet(helper.copy(name = "Release helper"), requireNotNull(helper.target), chats, SessionKey("box", "home1"), online = true, onDismiss = {}, onOpen = {}, now = now)
     }
 
     @Test fun theListInEveryStyle() { picker(FakeBotChats(helperChats(now))); everyLook("bot-chats") }

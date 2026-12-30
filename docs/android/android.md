@@ -585,8 +585,8 @@ same rows (docs/protocol/protocol.md "Personal Agent source status", `bot`).
   computer. It holds across restarts, paired hubs and a hub that lists them in no order; a pin that cannot be read keeps the
   last known ones. The computer filter, the hub group and the current assistant apply; the search
   matches a bot's name and reads its conditions (`state:`, `machine:`, `since:`) as for a session; Needs you keeps the bots
-  that wait for the user and its number counts them, each once: a bot whose side chat has a row under Needs you is that row
-  (`waitingBotsBeside`). Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
+  that wait for the user and its number counts their waiting chats, each once, so it is the tab badge's: a side chat has its
+  own row under Needs you, and a main chat none (`waitingBotsBeside`). Waiting is `status` `needs_you` and never unread. Any other quick filter leaves the section out (while keeping All's covered Home Chats out of
   those filtered lists and counts), as History and the Agent console's Running do.
   The heading (`AgentTreeHeader`) counts the bots and those that need the user or work, and folds them; the fold is kept on
   this phone for every grouping (`agents-bots-folded`), Collapse All and Expand All take it along, and a search opens it as
@@ -618,7 +618,14 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
   notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
   remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
   which would make an ordinary route show the parent: `rememberStaysOnBotChat` keeps a bot's chat that was open here as the page
-  it is.
+  it is. The new main chat is itself listed under the old one for a moment, so the notice and the picker open every chat as a page
+  of its own (`ChatRoute.side`), and one Back returns to the draft.
+- **A question the old main chat left open**: the app the bot lives in closes that chat and takes the answer to the new main chat.
+  Once the hub says so twice, that the question's chat is closed (`waiting[].closed`) and its session offline (`handsOver`), the
+  notice says it before anyone answers, also on a page opened from the question. Otherwise, for an approval and for a card only
+  that app answers, it promises nothing. A message sent there opens the old chat again, and it then takes its own answers: the
+  session is live within about 1.5 s, while `closed` lags by 20 s and more, so from the tap on Send the notice says nothing
+  about answers. An open side chat takes its own, and messages, files and drafts stay with the page they were written on.
 - **Bot chats** (`core/conversation.bot-chats`, `ConversationHeaderAction.BotChats`): the picker of one bot's chats, **off by
   default**. **Settings › Appearance › Interface layout › Conversation header › Bot chats** puts it in the header or in ⋯. It is
   offered only in a chat whose bot the hub lists with `chatsAvailable`, by the same id on the same computer. Questions and the
@@ -631,7 +638,10 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
   connection says `canCreate`, as a row under the main chat like the iPhone's; otherwise the sheet says to start chats in Orca. One start is one id
   (`BotChatsRepository`): claimed on disk before it is asked for (`OneShotOperationJournal`, its own `bot-chats` file), shared
   by every tap while it runs, kept through a timeout, a dropped connection, a rotation and a restart, and let go only once the
-  page has the chat. After a start without an answer the row reads **Try the new chat again** and finishes that same one. When
+  page has the chat. After a start without an answer the row reads **Try the new chat again** and finishes that same one. A refusal
+  (400, 403, 404) ends a start only at its first attempt. After an attempt without an answer it says what holds now (the computer
+  is away, a permission changed) and not that no chat was made: the id stays, for that bot on that computer and this pairing
+  alone, the list is read again, and only a tap on the same row asks once more. When
   the hub cannot tell what became of it (409) that start is over (`BotChatUnresolved`, kept over a restart): its id is never
   sent again, the list is read again, and the user picks the chat or chooses **Start another**, which alone makes a new id.
 - **Data**: `GET` / `POST /api/v1/agents/sessions/{id}/chats` and `POST …/chats/open` (`HttpBotChats`). An answer that names
