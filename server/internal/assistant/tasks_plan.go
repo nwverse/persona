@@ -30,6 +30,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
@@ -951,7 +952,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		if todo, ok := s.todoNow(t.TodoID); t.Error == "" && ok && todo.Supervision != nil {
 			supervisor = todo.Supervision.Supervisor
-			independent = independent || s.independentFollowup(cfg, superviseSignal{Todo: t.TodoID, Kind: sigReview})
+			independent = independent || s.independentFollowup(cfg, superviseSignal{Todo: t.TodoID, Kind: supervisequeue.SigReview})
 		}
 	}
 	b.WriteString("This is not confirmation that any agent started. Startup can still fail; the task cards and context snapshot show the outcome.")
@@ -1532,12 +1533,13 @@ func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessi
 	return s.hasPlanSupervisionRole(ctx, machine, sessionID) && s.planCapabilityCovers(ctx, machine, sessionID, tasks)
 }
 func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID string) bool {
-	home := cmp.Or(machine, s.directionMachine(ctx, s.settings(ctx), sessionID))
+	cfg := s.settings(ctx)
+	home := cmp.Or(machine, s.directionMachine(ctx, cfg, sessionID))
 	isMain := machine == "" && s.isMain(ctx, sessionID) || machine != "" && s.isMainOn(ctx, machine, sessionID)
 	isBg := machine == "" && s.isBackground(ctx, sessionID) || machine != "" && s.isBackgroundCallerOn(ctx, machine, sessionID)
 	return permconfirm.HasPlanSupervisionRole(sessionID, home,
 		func() bool { _, g, err := s.guestOf(ctx, home, sessionID); return err != nil || g },
-		s.supervisionRoleOf(ctx, sessionID).IsLeader(), isMain, s.mainPlansWait, isBg,
+		s.supervisionRoleOf(ctx, sessionID).IsLeader() || s.trustedOrdinaryOwnerSupervisor(ctx, cfg, sessionID), isMain, s.mainPlansWait, isBg,
 		func() (bool, bool) {
 			if r, ok := s.directions().WorkingRole(ctx, home, sessionID); ok {
 				return true, r.IsMain()

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -19,7 +20,7 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 		{SessionID: "worker-272k", MachineID: "mac", Status: proto.StatusIdle, UpdatedAt: now},
 	}
 	s := newTestService(t, f)
-	s.setSessions("mac", f.sessions["mac"])
+	listRows(s, "mac", f.sessions["mac"])
 
 	todo := Todo{
 		ID:        "todo_compact_1",
@@ -51,7 +52,7 @@ func TestCompactionEscalationAndOutputTruncationInDigestAndHandoff(t *testing.T)
 	longDetail := "HEAD_DETAIL: starting run\n" + strings.Repeat("repeated diagnostic log entry\n", 250) + "TAIL_DETAIL: panicked on exit"
 	e, ok := s.digestEntry(ctx, superviseSignal{
 		Todo:   todo.ID,
-		Kind:   sigReview,
+		Kind:   supervisequeue.SigReview,
 		Detail: longDetail,
 		At:     now,
 	}, "")

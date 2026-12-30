@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -316,15 +317,15 @@ func TestNonHubLeaderSupervisionDigestAskRoutePlanAndFallback(t *testing.T) {
 	}
 
 	// 4. Supervision digest reaches lead-box on machine "box" (keep lead-box listed on box alongside agent s1).
-	boxSessions := func(agentStatus, agentState, lastText string) {
+	boxSessions := func(agentStatus, state, lastText string) {
 		f.setSessions("box",
 			proto.Session{SessionID: "lead-box", MachineID: "box", Assistant: true, Status: proto.StatusIdle, Title: "Box Lead"},
 			proto.Session{SessionID: "lead-no-policy", MachineID: "box", Assistant: true, SourceKind: proto.SourceRuntime, Capabilities: &proto.SessionCapabilities{SupervisionPolicy: false}, Status: proto.StatusIdle},
-			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: agentState, LastText: lastText},
+			proto.Session{SessionID: agentRef.SessionID, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: agentStatus, State: state, LastText: lastText},
 		)
 	}
 	boxSessions(proto.StatusWorking, proto.StateWorking, "")
-	s.taskWorking(ctx, "box", agentRef.SessionID, startRow{})
+	s.taskWorking(ctx, "box", agentRef.SessionID, turns.StartRow{})
 	boxSessions(proto.StatusDone, proto.StateUnread, "Done, all tests pass")
 	s.taskTurnEnded(ctx, "box", agentRef.SessionID)
 	waitFor(t, "non-hub lead supervision", func() bool { return len(f.noticesTo("lead-box")) == 1 })

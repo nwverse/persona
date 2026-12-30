@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -105,7 +106,7 @@ func TestTaskCloseWorkRefusesCloseAndAllowsReporting(t *testing.T) {
 			}
 			clock := &fakeClock{now: time.Now().Add(taskUserIdle + time.Second)}
 			s.taskActivity.now = clock.Now
-			s.applyTaskDone(ctx, todo, time.Time{}, false, taskDoneCheck{Verdict: verdictDone}, nil)
+			s.applyTaskDone(ctx, todo, time.Time{}, false, turns.TaskDoneCheck{Verdict: verdictDone}, nil)
 			after := todoNow(s, todo.ID)
 			if after.DoneAt != nil || after.Supervision.state(after) != reviewPending || len(s.pendingQuestions()) != 0 {
 				t.Fatalf("the result did not enter review with follow-up work still protected: %+v", after)
@@ -167,9 +168,7 @@ func TestTaskCloseDeclineSurvivesRestartUntilAgentTurn(t *testing.T) {
 		t.Fatalf("todo_complete missed activity: %v", err)
 	}
 	// Empty client presence without marking a just-ended viewing session.
-	s.fleet.mu.Lock()
-	s.fleet.clients.Viewing = nil
-	s.fleet.mu.Unlock()
+	s.fleet.list.ObserveClients(assistantwire.Clients{})
 	shown := make(chan proto.Interaction, 1)
 	go answerArchiveCard(t, s, false, shown)
 	if result, err := s.toolTodoDone(ctx, "server", "conv1", "todo_complete", args); err != nil || !strings.Contains(result, "declined") {
@@ -184,8 +183,8 @@ func TestTaskCloseDeclineSurvivesRestartUntilAgentTurn(t *testing.T) {
 	if _, err := runJSON(t, restart, "conv1", "task_review", review); err == nil || !strings.Contains(err.Error(), "user declined") {
 		t.Fatalf("accepted after phone refusal: %v", err)
 	}
-	restart.taskWorking(ctx, "mac", row.SessionID, startRow{})
-	if err := restart.todoCloseDeclineError(ctx, todoNow(restart, todo.ID)); err != nil {
+	restart.taskWorking(ctx, "mac", row.SessionID, turns.StartRow{})
+	if err := restart.tasks.turns.CloseDeclineError(ctx, todo.ID, todoNow(restart, todo.ID).DoneAt != nil); err != nil {
 		t.Fatalf("next turn did not release decline: %v", err)
 	}
 }

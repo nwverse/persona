@@ -728,8 +728,8 @@ func (s *Service) autopullGroupActive(g admissionline.GroupCap, sessionsByMachin
 	}
 
 	return autopull.GroupActive(tasks, m, sessionsByMachine, sessionReadOK, s.canonical, func(machine, id string) (string, bool) {
-		row := s.fleetPrevious(machine)[id]
-		return row.Launcher, row.Status == proto.StatusWorking
+		launcher, working := s.fleet.list.Previous(machine).WorkingLauncher(id)
+		return launcher, working
 	})
 }
 
@@ -1079,7 +1079,7 @@ func (s *Service) autopullTodoEligible(ctx context.Context, cfg Settings, admCfg
 			return false, nil
 		}
 		lim := s.withPoolLimit(ctx, admissionLimits{}, poolTask.Pool, cmp.Or(poolTask.Launcher, dirPick.Launcher, s.launcherNow(ctx), cfg.Launcher))
-		for _, g := range lim.Groups {
+		for _, g := range lim.Groups() {
 			if g.Cap() > 0 && s.autopullGroupActive(g, sessionsByMachine, sessionReadOK)+s.groupClaims(g.Name()) >= g.Cap() {
 				return false, nil
 			}

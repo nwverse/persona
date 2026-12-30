@@ -13,6 +13,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
@@ -498,11 +499,10 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		Standalone:                 s.standalone,
-		StartEventWrite:            s.startEventWrite,
-		StartResolvedFrom:          s.startResolvedFrom,
-		StoreInstalled:             s.storeInstalled,
-		SupervisionPickerLaunchers: s.supervisionPickerLaunchers,
+		Standalone:        s.standalone,
+		StartEventWrite:   s.startEventWrite,
+		StartResolvedFrom: s.startResolvedFrom,
+		StoreInstalled:    s.storeInstalled,
 		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
 			return s.schedule().TaskModelOn(ctx, machine, inherited)
 		},
@@ -511,7 +511,7 @@ func (s *Service) models() *models.Component {
 		},
 		TaskViews:             func(ctx context.Context) []TaskView { return s.schedule().TaskViews(ctx) },
 		LimitOfTurn:           limitOfTurn,
-		LatestTurnError:       latestTurnError,
+		LatestTurnError:       models.LatestTurnError,
 		LogicalRefusal:        logicalRefusal,
 		IsVisitorConversation: s.isConfirmedVisitor,
 		SwitchAllConversation: func(ctx context.Context, machine, sid string) (string, assistantwire.ModelConversationRole, string) {
@@ -542,7 +542,7 @@ func (s *Service) agentNaming() *agentnaming.Component {
 		Ask:         s.ask,
 		FindAgent:   s.findAgent,
 		FleetMachine: func(id string) (string, func(proto.Session) bool, bool) {
-			m, ok := s.fleetMachine(id)
+			m, ok := s.fleetMachineByID(id, false)
 			if !ok {
 				return "", nil, false
 			}
@@ -658,9 +658,10 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		TrackStrictness: func(ctx context.Context, space string) int {
 			return s.trackPolicy(ctx, space).Strictness()
 		},
-		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
-			d, _, loaded := s.directions().Snapshot(ctx, id)
-			return d.Outside != nil, d.EndedAt != nil, loaded
+		DirectionClearFacts: func(ctx context.Context, id string) (bool, bool, bool) {
+			seat, active := s.activeSupervisor(ctx, id)
+			d, hasDir, loaded := s.directions().Snapshot(ctx, id)
+			return convpins.DirectionClearFacts(active, seat.IsSpace(), !active && s.ordinarySideEligible(ctx, id), hasDir, loaded, d.Outside != nil, d.EndedAt != nil)
 		},
 		LogicalTargetCheck: func(ctx context.Context, machine, launcher string) (supervisionPolicy bool, engine string, err error) {
 			target, err := s.logicalTarget(ctx, machine, launcher)
@@ -708,9 +709,9 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		HistorySignal:               s.historySignal,
 		PublishSoon:                 s.publishSoon,
 		AppendFeedItem:              s.appendFeedItem,
-		SetSessions:                 s.setSessions,
+		SetSessions:                 func(m string, rows []proto.Session) { s.setSessionsFromNode(m, rows, logicalhistory.FullProjection()) },
 		SetSessionsFromNode:         s.setSessionsFromNode,
-		InOrder:                     s.inOrder,
+		InOrder:                     func(fn func()) { s.logicalHistory().InOrder(fn) },
 		ForgetSearchRefusals: func() {
 			if search := s.search.Load(); search != nil {
 				search.ForgetRefusals()

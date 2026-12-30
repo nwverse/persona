@@ -8,8 +8,8 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/node/resident"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // A resident node keeps headless conversations across a hub restart/reconnect (docs/operations/hub-restart.md "Chats
@@ -43,7 +43,7 @@ var (
 func (k *assistantKeeper) stopAll() {
 	k.mu.Lock()
 	kept := k.sessions.Drain()
-	warm, gp := k.cacheWarm, k.gp
+	warm, gates := k.cacheWarm, k.gateProxies.Existing()
 	k.mu.Unlock()
 	procs := make([]*nodeassistant.Process, 0, len(kept))
 	for _, p := range kept {
@@ -59,8 +59,8 @@ func (k *assistantKeeper) stopAll() {
 	if left := stopAndWait(procs); left > 0 {
 		log.Printf("node: %d kept conversations still running after SIGKILL", left)
 	}
-	if armed, _, _ := runnerHandoverArmed(); !armed && gp != nil {
-		gp.sp.Close()
+	if armed, _, _ := runnerHandoverArmed(); !armed {
+		gates.Sources().Close()
 	}
 }
 
@@ -82,8 +82,8 @@ type assistantKeeper struct {
 	policy   *execpolicy.Snapshot
 	launches execpolicy.Launches
 
-	// gp is the process's gate proxy: the conversations kept hold their addresses at it (Node.gates, gateproxy.go).
-	gp *gateProxy
+	// gateProxies has the process's gate proxy: the conversations kept hold their addresses at it (Node.gateOwner).
+	gateProxies larkgate.Gates
 }
 
 func newAssistantKeeper() *assistantKeeper {
@@ -418,12 +418,4 @@ func (n *Node) handOverAssistants() {
 	for _, p := range stop {
 		p.Stop()
 	}
-}
-
-func (n *Node) replayAssistantRestarts() {
-	nodeassistant.ReplayRestarts(n.dir, func(id string, match func(time.Time, *proto.StopCause, *int64) bool) {
-		n.state.update(id, func(st *sessionState) bool {
-			return match(st.StartedAt, &st.StopCause, &st.StopCauseAt)
-		})
-	}, n.logf)
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/safetyrefusal"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -71,7 +72,7 @@ func (msg relayMsg) rankInWith(lead, urgentRelay bool) int {
 // waitsOnDecision: somebody waits on what the conversation decides about the signal, so a present owner holds the
 func (g superviseSignal) waitsOnDecision() bool {
 	switch g.Kind {
-	case sigReview, sigStarted, sigAgentSendReplies:
+	case supervisequeue.SigReview, sigStarted, sigAgentSendReplies:
 		return false
 	case sigReport:
 		return g.Report == upReportQuestion || g.Report == upReportBlocked
@@ -499,7 +500,7 @@ func (s *Service) relayRows(ctx context.Context, machine string, list []proto.Se
 	for _, c := range list {
 		id := c.SessionID
 		row := relayRow{relayLine: relayLine{book: &s.relays, to: id, lead: leads[id], urgent: cfg.UrgentRelay}, s: s, c: c,
-			placeholder: c.LogicalPlaceholder, background: backgroundRunning(c), parkedQueue: supervisequeue.IdleParkedRuntimeQueue(c)}
+			placeholder: c.LogicalPlaceholder, background: todoruntime.BackgroundRunning(c), parkedQueue: supervisequeue.IdleParkedRuntimeQueue(c)}
 		if !row.placeholder && c.Assistant && c.Cwd == "" && c.Space == "" {
 			row.placeholder = s.logicalHistory().IsLogicalOfflineRow(c)
 		}

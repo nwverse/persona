@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/availability"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/relay"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,14 +35,14 @@ func TestSupervisionSignalWaitsOnDecision(t *testing.T) {
 		{superviseSignal{Kind: sigReport, Report: upReportDone}, false},
 		{superviseSignal{Kind: sigReport, Report: upReportProgress}, false},
 		{superviseSignal{Kind: sigStarted}, false},
-		{superviseSignal{Kind: sigReview}, false},
+		{superviseSignal{Kind: supervisequeue.SigReview}, false},
 		{superviseSignal{Kind: sigStalled}, false},
 	} {
 		if got := tc.g.waitsOnDecision(); got != tc.want {
 			t.Errorf("%s %s waits on a decision: %v, want %v", tc.g.Kind, tc.g.Report, got, tc.want)
 		}
 	}
-	if !anyDecision([]superviseSignal{{Kind: sigReview}, {Kind: sigNeedsYou}}) || anyDecision([]superviseSignal{{Kind: sigStarted}, {Kind: sigStalled}}) {
+	if !anyDecision([]superviseSignal{{Kind: supervisequeue.SigReview}, {Kind: sigNeedsYou}}) || anyDecision([]superviseSignal{{Kind: sigStarted}, {Kind: sigStalled}}) {
 		t.Fatal("a supervision message waits on a decision exactly when one of its signals does")
 	}
 }
@@ -101,7 +102,7 @@ func TestSupervisionMessageWaitsOnADecisionByItsSignals(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.UserSpoke(ctx, SessionRef{MachineID: "server", SessionID: "conv1"})
-	s.signal(superviseSignal{Todo: ids[0], Kind: sigReview, Key: "1", Detail: "looks finished"})
+	s.signal(superviseSignal{Todo: ids[0], Kind: supervisequeue.SigReview, Key: "1", Detail: "looks finished"})
 	waitFor(t, "the supervision message to queue", func() bool { return s.queuedFor("conv1") == 1 })
 	first := queuedRelays(s, "conv1")[0]
 	if first.Tool != superviseTool || first.Urgent || first.rank() != relayRankOther || f.sentTo("conv1") != 0 {
@@ -428,13 +429,13 @@ func TestDecisionGoesInWhileTheOwnerKeepsTalking(t *testing.T) {
 		t.Fatalf("the gate let %d message(s) in while the owner's round ran", sent)
 	}
 	// The round runs, then ends: the next drain takes the decision first.
-	s.setSessions("server", []proto.Session{session(proto.StatusWorking)})
+	listRows(s, "server", []proto.Session{session(proto.StatusWorking)})
 	waitFor(t, "the round shown working", func() bool {
 		s.relays.mu.Lock()
 		defer s.relays.mu.Unlock()
 		return s.relays.ownerTurns["conv1"].working
 	})
-	s.setSessions("server", []proto.Session{session(proto.StatusIdle)})
+	listRows(s, "server", []proto.Session{session(proto.StatusIdle)})
 	waitFor(t, "the decision after the round", func() bool {
 		return len(f.notices()) == 1 && s.queuedFor("conv1") == 1
 	})
@@ -776,7 +777,7 @@ func TestConversationSendUrgentPriorityAndInterject(t *testing.T) {
 			{SessionID: "conv2", MachineID: "server", Assistant: true, Status: status, Title: "Worker"},
 		}
 		f.setSessions("server", sessions...)
-		s.setSessions("server", sessions)
+		listRows(s, "server", sessions)
 	}
 	ownerRound(proto.StatusWorking)
 	waitFor(t, "the owner's round seen working", func() bool {
