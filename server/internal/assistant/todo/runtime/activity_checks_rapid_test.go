@@ -194,3 +194,66 @@ func TestActivityPassesOnFromATaskThatIsGone(t *testing.T) {
 		}
 	}
 }
+
+// A message whose answer was lost is finished before anything else is said, by the task that sent it. "!" loses the
+// answer, and a look of "asks" can hear nothing.
+func TestActivityFinishesTheMessageItBegan(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		looks []string
+		want  int
+	}{
+		{"the same failure", []string{"one:a!", "one:a"}, 1},
+		{"another check, then both", []string{"one:a!", "one:b", "one:a,b"}, 2},
+		{"another task looks in between", []string{"one:a!", "asks:b", "one:b", "one:a,b"}, 2},
+		{"another task has more to say", []string{"one:a!", "two:a,b", "one:a", "two:a,b"}, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &settingRows{rows: map[string]json.RawMessage{}}
+			at, sent := time.Now().UTC(), map[string]bool{}
+			for i, look := range tc.looks {
+				look, lost := strings.CutSuffix(look, "!")
+				task, list, _ := strings.Cut(look, ":")
+				owner := task
+				if task == "asks" {
+					owner = ""
+				}
+				err := runtime.NewOutbox(store).RouteActivity(t.Context(), runtime.NewFailure("commit", at.Add(time.Duration(i)*time.Second), strings.Split(list, ",")), owner, true, nil, nil,
+					func(runtime.Notice) (bool, error) { return false, nil },
+					func(n runtime.Notice) error {
+						sent[task+n.At().String()] = true
+						if lost {
+							return errors.New("no answer")
+						}
+						return nil
+					})
+				if (err != nil) != lost {
+					t.Fatalf("look %d: %v", i, err)
+				}
+			}
+			if len(sent) != tc.want {
+				t.Fatalf("%d messages, want %d", len(sent), tc.want)
+			}
+		})
+	}
+}
+
+// The item is in the Inbox and only its record was lost: the next look files the same item, not another.
+func TestActivityFilesTheSameItemAgain(t *testing.T) {
+	store := &settingRows{rows: map[string]json.RawMessage{}}
+	at, items := time.Now().UTC(), map[string]bool{}
+	for i, lost := range []bool{true, false, false} {
+		err := runtime.NewOutbox(store).RouteActivity(t.Context(), runtime.NewFailure("commit", at.Add(time.Duration(i)*time.Second), []string{"unit"}).Row(at.Add(time.Duration(i)).String(), nil), "one", true, nil, nil,
+			func(n runtime.Notice) (bool, error) {
+				items[n.Row()], store.fail = true, lost
+				return false, nil
+			},
+			func(runtime.Notice) error { return nil })
+		if (err != nil) != lost {
+			t.Fatalf("look %d: %v", i, err)
+		}
+	}
+	if len(items) != 1 {
+		t.Fatalf("%d items, want one", len(items))
+	}
+}
