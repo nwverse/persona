@@ -5,6 +5,7 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 )
 
 // What of the user's own Claude Code setup reaches an assistant conversation in a private profile (#7318): one of the
@@ -32,14 +33,14 @@ func (n *Node) assistantProfilesRoot() string {
 }
 
 // userClaudeDir is the profile the user's own plain claude runs in on this machine: the machine's claude_start_dir when
-// set (launcherCommandQ), else the node's own default (defaultClaudeDir).
+// set (launcherCommandQ), else the Claude directory owner's DefaultDir().
 func (n *Node) userClaudeDir() string {
 	if d := n.claudeStartDir.Load(); d != nil {
-		if dir, ok := absConfigDir(*d, n.home); ok {
+		if dir, ok := modelswitch.AbsConfigDir(*d, n.home); ok {
 			return dir
 		}
 	}
-	return n.defaultClaudeDir()
+	return n.claudeDirsOwner().DefaultDir()
 }
 
 // privateProfile: profile (a conversation's Claude config directory, "" for none) is one Persona created, below
@@ -52,7 +53,7 @@ func (n *Node) privateProfile(profile string) bool {
 	if !sessionScopeWithin(root, profile) || sameScopePath(root, profile) {
 		return false
 	}
-	for _, own := range []string{filepath.Join(n.home, ".claude"), n.defaultClaudeDir(), n.userClaudeDir()} {
+	for _, own := range []string{filepath.Join(n.home, ".claude"), n.claudeDirsOwner().DefaultDir(), n.userClaudeDir()} {
 		if sameScopePath(profile, own) {
 			return false
 		}
