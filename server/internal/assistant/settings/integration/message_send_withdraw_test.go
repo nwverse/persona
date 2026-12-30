@@ -18,6 +18,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	g "github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools/pooltest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
@@ -586,9 +587,8 @@ func callWithdraw(ctx context.Context, svc *assistant.Service, session, id, reas
 }
 
 func TestMessageSendWithdrawOwnCardHTTP410AndFeishuNoCheckmark(t *testing.T) {
-	skipWithoutLarkLayer(t)
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 
 	card, done := env.startMessageSend(t, t.Context(), "conv1", "key-w1", "Release v2 is ready.")
@@ -652,27 +652,30 @@ func TestMessageSendWithdrawOwnCardHTTP410AndFeishuNoCheckmark(t *testing.T) {
 		t.Fatalf("late HTTP Allow after withdraw sent %d messages", env.sendCount.Load())
 	}
 
-	// Late Feishu callback returns warning toast + closed card without checkmark.
-	ev, _ := json.Marshal(map[string]any{
-		"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
-		"context": map[string]any{"open_message_id": "om_wd_cb", "open_chat_id": "oc_wd"},
+	t.Run("late Feishu callback after withdrawal", func(t *testing.T) {
+		skipWithoutLarkLayer(t)
+		// Late Feishu callback returns warning toast + closed card without checkmark.
+		ev, _ := json.Marshal(map[string]any{
+			"action":  map[string]any{"value": map[string]any{"a": "ix", "id": card.ID, "allow": "1"}},
+			"context": map[string]any{"open_message_id": "om_wd_cb", "open_chat_id": "oc_wd"},
+		})
+		resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_wd"})
+		if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
+			t.Fatalf("FeishuAction after withdraw = (%+v, %v)", resp, err)
+		}
+		if resp.Toast.Type != "warning" || resp.Toast.Content != "This card was withdrawn" {
+			t.Fatalf("withdrawn toast = %+v", resp.Toast)
+		}
+		rawCard, _ := json.Marshal(resp.Card.Data)
+		if cs := string(rawCard); strings.Contains(cs, "✓") || !strings.Contains(cs, "This card was withdrawn") {
+			t.Fatalf("withdrawn card = %s", cs)
+		}
 	})
-	resp, err := env.svc.FeishuAction(t.Context(), assistant.FeishuAction{Event: ev, Action: "owner_wd"})
-	if err != nil || resp == nil || resp.Toast == nil || resp.Card == nil {
-		t.Fatalf("FeishuAction after withdraw = (%+v, %v)", resp, err)
-	}
-	if resp.Toast.Type != "warning" || resp.Toast.Content != "This card was withdrawn" {
-		t.Fatalf("withdrawn toast = %+v", resp.Toast)
-	}
-	rawCard, _ := json.Marshal(resp.Card.Data)
-	if cs := string(rawCard); strings.Contains(cs, "✓") || !strings.Contains(cs, "This card was withdrawn") {
-		t.Fatalf("withdrawn card = %s", cs)
-	}
 }
 
 func TestMessageSendWithdrawOwnerEngagedAlreadySentDeniedAndWhitelist(t *testing.T) {
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 
 	// 1. Owner engaged via clarify -> returns owner_engaged (while cross-origin still returns not_owner!).
@@ -745,7 +748,7 @@ func TestMessageSendWithdrawOwnerEngagedAlreadySentDeniedAndWhitelist(t *testing
 
 func TestMessageSendD2CoalescingSelfViewAndCompactRecovery(t *testing.T) {
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "conv1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "conv1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 
 	card1, done1 := env.startMessageSend(t, t.Context(), "conv1", "d2-k1", "Deploy v3 at 15:00.")
@@ -833,7 +836,7 @@ func TestMessageSendD2CoalescingSelfViewAndCompactRecovery(t *testing.T) {
 func TestMessageSendWithdrawAcrossLogicalRotationAndRealPostgresCAS(t *testing.T) {
 	database, observer, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	st := repositorystore.New(database)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 
 	// Create a logical conversation (server, conv-rot) with retired segment conv-rot and active segment seg-2.
 	ctx := t.Context()
@@ -958,7 +961,7 @@ func TestMessageSendWithdrawOneShotQuestionMap(t *testing.T) {
 	// P1-3: Session "oneshot-conv" is NOT listed in fleetHub.sessions -> waitPreparedCard falls back
 	// to waitOneShotPreparedCard -> s.ask (card stored in s.questions.m).
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 
 	card, done := env.startMessageSend(t, t.Context(), "oneshot-conv", "os-k1", "One-shot message draft.")
@@ -993,7 +996,7 @@ func TestMessageSendD2ConcurrentCallsProduceSingleCard(t *testing.T) {
 	// P1-6: Concurrent identical message_send calls from the same origin serialize check+persist
 	// so strictly 1 card is created and all sibling calls coalesce onto its interaction_id.
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 
 	const n = 4
@@ -1059,7 +1062,7 @@ func TestMessageSendWithdrawDuringSlowAllowReturnsExecutionInProgress(t *testing
 	// P1-8: While Allow's outbound send is actively executing, ask_user_withdraw returns
 	// execution_in_progress promptly rather than blocking indefinitely or fabricating cancelled.
 	st := newWithdrawMemStore(t)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 	env := newWithdrawBusEnv(t, st)
 	inSend := make(chan struct{})
 	releaseSend := make(chan struct{})
@@ -1102,7 +1105,7 @@ func TestMessageSendWithdrawDuringSlowAllowReturnsExecutionInProgress(t *testing
 func TestMessageSendNonLivePendingWithdrawAndCrashRecoveryRealPostgres(t *testing.T) {
 	database, observer, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	st := repositorystore.New(database)
-	g.Put(t, st, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, st, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 
 	ctx := t.Context()
 	if _, err := observer.Exec(ctx, `
@@ -1278,7 +1281,7 @@ func (s *flakyOccurrencePGStore) FinishInteractionOccurrence(ctx context.Context
 func TestMessageSendWithdrawnRecoveryOccurrenceGuardAndTransientRetryRealPostgres(t *testing.T) {
 	database, observer, _ := pooltest.OpenObserved(t, pooltest.Migrated(t, db.ManagerSet, true))
 	baseStore := repositorystore.New(database)
-	g.Put(t, baseStore, settings.ProfileKey, assistant.Settings{PinnedDirectionsMigrated: true, MachineID: "server", Main: "main-1"})
+	g.Put(t, baseStore, settings.ProfileKey, assistant.Settings{MachineID: "server", Main: "main-1", Lists: pintest.Migrated()})
 
 	ctx := t.Context()
 	if _, err := observer.Exec(ctx, `

@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -345,10 +347,10 @@ func todoFeedForBench(tb testing.TB, s *Service, id string, n int, old bool) {
 				Note: "the rotation case still crashes"}
 		}
 		raw, _ := json.Marshal(body)
-		it := FeedItem{ID: fmt.Sprintf("feed_%s%06d", strings.TrimPrefix(id, "todo_"), i), Conversation: "conv1",
+		it := assistantwire.FeedItem{ID: fmt.Sprintf("feed_%s%06d", strings.TrimPrefix(id, "todo_"), i), Conversation: "conv1",
 			At: base.Add(time.Duration(i) * time.Minute), Kind: kind, Ref: id, Body: raw}
 		if st == nil {
-			s.tasks.feed["conv1"] = append(s.tasks.feed["conv1"], it)
+			s.tasks.memory.Append(it, false)
 		} else if err := st.AppendFeed(context.Background(), db.FeedRow{ID: it.ID, Conversation: it.Conversation, At: it.At,
 			Kind: it.Kind, Ref: it.Ref, Body: it.Body}); err != nil {
 			tb.Fatal(err)
@@ -462,7 +464,7 @@ func TestTodosListLineageAsEachHasIt(t *testing.T) {
 // bubble: there its accept loop does not hold the bubble's clock; its calls close their connections, whose reads would.
 func taskStepHub(tb testing.TB) *fakeHub {
 	f := newFakeHub()
-	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.sessions["box"], f.settings = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.fakeModel(tb)
 	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"}
 	return f

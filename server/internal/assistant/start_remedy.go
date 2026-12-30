@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -439,7 +440,7 @@ func retryUnsettledStart(ctx context.Context, s *Service, todo Todo, p *TaskPlan
 
 // remedyStep writes a start_remedy item into conversation's feed for todo.
 func (s *Service) remedyStep(ctx context.Context, conversation, todo string, b startRemedyBody) {
-	if _, err := s.appendFeed(ctx, conversation, feedStartRemedy, todo, b); err != nil {
+	if _, err := s.appendFeedAt(ctx, conversation, feedStartRemedy, todo, b, time.Now()); err != nil {
 		s.logf("task %s: remedy step: %v", todo, err)
 	}
 }
@@ -491,12 +492,12 @@ func (s *Service) giveUpStart(ctx context.Context, id, by string, told bool) str
 	s.tasks.receipted[id] = time.Now()
 	s.tasks.mu.Unlock()
 	s.remedyStep(ctx, p.Conversation, id, startRemedyBody{Action: "gave_up", By: by, Attempt: pt.Start.Attempt, Reason: reason})
-	_, _ = s.appendFeed(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
-		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})})
+	_, _ = s.appendFeedAt(ctx, p.Conversation, feedReceipt, id, receiptBody{Title: pt.Title, State: "failed",
+		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
 	if t, ok := s.todoNow(id); ok {
 		todo = t
 	}
-	s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)
+	s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
 	if !told {
 		s.failedStartNotice(ctx, p.Conversation, todo, pt.Machine, reason)
 	}

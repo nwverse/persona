@@ -14,10 +14,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,7 +28,7 @@ import (
 
 func enableCoreTaskReads(t *testing.T, s *Service) {
 	t.Helper()
-	setSettings(t, s, func(v *Settings) { v.TasksKernel = labsPreference{state: labsOn} })
+	setSettings(t, s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", true) })
 }
 
 func createLegacyTask(t *testing.T, e *todoEnv, title string) Todo {
@@ -38,7 +40,7 @@ func createLegacyTask(t *testing.T, e *todoEnv, title string) Todo {
 
 func TestCoreTaskReadsShareTheTodoLedger(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, _ *db.DB) {
-		setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
+		setSettings(t, e.s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", false) })
 		clock := newFakeClock()
 		e.s.tpush.SetAfter(clock.After)
 		e.s.viewBook.SetClockForTest(nil, clock.After)
@@ -439,11 +441,11 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 	e.s.todos.mu.Lock()
 	e.s.todos.todos[task.ID].Origin = "example"
 	e.s.todos.mu.Unlock()
-	e.s.publishRuntimeStage(task.ID, todoStage{
+	e.s.publishRuntimeStage(task.ID, stages.TodoStage{
 		Stage: "develop", Kind: "code", PR: current, PRs: []string{earlier},
-		PRStatus:        &TodoPRStatus{URL: current, State: "open", Review: "approved", Checks: "success"},
-		EarlierPRStatus: map[string]TodoPRStatus{earlier: {URL: earlier, State: "merged"}},
-		Delivery:        &TodoDelivery{State: deliveryPR},
+		PRStatus:        &stages.TodoPRStatus{URL: current, State: "open", Review: "approved", Checks: "success"},
+		EarlierPRStatus: map[string]stages.TodoPRStatus{earlier: {URL: earlier, State: "merged"}},
+		Delivery:        &stages.TodoDelivery{State: stages.DeliveryPR},
 	})
 	detail := decodeTaskReply[taskDetails](t, e.must(http.MethodGet, path, "")).Task
 	legacy := decodeTaskReply[struct{ Todo Todo }](t, e.must(http.MethodGet, "/api/v1/todos/"+task.ID, "")).Todo
@@ -455,7 +457,7 @@ func TestCoreTaskReadsShareObservedStage(t *testing.T) {
 	}
 	if detail.StageKind != "code" || detail.PRURL != current || detail.PRStatus == nil ||
 		detail.PRStatus.State != "open" || detail.PRStatus.Review != "approved" || detail.PRStatus.Checks != "success" ||
-		len(detail.OtherPRs) != 1 || detail.OtherPRs[0].URL != earlier || detail.Delivery == nil || detail.Delivery.State != deliveryPR {
+		len(detail.OtherPRs) != 1 || detail.OtherPRs[0].URL != earlier || detail.Delivery == nil || detail.Delivery.State != stages.DeliveryPR {
 		t.Fatalf("detail dropped stage metadata: %+v", detail)
 	}
 	if kept, _ := e.s.todoNow(task.ID); kept.Stage != "develop" {
