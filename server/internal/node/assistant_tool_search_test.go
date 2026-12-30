@@ -13,6 +13,7 @@ import (
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
+	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -369,7 +370,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 		},
 		SendSupervision: func() error {
 			// The manager convergence (PR #41500) delivers the conversation's own execution for existing sessions.
-			_, err := f.n.assistantSend(context.WithValue(context.Background(), supervisionDeliveryKey{}, true), id, cwd, "claude", "supervision check", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			_, err := f.n.assistantSend(sessionassistant.WithSupervision(context.Background()), id, cwd, "claude", "supervision check", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			return err
 		},
 		WaitForResendIdle: func() {

@@ -5,7 +5,6 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerModule, resetModulesForTest } from "../core/module-host";
 import { initI18n, t } from "../i18n";
-import { taskWorkspace } from "../modules/task-workspace/module";
 import { setAgentDetails } from "../lib/context-usage";
 import { attentionSoundEnabled, setAttentionSoundEnabled } from "../lib/attention";
 import type { PaletteCommand } from "../lib/palette";
@@ -384,7 +383,14 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
   });
 
   it("routes direction-notes to task-workspace when tasks_contracts_v1 is enabled and to memory otherwise", async () => {
-    registerModule(taskWorkspace);
+    // Core-only lane (#13932): register task-workspace through the module host with a synthetic descriptor.
+    registerModule({
+      id: "task-workspace",
+      feature: "module.task-workspace",
+      title: () => "Task Workspace",
+      description: () => "Task Workspace",
+      load: async () => ({}),
+    });
     try {
       const onNavigateSetting = vi.fn();
       await mount(makeProps({
@@ -498,6 +504,70 @@ describe("Cmd+K Palette settings search & VS Code-style quick toggles", () => {
       const ownedSafetyRow = await waitForEl<HTMLButtonElement>('[data-setting-anchor="approval-inline-preview"]');
       await act(async () => ownedSafetyRow.click());
       expect(onNavigateSetting).toHaveBeenCalledWith("/settings?tab=safety&manager=assistant-b#approval-inline-preview");
+
+      // Case 3: linked ?manager=assistant-b must not reuse assistant-a's settled Labs feature placements
+      // and must preserve ?manager=assistant-b on the linked Labs destination.
+      onNavigateSetting.mockClear();
+      history.replaceState(null, "", "/settings?tab=agents&manager=assistant-b");
+      const assistantAWithAdvanced: AssistantInfo = {
+        ...ASSISTANT,
+        manager: "assistant-a",
+        features: [
+          {
+            id: "agents_highlights",
+            stage: "stable",
+            effective: true,
+            source: "channel",
+            display_placement: "advanced",
+            settings_target: "agents.highlights",
+          },
+        ],
+      };
+      await mount(makeProps({
+        route: { name: "settings" },
+        manager: "assistant-a",
+        assistant: assistantAWithAdvanced,
+        query: t("settings-labs.agents_highlights_title"),
+        onNavigateSetting,
+      }));
+      expect(document.querySelector('[data-setting-anchor="highlights"]')).toBeNull();
+      const labsRow = await waitForEl<HTMLButtonElement>(
+        '[data-setting-anchor="configuration-assistant-agents-highlights-agents_highlights"]',
+      );
+      await act(async () => labsRow.click());
+      expect(onNavigateSetting).toHaveBeenCalledWith(
+        "/settings?tab=labs&manager=assistant-b#configuration-assistant-agents-highlights-agents_highlights",
+      );
+
+      // Case 4: linked ?manager=assistant-b with sidebar_keep_place settled carries ?manager=assistant-b
+      // on the Appearance settled target, while browser-wide Appearance rows omit ?manager=.
+      onNavigateSetting.mockClear();
+      const assistantBWithSettledSidebar: AssistantInfo = {
+        ...ASSISTANT,
+        manager: "assistant-b",
+        features: [
+          {
+            id: "sidebar_keep_place",
+            stage: "stable",
+            effective: true,
+            source: "channel",
+            display_placement: "advanced",
+            settings_target: "appearance.sidebar-keep-place",
+          },
+        ],
+      };
+      await mount(makeProps({
+        route: { name: "settings" },
+        manager: "assistant-a",
+        assistant: assistantBWithSettledSidebar,
+        query: t("settings-labs.sidebar_keep_place_title"),
+        onNavigateSetting,
+      }));
+      const settledSidebarRow = await waitForEl<HTMLButtonElement>('[data-setting-anchor="sidebar-keep-place"]');
+      await act(async () => settledSidebarRow.click());
+      expect(onNavigateSetting).toHaveBeenCalledWith(
+        "/settings?tab=appearance&manager=assistant-b#sidebar-keep-place",
+      );
     } finally {
       history.replaceState(null, "", priorUrl);
     }
