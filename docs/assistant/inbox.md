@@ -132,7 +132,8 @@ filtering is separate from task routing.
 
 When a Lark message's text links the task's pull request or issue, history before the newest message is left out if its
 start is certain, or if the built-in connector marked it as background. Otherwise the whole context counts, so an old
-link can still send the item. A mention that both Lark connectors report goes to one task once, by the evidence under
+link can still send the item. Messages the same sender wrote right before the newest one, each within five minutes of the
+next, count with it; another sender's message ends that run. A mention that both Lark connectors report goes to one task once, by the evidence under
 "Duplicate group mentions from Lark connectors", even after its row was filed, renamed or hidden. Rows that match
 different tasks each go to their own.
 

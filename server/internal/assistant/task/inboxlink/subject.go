@@ -7,7 +7,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
-	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -84,34 +83,6 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 		thread = s.thread
 	}
 	return taskapp.ExtractInboxTaskURLs(direct, s.message, []string{s.title, s.preview, s.body, s.current}, thread, githubOnly)
-}
-
-// currentContext drops a Lark chat's older messages from the context when it is certain where the newest one begins, and
-// is the whole context otherwise: a link sent twice is better than one lost. It keeps everything from that place on, so a
-// message with line breaks, or one quoting others, stays whole.
-func currentContext(it *record.InboxItem) string {
-	if it.Lark == nil && !inboxview.LarkMentionSource(it.Source) || it.Group != nil || len(it.MergedFrom) != 0 {
-		return it.Context // a group's or a merge's context holds several events
-	}
-	if it.Source == "larkcli" {
-		_, current, ok := strings.Cut(it.Context, inboxread.LarkCurrentMessages)
-		if !ok {
-			return it.Context
-		}
-		current, _, _ = strings.Cut(current, inboxread.LarkBackground)
-		return current
-	}
-	if it.Preview == "" {
-		return it.Context
-	}
-	// The preview is the start of the newest message's text, right after its sender and time.
-	context := "\n" + it.Context
-	at := max(strings.LastIndex(context, "）："+it.Preview), // i18n-ignore: connector timestamp delimiter
-		strings.LastIndex(context, "\n"+it.Sender+": "+it.Preview))
-	if at < 0 {
-		return it.Context
-	}
-	return context[at:]
 }
 
 // NewestTexts are the texts that tell what came last, without the older history a context may hold.
