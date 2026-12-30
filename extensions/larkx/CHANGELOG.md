@@ -1,5 +1,10 @@
 # larkx changelog
 
+## 0.31.1 - 2026-12-30
+
+- Restore Feishu's standard `Typing` emoji key across reaction counts, owner reactions, `my_reactions`, `guest_pace` owner-reaction checks, and `reaction_triggers` instead of dropping it as a pseudo-reaction. Bot or other-user `Typing` reactions remain excluded from owner-scoped paths (`user == me`).
+- Degrade gracefully at startup when `reaction_triggers` contains invalid rule entries, exceeds 20 rules, or is not a list: skip invalid items, keep remaining valid rules active, log the reason, and surface a localized (`zh-Hans`, `en`, `ja`) connector status guide instead of failing `initialize` with `invalid_params` and triggering the hub's crash circuit breaker.
+
 ## 0.31.0 - 2026-12-30
 
 - Unify Feishu reaction triggers (`reaction_triggers`) with the `/agent` trigger, chat filters (`routes.json` `group_chat_filters.agent` / `dm_chat_filters.agent`), `agent_defaults.suffix`, and reply pipeline on the main `larkx` channel once a rule explicitly sets `reply_target` to `source_chat`: putting on a configured reaction replaces typing a command prefix, sends the rule's `prompt` (or a default context-based instruction when left blank), re-verifies target liveness, chat-kind consistency, exclusions, and chat filters under the session lock before claiming and adding `OnIt` (rolling back `OnIt` on hand-over failure, including ordinary `/agent` hand-over failures), and reuses `_channel_routing`, thread routing, `chat_members`, target/parent/topic-root images, Owner Perspective guidance, and `/agent`-aligned chat context (`open_chat_id`, `topic_id`, cached group members and bots for real `@` mentions). Top-level group reply overrides (`--direct`) remain disabled for reaction triggers.

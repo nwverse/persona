@@ -1,6 +1,7 @@
 """Reaction triggers: only the user's own fresh reaction hands a message over on the main larkx channel, once, reusing
 /agent's routing, context, progress reactions, and reply pipeline.
 Run them: python3 -m unittest discover -s tests, in extensions/larkx."""
+import io
 import json
 import os
 import sqlite3
@@ -103,11 +104,16 @@ class OwnReactionEventsTest(unittest.TestCase):
         self.assertEqual(own_reaction_status_events({"userReactionStatus": [
             {"userId": "u_a", "messageId": "m1", "reactionType": KEY, "nanoUpdateTime": 1}]}, ME), [])
 
-    def test_typing_and_taken_off_reactions_are_not_reported(self):
-        self.assertEqual(own_reaction_events(self.reactions(type="Typing", userIds=[ME]), ME), [])
+    def test_owner_typing_is_reported_while_bot_typing_and_taken_off_reactions_are_not(self):
+        self.assertEqual(own_reaction_events(self.reactions(type="Typing", userIds=[ME]), ME),
+                         [{"message": "m1", "key": "Typing", "at": 0.0, "user": ME}])
+        self.assertEqual(own_reaction_events(self.reactions(type="Typing", userIds=["bot_1"]), ME), [])
         status = {"userId": ME, "messageId": "m1", "reactionType": KEY, "nanoUpdateTime": 1_800_000_000 * 10 ** 9}
         self.assertEqual(own_reaction_status_events({"userReactionStatus": [dict(status, isCancelled=True)]}, ME), [])
-        self.assertEqual(own_reaction_status_events({"userReactionStatus": [dict(status, reactionType="Typing")]}, ME), [])
+        self.assertEqual(own_reaction_status_events({"userReactionStatus": [dict(status, reactionType="Typing")]}, ME),
+                         [{"message": "m1", "key": "Typing", "at": 1_800_000_000.0, "user": ME}])
+        self.assertEqual(own_reaction_status_events(
+            {"userReactionStatus": [dict(status, userId="bot_1", reactionType="Typing")]}, ME), [])
         got = own_reaction_status_events({"userReactionStatus": [status],
                                           "reactionStatusWithUsers": {"reactionStatus": status}}, ME)
         self.assertEqual(got, [{"message": "m1", "key": KEY, "at": 1_800_000_000.0, "user": ME}])
@@ -184,9 +190,19 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(([r.emoji for r in active], legacy), (["pin"], 2))
         self.assertIn("2 条", rt.legacy_reaction_trigger_hint(legacy))
 
+    def test_typing_emoji_is_accepted_as_a_standard_reaction_key(self):
+        rules, legacy = rt.parse_reaction_triggers([
+            {"emoji": "Typing", "prompt": "check", "reply_target": "source_chat"},
+        ])
+        self.assertEqual(legacy, 0)
+        rule, = rules
+        self.assertEqual(rule.emoji, "typing")
+        self.assertTrue(rule.matches("Typing"))
+        self.assertTrue(rule.matches("typing"))
+
     def test_invalid_rules_are_refused(self):
         for bad in ("x", {"emoji": KEY}, [KEY], [{}], [{"emoji": ""}], [{"emoji": "a b"}], [{"emoji": 1}],
-                    [{"emoji": "typing"}], [{"emoji": KEY, "scope": "chat"}],
+                    [{"emoji": KEY, "scope": "chat"}],
                     [{"emoji": KEY, "reply_target": "source"}], [{"emoji": KEY, "reply_target": 1}],
                     [{"emoji": KEY, "context_messages": 21}], [{"emoji": KEY, "context_messages": -1}],
                     [{"emoji": KEY, "context_messages": True}], [{"emoji": KEY, "context_messages": "6"}],
@@ -194,6 +210,35 @@ class RulesTest(unittest.TestCase):
                     [{"emoji": KEY, "reply_target": "source_chat"}] * 21):
             with self.subTest(bad=str(bad)[:60]), self.assertRaises(ValueError):
                 rt.parse_reaction_triggers(bad)
+
+    def test_load_reaction_triggers_skips_invalid_items_and_keeps_valid_rules(self):
+        active, legacy, problems = rt.load_reaction_triggers([
+            {"emoji": "no spaces", "reply_target": "source_chat"},
+            {"emoji": "Typing", "prompt": "handle", "reply_target": "source_chat"},
+            {"emoji": "Pin", "reply_target": "private"},
+            {"emoji": KEY, "scope": "bad_scope", "reply_target": "source_chat"},
+        ])
+        self.assertEqual([r.emoji for r in active], ["typing"])
+        self.assertEqual(legacy, 1)
+        self.assertEqual(len(problems), 2)
+        self.assertIn("reaction_triggers[0]", problems[0])
+        self.assertIn("reaction_triggers[3]", problems[1])
+
+        active_non_list, legacy_non_list, problems_non_list = rt.load_reaction_triggers("not-a-list")
+        self.assertEqual((active_non_list, legacy_non_list), ((), 0))
+        self.assertEqual(len(problems_non_list), 1)
+
+        excess = [{"emoji": "OK", "reply_target": "source_chat"}] * 22
+        active_excess, legacy_excess, problems_excess = rt.load_reaction_triggers(excess)
+        self.assertEqual((len(active_excess), legacy_excess, len(problems_excess)), (20, 0, 1))
+
+        for locale, expected_item, expected_list in (
+            ("zh-Hans", "2 项表情触发规则配置无效", "配置格式无效"),
+            ("en", "2 invalid reaction trigger rule(s)", "invalid format"),
+            ("ja", "無効なリアクション起動ルール 2 件", "形式が無効"),
+        ):
+            self.assertIn(expected_item, rt.invalid_reaction_trigger_hint(problems, locale=locale))
+            self.assertIn(expected_list, rt.invalid_reaction_trigger_hint(problems_non_list, locale=locale))
 
 
 class TriggerCase(unittest.TestCase):
@@ -428,11 +473,17 @@ class RedLineTest(TriggerCase):
         self.assertEqual(self.react("m1", user=""), [])
         self.assertEqual(len(self.react("m1")), 1)
 
-    def test_other_emoji_and_typing_do_nothing(self):
+    def test_other_emoji_does_nothing_and_owner_typing_triggers_while_bot_typing_does_not(self):
         self.c.on_message(message("m1", "c1", 1))
         self.assertEqual(self.react("m1", key="THUMBSUP"), [])
-        self.c.reaction_triggers.rules = (rt.ReactionRule("typing"),)
-        self.assertEqual(self.react("m1", key="Typing"), [])
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers([
+            {"emoji": "Typing", "prompt": "跟进这条消息", "reply_target": "source_chat"},
+        ])
+        self.assertEqual(self.react("m1", key="Typing", user="bot_1"), [])
+        self.assertEqual(self.react("m1", key="Typing", user="u_a"), [])
+        got = self.react("m1", key="Typing", user=ME)
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["text"], "跟进这条消息")
 
     def test_reactions_from_before_the_sign_in_stale_ones_and_future_ones_are_ignored(self):
         self.c.on_message(message("m1", "c1", 1))
@@ -1441,10 +1492,54 @@ class PluginTest(unittest.TestCase):
         self.assertTrue(c.login_step({"step": "scan"})["done"])
         self.assertTrue(self.backend.linked_done.wait(5))
 
-    def test_a_bad_rule_is_refused_at_the_handshake(self):
-        with self.assertRaises(RpcError) as raised:
-            self.plugin({"reaction_triggers": [{"emoji": "no spaces"}]})
-        self.assertEqual(raised.exception.code, "invalid_params")
+    def test_invalid_rules_degrade_at_startup_keeping_valid_rules_and_plugin_alive(self):
+        mixed_cfg = {"reaction_triggers": [
+            {"emoji": "no spaces", "reply_target": "source_chat"},
+            {"emoji": "Typing", "prompt": "handle", "reply_target": "source_chat"},
+            {"emoji": "Pin", "reply_target": "private"},
+        ]}
+        for locale, expected in (
+            ("zh-Hans", ("1 项表情触发规则配置无效", "1 条表情触发规则")),
+            ("en", ("1 invalid reaction trigger rule(s)", "1 reaction trigger rule(s)")),
+            ("ja", ("無効なリアクション起動ルール 1 件", "1 件のリアクション起動ルール")),
+        ):
+            with self.subTest(case="mixed", locale=locale):
+                buf = io.StringIO()
+                with mock.patch("sys.stderr", buf):
+                    plugin = self.plugin(mixed_cfg, locale=locale, backend_cls=ReactionBackend)
+                self.assertIn("reaction triggers: skipped 1 invalid configuration item(s)", buf.getvalue())
+                self.assertIn("reaction_triggers[0].emoji", buf.getvalue())
+                c = plugin.connector
+                self.assertIsNotNone(c.reaction_triggers)
+                self.assertEqual([r.emoji for r in c.reaction_triggers.rules], ["typing"])
+                self.assertTrue(c._ready.wait(5))
+                self.backend.poll = "done"
+                self.assertTrue(c.login_step({"step": "scan"})["done"])
+                self.assertTrue(self.backend.linked_done.wait(5))
+                status = plugin.handle("connector.status", {"contribution": "larkx"})
+                guide = "\n".join(status.get("guide") or [])
+                for snippet in expected:
+                    self.assertIn(snippet, guide)
+
+        for case, bad_cfg, expected_en in (
+            ("all_invalid", {"reaction_triggers": [{"emoji": "no spaces", "reply_target": "source_chat"}]},
+             "1 invalid reaction trigger rule(s)"),
+            ("non_list", {"reaction_triggers": "bad"}, "invalid format"),
+        ):
+            with self.subTest(case=case):
+                buf = io.StringIO()
+                with mock.patch("sys.stderr", buf):
+                    plugin = self.plugin(bad_cfg, locale="en")
+                self.assertIn("reaction triggers: skipped 1 invalid configuration item(s)", buf.getvalue())
+                c = plugin.connector
+                self.assertIsNone(c.reaction_triggers)
+                self.assertTrue(c._ready.wait(5))
+                self.backend.poll = "done"
+                self.assertTrue(c.login_step({"step": "scan"})["done"])
+                self.assertTrue(self.backend.linked_done.wait(5))
+                status = plugin.handle("connector.status", {"contribution": "larkx"})
+                guide = "\n".join(status.get("guide") or [])
+                self.assertIn(expected_en, guide)
 
     def test_legacy_rules_pause_on_upgrade_with_status_guide_and_never_reply_in_chat(self):
         legacy_cfg = {"reaction_triggers": [

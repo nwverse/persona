@@ -326,17 +326,17 @@ class OwnerWhileWaitingTest(PaceCase):
         self.backend.owner_reacted["g1"] = ["THUMBSUP"]
         self.assert_cancelled()
 
-    def test_the_typing_marker_and_the_automatic_reaction_are_not_the_owner(self):
+    def test_automatic_reaction_is_not_the_owner_while_owner_typing_reaction_is(self):
         self.c.auto_react_enabled = True
         self.c.auto_react_emoji = "OK"
         self.visit("g1")
         self.assertTrue(self.c.store.claim_send("auto-react:g1")[0])
-        self.backend.owner_reacted["g1"] = ["Typing", "OK"]
+        self.backend.owner_reacted["g1"] = ["OK"]
         self.pass_time(60)
         self.c.store.finish_send("auto-react:g1", "OK")
         self.pass_time(60)
         self.assertFalse(self.paused())
-        self.backend.owner_reacted["g1"] = ["Typing", "OK", "DONE"]
+        self.backend.owner_reacted["g1"] = ["OK", "Typing"]
         self.pass_time(POLL_SECONDS)
         self.assertTrue(self.paused())
 

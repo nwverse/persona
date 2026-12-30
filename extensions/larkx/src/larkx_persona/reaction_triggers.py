@@ -9,7 +9,6 @@ from collections import deque
 from dataclasses import dataclass
 
 from .perspective import build_perspective_section
-from .real import TYPING_REACTION
 from .routes import Route
 from .store import said_kind
 
@@ -74,6 +73,42 @@ class ReactionRule:
         return bool(kind) and (self.scope == SCOPE_ALL or self.scope == kind)
 
 
+_LIST_FORMAT_ERROR = "reaction_triggers must be a list of rule objects"
+
+
+def _parse_reaction_rule(raw, index):
+    where = "reaction_triggers[%d]" % index
+    if not isinstance(raw, dict):
+        raise ValueError(where + " must be an object")
+    unknown = sorted(set(raw) - RULE_FIELDS)
+    if unknown:
+        raise ValueError("%s contains unknown field %r" % (where, str(unknown[0])[:64]))
+    emoji = raw.get("emoji")
+    emoji = emoji.strip() if isinstance(emoji, str) else ""
+    if not EMOJI_RE.fullmatch(emoji):
+        raise ValueError(where + ".emoji must be a Feishu reaction key")
+    prompt = raw.get("prompt")
+    if prompt is not None and not isinstance(prompt, str) or len(prompt or "") > PROMPT_MOST:
+        raise ValueError("%s.prompt must be text of at most %d characters" % (where, PROMPT_MOST))
+    scope = raw.get("scope") or SCOPE_ALL
+    if scope not in SCOPES:
+        raise ValueError(where + ".scope must be one of all, dm or group")
+    raw_target = raw.get("reply_target")
+    if raw_target is None or raw_target == "":
+        reply_target = ""
+    elif isinstance(raw_target, str) and raw_target in REPLY_TARGETS:
+        reply_target = raw_target
+    else:
+        raise ValueError(where + ".reply_target must be source_chat, private or self_chat")
+    count = raw.get("context_messages")
+    count = CONTEXT_DEFAULT if count is None else count
+    if type(count) is not int or not 0 <= count <= CONTEXT_MOST:
+        raise ValueError("%s.context_messages must be a whole number from 0 to %d" % (where, CONTEXT_MOST))
+    if reply_target == REPLY_SOURCE_CHAT:
+        return ReactionRule(emoji.casefold(), (prompt or "").strip(), scope, reply_target, count)
+    return None
+
+
 def parse_reaction_triggers(values):
     """Validates configuration.reaction_triggers into (active_rules, legacy_count).
 
@@ -84,49 +119,88 @@ def parse_reaction_triggers(values):
     if values is None:
         return (), 0
     if not isinstance(values, (list, tuple)):
-        raise ValueError("reaction_triggers must be a list of rule objects")
+        raise ValueError(_LIST_FORMAT_ERROR)
     if len(values) > RULES_MOST:
         raise ValueError("reaction_triggers allows at most %d rules" % RULES_MOST)
     out = []
     legacy = 0
     for index, raw in enumerate(values):
-        where = "reaction_triggers[%d]" % index
-        if not isinstance(raw, dict):
-            raise ValueError(where + " must be an object")
-        unknown = sorted(set(raw) - RULE_FIELDS)
-        if unknown:
-            raise ValueError("%s contains unknown field %r" % (where, unknown[0]))
-        emoji = raw.get("emoji")
-        emoji = emoji.strip() if isinstance(emoji, str) else ""
-        if not EMOJI_RE.fullmatch(emoji) or emoji.casefold() == TYPING_REACTION.casefold():
-            raise ValueError(where + ".emoji must be a Feishu reaction key")
-        prompt = raw.get("prompt")
-        if prompt is not None and not isinstance(prompt, str) or len(prompt or "") > PROMPT_MOST:
-            raise ValueError("%s.prompt must be text of at most %d characters" % (where, PROMPT_MOST))
-        scope = raw.get("scope") or SCOPE_ALL
-        if scope not in SCOPES:
-            raise ValueError(where + ".scope must be one of all, dm or group")
-        raw_target = raw.get("reply_target")
-        if raw_target is None or raw_target == "":
-            reply_target = ""
-        elif isinstance(raw_target, str) and raw_target in REPLY_TARGETS:
-            reply_target = raw_target
-        else:
-            raise ValueError(where + ".reply_target must be source_chat, private or self_chat")
-        count = raw.get("context_messages")
-        count = CONTEXT_DEFAULT if count is None else count
-        if type(count) is not int or not 0 <= count <= CONTEXT_MOST:
-            raise ValueError("%s.context_messages must be a whole number from 0 to %d" % (where, CONTEXT_MOST))
-        if reply_target == REPLY_SOURCE_CHAT:
-            out.append(ReactionRule(emoji.casefold(), (prompt or "").strip(), scope, reply_target, count))
+        rule = _parse_reaction_rule(raw, index)
+        if rule is not None:
+            out.append(rule)
         else:
             legacy += 1
     return tuple(out), legacy
 
 
+def load_reaction_triggers(values):
+    """Loads configuration.reaction_triggers tolerantly for startup into (active_rules, legacy_count, problems).
+
+    Invalid entries are skipped rather than failing extension startup, so one malformed rule cannot trip the hub's
+    crash circuit breaker and take down /agent or message sync. Invalid rules are never executed.
+    """
+    if values is None:
+        return (), 0, []
+    if not isinstance(values, (list, tuple)):
+        return (), 0, [_LIST_FORMAT_ERROR]
+    out = []
+    legacy = 0
+    problems = []
+    for index, raw in enumerate(values[:RULES_MOST]):
+        try:
+            rule = _parse_reaction_rule(raw, index)
+        except ValueError as error:
+            problems.append(str(error))
+            continue
+        if rule is not None:
+            out.append(rule)
+        else:
+            legacy += 1
+    if len(values) > RULES_MOST:
+        problems.append("reaction_triggers allows at most %d rules; skipped %d extra rule(s)" % (
+            RULES_MOST, len(values) - RULES_MOST))
+    return tuple(out), legacy, problems
+
+
 def normalize_reaction_triggers(values):
     """Returns only the active (reply_target == source_chat) validated rules."""
     return parse_reaction_triggers(values)[0]
+
+
+def invalid_reaction_trigger_hint(problems, locale="zh-Hans"):
+    """Localized connector status guidance when invalid reaction_triggers entries are skipped at startup."""
+    if not problems:
+        return ""
+    if list(problems) == [_LIST_FORMAT_ERROR]:
+        if locale == "en":
+            return (
+                "Reaction trigger rules (reaction_triggers) have an invalid format and were skipped; "
+                "please check the extension settings. Other features (such as /agent and message sync) are unaffected."
+            )
+        if locale == "ja":
+            return (
+                "リアクション起動ルール（reaction_triggers）の形式が無効なためスキップしました。"
+                "拡張機能設定を確認してください。その他の機能（/agent やメッセージ同期など）には影響ありません。"
+            )
+        return (
+            "表情触发规则（reaction_triggers）配置格式无效，已跳过；请在插件设置中检查配置。"
+            "其余功能（如 /agent 与消息同步）不受影响。"
+        )
+    count = len(problems)
+    if locale == "en":
+        return (
+            "%d invalid reaction trigger rule(s) were skipped at startup; remaining valid rules and other features "
+            "are unaffected. Please fix the invalid rule(s) in extension settings." % count
+        )
+    if locale == "ja":
+        return (
+            "起動時に無効なリアクション起動ルール %d 件をスキップしました。その他の有効なルールや機能には"
+            "影響ありません。拡張機能設定で無効なルールを修正してください。" % count
+        )
+    return (
+        "启动时检测到 %d 项表情触发规则配置无效，已自动跳过，其余有效规则及功能不受影响；"
+        "请在插件设置中修正无效规则。" % count
+    )
 
 
 def legacy_reaction_trigger_hint(legacy_count, locale="zh-Hans"):
@@ -277,7 +351,7 @@ class ReactionTriggers:
         message, key, at = event["message"], event["key"], event.get("at") or 0
         account = "" if c._close_event.is_set() else c._account_of(generation)
         # The backend hands on the signed-in user's reactions only; whose it is is checked again here all the same.
-        if not account or event.get("user") != account or key == TYPING_REACTION:
+        if not account or event.get("user") != account:
             return False
         if not any(r.matches(key) for r in self.rules):
             return False
