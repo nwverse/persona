@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -127,12 +129,22 @@ func normalSnapshot(t *testing.T, s string) string {
 	return "- 现在：YYYY-MM-DD 周X HH:MM（" + m[1] + "）\n" + s[len(m[0]):]
 }
 
+// normalPrefixedSnapshot normalizes a context block that starts with a role paragraph before the snapshot header.
+func normalPrefixedSnapshot(t *testing.T, s string) string {
+	t.Helper()
+	prefix, rest, ok := strings.Cut(s, "\n\n")
+	if !ok {
+		t.Fatalf("prefixed snapshot: %q", s)
+	}
+	return prefix + "\n\n" + normalSnapshot(t, rest)
+}
+
 func snapshotHub(t *testing.T, full bool) *Hub {
 	t.Helper()
 	return snapshotHubOn(t, full, nil)
 }
 
-func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
+func seedSnapshotHub(t *testing.T, full bool, store Store) *Hub {
 	t.Helper()
 	h := newTestHub(t)
 	if store != nil {
@@ -142,7 +154,6 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 	putAssistantSettings(t, h, assistant.Settings{Zone: zoneNamed("Asia/Shanghai")})
 	goldenMachines(h)
 	if !full { // no live state: chats and calendar left out
-		connectAssistant(t, h)
 		return h // no database: the assistant's schedule is its default routines, no follow-ups
 	}
 	// The chat service's live state, as the manager's connectors hand it to the assistant in its process.
@@ -177,12 +188,87 @@ func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
 		schedule.Task{ID: "d", Title: "停了的", Repeat: "once", At: at, Enabled: false},
 		schedule.Task{ID: "e", Repeat: "interval", EveryMinutes: 120, At: at, Enabled: true, Prompt: "x"},
 	)
+	return h
+}
+
+func snapshotHubOn(t *testing.T, full bool, store Store) *Hub {
+	t.Helper()
+	h := seedSnapshotHub(t, full, store)
 	connectAssistant(t, h)
 	return h
 }
 
-// The snapshot is the assistant's (internal/assistant, context.go), read through the hub as a node asks for it: a side
-// conversation's context is the snapshot alone.
+type goldenDirectHub struct {
+	permissionTestHub
+	ext  *fakeExt
+	kbOn bool
+}
+
+func (g goldenDirectHub) Hello(ctx context.Context) (assistantwire.Hello, error) {
+	h, err := g.permissionTestHub.Hello(ctx)
+	if err == nil && g.kbOn && h.KB == nil {
+		h.KB = &assistantwire.KBSettings{}
+	}
+	return h, err
+}
+
+func (g goldenDirectHub) AppCall(ctx context.Context, p assistantwire.AppCall) (json.RawMessage, error) {
+	if raw, ok, err := g.ext.AppCall(ctx, p); ok {
+		return raw, err
+	}
+	return g.permissionTestHub.AppCall(ctx, p)
+}
+
+// TestGoldenAssistantSideInProcess verifies the three side-session golden files and Inbox exclusion
+// directly against assistant.Service without requiring a loopback WebSocket dial or Postgres.
+func TestGoldenAssistantSideInProcess(t *testing.T) {
+	ctx := context.Background()
+	newSvc := func(h *Hub, store assistant.Store) *assistant.Service {
+		kbOpts := testKBOf(h)
+		svc := assistant.New(assistant.Options{
+			Hub:     goldenDirectHub{permissionTestHub: permissionTestHub{assistantLink{h}}, ext: fakeExtOf(h), kbOn: kbOpts != nil},
+			Devices: mirrorOf(h),
+			Store: func() assistant.Store {
+				if store != nil {
+					return store
+				}
+				s, _ := h.store.(assistant.Store)
+				return s
+			},
+			KB: kbOpts,
+		})
+		svc.SetExtensions(fakeExtOf(h))
+		return svc
+	}
+
+	fullHub := seedSnapshotHub(t, true, nil)
+	golden(t, "assistant_snapshot.full", normalPrefixedSnapshot(t, newSvc(fullHub, nil).Context(ctx, assistant.ContextParams{SessionID: "side-session"}).Text))
+
+	bareHub := seedSnapshotHub(t, false, nil)
+	golden(t, "assistant_snapshot.bare", normalPrefixedSnapshot(t, newSvc(bareHub, nil).Context(ctx, assistant.ContextParams{SessionID: "side-session"}).Text))
+
+	sideHub := seedSnapshotHub(t, false, nil)
+	sideStore := &platformtest.MemStore{}
+	if err := sideStore.PutSetting(ctx, "assistant", assistant.Settings{Main: "main-session", Zone: zoneNamed("Asia/Shanghai")}); err != nil {
+		t.Fatal(err)
+	}
+	if err := sideStore.PutSetting(ctx, "assistant.origins", map[string]any{
+		"inbox-session": map[string]any{"machine_id": "server", "origin": conversationhistory.OriginInbox, "by": "start", "at": time.Now().UTC()},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sideSvc := newSvc(sideHub, sideStore)
+	golden(t, "assistant_context.side", normalPrefixedSnapshot(t, sideSvc.Context(ctx, assistant.ContextParams{SessionID: "side-session"}).Text))
+
+	inboxText := sideSvc.Context(ctx, assistant.ContextParams{SessionID: "inbox-session"}).Text
+	if strings.Contains(inboxText, "Ordinary conversation") {
+		t.Fatalf("inbox-session unexpectedly received Ordinary notice:\n%s", inboxText)
+	}
+	_ = normalSnapshot(t, inboxText)
+}
+
+// The snapshot is the assistant's (internal/assistant, context.go), read through the hub as a node asks for it: an
+// unverified side conversation's context starts with the ordinary-conversation notice before the snapshot.
 func TestGoldenAssistantSnapshot(t *testing.T) {
 	ctx := context.Background()
 	snapshot := func(h *Hub) string {
@@ -192,8 +278,8 @@ func TestGoldenAssistantSnapshot(t *testing.T) {
 		}
 		return res.Text
 	}
-	golden(t, "assistant_snapshot.full", normalSnapshot(t, snapshot(snapshotHub(t, true))))
-	golden(t, "assistant_snapshot.bare", normalSnapshot(t, snapshot(snapshotHub(t, false))))
+	golden(t, "assistant_snapshot.full", normalPrefixedSnapshot(t, snapshot(snapshotHub(t, true))))
+	golden(t, "assistant_snapshot.bare", normalPrefixedSnapshot(t, snapshot(snapshotHub(t, false))))
 }
 
 // The main conversation's context starts with a line saying so (needs Postgres for the saved main conversation).
@@ -215,15 +301,10 @@ func TestGoldenAssistantContextMain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	text := contextOf(t, res)
-	prefix, rest, ok := strings.Cut(text, "\n\n")
-	if !ok {
-		t.Fatalf("%q", text)
-	}
-	golden(t, "assistant_context.main", prefix+"\n\n"+normalSnapshot(t, rest))
+	golden(t, "assistant_context.main", normalPrefixedSnapshot(t, contextOf(t, res)))
 	raw, _ = json.Marshal(map[string]string{"session_id": "side-session"})
 	res, _ = nodeAsks(ctx, h.byID["server"], "assistant.context", raw)
-	golden(t, "assistant_context.side", normalSnapshot(t, contextOf(t, res)))
+	golden(t, "assistant_context.side", normalPrefixedSnapshot(t, contextOf(t, res)))
 }
 
 // contextOf is the text of the node's assistant.context answer, as it goes on the wire.
