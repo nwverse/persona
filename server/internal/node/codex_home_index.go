@@ -332,7 +332,7 @@ func (n *Node) liveCodexHomeReady(id string, deadline time.Time, pass *rolloutRo
 		// the Codex registry. The normal transcript lookup revalidates that
 		// path; it needs no inferred home or new public identity here.
 		n.mu.Lock()
-		path := n.paths[id]
+		path := n.localTranscripts.Paths().Path(id)
 		n.mu.Unlock()
 		return path != ""
 	}
@@ -691,7 +691,7 @@ func (r *codexPaneRow) dialog(string) string {
 // settled shows what the thread's app-server suggests to send next.
 func (r *codexPaneRow) settled() {
 	if s := &r.s; nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, s.CodexRoute, codexdaemon.RouteAppServer, s.Status) {
-		if s.Suggestion = r.n.suggests.Text(r.id); s.Suggestion == "" && r.n.suggests.Pending(r.id) {
+		if s.Suggestion = r.n.listPolicy.Suggestions().Text(r.id); s.Suggestion == "" && r.n.listPolicy.Suggestions().Pending(r.id) {
 			s.SetNativeSuggestionPending(true)
 		}
 	}

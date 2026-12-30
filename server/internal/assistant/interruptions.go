@@ -7,7 +7,6 @@ import (
 	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -313,18 +312,13 @@ func (s *Service) receiptResolution(it assistantwire.FeedItem, loaded, wentOn bo
 // rerouted: cancelled task t was dispatched again after at, as a new task with the same title from the same
 // conversation (the old one cancelled, a new one started).
 func (s *Service) rerouted(t Todo, at time.Time) bool {
-	title := strings.TrimSpace(t.Title)
-	if title == "" || t.Origin == "" {
-		return false
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, o := range s.todos.todos {
-		if o.ID != t.ID && o.Origin == t.Origin && strings.TrimSpace(o.Title) == title && o.CreatedAt.After(at) {
-			return true
-		}
-	}
-	return false
+	return s.todos.rerouted(t, at)
+}
+
+func (b *todoBook) rerouted(t Todo, at time.Time) bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.Rerouted(b.todos, t, at)
 }
 
 // interruptsSoon has the followed interrupted receipts looked at again shortly: a task changed (cancelled, closed,
@@ -398,31 +392,42 @@ func (s *Service) refreshInterruptions(ctx context.Context) {
 func feedOf(s *Service) *feed.Component {
 	return assembly.NewFeed(s, assembly.FeedPorts{
 		ConversationMachine:        s.conversationMachine,
-		ConversationSpace:          s.conversationSpace,
+		ConversationSpace:          s.feedConversationSpace,
 		EnsureTodosLoaded:          s.ensureTodosLoaded,
 		ExtensionHides:             s.extensionHides,
 		ExtensionHidesConversation: s.extensionHidesConversation,
 		InteractionStore:           s.feedInteractionStore,
-		IsAssistantRow:             s.isAssistantRow,
-		IsLogicalOfflineRow: func(row proto.Session) bool {
-			return s.logicalHistory().IsLogicalOfflineRow(row)
+		AssistantRow: func(c proto.Session) (bool, bool) {
+			if !s.isAssistantRow(c) {
+				return false, false
+			}
+			return true, s.logicalHistory().IsLogicalOfflineRow(c)
 		},
 		KeptFeed: func(conversation string, w feed.Window) ([]assistantwire.FeedItem, map[string]bool) {
 			return s.tasks.memory.Window(&s.tasks.planBook, conversation, w)
 		},
 		LaterTodos: s.feedLaterTodos,
-		LogicalRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
-			return s.logicalHistory().LogicalRowSpace(ctx, row)
+		LogicalRowSpace: func(ctx context.Context, row proto.Session) (string, bool, bool) {
+			if !s.logicalHistory().IsLogicalOfflineRow(row) {
+				return "", false, false
+			}
+			space, known := s.logicalHistory().LogicalRowSpace(ctx, row)
+			return space, known, true
 		},
 		MachineAllowed: func(ctx context.Context, machine string, id string) bool {
 			return s.spaceMachineAllowed(ctx, s.settings(ctx), machine, id)
 		},
-		NotedSpaces:         s.notedSpaces,
 		PendingInteractions: s.pendingInteractions,
-		RoutineSessions:     s.feedRoutineSessions,
-		SessionTodos:        s.feedSessionTodos,
-		Shown:               s.feedShown,
-		Todo:                s.feedTodo,
+		PresentItem: func(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
+			return s.presentFeedItem(ctx, it, nil)
+		},
+		CardDoneAt: s.inboxCardDoneAt,
+		ArchivedFeed: func(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
+			return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
+		},
+		RoutineSessions: s.feedRoutineSessions,
+		SessionTodos:    s.feedSessionTodos,
+		Todo:            s.feedTodo,
 		TodosHidden: func(ctx context.Context, ids []string) map[string]bool {
 			return s.todosHidden(ctx, ids, nil)
 		},
@@ -472,21 +477,23 @@ func (s *Service) openFeed(ctx context.Context, conversation string, before time
 // shownFeed is items as the apps read them: task notices and plan snapshots worked out, message cards settled and
 // filed, archived cards left out.
 func (s *Service) shownFeed(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
-	items = s.presentFeedItems(ctx, items)
+	items = feed.PresentItems(ctx, items, func(ctx context.Context, it assistantwire.FeedItem) assistantwire.FeedItem {
+		return s.presentFeedItem(ctx, it, nil)
+	})
 	s.settleCards(ctx, items)
 	s.fileCards(ctx, items)
 	return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
 }
 
-// presentFeedItems is items presented, without the Codex terminal notices earlier hubs stored as rows of their own.
-func (s *Service) presentFeedItems(ctx context.Context, items []assistantwire.FeedItem) []assistantwire.FeedItem {
-	out := make([]assistantwire.FeedItem, 0, len(items))
-	for _, item := range items {
-		if !feedwindow.IsCodexRouteFeed(item.ID, item.Kind, item.Ref, item.Body) {
-			out = append(out, s.presentFeedItem(ctx, item, nil))
-		}
+// feedConversationSpace answers the feed's space question: notedOnly is the early visibility check, which reads
+// only the note (and reports known=false when none), while the full form resolves the conversation through its
+// note, task leader and deletion record.
+func (s *Service) feedConversationSpace(ctx context.Context, id string, notedOnly bool) (string, bool) {
+	if notedOnly {
+		space, ok := s.notedSpaces(ctx, []string{id})[id]
+		return space, ok
 	}
-	return out
+	return s.conversationSpace(ctx, id)
 }
 
 // extensionFeed is what of a feed's items and of the plans they name an extension's token is shown
@@ -567,26 +574,13 @@ func (s *Service) feedRoutineSessions(ctx context.Context) (map[string]string, b
 }
 
 func (s *Service) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
-	held := map[[2]string][]string{}
-	s.todos.mu.RLock()
-	for id, t := range s.todos.todos {
-		for _, a := range t.Agents {
-			ref := [2]string{a.MachineID, a.SessionID}
-			if want[ref] {
-				held[ref] = append(held[ref], id)
-			}
-		}
-	}
-	s.todos.mu.RUnlock()
-	return held
+	return s.todos.feedSessionTodos(want)
 }
 
-// feedShown presents a page of a paged or open-feed read. Those reads cover a clipped window or a clear floor, so the
-// inbox's send and filing facts are projected onto the response only: a read of old, cleared data must not repair
-// stored rows. Full and raw reads keep shownFeed's durable reconciliation.
-func (s *Service) feedShown(ctx context.Context, conversation string, items []assistantwire.FeedItem) []assistantwire.FeedItem {
-	items = feed.PresentMessageCards(ctx, s.presentFeedItems(ctx, items), s.inboxCardDoneAt)
-	return s.logicalHistory().FilterArchivedFeed(ctx, conversation, items)
+func (b *todoBook) feedSessionTodos(want map[[2]string]bool) map[[2]string][]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.FeedSessionTodos(b.todos, want)
 }
 
 func (s *Service) feedTodo(id string) (kept, open bool) {
@@ -595,9 +589,13 @@ func (s *Service) feedTodo(id string) (kept, open bool) {
 }
 
 func (s *Service) todosSaid(texts []string) [][]string {
-	s.todos.mu.RLock()
-	titles := taskview.TitlesOf(s.todos.todos, func(t *Todo) string { return t.Title })
-	s.todos.mu.RUnlock()
+	titles := s.todos.todoTitles()
 	s.todos.deleted.Unnamed(titles)
 	return taskview.Said(texts, maps.All(titles))
+}
+
+func (b *todoBook) todoTitles() map[string]string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.TodoTitles(b.todos)
 }

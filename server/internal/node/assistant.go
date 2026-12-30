@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
@@ -25,7 +24,6 @@ import (
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
 	"github.com/nwverse/persona/server/internal/node/assistant/turnend"
-	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/codexspare"
 	"github.com/nwverse/persona/server/internal/node/execpolicy"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
@@ -137,7 +135,7 @@ func (n *Node) assistantSessionRoute(id string, pass *listRound) (assistant bool
 	n.mu.Lock()
 	ok := n.processes.Has(id)
 	a := n.panes.View().Agent(id)
-	knownPath := n.paths[id]
+	knownPath := n.localTranscripts.Paths().Path(id)
 	n.mu.Unlock()
 	if ok || n.externalStarts.has(id) || n.isRoundFork(id) {
 		return true, ""
@@ -320,7 +318,7 @@ func (n *Node) checkAssistantResumable(ctx context.Context, id, launcher string)
 		case "claude":
 			return nil
 		case "codex":
-			return missingSegmentGeneration(ctx)
+			return nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
 		}
 	}
 	if n.runtimes == nil {
@@ -1606,14 +1604,14 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 				return "", perr
 			}
 			if errors.Is(err, errCodexAssistantThreadUnresolved) && st.SegmentOperation != "" && st.AwaitingFirstMessage {
-				return "", missingSegmentGeneration(ctx)
+				return "", nodeassistant.W122SegmentMissingGeneration(w122SegmentDeps{}, ctx)
 			}
 			if rewindBackupPath != "" {
 				n.restorePendingRewindReset(id, rewindOrigPath, rewindBackupPath)
 			}
 			if execution.PersistedModel && execution.Model != "" && assistantModelRouteUnavailable(err.Error()) {
 				nodeassistant.W122NoteRouteUnavailable(w122RecoveryDeps{n}, id, launcher, execution.Model)
-				n.clearStalePersistedModel(id, launcher, execution.Model)
+				n.state.ClearStaleModel(id, launcher, execution.Model)
 			}
 			return "", assistantStartupRefusal(err)
 		}
@@ -1693,7 +1691,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	n.noteAssistantRecoveryProcess(ctx, p)
 	if !hasInput && p.Codex() != nil {
 		// Codex has no startup settings controls; do not allocate a turn for an empty start.
-		err := n.syncAssistantModes(ctx, p)
+		err := p.SyncSettings(ctx, updateDeps{n: n, planHistory: n.state})
 		nodeassistant.AwaitList(n.notifySessionsSoon(), listPushWait)
 		if err != nil {
 			return "", err
@@ -1730,11 +1728,11 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	var modec chan error
 	if p.StartedWith().Agent == "claude" {
 		modec = make(chan error, 1)
-		modesCtx := preparationSpent(ctx, timing.Start())
+		modesCtx := nodekit.PreparationSpent(ctx, timing.Start())
 		if keepSettings && !fresh {
 			modec <- nil
 		} else {
-			go func() { modec <- n.syncAssistantModes(modesCtx, p) }()
+			go func() { modec <- p.SyncSettings(modesCtx, updateDeps{n: n, planHistory: n.state}) }()
 		}
 	}
 	var live string
@@ -1765,7 +1763,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if err := preDeliveryErr(); err != nil {
 			return "", err
 		}
-		n.suggests.DropNative(id)
+		n.listPolicy.Suggestions().DropNative(id)
 		background := assistant.IsSupervision(ctx) || nodeassistant.IsBackgroundInputText(text)
 		p.BeginTurn(clientID, execution.Execution, recovery, fromRecovery, background)
 		n.clearAssistantExitError(id)
@@ -1781,7 +1779,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			p.TurnNotDelivered()
 			if execution.PersistedModel && execution.Model != "" && assistantModelRouteUnavailable(err.Error()) {
 				nodeassistant.W122NoteRouteUnavailable(w122RecoveryDeps{n}, id, launcher, execution.Model)
-				n.clearStalePersistedModel(id, launcher, execution.Model)
+				n.state.ClearStaleModel(id, launcher, execution.Model)
 			}
 			if maybeDelivered(err) {
 				return "", err // keep the uncertain receipt so a retry cannot send twice
@@ -1830,7 +1828,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 	skillOwner, _ := ctx.Value(skillOwnerKey{}).(string)
 	encoded, _ := json.Marshal(content)
 	in := agentexec.ProcessInput{DeliveryID: wireids.ClientMsgID(runtimeextras.ClientMsgIDFrom(ctx)), Text: text, Images: processImages, Content: encoded, Supervision: assistant.IsSupervision(ctx), SkillOwner: skillOwner, BeforeWrite: turnresume.BeforeWriteHook(ctx, n, id), Turn: runtimeextras.InputOf(ctx, runtimeextras.ClientMsgIDFrom(ctx))}
-	n.suggests.DropNative(id)
+	n.listPolicy.Suggestions().DropNative(id)
 	p.SetTurnBackgroundFromInput(text, in.Supervision)
 	in.RecoverID = wireids.ClientMsgID(n.tuiOwnerInput(ctx, p, text))
 	in.HubAt, _ = ctx.Value(tuiHubTimeKey{}).(time.Time)
@@ -1847,14 +1845,13 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 		if attempt == 1 {
 			controlErr = <-modec
 		} else {
-			controlErr = n.syncAssistantModes(ctx, p) // a retry has its own new process
+			controlErr = p.SyncSettings(ctx, updateDeps{n: n, planHistory: n.state}) // a retry has its own new process
 		}
 		if controlErr != nil {
 			n.notifySessionsSoon() // the modes it kept, or went back to
 		}
-		var unconfirmed *assistantControlUnconfirmed
 		timing.Mark("preparation_joined", controlErr == nil) // context may have fallen back; this marks the join, not snapshot success
-		if controlErr != nil && (!fresh || ctx.Err() != nil || !errors.As(controlErr, &unconfirmed)) {
+		if controlErr != nil && (!fresh || ctx.Err() != nil || !nodeassistant.ControlUnconfirmed(controlErr)) {
 			return "", controlErr
 		}
 		if controlErr == nil && !hasInput {
@@ -2167,7 +2164,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 				p.ToolsNoted(n.toolsAtStart(p.ID(), ev.Tools, !p.StartedWith().Guest && !toolsDisabled, mcpcatalog.RequiresSpaceTools(identity.InSpace(p.StartedWith().Cwd), p.Origin() == originInbox, p.StartedWith().Guest || p.StartedWith().Visitor, p.Runs().Source.Routine, p.StartedWith().ToolSet)))
 			}
 			if resumed {
-				n.suggests.DropNative(p.ID())
+				n.listPolicy.Suggestions().DropNative(p.ID())
 				n.ttft.arm(p.ID(), time.Now(), "")
 				n.notifySessionsSoon()
 			}
@@ -2221,7 +2218,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 		n.warnTUIInputRecovery(p.ID(), p)
 	case "command_lifecycle":
 		if ev.State == "started" {
-			n.suggests.DropNative(p.ID())
+			n.listPolicy.Suggestions().DropNative(p.ID())
 			n.ttft.arm(p.ID(), time.Now(), ev.Command)
 			p.TurnStarted(ev.Command).Send(n.peer) // the turn the message runs in (assistant_queue.go)
 		}
@@ -2262,7 +2259,7 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 				n.logf("assistant %s: request attribution %s", p.ID()[:8], runtimeextras.RequestAttributionFields(p.ID(), m.First, p.Adopted(), st.IsMain, st.IsLeader, identity.InSpace(p.StartedWith().Cwd), m.Background, p.StartedWith().Agent, cmp.Or(p.StartedWith().PIDStart, "unknown"), tokens, u.CacheRead, u.CacheCreate))
 			}
 			if m.Resumed {
-				n.suggests.DropNative(p.ID())
+				n.listPolicy.Suggestions().DropNative(p.ID())
 				n.notifySessionsSoon()
 			}
 			if m.Had {
@@ -2364,12 +2361,12 @@ func (n *Node) AssistantLine(p *nodeassistant.Process, line []byte) {
 }
 
 func (n *Node) showText(p *nodeassistant.Process, delta string, active bool) {
-	text, wait := p.TextAdded(delta, active)
+	text, itemID, wait := p.TextAddedWithItem(delta, active)
 	if wait > 0 {
 		time.AfterFunc(wait, func() { ownerOf(p, n).flushPartial(p) })
 	}
 	if text != "" {
-		n.emitLive(p, text)
+		n.emitLiveItem(p, text, itemID)
 	}
 }
 
@@ -2378,25 +2375,44 @@ func (n *Node) showText(p *nodeassistant.Process, delta string, active bool) {
 func (n *Node) flushPartial(p *nodeassistant.Process) {
 	n.deltaMu.Lock()
 	defer n.deltaMu.Unlock()
-	if text := p.TextUnsent(); text != "" {
-		n.notifyLive(p, text)
+	if text, itemID := p.TextUnsentWithItem(); text != "" {
+		n.notifyLiveItem(p, text, itemID)
 	}
 }
 
 // emitLive sends p's live text ("" clears it) on the connection its conversation is on now.
 func (n *Node) emitLive(p *nodeassistant.Process, text string) {
+	itemID := ""
+	if text != "" {
+		itemID = p.CodexLiveItemID()
+	}
+	n.emitLiveItem(p, text, itemID)
+}
+
+func (n *Node) emitLiveItem(p *nodeassistant.Process, text, itemID string) {
 	n = ownerOf(p, n)
 	n.deltaMu.Lock()
 	defer n.deltaMu.Unlock()
-	n.notifyLive(p, text)
+	n.notifyLiveItem(p, text, itemID)
 }
 
 // notifyLive sends p's live text unless another process has the conversation now (Seat.Shows). deltaMu is held
 // from the look at the tables to the send, so what a replacement shows goes after it. Lock order: deltaMu, then n.mu
 // and the Resident's, then, with those released, the holder's own; none of them is held for the send.
 func (n *Node) notifyLive(p *nodeassistant.Process, text string) {
+	itemID := ""
+	if text != "" {
+		itemID = p.CodexLiveItemID()
+	}
+	n.notifyLiveItem(p, text, itemID)
+}
+
+func (n *Node) notifyLiveItem(p *nodeassistant.Process, text, itemID string) {
 	if n.seat().Shows(p, text) {
-		n.notifyDelta(p.ID(), text)
+		if text == "" {
+			itemID = ""
+		}
+		n.notifyDeltaItem(p.ID(), text, itemID)
 	}
 }
 
@@ -2416,20 +2432,39 @@ func (n *Node) clearExitErrorBy(p *nodeassistant.Process) {
 
 // emitDelta is emitLive by id, for what no process of n's sends: a terminal's, a remote app-server's, a rewind's clear.
 func (n *Node) emitDelta(id, text string) {
+	n.emitDeltaItem(id, text, "")
+}
+
+func (n *Node) emitDeltaItem(id, text, itemID string) {
 	n.deltaMu.Lock()
 	defer n.deltaMu.Unlock()
-	n.notifyDelta(id, text)
+	n.notifyDeltaItem(id, text, itemID)
 }
 
 func (n *Node) notifyDelta(id, text string) {
+	n.notifyDeltaItem(id, text, "")
+}
+
+func (n *Node) notifyDeltaItem(id, text, itemID string) {
 	text = transcript.CodexLiveText(text)
-	n.execution().Output().RememberDelta(id, text)
-	n.sendDelta(id, text)
+	if text == "" {
+		itemID = ""
+	}
+	n.execution().Output().RememberDeltaWithItem(id, text, itemID)
+	n.sendDeltaItem(id, text, itemID)
 }
 
 func (n *Node) sendDelta(id, text string) {
+	n.sendDeltaItem(id, text, "")
+}
+
+func (n *Node) sendDeltaItem(id, text, itemID string) {
 	if n.peer != nil {
-		_ = n.peer.Notify("session.delta", map[string]any{"session_id": id, "text": text})
+		payload := map[string]any{"session_id": id, "text": text}
+		if itemID != "" {
+			payload["item_id"] = itemID
+		}
+		_ = n.peer.Notify("session.delta", payload)
 	}
 }
 
@@ -2556,6 +2591,7 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			record.set(&s)
 		}
 		var queueRevision string
+		var queueUnverified bool
 		liveCodex := p.StartedWith().Agent == "codex" && p.Codex() != nil
 		if liveCodex {
 			checklist, threadID := p.Codex().Plan()
@@ -2564,9 +2600,7 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			// The persistent Codex queue waits while a turn runs and also while an interrupted
 			// thread is paused, so project it whenever the cache has it (never only while busy).
 			if threadID != "" {
-				texts, revision, _ := n.codexQueues.CachedRevision(p.ID(), time.Now(), codexQueueCacheTTL)
-				queueRevision = revision
-				s.Queued = codexqueue.DisplayTexts(texts)
+				s.Queued, queueRevision, queueUnverified = p.Codex().ProjectCodexQueue(s.SessionID, threadID, codexQueueCacheTTL, func() { n.notifySessionsSoon() })
 			}
 		}
 		// A queue-only capability set would suppress the headless defaults in assistantRewindCaps.
@@ -2574,6 +2608,7 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 		if s.Capabilities != nil {
 			s.Capabilities.QueueExpected = checksQueue || liveCodex
 			s.Capabilities.QueueRevision = queueRevision
+			s.Capabilities.QueueUnverified = queueUnverified
 		}
 		if liveCodex && s.Capabilities != nil {
 			s.Capabilities.QueueEdit = proto.Bool(true)
@@ -2588,8 +2623,8 @@ func (n *Node) assistantSessionsIn(pass *listRound) []proto.Session {
 			s.RequestedModel = &requestedModel
 		}
 		if !busy && s.Suggestion == "" && turnError == "" && (s.Status == proto.StatusDone || s.Status == proto.StatusIdle) {
-			s.Suggestion = n.suggests.Text(p.ID())
-			if s.Suggestion == "" && n.suggests.Pending(p.ID()) {
+			s.Suggestion = n.listPolicy.Suggestions().Text(p.ID())
+			if s.Suggestion == "" && n.listPolicy.Suggestions().Pending(p.ID()) {
 				s.SetNativeSuggestionPending(true)
 			}
 		}
@@ -2624,59 +2659,19 @@ func (n *Node) publishSessionsSoon() <-chan struct{} {
 }
 
 func (n *Node) scheduleSessionsSoon(notify bool) <-chan struct{} {
-	done := make(chan struct{})
-	b := &n.listPush
-	b.mu.Lock()
-	if b.stopped || n.peer == nil {
-		b.mu.Unlock()
+	if n.peer == nil {
+		done := make(chan struct{})
 		close(done)
 		return done
 	}
-	if b.building {
-		b.again = true
-		b.nextNotify = b.nextNotify || notify
-		b.next = append(b.next, done) // the build running began before this ask: the one after it answers
-		b.mu.Unlock()
-		return done
-	}
-	b.building = true
-	b.current = append(b.current, done)
-	b.wg.Go(func() {
-		for {
-			if notify {
-				n.notifySessions()
-			} else {
-				list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
-				n.publish(list, incomplete)
-			}
-			b.mu.Lock()
-			b.pushed++
-			for _, c := range b.current {
-				close(c)
-			}
-			b.current = nil
-			if !b.again {
-				b.building = false
-				b.mu.Unlock()
-				return
-			}
-			notify, b.nextNotify = b.nextNotify, false
-			b.again, b.current, b.next = false, b.next, nil
-			b.mu.Unlock()
+	return n.listPush.Run(func(buildNotify bool) {
+		if buildNotify {
+			n.notifySessions()
+		} else {
+			list, incomplete := n.sessionListWithCompleteness(context.Background(), false)
+			n.publish(list, incomplete)
 		}
-	})
-	b.mu.Unlock()
-	return done
-}
-
-// listPush coalesces requests into the running build and at most one queued build.
-type listPush struct {
-	mu                       sync.Mutex
-	wg                       sync.WaitGroup
-	stopped, building, again bool
-	nextNotify               bool            // an assistant ask requires the next build to send all changed fields
-	current, next            []chan struct{} // closed when the corresponding build has gone out
-	pushed                   int
+	}, notify)
 }
 
 // listPushWait is how long a send waits for the list that shows its conversation working, so its answer goes after
@@ -2691,13 +2686,8 @@ func (n *Node) notifyList(list []proto.Session, incomplete bool) {
 		return
 	}
 	list = n.visibleSessions(list)
-	key := nodekit.ListKeyWithCompleteness(list, 0, incomplete)
-	n.mu.Lock()
-	n.rememberSessionProbeListLocked(list, incomplete)
-	n.lastList = key
-	n.revsChanged(list)
-	n.mu.Unlock()
-	n.sendSessions(list, incomplete, false, 0)
+	n.inventory.Record(list, incomplete, time.Now(), false, nil, 0)
+	n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), false, &n.outsideListGen, 0)
 }
 
 func (n *Node) StopCause(id string) proto.StopCause            { return n.stopCause(id) }

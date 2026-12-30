@@ -3,6 +3,7 @@ package assembly
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -54,6 +55,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/domainkit/opt"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -601,17 +603,9 @@ func TestHealthTellExplicitPorts(t *testing.T) {
 	}
 }
 
-type stubClaimedWorkoutExt struct {
-	receiptFound bool
-	commitDup    bool
-}
+type stubClaimedWorkoutExt struct{ err error }
 
-func (s stubClaimedWorkoutExt) ClaimedWorkoutReceipt(context.Context, string) (bool, error) {
-	return s.receiptFound, nil
-}
-func (s stubClaimedWorkoutExt) CommitClaimedWorkout(context.Context, []byte, string) (bool, error) {
-	return s.commitDup, nil
-}
+func (s stubClaimedWorkoutExt) SubmitClaimedWorkout(context.Context, []byte) error { return s.err }
 
 // Verify NewWorkouts wires workouts.AuthorityPort explicitly and fails fast when any required platform, schedule, or
 // Health authority port is omitted at construction time.
@@ -624,18 +618,19 @@ func TestWorkoutsExplicitPorts(t *testing.T) {
 		HealthWorkoutsBlocked: func(context.Context) bool { return true },
 		HealthExtensions:      current,
 	}}
-	if _, err := authority.ClaimedWorkoutReceipt(ctx, "w-1"); err == nil {
-		t.Fatal("receipt lookup succeeded before extensions were bound")
+	if err := authority.SubmitClaimedWorkout(ctx, []byte(`{}`)); err == nil || errors.Is(err, workouts.ErrInvalidReport) {
+		t.Fatalf("upload before extensions were bound = %v, want a retryable error", err)
 	}
-	ext = stubClaimedWorkoutExt{receiptFound: true, commitDup: true}
 	if !authority.HealthClaimed(ctx) || !authority.HealthWorkoutsBlocked(ctx) {
 		t.Fatal("workoutsHost did not delegate authority booleans")
 	}
-	if found, err := authority.ClaimedWorkoutReceipt(ctx, "w-1"); err != nil || !found {
-		t.Fatalf("ClaimedWorkoutReceipt = (%v, %v), want (true, nil)", found, err)
+	ext = stubClaimedWorkoutExt{}
+	if err := authority.SubmitClaimedWorkout(ctx, []byte(`{}`)); err != nil {
+		t.Fatalf("upload = %v", err)
 	}
-	if dup, err := authority.CommitClaimedWorkout(ctx, []byte(`{}`), "workout-w-1"); err != nil || !dup {
-		t.Fatalf("CommitClaimedWorkout = (%v, %v), want (true, nil)", dup, err)
+	ext = stubClaimedWorkoutExt{err: healthhost.ErrWorkoutRefused}
+	if err := authority.SubmitClaimedWorkout(ctx, []byte(`{}`)); !errors.Is(err, workouts.ErrInvalidReport) {
+		t.Fatalf("refused upload = %v, want ErrInvalidReport", err)
 	}
 
 	expectPanic := func(name, wantSub string, fn func()) {
@@ -656,7 +651,6 @@ func TestWorkoutsExplicitPorts(t *testing.T) {
 	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
 	fullPorts := func(blocked bool) WorkoutsPorts {
 		return WorkoutsPorts{
-			HealthWorkoutReceived: func(context.Context, assistantwire.StrengthWorkout) error { return nil },
 			HealthWorkoutReport: func(context.Context, string, string) (assistantwire.StrengthReportPrompt, bool, error) {
 				return assistantwire.StrengthReportPrompt{}, false, nil
 			},
@@ -678,7 +672,6 @@ func TestWorkoutsExplicitPorts(t *testing.T) {
 		name   string
 		mutate func(*WorkoutsPorts)
 	}{
-		{"HealthWorkoutReceived", func(p *WorkoutsPorts) { p.HealthWorkoutReceived = nil }},
 		{"HealthWorkoutReport", func(p *WorkoutsPorts) { p.HealthWorkoutReport = nil }},
 		{"HealthClaimed", func(p *WorkoutsPorts) { p.HealthClaimed = nil }},
 		{"HealthWorkoutsBlocked", func(p *WorkoutsPorts) { p.HealthWorkoutsBlocked = nil }},
@@ -796,30 +789,39 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 	var nonNilRoutes platform.Routes = struct{ platform.Routes }{}
 	fullPorts := func() MemoryDreamPorts {
 		return MemoryDreamPorts{
-			Binding:                 func(context.Context) memorydream.Binding { return memorydream.Binding{} },
-			ConversationAvailable:   func(context.Context, string, string) error { return nil },
-			ConversationIDAvailable: func(context.Context, string) error { return nil },
-			ConversationRowSpace:    func(context.Context, proto.Session) (string, bool) { return "", true },
-			HasBotInboxItem:         func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
-			HistorySession:          func(context.Context, string, string) (proto.Session, bool) { return proto.Session{}, false },
-			HoldDeletes:             func() func() { return func() {} },
-			InboxConfigFresh:        func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
-			IsAssistantRow:          func(proto.Session) bool { return false },
-			JustMeNow:               func(string, string) bool { return false },
-			KBWriteAllowed:          func(context.Context, string, string) bool { return false },
-			Knowledge:               func() *knowledge.Component { return nil },
-			LogicalIndex:            func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
-			Models:                  func() *models.Component { return nil },
-			OriginBlocked: func(context.Context, string, string, *assistantwire.InboxVisibilityConfig, []assistantwire.Device) bool {
-				return true
+			Binding:               func(context.Context) memorydream.Binding { return memorydream.Binding{} },
+			ConversationAvailable: func(context.Context, string, string) (error, bool) { return nil, false },
+			ConversationRowSpace:  func(context.Context, proto.Session) (string, bool) { return "", true },
+			HasBotInboxItem:       func(context.Context, ownerstyle.Target, []*kb.Chat, map[string]bool) bool { return false },
+			HistorySession: func(context.Context, string, string) (proto.Session, bool, bool) {
+				return proto.Session{}, false, false
+			},
+			HoldDeletes: func() func() { return func() {} },
+			InboxConfig: func(context.Context, bool) (assistantwire.InboxConfig, error) {
+				return assistantwire.InboxConfig{}, nil
+			},
+			JustMeNow: func(string, string) bool { return false },
+			KBWriteFacts: func(context.Context, string, string) (bool, bool, bool, bool, string) {
+				return false, false, false, false, ""
+			},
+			Knowledge:    func() *knowledge.Component { return nil },
+			LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) { return nil, nil },
+			Models:       func() *models.Component { return nil },
+			OriginMachineRow: func(context.Context, string, string) (proto.Session, bool, bool, string, bool, error) {
+				return proto.Session{}, false, false, "", false, nil
+			},
+			OriginRecord: func(context.Context, string, *assistantwire.InboxVisibilityConfig) (bool, string, string, bool, bool, bool) {
+				return false, "", "", false, false, false
+			},
+			OriginSpace: func(context.Context, string, func(string) string) (string, string, string) { return "", "", "" },
+			OriginPolicy: func(context.Context, string) (bool, string, bool, error) {
+				return false, "", false, nil
 			},
 			OwnerStyle: func() *ownerstyle.Component { return nil },
 			PhysicalLogicalIndex: func(map[[2]string]*db.LogicalConversation, string, string) (*db.LogicalConversation, error) {
 				return nil, nil
 			},
-			QueryInboxConfig:  func(context.Context) (assistantwire.InboxConfig, error) { return assistantwire.InboxConfig{}, nil },
-			ReadNotedSpaces:   func(context.Context, []string) (map[string]string, error) { return nil, nil },
-			ShadowedAssistant: func(context.Context, string, string) bool { return false },
+			ReadNotedSpaces: func(context.Context, []string) (map[string]string, error) { return nil, nil },
 		}
 	}
 
@@ -835,24 +837,23 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 	}{
 		{"Binding", func(p *MemoryDreamPorts) { p.Binding = nil }},
 		{"ConversationAvailable", func(p *MemoryDreamPorts) { p.ConversationAvailable = nil }},
-		{"ConversationIDAvailable", func(p *MemoryDreamPorts) { p.ConversationIDAvailable = nil }},
 		{"ConversationRowSpace", func(p *MemoryDreamPorts) { p.ConversationRowSpace = nil }},
 		{"HasBotInboxItem", func(p *MemoryDreamPorts) { p.HasBotInboxItem = nil }},
 		{"HistorySession", func(p *MemoryDreamPorts) { p.HistorySession = nil }},
 		{"HoldDeletes", func(p *MemoryDreamPorts) { p.HoldDeletes = nil }},
-		{"InboxConfigFresh", func(p *MemoryDreamPorts) { p.InboxConfigFresh = nil }},
-		{"IsAssistantRow", func(p *MemoryDreamPorts) { p.IsAssistantRow = nil }},
+		{"InboxConfig", func(p *MemoryDreamPorts) { p.InboxConfig = nil }},
 		{"JustMeNow", func(p *MemoryDreamPorts) { p.JustMeNow = nil }},
-		{"KBWriteAllowed", func(p *MemoryDreamPorts) { p.KBWriteAllowed = nil }},
+		{"KBWriteFacts", func(p *MemoryDreamPorts) { p.KBWriteFacts = nil }},
 		{"Knowledge", func(p *MemoryDreamPorts) { p.Knowledge = nil }},
 		{"LogicalIndex", func(p *MemoryDreamPorts) { p.LogicalIndex = nil }},
 		{"Models", func(p *MemoryDreamPorts) { p.Models = nil }},
-		{"OriginBlocked", func(p *MemoryDreamPorts) { p.OriginBlocked = nil }},
+		{"OriginMachineRow", func(p *MemoryDreamPorts) { p.OriginMachineRow = nil }},
+		{"OriginRecord", func(p *MemoryDreamPorts) { p.OriginRecord = nil }},
+		{"OriginSpace", func(p *MemoryDreamPorts) { p.OriginSpace = nil }},
+		{"OriginPolicy", func(p *MemoryDreamPorts) { p.OriginPolicy = nil }},
 		{"OwnerStyle", func(p *MemoryDreamPorts) { p.OwnerStyle = nil }},
 		{"PhysicalLogicalIndex", func(p *MemoryDreamPorts) { p.PhysicalLogicalIndex = nil }},
-		{"QueryInboxConfig", func(p *MemoryDreamPorts) { p.QueryInboxConfig = nil }},
 		{"ReadNotedSpaces", func(p *MemoryDreamPorts) { p.ReadNotedSpaces = nil }},
-		{"ShadowedAssistant", func(p *MemoryDreamPorts) { p.ShadowedAssistant = nil }},
 	} {
 		t.Run("missing_"+tc.name, func(t *testing.T) {
 			p := fullPorts()
@@ -866,7 +867,6 @@ func TestMemoryDreamExplicitPorts(t *testing.T) {
 		t.Fatal("NewMemoryDream returned nil with all required ports")
 	}
 }
-
 func assertMissingPortPanic(t *testing.T, portName string, fn func()) {
 	t.Helper()
 	defer func() {
@@ -1098,22 +1098,22 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 	t.Run("NewFeed", func(t *testing.T) {
 		full := FeedPorts{
 			ConversationMachine:        func(context.Context, string, string) string { return "m1" },
-			ConversationSpace:          func(context.Context, string) (string, bool) { return "", false },
+			ConversationSpace:          func(context.Context, string, bool) (string, bool) { return "", false },
 			EnsureTodosLoaded:          func(context.Context) error { return nil },
 			ExtensionHides:             func(context.Context, string) bool { return false },
 			ExtensionHidesConversation: func(context.Context, proto.Session) bool { return false },
 			InteractionStore:           func(string) (feed.InteractionStore, string) { return nil, "" },
-			IsAssistantRow:             func(proto.Session) bool { return false },
-			IsLogicalOfflineRow:        func(proto.Session) bool { return false },
+			AssistantRow:               func(proto.Session) (bool, bool) { return false, false },
 			KeptFeed:                   func(string, feed.Window) ([]assistantwire.FeedItem, map[string]bool) { return nil, nil },
 			LaterTodos:                 func(context.Context) (map[string]string, bool) { return nil, false },
-			LogicalRowSpace:            func(context.Context, proto.Session) (string, bool) { return "", false },
+			LogicalRowSpace:            func(context.Context, proto.Session) (string, bool, bool) { return "", false, false },
 			MachineAllowed:             func(context.Context, string, string) bool { return true },
-			NotedSpaces:                func(context.Context, []string) map[string]string { return nil },
 			PendingInteractions:        func() []proto.Interaction { return nil },
+			PresentItem:                func(context.Context, assistantwire.FeedItem) assistantwire.FeedItem { return assistantwire.FeedItem{} },
+			CardDoneAt:                 func(context.Context, []string, bool) map[string]time.Time { return nil },
+			ArchivedFeed:               func(context.Context, string, []assistantwire.FeedItem) []assistantwire.FeedItem { return nil },
 			RoutineSessions:            func(context.Context) (map[string]string, bool) { return nil, false },
 			SessionTodos:               func(map[[2]string]bool) map[[2]string][]string { return nil },
-			Shown:                      func(context.Context, string, []assistantwire.FeedItem) []assistantwire.FeedItem { return nil },
 			Todo:                       func(string) (bool, bool) { return false, false },
 			TodosHidden:                func(context.Context, []string) map[string]bool { return nil },
 		}
@@ -1125,17 +1125,17 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			{"ExtensionHides", func(p *FeedPorts) { p.ExtensionHides = nil }},
 			{"ExtensionHidesConversation", func(p *FeedPorts) { p.ExtensionHidesConversation = nil }},
 			{"InteractionStore", func(p *FeedPorts) { p.InteractionStore = nil }},
-			{"IsAssistantRow", func(p *FeedPorts) { p.IsAssistantRow = nil }},
-			{"IsLogicalOfflineRow", func(p *FeedPorts) { p.IsLogicalOfflineRow = nil }},
+			{"AssistantRow", func(p *FeedPorts) { p.AssistantRow = nil }},
 			{"KeptFeed", func(p *FeedPorts) { p.KeptFeed = nil }},
 			{"LaterTodos", func(p *FeedPorts) { p.LaterTodos = nil }},
 			{"LogicalRowSpace", func(p *FeedPorts) { p.LogicalRowSpace = nil }},
 			{"MachineAllowed", func(p *FeedPorts) { p.MachineAllowed = nil }},
-			{"NotedSpaces", func(p *FeedPorts) { p.NotedSpaces = nil }},
 			{"PendingInteractions", func(p *FeedPorts) { p.PendingInteractions = nil }},
+			{"PresentItem", func(p *FeedPorts) { p.PresentItem = nil }},
+			{"CardDoneAt", func(p *FeedPorts) { p.CardDoneAt = nil }},
+			{"ArchivedFeed", func(p *FeedPorts) { p.ArchivedFeed = nil }},
 			{"RoutineSessions", func(p *FeedPorts) { p.RoutineSessions = nil }},
 			{"SessionTodos", func(p *FeedPorts) { p.SessionTodos = nil }},
-			{"Shown", func(p *FeedPorts) { p.Shown = nil }},
 			{"Todo", func(p *FeedPorts) { p.Todo = nil }},
 			{"TodosHidden", func(p *FeedPorts) { p.TodosHidden = nil }},
 		}, func(p FeedPorts) { NewFeed(nonNilBase, p) })
@@ -1143,7 +1143,6 @@ func TestAllNonFrozenConstructorsFailFast(t *testing.T) {
 			t.Fatal("NewFeed returned nil")
 		}
 	})
-
 	t.Run("NewInfoTag", func(t *testing.T) {
 		full := InfoTagPorts{
 			Answers:           &infotagcap.Cache{},

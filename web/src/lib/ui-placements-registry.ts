@@ -378,6 +378,16 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
       ],
     },
   ],
+  "conversation.link-routing": [
+    {
+      ...items("core/link-routing", "core/link-routing.choose-machine", "core/link-routing.remember-rule"),
+      migratedHosts: [
+        "web/src/views/shell/chat/ChatView.tsx",
+        "web/src/views/session/TerminalPanel.tsx",
+        "web/src/views/link/LinkRoutingPickerOverlay.tsx",
+      ],
+    },
+  ],
   "conversation.overlay-and-side-chat": [
     surface("core/conversation.overlay"),
     surface("core/conversation.side-chat"),
@@ -615,11 +625,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/navigation.conversation-row-secondary-hints",
         "core/navigation.conversation-row-direction-badge",
         "core/navigation.conversation-create-direction",
+        "core/navigation.conversation-direction-todo-tree",
       ],
       migratedHosts: [
         "web/src/views/shell/navigation/Sidebar.tsx",
         "web/src/views/shell/navigation/SidebarDerived.tsx",
         "web/src/views/SidebarDirections.tsx",
+        "web/src/views/SidebarDirectionContents.tsx",
+        "web/src/views/SidebarDirectionTodoTree.tsx",
         "web/src/views/SidebarDisplayControls.tsx",
         "web/src/views/shell/navigation/SidebarRail.tsx",
         "web/src/views/shell/navigation/SidebarRows.tsx",

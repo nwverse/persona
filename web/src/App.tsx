@@ -64,6 +64,7 @@ import { CloseSpaceHost } from "./views/shell/overlays/CloseSpaceHost";
 import { WorktreeActionsHost } from "./views/WorktreeActions";
 import { openWorktreeActions } from "./lib/worktree-actions";
 import { stagedNewAgentRouteNode } from "./pages/staged-new-agent/StagedNewAgentEntry";
+import { annualReviewRouteNode } from "./pages/annual-review/AnnualReviewEntry";
 import { selectWorkspace } from "./lib/workspace-selection";
 import { locateInSidebar, onSidebarLocate, setWorkspaceTree, sidebarLocateTarget } from "./lib/sidebar-api";
 import type { WorkspaceTarget } from "./lib/workspace-target";
@@ -71,7 +72,8 @@ import { ForwardHost } from "./views/shell/chat/ForwardHost";
 import { onOpenNewAgent, type NewAgentPreset } from "./lib/new-agent-open";
 import { closeHelp, useHelpOpen } from "./lib/shortcut-help";
 import { closePalette, openPalette, usePalette } from "./lib/palette-state";
-import { revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { getLayout, revealSidebar, sidebarRail, sidebarShown, useLayout } from "./lib/layout";
+import { handleDesktopCloseRequest, registerDesktopCloseHandler } from "./lib/desktop-close";
 import { useShellChromeMode } from "./lib/mac-chrome";
 import { useSidebarTransition, type MacContourDriver, type SidebarMode, preloadSidebarMotion } from "./lib/sidebar-transition";
 import { SIDEBAR_LABEL, useShortcuts } from "./lib/use-shortcuts";
@@ -870,6 +872,21 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
     if (locateTarget) locateInSidebar(locateTarget);
   });
   useEffect(() => window.personaDesktop?.onLocateInSidebar?.(() => locateFromMenu()), []);
+  const fallbackClosePanel = useEffectEvent(() => {
+    if (getPanel() && !(getLayout().maximized && !narrow)) {
+      closePanel();
+      return true;
+    }
+    return false;
+  });
+  useEffect(() => {
+    const offFallback = registerDesktopCloseHandler(() => fallbackClosePanel(), 5);
+    const offDesktop = window.personaDesktop?.onCloseRequest?.(handleDesktopCloseRequest);
+    return () => {
+      offDesktop?.();
+      offFallback();
+    };
+  }, []);
 
   // Mod+Shift+M opens or exits Split Stage without colliding with reserved browser shortcuts.
   useEffect(() => {
@@ -926,7 +943,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   }, [extensionPicked, switchedExtension]);
   const extensionTitle = useExtensionPlace(route.name === "extension" ? route.extension : "", route.name === "extension" ? route.ui : "", extensionPicked ?? undefined)?.title;
   const title =
-    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
+    inWorkView(route) || route.name === "terminal" ? t("work-entry.title") : route.name === "shell" ? t("sidebar.nav_shell") : pane ? agentTitle || "Agent" : route.name === "persona" || route.name === "annual-review" ? "Persona" : route.name === "persona-new" ? t("app.title_new_chat") : route.name === "history" ? t("app.title_history") : route.name === "module" ? moduleTitle(route) ?? t("app.title_home") : route.name === "track" ? trackTitle || t("app.title_space") : route.name === "track-new" ? t("app.title_new_space") : route.name === "profile" ? t("app.title_profile") : route.name === "inbox" ? t("app.title_inbox") : route.name === "messages" ? t("app.title_messages") : route.name === "starred" ? t("starred.title") : route.name === "published" ? t("sidebar.nav_published")
       : route.name === "request" ? t("app.title_request") : route.name === "routines" ? t("app.title_routines") : route.name === "kb" ? t("app.title_kb") : route.name === "workspace-board" ? t("app.title_workspace_board") : route.name === "todos" ? t("app.title_todos") : route.name === "tasks" ? t("sidebar.nav_tasks") : route.name === "machines" ? t("app.title_machines") : route.name === "machine" ? titleMachine || t("app.title_machines") : route.name === "space" ? onMachineTitle(homeSpace ? t("lib-terminals.my_terminals") : route.space, titleMachine) : route.name === "settings" || route.name === "lark-oauth" ? t("app.title_settings") : route.name === "authorize-browser" ? t("app.title_authorize_browser")
       : route.name === "agents" ? t("app.title_agents") : route.name === "agent-list" ? "Agents" : route.name === "agent-new" ? t("sidebar.new_agent") : route.name === "agent-archives" ? t("app.title_agent_archives") : route.name === "compare" ? t("app.title_compare_runs") : route.name === "split" ? t("app.title_split") : route.name === "extension" ? extensionTitle || t("app.title_extension") : route.name === "ext-terminal" ? route.target : route.name === "subscriptions" ? t("app.title_subscriptions") : route.name === "review-center" ? t("app.title_reviews") : route.name === "not-found" ? t("app.title_not_found") : t("app.title_home");
   // The in-app Back / Forward tooltips name the page each entry goes to: the sidebar's name for the main chat and a
@@ -1036,6 +1053,9 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
       break;
     case "agent-new":
       main = stagedNewAgentRouteNode({ onToggleSidebar: toggle, preset, presetRev: stagedRev, onClose: closeNewAgent });
+      break;
+    case "annual-review":
+      main = annualReviewRouteNode({ year: route.year, onToggleSidebar: toggle });
       break;
     case "agent-archives":
       main = <AgentArchives onToggleSidebar={toggle} />;

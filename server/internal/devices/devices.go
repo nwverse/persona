@@ -241,6 +241,7 @@ type Devices struct {
 	fleetUpdates fleetUpdates
 	tailcat      tailcatDialer
 	engines      engineChoices
+	linkRouting  linkRoutingBook // the owner-wide cross-machine link routing config (link_routing.go)
 	// clipboard: the machines the user turned clipboard sharing on for (clipboard.go).
 	clipboard machineSwitches
 	// fileTransfer: the machines the user turned file transfer on for (transfer_settings.go).
@@ -260,6 +261,10 @@ type Devices struct {
 
 	// nodeSpans: the traces handed to each computer lately and the spans taken from their nodes (node_spans.go).
 	nodeSpans nodeSpanRelay
+
+	// annualReviewSeenMu guards cross-device annual review seen_year updates and the no-DB in-memory fallback.
+	annualReviewSeenMu   sync.Mutex
+	annualReviewSeenYear int
 
 	cfgChanged chan struct{} // closed when the hub's handover changes (meshWait)
 
