@@ -212,3 +212,15 @@ func TestClaudeQueueBrokenPipeAtEachRestore(t *testing.T) {
 		})
 	}
 }
+
+func TestClaudeQueuePartialCancelReportsOnlyUnresolved(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "inputs.json")
+	q := failureQueue("A", "B", "C")
+	q.path = tuisubmit.QueuePath(base)
+	q.cancel = cancelTimesOutAt("B")
+	err := q.edit(t.Context(), []int{1, 0, 2}, nil)
+	if err == nil || !strings.Contains(err.Error(), `["B"]`) || !slices.Equal(q.queued(), []string{"B", "C", "A"}) {
+		t.Errorf("queue %v, error %v, want only B unconfirmed", q.queued(), err)
+	}
+	checkQueueReports(t, base, "B")
+}

@@ -101,9 +101,7 @@ func (p *Process) EditQueue(ctx context.Context, keep []int, expected []string, 
 				writeErr = cmp.Or(writeErr, e)
 				continue
 			}
-			if err == nil {
-				delete(change.pending, queue[i].ID)
-			}
+			delete(change.pending, queue[i].ID)
 			edited = true
 		}
 		err = change.settle(false, err, writeErr)

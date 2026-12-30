@@ -62,6 +62,9 @@ func (n *Node) assistantEditQueue(ctx context.Context, id string, keep []int, ex
 		return n.assistantCodexEditQueue(ctx, p, keep, expected)
 	}
 	answer, edited, err := p.EditQueue(ctx, keep, expected, tuisubmit.QueuePath(n.tuiInputPath(id)))
+	if err != nil {
+		n.scheduleTUIInputReports(id) // Even the first cancellation can leave an uncertain outcome.
+	}
 	if edited {
 		n.notifySessions()
 	}
