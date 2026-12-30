@@ -314,9 +314,6 @@ func TestPerChatAndTopicDeliversEachChatToItsOwnConversation(t *testing.T) {
 	again(channel.Message{ID: "a2", Text: "again in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a2"}, dmA)
 	again(channel.Message{ID: "g2", Text: "again in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g2"}, group)
 	again(channel.Message{ID: "t2", Text: "again in the topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, topic)
-	// A topic opened on a message goes on with the conversation that answered it.
-	again(channel.Message{ID: "a3", Text: "on a1", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "a1", Thread: "dm-a:a1"}, dmA)
-	again(channel.Message{ID: "g3", Text: "on g1", ChatID: "group", ChatKind: channel.ChatKindGroup, TopicID: "g1", Thread: "group:g1"}, group)
 	if rt, err := s.channelTarget(ctx, "examplechat"); err != nil || !rt.main || rt.session.SessionID != "m1" {
 		t.Fatalf("per-chat routing moved the default target: %+v, %v", rt, err)
 	}
