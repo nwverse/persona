@@ -18,9 +18,6 @@
       "shared_project": {"type": "string", "title": "Shared project slug"},
       "owner_conversation": {"type": "string", "title": "Single-owner conversation ID"},
       "since": {"type": "string", "title": "Start time for authorized history"},
-      "mask_channels": {"type": "array", "default": [], "title": "Channels to mask",
-        "description": "Select channels to mask credentials and phone numbers before sending (none by default, only conversations are connected).",
-        "items": {"type": "string", "enum": ["conversation", "feishu", "email", "document"]}},
       "model": {"type": "string", "title": "Opening mental model ID"}
     }
   },

@@ -1,10 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
-import { join } from 'node:path'
-import { tmpdir } from 'node:os'
 import { adapter } from './adapter.mjs'
-import { mask, official, transcript } from './official.mjs'
+import { transcript } from './official.mjs'
 
 const config = {
   enabled: true, trial: '123456789abcde', shared_project: 'work', owner_conversation: 'root',
@@ -13,7 +10,7 @@ const config = {
 const list = { id: 'root', origin: 'user', project: 'work', updated: config.since }
 const query = { contribution: 'hindsight-memory', caller_scene: 'owner_leader', projects: ['work'] }
 const tool = { contribution: 'hindsightmemory_reflect', conversation_id: 'root', args: { query: 'why' } }
-const first = { seq: 1, role: 'user', text: 'remember blue', at: config.since }
+const first = { seq: 1, role: 'user', origin: 'human_direct', sender_kind: 'human', text: 'remember blue', at: config.since }
 const reply = { seq: 3, role: 'assistant', text: 'blue', at: config.since }
 
 function fixture(row = list, message = first) {
@@ -99,51 +96,20 @@ test('binding changed during pagination cancels retain', async () => {
   assert.equal(writes.length, 0)
 })
 
-test('redact credentials and phones before official input', () => {
-  const key = 'sk-' + 'synthetic'.repeat(3)
-  const phone = '138' + '1234' + '5678'
-  for (const secret of [key, 'api_key="test value"', 'authorization: Bearer sample', 'password=example',
-    '-----BEGIN PRIVATE KEY-----\nexample\n-----END PRIVATE KEY-----']) {
-    assert.equal(mask('a ' + secret + ' b'), 'a [key] b')
+test('skip unverified messages without dropping verified turns', async () => {
+  const { plugin, hub, writes } = fixture()
+  const call = hub.call
+  hub.call = async (method, p) => {
+    const page = await call(method, p)
+    if (p.after_seq === 1) page.messages = [
+      { ...first, seq: 2, origin: 'channel_human' }, reply,
+      { ...first, seq: 4, origin: undefined }, { ...first, seq: 5, sender_kind: undefined },
+      { ...first, seq: 6, text: 'next' },
+    ]
+    return page
   }
-  for (const number of [phone, '+86' + phone, '(415) 555-0142']) assert.equal(mask(number), '[phone]')
-  const clean = 'task-123456789 and token usage 19000012345678901'
-  assert.equal(mask(clean), clean)
-  const raw = transcript([first, reply].map(m => ({ ...m, text: key + ' ' + phone })), mask)
-  assert.ok(!raw.includes(key) && !raw.includes(phone))
-})
-
-test('offline official hook leaves only masked input and reports failure', async t => {
-  const data = await mkdtemp(join(tmpdir(), 'trial-'))
-  t.after(() => rm(data, { recursive: true, force: true }))
-  const api = await official({ ...config, mask_channels: ['conversation'], data, project: 'work', conversation: 'root' })
-  await assert.rejects(api.retain([{ ...first, text: 'password=example' }, reply]))
-  const cwd = join(data, (await readdir(data))[0])
-  const file = (await readdir(cwd)).find(f => /^[a-f0-9]+\.jsonl$/.test(f))
-  const saved = await readFile(join(cwd, file), 'utf8')
-  assert.ok(saved.includes('[key]') && !saved.includes('example'))
-})
-
-const sample = '  password=example\n(415) 555-0142  '
-
-async function hookInput(t, settings) {
-  const data = await mkdtemp(join(tmpdir(), 'channels-'))
-  t.after(() => rm(data, { recursive: true, force: true }))
-  const { hub } = fixture(list, { ...first, text: sample })
-  const plugin = adapter({ ...config, ...settings }, hub, data)
-  await assert.rejects(plugin.sync(), /Retain failed/)
-  const cwd = join(data, (await readdir(data))[0])
-  const file = (await readdir(cwd)).find(f => /^[a-f0-9]+\.jsonl$/.test(f))
-  return JSON.parse((await readFile(join(cwd, file), 'utf8')).split('\n')[0]).message.content
-}
-
-test('default sends exact conversation text', async t => {
-  assert.equal(await hookInput(t, {}), sample)
-  assert.equal(await hookInput(t, { mask_channels: ['feishu', 'email', 'document'] }), sample)
-})
-
-test('conversation selection masks the official hook input', async t => {
-  assert.equal(await hookInput(t, { mask_channels: ['conversation'] }), '  [key]\n[phone]  ')
+  await plugin.sync()
+  assert.deepEqual(writes, [transcript([first, reply, { ...first, text: 'next' }])])
 })
 
 test('scoped memory acknowledges only the bound dataset and owner', async () => {

@@ -33,11 +33,12 @@ export function adapter(config, hub, data, open = official) {
     do {
       const page = await hub.call('assistant.messages', { id: conversation, since, after_seq })
       if (page.next_seq != null && page.next_seq <= (after_seq ?? -1)) throw Error('Invalid cursor')
-      rows.push(...page.messages)
+      rows.push(...page.messages.filter(m => m.role === 'assistant'
+        ? !m.origin && m.sender_kind !== 'system'
+        : m.role === 'user' && m.origin === 'human_direct' && m.sender_kind === 'human'))
       after_seq = page.next_seq
     } while (after_seq != null)
-    if (!rows.some(m => m.role === 'user') || rows.some(m => m.origin && m.origin !== 'human_direct' ||
-      m.role === 'user' && m.sender_kind && m.sender_kind !== 'human')) return
+    if (!rows.some(m => m.role === 'user')) return
     if ((await allowed())?.updated !== current.updated) return
     await (await engine()).retain(rows)
     lastUpdate = current.updated
