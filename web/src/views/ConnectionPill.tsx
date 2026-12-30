@@ -100,14 +100,14 @@ export function ConnectionPillView({ conn, link, open, onToggle, details, contai
   const title = stalled ? t("app.first_screen_stall_action") : phaseTitle(phase);
   return (
     <div ref={containerRef} className="pointer-events-auto relative flex flex-col items-center">
-      {allowDetails || stalled ? (
-        /* projected connection-details disclosure trigger, or the explicit stalled-screen retry */
+      {allowDetails ? (
+        /* projected connection-details disclosure trigger */
         <button
           type="button"
-          onClick={stalled ? reloadPage : onToggle}
-          aria-haspopup={stalled ? undefined : "dialog"}
-          aria-expanded={stalled ? undefined : open}
-          aria-label={stalled ? t("app.first_screen_stall") : t("lib-connection.show_details", { state: title })}
+          onClick={onToggle}
+          aria-haspopup="dialog"
+          aria-expanded={open}
+          aria-label={t("lib-connection.show_details", { state: title })}
           data-connection-pill
           data-first-screen-stall={stalled ? "" : undefined}
           data-phase={stalledPhase ?? undefined}
@@ -127,7 +127,7 @@ export function ConnectionPillView({ conn, link, open, onToggle, details, contai
           {title}
         </span>
       )}
-      {!stalled && allowDetails && open && (details ?? <ConnectionDetails conn={conn} link={link} deps={deps} />)}
+      {allowDetails && open && (details ?? <ConnectionDetails conn={conn} link={link} deps={deps} />)}
     </div>
   );
 }
@@ -205,6 +205,10 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
   );
   const allowDetails = detailsVis !== "hidden";
   const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
+  const onPillToggle = useCallback(() => {
+    if (stall) reloadPage();
+    else setOpen((value) => !value);
+  }, [stall]);
 
   useEffect(() => {
     if (!allowDetails && open) setOpen(false);
@@ -229,7 +233,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       conn={conn}
       link={link}
       open={allowDetails && open}
-      onToggle={() => setOpen((o) => !o)}
+      onToggle={onPillToggle}
       containerRef={ref}
       allowDetails={allowDetails}
       stalledPhase={stall?.phase ?? null}
