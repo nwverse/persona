@@ -59,7 +59,8 @@ function hub({ switcher = "pinned", old = false, sources = [] as Record<string, 
       MAIN_SESSION, chat("fix-home", "Frontend fix", "b-fix", "Frontend fix", { bot: { ...fix, home: true } }),
       chat("fix-login", "Login page is blank", "b-fix", "Frontend fix", { state: "needs_you", status: "blocked", pending_interactions: 1 }),
       chat("fix-library", "Component library upgrade", "b-fix", "Frontend fix"),
-      chat("fix-old", "Button styles", "b-fix", "Frontend fix", { state: "needs_you", status: "offline", pending_interactions: 1 }),
+      // closed: the hub folds it under the bot's Home Chat as a side session
+      chat("fix-old", "Button styles", "b-fix", "Frontend fix", { state: "needs_you", status: "offline", pending_interactions: 1, folded_under: "fix-home", folded_as: "side" }),
       chat("release-home", "Release helper", "b-release", "Release helper", { bot: { id: "b-release", name: "Release helper", home: true }, state: "needs_you", status: "blocked", pending_interactions: 1 }),
       chat("helper-a-home", "Helper", "b-helper-a", "Helper", { bot: { id: "b-helper-a", name: "Helper", home: true } }),
     ] as Record<string, unknown>[],
@@ -121,7 +122,7 @@ function hub({ switcher = "pinned", old = false, sources = [] as Record<string, 
     return undefined;
   };
   const options = {
-    features: ["ui_placements_v1", "ui_placements_entry_presentation_v1"], hello: { ui_placements_owner: OWNER }, api,
+    features: ["ui_placements_v1", "ui_placements_entry_presentation_v1", "sessions_side_fold"], hello: { ui_placements_owner: OWNER }, api,
     onSocketMessage: (_: Record<string, unknown>, send: (m: Record<string, unknown>) => void) => { state.send = send; },
   };
   return { state, options, pushSessions };
@@ -278,8 +279,10 @@ for (const theme of ["light", "dark"] as const) {
     await expect(page.locator("[data-chat-title]")).toHaveText("Home chat");
     await (await composer(page)).fill("One more thing about the header");
     const old = state.sessions.find((s) => s.session_id === "fix-home")!;
-    Object.assign(old, { title: "Home", bot: { id: "b-fix", name: "Frontend fix", home: false } });
-    state.sessions.push(chat("fix-home-2", "Frontend fix", "b-fix", "Frontend fix", { bot: { id: "b-fix", name: "Frontend fix", home: true } }));
+    // the old one is folded under the new one from now on; for a moment the new one is still folded under the old
+    const next = chat("fix-home-2", "Frontend fix", "b-fix", "Frontend fix", { bot: { id: "b-fix", name: "Frontend fix", home: true }, folded_under: "fix-home", folded_as: "side" });
+    Object.assign(old, { title: "Home", bot: { id: "b-fix", name: "Frontend fix", home: false }, folded_under: "fix-home-2", folded_as: "side" });
+    state.sessions.push(next);
     state.rows.find((r) => r.title === "Frontend fix")!.bot.sessionId = "fix-home-2";
     pushSessions();
     state.send!({ type: "agents", session_ids: [] });
@@ -291,6 +294,8 @@ for (const theme of ["light", "dark"] as const) {
     await strip.getByRole("link", { name: "Go to the new chat" }).click();
     await at(page, "fix-home-2");
     await expect(page.locator("[data-chat-title]")).toHaveText("Home chat");
+    Object.assign(next, { folded_under: undefined, folded_as: undefined });
+    pushSessions();
     await expect(await composer(page)).toHaveValue("");
     await page.goBack();
     await expect(strip).toBeVisible();

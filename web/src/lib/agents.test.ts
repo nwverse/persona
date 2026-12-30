@@ -1,8 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { arrangeSessions, dateBucket, emptyPrefs, isDefaultView, normalizePrefs, personalOrder, providerLabel, removeSection, setupHints, togglePin, totalUnread, updateAgentPrefs, viewOf, type AgentMessage, type AgentSession, type AgentSourceStatus, type Outgoing } from "./agents";
+import { arrangeSessions, dateBucket, emptyPrefs, isDefaultView, normalizePrefs, personalOrder, providerLabel, removeSection, togglePin, totalUnread, updateAgentPrefs, viewOf, type AgentMessage, type AgentSession, type AgentSourceStatus, type Outgoing } from "./agents";
 import { pendingOutgoing } from "./agent-outgoing";
 import { agentPath } from "./agent-more";
-import { accountAvatar, accountGroup, addSection, assignSection, attachmentName, blockView, isImageAttachmentKind, pageRows, providerMarkAgent, safeAttachmentURL, mergeMessages, resetView, setView, toggleProvider, type WorkStep } from "./agent-more";
+import { accountAvatar, accountGroup, addSection, assignSection, attachmentName, blockView, isImageAttachmentKind, pageRows, providerMarkAgent, safeAttachmentURL, mergeMessages, resetView, setupHints, setView, toggleProvider, type WorkStep } from "./agent-more";
 import { agentLetter, markId } from "./agent-kind";
 
 const s = (id: string, provider: string, rank: number, unread = 0, title = id): AgentSession => ({ id, source: "lark-bridge", sessionKey: id, provider, title, canSend: true, unreadCount: unread, rankTimeMs: rank });

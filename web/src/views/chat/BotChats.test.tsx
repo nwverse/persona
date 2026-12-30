@@ -184,6 +184,20 @@ describe("BotChatsDialog", () => {
     expect(document.querySelector("[data-testid=bot-chat-new]")).toBeTruthy();
   });
 
+  it("keeps the chats it has when the bot's computer goes out of reach, says so, and offers no new one", async () => {
+    await show();
+    on = (path, method) => (path.endsWith("/chats") && method === "GET" ? answer({ error: "no such bot chats", code: "bot_chat_unsupported" }, 404) : undefined);
+    await show({ bot: { ...row.bot!, chatsAvailable: undefined, status: "unavailable" } });
+    await act(async () => agentsChanged([row.id]));
+    await settle();
+    expect(dialog()!.querySelectorAll("a")).toHaveLength(2);
+    expect(dialog()!.textContent).toContain(t("bot-chats.read_failed"));
+    expect(document.querySelector("[data-testid=bot-chat-new]")).toBeNull();
+    // the dialog is of the bot it was opened for: another bot's row brings none of these
+    await show({ id: "bot_orca-2:endpoint", title: "Other", bot: { ...row.bot!, botId: "b-2", chatsAvailable: undefined } });
+    expect(dialog()!.querySelectorAll("a")).toHaveLength(0);
+  });
+
   it("draws only the latest read, and nothing of another bot's", async () => {
     const held: ((r: Response) => void)[] = [];
     on = (path) => (path.endsWith("/chats") ? new Promise((r) => { held.push(r); }) : undefined);

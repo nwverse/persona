@@ -28,8 +28,9 @@ export function BotEyebrow({ session, row, machineName }: { session: Session; ro
   const facts = [computer, state === "paused" || state === "unavailable" ? botStateName(state) : ""].filter(Boolean);
   return (
     <p data-chat-bot title={[name, ...facts].join(" · ")} className="flex min-w-0 items-baseline gap-1 text-label text-ink-2">
-      <span className="min-w-0 truncate font-medium">{name}</span>
-      {facts.map((fact) => <span key={fact} className="shrink-0 text-ink-3"><span aria-hidden>· </span>{fact}</span>)}
+      {/* where there is no room for both (large text on a phone), the name stays and its facts give way */}
+      <span className="max-w-full shrink-0 truncate font-medium">{name}</span>
+      {facts.map((fact) => <span key={fact} className="min-w-0 truncate text-ink-3"><span aria-hidden>· </span>{fact}</span>)}
     </p>
   );
 }

@@ -189,12 +189,13 @@ export function ShellHeaderSlotsView({ page, waiting, onToggleSidebar, end, endW
 }
 
 /** A phone's top bar around the switch, in ChatView's header slots (chat/header.ts): sidebar on the left, `end` on the
- *  right, so both pages have their buttons in the same places. Narrow only, unless `endWide` keeps `end` on a wide screen. */
+ *  right, so both pages have their buttons in the same places. Narrow only, unless `endWide` keeps `end` on a wide screen.
+ *  The assistant's page before its first message counts the waiting bots as its chat does (ChatSidebarButton). */
 export function ShellHeaderSlots({ page, onToggleSidebar, end, endWide, deps }: { page: ShellPage; onToggleSidebar: () => void; end: ReactNode; endWide?: boolean; deps?: ShellSwitchDeps }) {
   return (
     <>
       <div className={cx(HEADER_SLOT, HEADER_SLOT_START, "lg:hidden")}>
-        <IconButton icon="sidebar" label={t("shellswitch.sidebar")} onClick={onToggleSidebar} />
+        {page === "assistant" && !deps ? <ChatSidebarButton counted={false} onClick={onToggleSidebar} /> : <IconButton icon="sidebar" label={t("shellswitch.sidebar")} onClick={onToggleSidebar} />}
       </div>
       <div className="flex min-w-0 flex-1 justify-center lg:hidden">
         <ShellSwitch page={page} deps={deps} />

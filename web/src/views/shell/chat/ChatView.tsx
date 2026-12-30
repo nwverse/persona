@@ -6433,7 +6433,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 assistant={assistant}
                 personaName={persona.name}
                 cwd={session?.cwd}
-                canCompose={canCompose}
+                canCompose={canCompose && !session?.bot /* the starters are about a repository, a bot may be anyone's (#50239) */}
                 onPick={(prompt) => void sendDraft(draftKey, { type: "replace", text: prompt })}
               />
             )}

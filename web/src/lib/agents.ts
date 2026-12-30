@@ -184,23 +184,14 @@ export interface AgentAccount {
   avatarVersion?: string;
 }
 
-const SETUP_HINTS: Record<string, string> = {
-  missing: t("lib-agents.setup_missing"),
-  disabled: t("lib-agents.setup_disabled"),
-  no_accounts: t("lib-agents.setup_no_accounts"),
-};
-
-/** What to do so the sources list agents, or why one can't: one line per source that is not set up or is failing. */
-export const setupHints = (sources: AgentSourceStatus[]) => sources.flatMap((x) => (x.setup && SETUP_HINTS[x.setup] ? [SETUP_HINTS[x.setup]] : x.error ? [x.error] : []));
-
 export function fetchSources() {
   return api<{ sources: AgentSourceStatus[] | null }>("/agents").then((r) => r.sources ?? []);
 }
 
 // Removed here and not yet re-pulled from the hub: rows leave the list at once, and come back if the hub refuses.
-let goingIds: ReadonlySet<string> = new Set();
+export let goingIds: ReadonlySet<string> = new Set();
 const goingListeners = new Set<() => void>();
-function setGoing(next: ReadonlySet<string>) {
+export function setGoing(next: ReadonlySet<string>) {
   goingIds = next;
   goingListeners.forEach((l) => l());
 }
@@ -212,48 +203,6 @@ export function useGoingIds(): ReadonlySet<string> {
     },
     () => goingIds,
   );
-}
-
-/** What the hub does for a remove / restore; tests swap it. */
-export interface HideDeps {
-  hide: (id: string) => Promise<unknown>;
-  unhide: (id: string) => Promise<unknown>;
-  refresh: () => Promise<unknown>;
-  notify: (text: string, tone: "ok" | "error", action?: { label: string; run: () => void }) => void;
-}
-
-/** "Remove from list": the row goes at once; the toast offers Undo; a refusal puts it back and says why. */
-export async function removeAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
-  const title = s.title || t("lib-format.untitled_session");
-  setGoing(new Set([...goingIds, s.id]));
-  try {
-    await deps.hide(s.id);
-    deps.notify(t("lib-agents.removed_toast", { title }), "ok", { label: t("lib-agents.undo"), run: () => void restoreAgentSession(s, deps) });
-    return true;
-  } catch (e) {
-    deps.notify(t("lib-agents.hide_failed", { error: errorText(e) }), "error");
-    return false;
-  } finally {
-    await deps.refresh().catch(() => {});
-    const next = new Set(goingIds);
-    next.delete(s.id);
-    setGoing(next);
-  }
-}
-
-/** "Restore": back in the list. */
-export async function restoreAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
-  const title = s.title || t("lib-format.untitled_session");
-  try {
-    await deps.unhide(s.id);
-    deps.notify(t("lib-agents.restored_toast", { title }), "ok");
-    return true;
-  } catch (e) {
-    deps.notify(t("lib-agents.unhide_failed", { error: errorText(e) }), "error");
-    return false;
-  } finally {
-    await deps.refresh().catch(() => {});
-  }
 }
 
 // ── pure helpers (tested) ───────────────────────────────
@@ -281,8 +230,8 @@ export interface Outgoing {
 
 // ── session list store, refreshed on the hub's {"type":"agents"} event ─
 
-type ListState = { sessions: AgentSession[]; loaded: boolean; error: string; hints: string[]; sources: AgentSourceStatus[] | null };
-let list: ListState = { sessions: [], loaded: false, error: "", hints: [], sources: null };
+type ListState = { sessions: AgentSession[]; loaded: boolean; error: string; sources: AgentSourceStatus[] | null };
+let list: ListState = { sessions: [], loaded: false, error: "", sources: null };
 const listeners = new Set<() => void>();
 const emit = (p: Partial<ListState>) => {
   list = { ...list, ...p };
@@ -359,7 +308,7 @@ export function refreshAgentSessions(withSources = true): Promise<void> {
       : Promise.resolve(null);
   const pull: Promise<void> = Promise.all([read, status])
     .then(([sessions, sources]) => {
-      if (gen === listGen) emit({ sessions, loaded: true, error: "", ...(sources ? { sources, hints: setupHints(sources) } : {}) });
+      if (gen === listGen) emit({ sessions, loaded: true, error: "", ...(sources ? { sources } : {}) });
     })
     .catch((e) => {
       if (gen === listGen) emit({ loaded: true, error: errorText(e) });
@@ -407,7 +356,7 @@ export function resetAgents() {
   queued = null;
   queuedSources = false;
   sourcesReadAt = Number.NEGATIVE_INFINITY;
-  emit({ sessions: [], loaded: false, error: "", hints: [], sources: null });
+  emit({ sessions: [], loaded: false, error: "", sources: null });
 }
 
 const subscribeList = (l: () => void) => {

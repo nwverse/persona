@@ -39,7 +39,11 @@ function reasonOf(e: unknown): string {
 }
 
 export function BotChatsDialog({ open, onClose, row, sid }: { open: boolean; onClose: () => void; row: AgentSession; sid: string }) {
-  const target = useMemo(() => botChatTarget(row), [row]);
+  // out of reach while it is open, the bot is still the one it was opened for: its chats stay, and a read says what is wrong
+  const now = useMemo(() => botChatTarget(row), [row]);
+  const [last, setLast] = useState(now);
+  if (now && now !== last) setLast(now);
+  const target = now ?? (last?.rowId === row.id ? last : undefined);
   const key = target && botTargetKey(target);
   return (
     <Dialog open={open} onClose={onClose} title={t("bot-chats.title", { bot: row.title })} width={420}>

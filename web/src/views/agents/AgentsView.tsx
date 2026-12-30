@@ -29,8 +29,8 @@ import { SearchField } from "../../ui/SearchField";
 import { formatDate, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
-import { botWaits, personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
-import { fetchHiddenSessions, personalHideDeps } from "../../lib/agent-more";
+import { botWaits, personalOrder, personalSessions, type AgentSession } from "../../lib/agents";
+import { fetchHiddenSessions, personalHideDeps, restoreAgentSession, setupHints } from "../../lib/agent-more";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
 import { hubHas, useStore } from "../../lib/store";
 import { remoteImageURL, REMOTE_IMAGES_FEATURE } from "../../lib/reply-images";
@@ -84,7 +84,8 @@ function AgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
 
 function BoundedAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
   const prefs = useAgentPrefs();
-  const { sessions, loaded, error, hints } = useAgentList();
+  const { sessions, loaded, error, sources } = useAgentList();
+  const hints = useMemo(() => setupHints(sources ?? []), [sources]);
   const accounts = useAccountGroups();
   // eslint-disable-next-line react-hooks/exhaustive-deps -- a pin moves its row at once: personalOrder reads the pins
   const order = useCallback((a: AgentSession, b: AgentSession) => personalOrder(a, b), [prefs.pins]);
@@ -167,7 +168,8 @@ export function RemovedAgents() {
 }
 
 function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
-  const { sessions, loaded, error, hints } = useAgentList();
+  const { sessions, loaded, error, sources } = useAgentList();
+  const hints = useMemo(() => setupHints(sources ?? []), [sources]);
   const [q, setQ] = useState("");
   const prefs = useAgentPrefs();
   const publicPlacements = usePublicUIPlacements();

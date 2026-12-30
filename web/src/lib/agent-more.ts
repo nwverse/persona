@@ -7,10 +7,10 @@
 import { t } from "../i18n";
 import { toast } from "../ui/atoms";
 import type { MarkedAgent } from "./agent-kind";
-import { api } from "./api";
-import { changedListeners, emit, list, personalAgentDraftKey, providerLabel, refreshAgentSessions, viewOf } from "./agents";
+import { api, errorText } from "./api";
+import { changedListeners, emit, goingIds, list, personalAgentDraftKey, providerLabel, refreshAgentSessions, setGoing, viewOf } from "./agents";
 import type {
-  AgentBlock, AgentListView, AgentMessage, AgentOutboxEntry, AgentPrefs, AgentQuota, AgentSession, AgentSourceStatus, GroupBy, HideDeps,
+  AgentBlock, AgentListView, AgentMessage, AgentOutboxEntry, AgentPrefs, AgentQuota, AgentSession, AgentSourceStatus, GroupBy,
   MessagePage, QuotaGauge, QuotaTone, SendResult, ShowMode, SortBy,
 } from "./agents";
 
@@ -57,6 +57,57 @@ export function markRead(id: string) {
 
 export function fetchHiddenSessions() {
   return api<{ sessions: AgentSession[] | null }>("/agents/hidden").then((r) => r.sessions ?? []);
+}
+
+const SETUP_HINTS: Record<string, string> = {
+  missing: t("lib-agents.setup_missing"),
+  disabled: t("lib-agents.setup_disabled"),
+  no_accounts: t("lib-agents.setup_no_accounts"),
+};
+
+/** What to do so the sources list agents, or why one can't: one line per source that is not set up or is failing. */
+export const setupHints = (sources: AgentSourceStatus[]) => sources.flatMap((x) => (x.setup && SETUP_HINTS[x.setup] ? [SETUP_HINTS[x.setup]] : x.error ? [x.error] : []));
+
+/** What the hub does for a remove / restore; tests swap it. */
+export interface HideDeps {
+  hide: (id: string) => Promise<unknown>;
+  unhide: (id: string) => Promise<unknown>;
+  refresh: () => Promise<unknown>;
+  notify: (text: string, tone: "ok" | "error", action?: { label: string; run: () => void }) => void;
+}
+
+/** "Remove from list": the row goes at once; the toast offers Undo; a refusal puts it back and says why. */
+export async function removeAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
+  const title = s.title || t("lib-format.untitled_session");
+  setGoing(new Set([...goingIds, s.id]));
+  try {
+    await deps.hide(s.id);
+    deps.notify(t("lib-agents.removed_toast", { title }), "ok", { label: t("lib-agents.undo"), run: () => void restoreAgentSession(s, deps) });
+    return true;
+  } catch (e) {
+    deps.notify(t("lib-agents.hide_failed", { error: errorText(e) }), "error");
+    return false;
+  } finally {
+    await deps.refresh().catch(() => {});
+    const next = new Set(goingIds);
+    next.delete(s.id);
+    setGoing(next);
+  }
+}
+
+/** "Restore": back in the list. */
+export async function restoreAgentSession(s: Pick<AgentSession, "id" | "title">, deps: HideDeps): Promise<boolean> {
+  const title = s.title || t("lib-format.untitled_session");
+  try {
+    await deps.unhide(s.id);
+    deps.notify(t("lib-agents.restored_toast", { title }), "ok");
+    return true;
+  } catch (e) {
+    deps.notify(t("lib-agents.unhide_failed", { error: errorText(e) }), "error");
+    return false;
+  } finally {
+    await deps.refresh().catch(() => {});
+  }
 }
 
 /** The hub and the toasts, for the app; tests pass their own. */
