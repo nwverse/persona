@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -237,6 +238,11 @@ func (ps *Sources) bindMemoryFeedback(ctx context.Context, cfg *Config, target *
 	target.caller = fencedMemoryCaller{target.caller, current}
 	ctx, cancel := memoryReadContext(ctx, lifetime)
 	return ctx, cancel, current, nil
+}
+
+// engineReadTimeout applies the binding's own timeout unless this read has a longer engine timeout.
+func engineReadTimeout(b MemoryReadBounds, binding Binding) time.Duration {
+	return min(b.ReadTimeout, max(b.EngineTimeout, time.Duration(binding.TimeoutMS)*time.Millisecond))
 }
 
 // trimMemoryEngineRead keeps complete entries, highest priority first. It

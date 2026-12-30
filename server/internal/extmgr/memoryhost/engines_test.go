@@ -57,6 +57,32 @@ func TestPrimaryMemorySearchBudgetFollowsProviderRank(t *testing.T) {
 	assertMemoryText(t, []MemorySourceRead{read}, "decision")
 }
 
+func TestEngineTrimKeepsSharedProjectAcknowledgement(t *testing.T) {
+	for _, shared := range []bool{true, false} {
+		page := wire.MemoryEntriesResult{Tagged: true, AllSharedProjects: shared, Entries: []wire.MemoryEntry{{ID: "beta", Status: "active", Text: "beta gate"}}}
+		read := MemorySourceRead{Pages: []wire.MemoryEntriesResult{page, {Tagged: true, AllSharedProjects: shared}}}
+		trimMemoryEngineRead(&read, "", 128, false)
+		assertMemoryText(t, []MemorySourceRead{read}, "beta gate")
+		if read.Pages[0].AllSharedProjects != shared {
+			t.Errorf("acknowledgement=%t want %t", read.Pages[0].AllSharedProjects, shared)
+		}
+	}
+}
+
+func TestEngineReadTimeout(t *testing.T) {
+	binding := Binding{TimeoutMS: 1500}
+	for _, tc := range []struct{ read, engine, want time.Duration }{
+		{2 * time.Minute, 0, 1500 * time.Millisecond},
+		{2 * time.Minute, 3 * time.Second, 3 * time.Second},
+		{2 * time.Minute, time.Second, 1500 * time.Millisecond},
+		{time.Second, 3 * time.Second, time.Second},
+	} {
+		if got := engineReadTimeout(MemoryReadBounds{ReadTimeout: tc.read, EngineTimeout: tc.engine}, binding); got != tc.want {
+			t.Errorf("read=%s engine=%s: %s want %s", tc.read, tc.engine, got, tc.want)
+		}
+	}
+}
+
 func TestMemoryPoolRejectsOutOfOrderCacheWrites(t *testing.T) {
 	h := testService(t)
 
