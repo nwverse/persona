@@ -87,14 +87,13 @@ func TestResumeSnapshotAcrossRestart(t *testing.T) {
 	go func() { defer close(done); svc.Run(serve) }()
 	defer func() { stop(); <-done }()
 
-	deadline := time.Now().Add(20 * time.Second)
-	var sends []map[string]any
-	for time.Now().Before(deadline) {
-		if s := hub.takeSends(); len(s) > 0 {
-			sends = s
-			break
+	sends := hub.takeSends()
+	if len(sends) == 0 {
+		select {
+		case <-hub.sendNotify:
+		case <-time.After(20 * time.Second):
 		}
-		time.Sleep(50 * time.Millisecond)
+		sends = hub.takeSends()
 	}
 	if len(sends) != 1 {
 		t.Fatalf("continuation sends = %d, want 1", len(sends))
