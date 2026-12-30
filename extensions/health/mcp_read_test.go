@@ -54,6 +54,9 @@ func TestHealthReadProtocol(t *testing.T) {
 	exttest.CheckMCPTools(t, manifest, exttest.Serve(t, Program()))
 	env := newX4Env(t)
 	h := readHost(t, env)
+	requireReadError(t, h.Call("mcp_tools.call", wire.MCPToolCallParams{
+		Contribution: homeUI, ConversationID: "health-thread",
+	}, nil), wire.ErrorCodeNoContribution)
 	for _, tc := range []struct {
 		id   wire.MCPToolName
 		args string

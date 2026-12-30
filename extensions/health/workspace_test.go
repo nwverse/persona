@@ -142,6 +142,7 @@ func TestWorkspaceRequiresSupportedPresentationAndPage(t *testing.T) {
 		{name: "unknown", contribution: homeUI, presentations: []wire.WorkspacePresentation{"future"}},
 		{name: "page only", contribution: homeUI, presentations: []wire.WorkspacePresentation{wire.WorkspacePresentationPage}},
 		{name: "other UI", contribution: "other", presentations: panel},
+		{name: "MCP tool", contribution: "health_context", presentations: panel},
 		{name: "other UI with sheet", contribution: "other", presentations: sheet},
 		{name: "invalid state", contribution: homeUI, state: "invalid", presentations: panel},
 		{name: "intake editor", contribution: homeUI, state: `{"page":"intake","edit":true}`, presentations: panel},
