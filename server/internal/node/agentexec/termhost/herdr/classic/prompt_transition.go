@@ -18,7 +18,7 @@ func promptStateRefusal(a *herdr.Agent) string {
 		return "unavailable"
 	}
 	switch a.AgentStatus {
-	case "idle", "working":
+	case "idle", "working", "done":
 		return ""
 	default:
 		return "unknown_status"

@@ -2,6 +2,7 @@ package classic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -13,12 +14,22 @@ import (
 
 func TestWindowsPromptRegistration(t *testing.T) {
 	for _, tc := range []struct {
-		name, beforeID, afterID, afterType, status, reason string
-		pending, lost, beforeBlocked                       bool
+		name, beforeID, afterID, afterType, status, reason, beforeStatus string
+		pending, lost, beforeBlocked, beforePending                      bool
 	}{
 		{name: "cold registration", afterID: "registered-session", afterType: "claude", status: "idle"},
 		{name: "stable registered", beforeID: "original-session", afterID: "original-session", afterType: "claude", status: "working"},
 		{name: "stable unregistered", afterType: "claude", status: "idle"},
+		{name: "idle to done", beforeID: "original-session", afterID: "original-session", afterType: "claude", status: "done"},
+		{name: "done to done", beforeID: "original-session", afterID: "original-session", beforeStatus: "done", afterType: "claude", status: "done"},
+		{name: "done to working", beforeID: "original-session", afterID: "original-session", beforeStatus: "done", afterType: "claude", status: "working"},
+		{name: "done to idle", beforeID: "original-session", afterID: "original-session", beforeStatus: "done", afterType: "claude", status: "idle"},
+		{name: "cold done registration", afterID: "registered-session", beforeStatus: "done", afterType: "claude", status: "done"},
+		{name: "cold idle to done registration", afterID: "registered-session", afterType: "claude", status: "done"},
+		{name: "done session switch", beforeID: "original-session", afterID: "different-session", beforeStatus: "done", afterType: "claude", status: "done", reason: "session_changed"},
+		{name: "pending before paste", beforePending: true, reason: "before_unavailable"},
+		{name: "unknown before paste", beforeStatus: "unknown", reason: "before_unknown_status"},
+		{name: "offline before paste", beforeStatus: "offline", reason: "before_unknown_status"},
 		{name: "session switch", beforeID: "original-session", afterID: "different-session", afterType: "claude", status: "idle", reason: "session_changed"},
 		{name: "session disappears", beforeID: "original-session", afterType: "claude", status: "idle", reason: "session_changed"},
 		{name: "agent switch", afterID: "registered-session", afterType: "codex", status: "idle", reason: "agent_changed"},
@@ -33,6 +44,10 @@ func TestWindowsPromptRegistration(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHerdr(t)
 			before := claudeAgent(tc.beforeID, "idle", "w1:p1", "w1:t1", "w1", "/tmp/project", "private-screen-sentinel")
+			if tc.beforeStatus != "" {
+				before["agent_status"] = tc.beforeStatus
+			}
+			before["launch_pending"] = tc.beforePending
 			if tc.beforeBlocked {
 				before["agent_status"] = "blocked"
 			}
@@ -75,6 +90,14 @@ func TestWindowsPromptRegistration(t *testing.T) {
 			}
 			if tc.beforeBlocked && len(f.trace("pane.send_text")) != 0 {
 				t.Fatal("blocked agent received paste")
+			}
+			if strings.HasPrefix(tc.reason, "before_") {
+				if len(f.trace("pane.send_text", "agent.prompt")) != 0 {
+					t.Fatal("unready agent received input")
+				}
+				if !errors.Is(err, host.ErrNotDelivered) || errors.Is(err, host.ErrNoAgent) {
+					t.Fatalf("pre-paste refusal must be not delivered without no-agent fallback: %v", err)
+				}
 			}
 			for _, line := range logs {
 				for _, secret := range []string{"private-prompt-sentinel", "private-screen-sentinel", "original-session", "registered-session", "different-session"} {

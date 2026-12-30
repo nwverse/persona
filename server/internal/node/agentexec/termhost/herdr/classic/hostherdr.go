@@ -252,7 +252,7 @@ func (h *Host) PromptPlatform(ctx context.Context, pane host.PaneRef, text strin
 		}
 		if reason := promptStateRefusal(before); reason != "" {
 			logPromptRefusal(t.c.Log, "before_"+reason, before, nil, started)
-			return host.ErrNoAgent
+			return host.ErrNotDelivered
 		}
 		if err := t.c.PaneSendText(ctx, t.id, pasteStart+inertControls(text)+pasteEnd); err != nil {
 			return herdrBeforeInput(HerdrPaneError(err))
