@@ -294,6 +294,7 @@ func TestNodeConfigureCarriesExplicitClaudeDirs(t *testing.T) {
 // empty list clears the section. The same pointer and omission semantics as a full handoff.
 func TestPartialConfigureKeepsEarlierSettings(t *testing.T) {
 	n, _ := testNode(t)
+	testHarness(n)
 	dir := filepath.Join(t.TempDir(), "blocked")
 	filters := []proto.AgentFilter{{Extension: "ext-a"}}
 
