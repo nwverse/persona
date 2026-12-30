@@ -291,7 +291,7 @@ func ClassifyRelayFailure(err error, code string, coded bool, switchingReason, m
 		return FailureBusy
 	case slices.Contains(RelayWaitCodes, code):
 		return FailureNotNow
-	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code), code == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired:
+	case slices.Contains(RelaySetupCodes, code) || ToolSetupCode(code) || PausedSetupCode(code), code == assistantwire.CodeBadRequest && refusalReason(err) == codeSwitchRequired:
 		return FailureSetup
 	}
 	return FailureRefused

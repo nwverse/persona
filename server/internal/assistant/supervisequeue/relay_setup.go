@@ -91,6 +91,13 @@ var RelayToolSetupCodes = []string{proto.CodeAgyMCPUnavailable}
 // ToolSetupCode reports whether code is a tool-setup refusal (RelayToolSetupCodes).
 func ToolSetupCode(code string) bool { return slices.Contains(RelayToolSetupCodes, code) }
 
+// RelayPausedSetupCodes are setup-class refusals that cannot resolve by repeating the same launch.
+// Background timer retries pause completely (PausedWait) until the conversation's setup changes or the owner explicitly retries.
+var RelayPausedSetupCodes = []string{assistantwire.CodeCodexHomeMismatch}
+
+// PausedSetupCode reports whether code pauses background relay timer retries until setup changes or explicit retry.
+func PausedSetupCode(code string) bool { return slices.Contains(RelayPausedSetupCodes, code) }
+
 const codeAssistantAuthRequired = "assistant_auth_required"
 
 func isAuthSetupCode(code string) bool {
@@ -198,6 +205,7 @@ type setupEntry struct {
 	machine string
 	fails   int
 	until   time.Time
+	paused  bool
 }
 
 // SetupTracker tracks in-memory per-conversation exponential backoff for setup-class relay failures, and which
@@ -264,6 +272,13 @@ func (t *SetupTracker) Record(conv, machine, code string, base, maxCap time.Dura
 	if machine != "" {
 		cur.machine = machine
 	}
+	if maxCap == PausedWait {
+		cur.paused = true
+		cur.until = time.Time{}
+		t.entries[conv] = cur
+		return PausedWait
+	}
+	cur.paused = false
 	delay := SetupDelay(base, maxCap, cur.fails)
 	cur.until = now.Add(delay)
 	t.entries[conv] = cur
@@ -279,9 +294,16 @@ func (t *SetupTracker) RemainingForRelay(conv string, now time.Time, supervision
 }
 
 // Remaining returns how much setup-failure backoff remains for conv at now (0 when eligible or untracked).
+// Paused holds return PausedWait until cleared by a setup change or explicit retry.
 func (t *SetupTracker) Remaining(conv string, now time.Time) time.Duration {
 	e, ok := t.entries[conv]
-	if !ok || e.until.IsZero() {
+	if !ok {
+		return 0
+	}
+	if e.paused {
+		return PausedWait
+	}
+	if e.until.IsZero() {
 		return 0
 	}
 	if d := e.until.Sub(now); d > 0 {
@@ -289,6 +311,9 @@ func (t *SetupTracker) Remaining(conv string, now time.Time) time.Duration {
 	}
 	return 0
 }
+
+// Paused reports whether conv's active setup hold waits for a setup change or explicit retry with no background timer.
+func (t *SetupTracker) Paused(conv string) bool { return t.entries[conv].paused }
 
 // Fails returns the consecutive setup-failure count currently tracked for conv.
 func (t *SetupTracker) Fails(conv string) int { return t.entries[conv].fails }
@@ -476,18 +501,19 @@ func ExtractMissingLauncher(err error, code string) string {
 
 // heldTexts are the words for codes whose remedy is not a launcher that is missing or signed out.
 var heldTexts = map[string]struct{ title, body string }{
-	"spending_cap_exceeded":           {"relay_limit_held_title", "relay_limit_held"},
-	proto.CodeNodeOutdated:            {"relay_outdated_held_title", "relay_outdated_held"},
-	proto.CodeLauncherOutOfScope:      {"relay_scope_held_title", "relay_scope_held"},
-	proto.CodeLauncherOwnService:      {"relay_scope_held_title", "relay_scope_held"},
-	"launcher_key_unresolved":         {"relay_scope_held_title", "relay_scope_held"},
-	proto.CodeLauncherIncompatible:    {"relay_pick_held_title", "relay_pick_held"},
-	proto.CodeModesUnsupported:        {"relay_pick_held_title", "relay_pick_held"},
-	codeSwitchRequired:                {"relay_pick_held_title", "relay_pick_held"},
-	proto.CodeModelNotOffered:         {"relay_pick_held_title", "relay_pick_held"},
-	"assistant_model_unresolved":      {"relay_pick_held_title", "relay_pick_held"},
-	"codex_default_model_unavailable": {"relay_pick_held_title", "relay_pick_held"},
-	"write_boundary":                  {"relay_pick_held_title", "relay_pick_held"},
+	"spending_cap_exceeded":             {"relay_limit_held_title", "relay_limit_held"},
+	proto.CodeNodeOutdated:              {"relay_outdated_held_title", "relay_outdated_held"},
+	proto.CodeLauncherOutOfScope:        {"relay_scope_held_title", "relay_scope_held"},
+	proto.CodeLauncherOwnService:        {"relay_scope_held_title", "relay_scope_held"},
+	"launcher_key_unresolved":           {"relay_scope_held_title", "relay_scope_held"},
+	proto.CodeLauncherIncompatible:      {"relay_pick_held_title", "relay_pick_held"},
+	proto.CodeModesUnsupported:          {"relay_pick_held_title", "relay_pick_held"},
+	codeSwitchRequired:                  {"relay_pick_held_title", "relay_pick_held"},
+	proto.CodeModelNotOffered:           {"relay_pick_held_title", "relay_pick_held"},
+	"assistant_model_unresolved":        {"relay_pick_held_title", "relay_pick_held"},
+	"codex_default_model_unavailable":   {"relay_pick_held_title", "relay_pick_held"},
+	"write_boundary":                    {"relay_pick_held_title", "relay_pick_held"},
+	assistantwire.CodeCodexHomeMismatch: {"relay_codex_home_held_title", "relay_codex_home_held"},
 }
 
 // SetupHeldNotice builds the one-time owner notification telling the owner that messages to convName are held

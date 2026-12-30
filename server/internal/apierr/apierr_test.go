@@ -1087,6 +1087,25 @@ func TestCodexDefaultModelUnavailableSpeaksTheClientsLanguage(t *testing.T) {
 	}
 }
 
+func TestCodexHomeMismatchSpeaksTheClientsLanguage(t *testing.T) {
+	baseErr := &rpc.Error{
+		Code:    "codex_home_mismatch",
+		Message: i18n.T(i18n.En, "rpc-errors.codex_home_mismatch"),
+		Data:    json.RawMessage(`{"delivered":"none","retryable":false}`),
+	}
+	wrappedErr := fmt.Errorf("codex-b (codex app-server) failed to start: %w", baseErr)
+	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
+		want := i18n.T(lang, "rpc-errors.codex_home_mismatch")
+		for name, err := range map[string]error{"direct": baseErr, "wrapped": wrappedErr} {
+			body := CallStatusBodyFor(lang, "Studio", http.StatusConflict, err)
+			if body["code"] != "codex_home_mismatch" || body["error"] != want ||
+				body["delivered"] != "none" || body["retryable"] != false || body["detail"] != nil {
+				t.Fatalf("%s/%s: body=%v, want error=%q", lang, name, body, want)
+			}
+		}
+	}
+}
+
 type fakeNetErr struct {
 	msg     string
 	timeout bool

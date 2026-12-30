@@ -419,6 +419,8 @@ const (
 	OriginUnavailableMessage = "manager origin attestation unavailable; resume refused"
 	// CodeCodexWriterBusy means Codex refused to open a thread that has a writer. No input was delivered.
 	CodeCodexWriterBusy = "codex_writer_busy"
+	// CodeCodexHomeMismatch means Codex refused to resume a thread because the app-server did not attest its expected CODEX_HOME. No input was delivered.
+	CodeCodexHomeMismatch = "codex_home_mismatch"
 	// CodeTaskDirectoryMissing distinguishes a missing directory from permission and validation failures.
 	CodeTaskDirectoryMissing = "task_directory_missing"
 	// CodeSupervisionModelIncompatible means the dedicated model cannot run in the receiving conversation.

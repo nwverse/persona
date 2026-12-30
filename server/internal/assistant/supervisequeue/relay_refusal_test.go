@@ -100,6 +100,9 @@ func TestRelayFailureClassification(t *testing.T) {
 	for _, code := range RelayToolSetupCodes {
 		cases = append(cases, row{code, coded(code), FailureSetup})
 	}
+	for _, code := range RelayPausedSetupCodes {
+		cases = append(cases, row{code, coded(code), FailureSetup})
+	}
 	// Antigravity's answer when Persona's tools did not load: no prompt was taken, and it is not refused for good (#31628).
 	cases = append(cases, row{"agy_mcp_unavailable", &rpc.Error{Code: "agy_mcp_unavailable",
 		Message: "Antigravity could not load Persona tools. Try again.", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)}, FailureSetup})

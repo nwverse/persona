@@ -212,7 +212,7 @@ func codedFact(code, where, problem string) Fact {
 		proto.CodeCodexInvalidConfigModel, proto.CodeNodeOutdated, proto.CodeLauncherKindMissing, proto.CodeLauncherIncompatible, proto.CodeModelNotOffered,
 		"visitor_ownership_unavailable", "visitor_unsupported", "visitor_system_unsupported", "visitor_session_mismatch", "visitor_start_unconfirmed",
 		proto.CodeWorkspaceStartInFlight, proto.CodeWorkspaceSessionActive, "task_workspace_busy",
-		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", proto.CodeCodexEffortTerminal:
+		"backend_workspace_unsupported", "backend_workspace_start_refused", "codex_writable_symlink", assistantwire.CodeCodexHomeMismatch, proto.CodeCodexEffortTerminal:
 		f.kind = KindRequestRejected()
 	default:
 		if strings.HasPrefix(code, "codex_takeover_") {

@@ -39,6 +39,7 @@ func TestClassifyCodedStarts(t *testing.T) {
 		{proto.CodeLauncherIncompatible, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_takeover_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"codex_writable_symlink", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
+		{assistantwire.CodeCodexHomeMismatch, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{proto.CodeCodexEffortTerminal, KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"task_workspace_busy", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
 		{"bad_request", KindRequestRejected(), ScopeRequest(), AttemptOnly(), CommandUnknown(), false},
