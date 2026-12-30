@@ -7,7 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -236,6 +239,11 @@ func TestSourceRefPrecomputedZeroEvidenceReads25K(t *testing.T) {
 		t.Fatalf("pull #2 touched serveReadCache (hits +%d, misses +%d), want 0",
 			rcAfter.Hits-rcBefore.Hits, rcAfter.Misses-rcBefore.Misses)
 	}
+	for _, ent := range pull2 {
+		if ent.SourceRef == "" {
+			t.Fatalf("pull #2 emitted entry %s with empty SourceRef", ent.ID)
+		}
+	}
 
 	// Scene queries on warm pool (without layers, by SourceRef token, with layers, with space/project)
 	// must all perform 0 evidence reads.
@@ -319,6 +327,11 @@ func TestSourceRefPrecomputedZeroEvidenceReads25K(t *testing.T) {
 			}
 			if len(got) < tc.wantCount {
 				t.Fatalf("%s returned %d entries, want >= %d", tc.name, len(got), tc.wantCount)
+			}
+			for _, ent := range got {
+				if ent.SourceRef == "" {
+					t.Fatalf("%s emitted entry %s with empty SourceRef", tc.name, ent.ID)
+				}
 			}
 			if tc.wantID != "" {
 				found := false
@@ -543,8 +556,23 @@ func TestSourceRefByteForByteParityFullPaginatedAndScene(t *testing.T) {
 			if !bytes.Equal(bMem, bLazy) {
 				t.Fatalf("%s JSON output differs between in-memory and lazy-evidence pools", tc.name)
 			}
+			nonEmptyCurated := 0
+			for _, ent := range gotLazy {
+				if raw, ok := inMem.Entries[ent.ID]; ok {
+					want := expectedSourceRefIndependent(raw.Evidence)
+					if ent.SourceRef != want {
+						t.Fatalf("%s entry %s SourceRef = %q, want independent %q", tc.name, ent.ID, ent.SourceRef, want)
+					}
+					if ent.SourceRef != "" {
+						nonEmptyCurated++
+					}
+				}
+			}
+			if nonEmptyCurated == 0 {
+				t.Fatalf("%s expected >0 non-empty curated SourceRef values, got 0", tc.name)
+			}
 			sum := sha256.Sum256(bLazy)
-			t.Logf("PARITY_SHA256 %s entries=%d pages=%d sha256=%s", tc.name, len(gotLazy), pagesLazy, hex.EncodeToString(sum[:]))
+			t.Logf("PARITY_SHA256 %s entries=%d pages=%d nonEmptyCurated=%d sha256=%s", tc.name, len(gotLazy), pagesLazy, nonEmptyCurated, hex.EncodeToString(sum[:]))
 		})
 	}
 }
@@ -779,4 +807,337 @@ func TestSourceRefPoolBuildLatencyAndMemory25K(t *testing.T) {
 	t.Logf("COLD_POOL_BUILD_25K runs=%d all=%v median=%s max=%s compactItemSize=%dB poolItems=%d uniqueSourceRefs=%d headerDeltaBytes=%d uniqueStringBytes=%d totalMemBytes=%d (%.3f MiB)",
 		runs, durations, median.Round(time.Millisecond), maxDur.Round(time.Millisecond), unsafe.Sizeof(compactItem{}),
 		poolItemCount, uniqueStrings, headerDeltaBytes, uniqueStringBytes, totalMemBytes, float64(totalMemBytes)/(1024*1024))
+}
+
+// expectedSourceRefIndependent computes the canonical SourceRef independently from
+// complete evidence rows (without invoking formatSourceRefFromEvidence) so parity tests
+// verify real per-entry values rather than comparing two paths that could both emit "".
+func expectedSourceRefIndependent(evs []entry.Evidence) string {
+	prio := func(ev entry.Evidence) int {
+		switch ev.Authority {
+		case entry.AuthDirectSelfCorrection:
+			return 4
+		case entry.AuthDirectSelfStatement:
+			return 3
+		default:
+			if ev.Who == entry.WhoSelf && ev.Role == voice.RoleUser && !ev.Reported {
+				return 2
+			}
+			return 1
+		}
+	}
+	var best entry.Evidence
+	hasBest := false
+	for _, ev := range evs {
+		ref := strings.TrimSpace(ev.Ref)
+		if ref == "" {
+			continue
+		}
+		if !hasBest ||
+			ev.Day > best.Day ||
+			(ev.Day == best.Day && prio(ev) > prio(best)) ||
+			(ev.Day == best.Day && prio(ev) == prio(best) && ev.N > best.N) {
+			best = ev
+			hasBest = true
+		}
+	}
+	if !hasBest {
+		return ""
+	}
+	out := strings.TrimSpace(best.Ref)
+	if d := strings.TrimSpace(best.Day); d != "" {
+		out += "@" + d
+	}
+	if best.N > 0 {
+		out += fmt.Sprintf("#n%d", best.N)
+	}
+	return out
+}
+
+func TestSourceRefStreamErrorFallbackToRepresentative(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	const total = 40
+	asOfDay := "2026-12-25"
+	makeEntries := func() map[string]*entry.Entry {
+		m := make(map[string]*entry.Entry, total)
+		for i := 0; i < total; i++ {
+			id := fmt.Sprintf("sf-%03d", i)
+			// Row 0 has higher authority on the same day (full-evidence winner);
+			// Row 1 is the latest representative row retained in memory under lazy mode.
+			m[id] = &entry.Entry{
+				ID:     id,
+				Facet:  entry.Work,
+				Domain: entry.Work,
+				Grain:  entry.Class,
+				Status: entry.Stable,
+				Origin: entry.Behavior,
+				Text:   fmt.Sprintf("Synthetic stream fallback pattern %03d", i),
+				Count:  2,
+				First:  "2026-11-15",
+				Last:   "2026-11-15",
+				Evidence: []entry.Evidence{
+					{
+						Source:    entry.SrcChat,
+						Ref:       fmt.Sprintf("chats/c-full-%03d", i),
+						Day:       "2026-11-15",
+						N:         10 + i,
+						Who:       entry.WhoSelf,
+						Role:      voice.RoleUser,
+						Authority: entry.AuthDirectSelfCorrection,
+						Quote:     "authoritative row",
+					},
+					{
+						Source: entry.SrcChat,
+						Ref:    fmt.Sprintf("chats/c-rep-%03d", i),
+						Day:    "2026-11-15",
+						N:      50 + i,
+						Who:    entry.WhoSelf,
+						Role:   voice.RoleUser,
+					},
+				},
+			}
+		}
+		return m
+	}
+
+	findSidecarFile := func(t *testing.T, dir string) string {
+		t.Helper()
+		matches, err := filepath.Glob(filepath.Join(dir, store.EvidenceDirName, "*.jsonl"))
+		if err != nil || len(matches) == 0 {
+			t.Fatalf("expected evidence sidecar file in %s, err=%v matches=%v", dir, err, matches)
+		}
+		return matches[0]
+	}
+
+	p := Params{
+		Contribution:    "memory",
+		Limit:           200,
+		AsOfDay:         asOfDay,
+		StandingProfile: StandingProfileNucleus4K,
+		ResidentBytes:   Nucleus4KTotalBudgetBytes,
+		UnifiedLine:     true,
+	}
+
+	t.Run("corrupt_mid_sorted_line", func(t *testing.T) {
+		ClearPagePoolCache()
+		fullEntries := makeEntries()
+		lazy, dir := openLazySyntheticStore(t, makeEntries())
+		defer lazy.Close()
+
+		evPath := findSidecarFile(t, dir)
+		raw, err := os.ReadFile(evPath)
+		if err != nil {
+			t.Fatalf("ReadFile sidecar: %v", err)
+		}
+		lines := bytes.Split(raw, []byte("\n"))
+		mid := len(lines) / 2
+		if mid <= 1 || len(lines[mid]) == 0 {
+			t.Fatalf("unexpected sidecar line layout: lines=%d mid=%d", len(lines), mid)
+		}
+		// Overwrite the middle sorted line with invalid JSON of the exact same byte length
+		// so file-size check passes and streamLazy fails mid-stream while reading sortedBytes.
+		bad := bytes.Repeat([]byte("x"), len(lines[mid]))
+		bad[0] = '{'
+		lines[mid] = bad
+		if err := os.WriteFile(evPath, bytes.Join(lines, []byte("\n")), 0o600); err != nil {
+			t.Fatalf("WriteFile corrupt sidecar: %v", err)
+		}
+
+		// Verify ForEachEntryEvidenceE still returns the corruption error directly.
+		if err := lazy.S.ForEachEntryEvidenceE(nil, func(*entry.Entry, []entry.Evidence) {}); err == nil {
+			t.Fatalf("ForEachEntryEvidenceE returned nil error on corrupted sidecar, want error")
+		}
+
+		// Verify ForEachEntryEvidence visits every entry exactly once (no drops, no duplicates).
+		visitCount := make(map[string]int, total)
+		lazy.S.ForEachEntryEvidence(nil, func(e *entry.Entry, _ []entry.Evidence) {
+			visitCount[e.ID]++
+		})
+		if len(visitCount) != total {
+			t.Fatalf("ForEachEntryEvidence visited %d entries, want %d", len(visitCount), total)
+		}
+		for id, cnt := range visitCount {
+			if cnt != 1 {
+				t.Fatalf("ForEachEntryEvidence visited %s %d times, want 1", id, cnt)
+			}
+		}
+
+		// End-to-end HubPageWithContext must emit non-empty SourceRef for every entry,
+		// equal to either full-evidence value (before corruption) or resident representative (fallback).
+		got, _ := pullAllHubPages(t, lazy.S, nil, p)
+		if len(got) != total {
+			t.Fatalf("emitted %d entries, want %d", len(got), total)
+		}
+		fullHits, repHits := 0, 0
+		for _, ent := range got {
+			if ent.SourceRef == "" {
+				t.Fatalf("entry %s has empty SourceRef after mid-stream corruption", ent.ID)
+			}
+			wantFull := expectedSourceRefIndependent(fullEntries[ent.ID].Evidence)
+			wantRep := expectedSourceRefIndependent(lazy.S.Entries[ent.ID].Evidence)
+			switch ent.SourceRef {
+			case wantFull:
+				fullHits++
+			case wantRep:
+				repHits++
+			default:
+				t.Fatalf("entry %s SourceRef=%q, want full %q or representative %q", ent.ID, ent.SourceRef, wantFull, wantRep)
+			}
+		}
+		if fullHits == 0 || repHits == 0 {
+			t.Fatalf("expected mix of pre-error full (%d) and post-error representative fallback (%d) hits", fullHits, repHits)
+		}
+	})
+
+	t.Run("unreadable_sidecar_file", func(t *testing.T) {
+		ClearPagePoolCache()
+		lazy, dir := openLazySyntheticStore(t, makeEntries())
+		defer lazy.Close()
+
+		evPath := findSidecarFile(t, dir)
+		if err := os.Remove(evPath); err != nil {
+			t.Fatalf("Remove sidecar: %v", err)
+		}
+
+		if err := lazy.S.ForEachEntryEvidenceE(nil, func(*entry.Entry, []entry.Evidence) {}); err == nil {
+			t.Fatalf("ForEachEntryEvidenceE returned nil error on missing sidecar, want error")
+		}
+
+		got, _ := pullAllHubPages(t, lazy.S, nil, p)
+		if len(got) != total {
+			t.Fatalf("emitted %d entries, want %d", len(got), total)
+		}
+		for _, ent := range got {
+			wantRep := expectedSourceRefIndependent(lazy.S.Entries[ent.ID].Evidence)
+			if ent.SourceRef == "" || ent.SourceRef != wantRep {
+				t.Fatalf("entry %s SourceRef=%q, want representative %q", ent.ID, ent.SourceRef, wantRep)
+			}
+		}
+	})
+}
+
+func TestSourceRefUpdatesOnPublishSnapshotOver64Entries(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	const total = 80 // strictly above smallStateFingerprintMax (64)
+	asOfDay := "2026-12-25"
+	st, _ := openLazySyntheticStore(t, buildSourceRefSyntheticEntries(total, asOfDay))
+	defer st.Close()
+
+	p := Params{
+		Contribution:    "memory",
+		Limit:           200,
+		AsOfDay:         asOfDay,
+		StandingProfile: StandingProfileNucleus4K,
+		ResidentBytes:   Nucleus4KTotalBudgetBytes,
+		UnifiedLine:     true,
+	}
+
+	findEntry := func(t *testing.T, state *store.State, id string) Entry {
+		t.Helper()
+		all, _ := pullAllHubPages(t, state, nil, p)
+		for _, ent := range all {
+			if ent.ID == id {
+				return ent
+			}
+		}
+		t.Fatalf("entry %s not found in %d entries", id, len(all))
+		return Entry{}
+	}
+
+	st.Lock()
+	snap1 := st.ReadServeProjection(time.Now())
+	st.Unlock()
+	if len(snap1.Entries) != total {
+		t.Fatalf("snap1 entries=%d, want %d (> 64)", len(snap1.Entries), total)
+	}
+	ent1 := findEntry(t, snap1, "sr-00010")
+	if ent1.SourceRef != "chats/c-011@2026-11-15#n50" {
+		t.Fatalf("snap1 sr-00010 SourceRef=%q, want chats/c-011@2026-11-15#n50", ent1.SourceRef)
+	}
+
+	// Mutate evidence, persist, and publish a new serve snapshot without clearing pagePoolCache.
+	st.Lock()
+	e := st.MutateEntry("sr-00010")
+	if e == nil {
+		st.Unlock()
+		t.Fatalf("MutateEntry(sr-00010) returned nil")
+	}
+	e.Evidence = append(st.S.EntryEvidence(e), entry.Evidence{
+		Source:    entry.SrcChat,
+		Ref:       "chats/c-published-v2",
+		Day:       "2026-12-26",
+		N:         202,
+		Who:       entry.WhoSelf,
+		Role:      voice.RoleUser,
+		Authority: entry.AuthDirectSelfCorrection,
+	})
+	if _, err := st.SaveHotStateOnly(); err != nil {
+		st.Unlock()
+		t.Fatalf("SaveHotStateOnly: %v", err)
+	}
+	snap2 := st.ReadServeProjection(time.Now())
+	st.Unlock()
+
+	if snap1 == snap2 {
+		t.Fatalf("expected ReadServeProjection to return a distinct *store.State snapshot")
+	}
+	ent2 := findEntry(t, snap2, "sr-00010")
+	if ent2.SourceRef != "chats/c-published-v2@2026-12-26#n202" {
+		t.Fatalf("snap2 sr-00010 SourceRef=%q, want chats/c-published-v2@2026-12-26#n202", ent2.SourceRef)
+	}
+}
+
+func TestSourceRefSameDaySameAuthorityPrefersHigherLineNumber(t *testing.T) {
+	ClearPagePoolCache()
+	t.Cleanup(ClearPagePoolCache)
+
+	asOfDay := "2026-12-25"
+	entries := map[string]*entry.Entry{
+		"tie-asc": {
+			ID: "tie-asc", Facet: entry.Work, Domain: entry.Work, Grain: entry.Class,
+			Status: entry.Stable, Origin: entry.Behavior,
+			Text: "Same day and authority with ascending line numbers.",
+			Count: 2, First: "2026-12-20", Last: "2026-12-20",
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcChat, Ref: "chats/c-low", Day: "2026-12-20", N: 15, Who: entry.WhoSelf, Role: voice.RoleUser},
+				{Source: entry.SrcChat, Ref: "chats/c-high", Day: "2026-12-20", N: 88, Who: entry.WhoSelf, Role: voice.RoleUser},
+			},
+		},
+		"tie-desc": {
+			ID: "tie-desc", Facet: entry.Work, Domain: entry.Work, Grain: entry.Class,
+			Status: entry.Stable, Origin: entry.Behavior,
+			Text: "Same day and explicit authority with descending line numbers.",
+			Count: 2, First: "2026-12-20", Last: "2026-12-20",
+			Evidence: []entry.Evidence{
+				{Source: entry.SrcChat, Ref: "chats/c-high-stmt", Day: "2026-12-20", N: 88, Who: entry.WhoSelf, Role: voice.RoleUser, Authority: entry.AuthDirectSelfStatement},
+				{Source: entry.SrcChat, Ref: "chats/c-low-stmt", Day: "2026-12-20", N: 15, Who: entry.WhoSelf, Role: voice.RoleUser, Authority: entry.AuthDirectSelfStatement},
+			},
+		},
+	}
+
+	lazy, _ := openLazySyntheticStore(t, entries)
+	defer lazy.Close()
+
+	all, _ := pullAllHubPages(t, lazy.S, nil, Params{
+		Contribution:    "memory",
+		Limit:           200,
+		AsOfDay:         asOfDay,
+		StandingProfile: StandingProfileNucleus4K,
+		ResidentBytes:   Nucleus4KTotalBudgetBytes,
+		UnifiedLine:     true,
+	})
+	byID := make(map[string]Entry, len(all))
+	for _, ent := range all {
+		byID[ent.ID] = ent
+	}
+	if got := byID["tie-asc"].SourceRef; got != "chats/c-high@2026-12-20#n88" {
+		t.Fatalf("tie-asc SourceRef=%q, want chats/c-high@2026-12-20#n88", got)
+	}
+	if got := byID["tie-desc"].SourceRef; got != "chats/c-high-stmt@2026-12-20#n88" {
+		t.Fatalf("tie-desc SourceRef=%q, want chats/c-high-stmt@2026-12-20#n88", got)
+	}
 }
