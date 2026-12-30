@@ -2996,12 +2996,12 @@ func StandingEntriesWithContext(ctx context.Context, st *store.State, sum *profi
 	out := make([]Entry, 0, len(standingItems))
 	for _, it := range standingItems {
 		ent := entryOfWithCtx(st, it, &renderCtx)
+		var keep bool
+		ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
+		if !keep {
+			continue
+		}
 		if wireState != nil {
-			var keep bool
-			ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
-			if !keep {
-				continue
-			}
 			ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 		}
 		if profileName == StandingProfileCore15 {
@@ -3289,12 +3289,12 @@ func pageWithCtx(ctx context.Context, st *store.State, sum *profile.Summary, ext
 			}
 			it := view.standing[i]
 			ent := entryOfWithCtx(st, it, &renderCtx)
+			var keep bool
+			ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
+			if !keep {
+				continue
+			}
 			if wireState != nil {
-				var keep bool
-				ent, keep = applyWirePoolState(ent, wireState, effectiveUnified)
-				if !keep {
-					continue
-				}
 				ent = stripInferredProjectScopesIfUniversalWhere(st, it, ent, &renderCtx)
 			}
 			if emitContract2Meta {
@@ -6010,8 +6010,6 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 			e.Text = clip(standingCand.text, MaxText)
 			if standingCand.who != nil {
 				e.ruleExecutors = slices.Clone(standingCand.who)
-			} else if strings.HasPrefix(standingCand.text, sceneCatalogTag) && len(e.ruleExecutors) == 0 {
-				e.ruleExecutors = []string{"main", "leader"}
 			}
 			e.Categories = nil
 			e.OriginSpace = ""
