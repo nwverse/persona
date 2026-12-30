@@ -3294,7 +3294,9 @@ func ruleExecutorIntersectionEmpty(who *settle.WireWho, allowed []string) bool {
 		return false
 	}
 	return !slices.ContainsFunc(who.Executors, func(role string) bool { return slices.Contains(allowed, role) })
-}func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
+}
+
+func applyRuleExecutorAllowlist(ent Entry) (Entry, bool) {
 	if len(ent.ruleExecutors) == 0 {
 		return ent, true
 	}
