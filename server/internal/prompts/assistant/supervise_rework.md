@@ -1,4 +1,4 @@
-（验收未过，第 {{.Round}} 轮返工，最多 {{.Max}} 轮）
+（督办：验收未过，返工第 {{.Round}}/{{.Max}} 轮）
 {{with .Checks}}逐条验收：
 {{range .}}- {{if .Met}}✅{{else}}❌{{end}} {{.Criterion}}{{with .Evidence}}：{{.}}{{end}}
 {{end}}{{end}}{{with .Note}}
