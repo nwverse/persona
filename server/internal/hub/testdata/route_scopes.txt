@@ -1526,6 +1526,7 @@ todos.write          POST /api/v1/todos/{id}/workspace-naming/preview
 -                    POST {base}/markets/{mid}/keys
 -                    POST {base}/markets/{mid}/refresh
 -                    POST {base}/oauth
+-                    POST {base}/reconnect
 -                    POST {base}/resume
 -                    POST {bus.JoinPath}
 -                    POST {federation.PeerPairPath}

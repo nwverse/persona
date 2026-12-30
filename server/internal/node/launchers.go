@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/hostproc"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -480,7 +481,7 @@ func mergeLaunchersWithAgyEnv(out string) (list []proto.Launcher, codexWords map
 			if dir := w.env["CODEX_HOME"]; filepath.IsAbs(dir) {
 				canonicalQuotaScope = quotaProfileScope(codex.AgentName, filepath.Clean(dir))
 			}
-		} else if !codexCLIExecutable(p) {
+		} else if !codexdiscovery.IsCLIExecutable(p) {
 			roConflict, hasRemote, _, unverified := codexScriptStaticAudit(p, userHome())
 			canonicalReadonlyUnsupported = roConflict || hasRemote || unverified
 		}
@@ -618,7 +619,7 @@ func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]strin
 // --settings file path (when uniquely matched to a discovered wrapper launcher) or from the endpoint, model, and
 // config directory the scan saw in its environment. It returns "" when the launcher is unknown or ambiguous.
 func (n *Node) inferLauncher(id string) string {
-	env, ok := n.sessionEnv(id)
+	env, ok := n.claudeDirsOwner().SessionEnv(id)
 	if !ok {
 		return ""
 	}

@@ -37,7 +37,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 	opts := doctor.Options{
 		Dir: dir, Bin: bin,
 		NodeSock: nodeSock, RuntimeSock: RuntimeSocketPath(), HerdrSock: herdr.SocketPath(),
-		ClaudeConfigDir: claudeDirOf(home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
+		ClaudeConfigDir: nodeclient.ClaudeDir(home), ClaudeVersion: claudeVersion, ClaudeProbe: claudeProbe,
 		Orca:          doctorOrca,
 		SessionRoutes: sessionRoutesCheckFromNode(nodeSock),
 		CodexHooks:    codexHooksCheckFromNode(nodeSock, home),
@@ -50,7 +50,7 @@ func DefaultDoctorOptions() (doctor.Options, error) {
 	withLaunchd(&opts, home)
 	// Under the node's agent (a claude the node started runs the doctor) a reload would stop the doctor too: under
 	// either label, today's or the one a Mac set up before the rename keeps.
-	opts.InsideNode = isNodeLaunchdLabel(os.Getenv("XPC_SERVICE_NAME"))
+	opts.InsideNode = doctor.IsNodeLaunchdLabel(os.Getenv("XPC_SERVICE_NAME"))
 	if runtime.GOOS != "windows" {
 		opts.Preflight = preflightFromNode(opts.NodeSock, home, opts.ClaudeConfigDir)
 	}
@@ -151,7 +151,7 @@ func withLaunchAgent(o *DoctorOptions, ctx context.Context, home, domain, self s
 	launchctl func(context.Context, ...string) (string, error)) {
 	label := pickNodeLaunchdLabel(ctx, home, domain, self, launchctl)
 	o.LaunchdTarget, o.Launchctl = domain+"/"+label, launchctl
-	if isSMAppServiceNodeLabel(label) {
+	if doctor.IsSMAppServiceNodeLabel(label) {
 		o.LaunchAgent = label
 		return
 	}
