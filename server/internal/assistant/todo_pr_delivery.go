@@ -247,10 +247,7 @@ func (s *Service) prEventTarget(ctx context.Context, d prEventDelivery) (Todo, b
 	case prEventKindConflict:
 		return t, p.Conflicts, nil
 	case prEventKindCIFailure:
-		if ev.ActivityKey != "" {
-			return t, p.Checks != "success", nil // checks that run again have not passed; the ledger knows the rest
-		}
-		return t, p.Checks == "failure" && !p.FailureEpisodeAt.After(ev.CheckedAt), nil
+		return t, p.CIMayGoOut(ev.ActivityKey != "", ev.CheckedAt), nil
 	case prEventKindReview:
 		return t, p.Review == "changes_requested", nil
 	}
@@ -446,11 +443,10 @@ func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev 
 // ciStands asks the ledger of a commit whether the CI event id may still go out. known is false without one.
 func (s *Service) ciStands(ctx context.Context, url, head, id string) (stands, known bool) {
 	box, ok := s.todoOutbox()
-	id, at := todoruntime.CutActivityTime(id)
-	if !ok || at.IsZero() { // without a time, an earlier version named it
+	if !ok {
 		return false, false
 	}
-	stands, known, err := box.ActivityStands(ctx, stages.CILedgerKey(url, head, namedClientID), at, todoruntime.ActivityChecks(id))
+	stands, known, err := stages.CIStands(ctx, box, url, head, id, namedClientID)
 	if err != nil {
 		s.logf("PR %s: CI ledger: %v", url, err)
 		return true, true // told once too often rather than not at all

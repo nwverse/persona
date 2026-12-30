@@ -296,7 +296,7 @@ func (s *Service) prEventSignalStillHolds(ctx context.Context, t Todo, g supervi
 			return stands && p.Checks != "success"
 		}
 		_, at := todoruntime.CutActivityTime(g.Key)
-		return p.Checks == "failure" && !at.Before(p.FailureEpisodeAt)
+		return p.CIMayGoOut(false, at)
 	case prEventKindReview:
 		if g.PREventID != "" || parkedPREvent(todobook.TodoParking(t), *p) {
 			return t.PRURL == g.PRURL && s.stages().PR(t.ID) == g.PRURL && !needsUserWakeEligible(t)

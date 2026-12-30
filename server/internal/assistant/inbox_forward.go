@@ -951,7 +951,7 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	}
 	parked := parkedPREvent(held, p)
 	waiting := held != nil && held.AgentWait != nil && held.AgentWait.Outcome == ""
-	eligible := !waiting && !needsUserWakeEligible(t) && s.ciGoesToAgent(ctx, t, p.URL, forward, parked)
+	eligible := !waiting && !needsUserWakeEligible(t) && t.CIGoesToAgent(p.URL, forward, parked, s.prEventsRouteToAgentOn(ctx))
 	file := func(n todoruntime.Notice) (bool, error) {
 		p, err := p.Announced(n)
 		if err != nil {
@@ -974,9 +974,7 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 		latest, err := s.readInboxCI(ctx, todobook.CiPRURL.FindStringSubmatch(link.CanonicalURL)) // only a pass read there asks
 		return latest.HeadOID == p.HeadOID && latest.State == "open" && latest.Checks == "failure", err
 	}
-	return box.RouteActivity(ctx, failure.By(t.ID), owner, forward, confirm, func() (todoruntime.Takeover, error) {
-		return p.EarlierCI(ctx, box, taskapp.NormalizePRURL(p.URL), link.CanonicalURL, namedClientID)
-	}, file, func(n todoruntime.Notice) error {
+	return box.RouteActivity(ctx, failure.By(t.ID), owner, forward, confirm, p.EarlierCI(ctx, box, taskapp.NormalizePRURL(p.URL), link.CanonicalURL, namedClientID), file, func(n todoruntime.Notice) error {
 		if err := s.settleInboxFailure(ctx, p, ""); err != nil {
 			return err
 		}
@@ -995,12 +993,6 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 		}
 		return box.Sent(ctx, prEventDeliveryKey(ev), err)
 	})
-}
-
-// ciGoesToAgent: the PR status hands t's CI failures on url to its Agent, once the task neither waits nor asks.
-func (s *Service) ciGoesToAgent(ctx context.Context, t Todo, url string, forward, parked bool) bool {
-	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
-	return supervised && (forward || parked || s.prEventsRouteToAgentOn(ctx) && taskapp.SamePR(url, t.PRURL))
 }
 
 func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus, current string) error {

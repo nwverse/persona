@@ -263,7 +263,7 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 func (s *Service) ciToldElsewhere(ctx context.Context, t Todo, it *record.InboxItem) bool {
 	ci, asks := s.inboxLinks().CIOf(it), needsUserWakeEligible(t)
 	if p := todobook.PrFacts(t, ci.URL()); p != nil && inboxlink.FilesCI(p.URL) {
-		return ci.ToldElsewhere(p.Own, p.CheckedAt, time.Now(), asks || s.ciGoesToAgent(ctx, t, p.URL, s.inboxTodoForwardOn(ctx), false))
+		return ci.ToldElsewhere(p.Own, p.CheckedAt, time.Now(), asks || t.CIGoesToAgent(p.URL, s.inboxTodoForwardOn(ctx), false, s.prEventsRouteToAgentOn(ctx)))
 	}
 	return ci.Filed() && asks
 }

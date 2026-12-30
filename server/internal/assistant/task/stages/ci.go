@@ -48,10 +48,27 @@ func (p TodoPRStatus) Announced(n runtime.Notice) (TodoPRStatus, error) {
 
 // EarlierCI is what versions without a ledger announced of p's commit. url is the normalized address, page the one their
 // receipts were kept under.
-func (p TodoPRStatus) EarlierCI(ctx context.Context, box runtime.Outbox, url, page string, hash func(string) string) (runtime.Takeover, error) {
-	return box.EarlierActivity(ctx, cmp.Or(url, p.URL), p.HeadOID, p.CIEventID(time.Time{}),
-		func(id string) string { return "inbox.ci_failed." + hash(page+"\n"+p.HeadOID+"\n"+id) },
-		func(key string, first time.Time) string { return CIRow(hash, key, first) })
+func (p TodoPRStatus) EarlierCI(ctx context.Context, box runtime.Outbox, url, page string, hash func(string) string) func() (runtime.Takeover, error) {
+	return func() (runtime.Takeover, error) {
+		return box.EarlierActivity(ctx, cmp.Or(url, p.URL), p.HeadOID, p.CIEventID(time.Time{}),
+			func(id string) string { return "inbox.ci_failed." + hash(page+"\n"+p.HeadOID+"\n"+id) },
+			func(key string, first time.Time) string { return CIRow(hash, key, first) })
+	}
+}
+
+// CIMayGoOut reports whether p lets a CI event seen at at still go out. The ledger knows an event it filed, and checks
+// that run again have not passed.
+func (p TodoPRStatus) CIMayGoOut(filed bool, at time.Time) bool {
+	return filed && p.Checks != "success" || !filed && p.Checks == "failure" && !p.FailureEpisodeAt.After(at)
+}
+
+// CIStands asks the ledger of commit head whether the CI event id may still go out. known is false without one.
+func CIStands(ctx context.Context, box runtime.Outbox, url, head, id string, hash func(string) string) (stands, known bool, err error) {
+	id, at := runtime.CutActivityTime(id)
+	if at.IsZero() { // an earlier version named it
+		return false, false, nil
+	}
+	return box.ActivityStands(ctx, CILedgerKey(url, head, hash), at, runtime.ActivityChecks(id))
 }
 
 // CINews is what the supervisor of a task that waits on its owner is told of a failure. id names the failure, so

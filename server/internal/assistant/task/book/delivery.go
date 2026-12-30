@@ -124,6 +124,13 @@ func PrFacts(t Todo, url string) *stages.TodoPRStatus {
 	return stages.FactsOf(url, t.PRURL, t.PRStatus, t.OtherPRs)
 }
 
+// CIGoesToAgent: the PR status hands t's CI failures on url to its Agent, once the task neither waits nor asks. direct is
+// the setting that hands PR events to the Agent without the Inbox.
+func (t Todo) CIGoesToAgent(url string, forward, parked, direct bool) bool {
+	supervised := t.Supervision != nil || forward && (t.Origin != "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool { return a.ReleasedAt == nil && a.DismissedAt == nil }))
+	return supervised && (forward || parked || direct && taskapp.SamePR(url, t.PRURL))
+}
+
 // ParkWaitsOnPR adapts the full review's park facts to the pure PR-wait rule.
 func ParkWaitsOnPR(r *TaskReview, urls ...string) bool {
 	if r == nil {

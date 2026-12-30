@@ -2529,8 +2529,7 @@ func TestNeedsUserCIFailureKnownOnlyWithoutRecovery(t *testing.T) {
 	}
 }
 
-// One failure of a commit is filed once and told once, however its checks run again, whoever looks and whatever else
-// reports it. A step is what the forge shows: failing checks, "running", "passed", or "push".
+// One failure is filed and told once, whoever looks. A step is what the forge shows: failing checks, "running", "passed", "push".
 func TestCIFailureIsAnnouncedOnce(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -2605,9 +2604,7 @@ func TestCIFailureIsAnnouncedOnce(t *testing.T) {
 						p.Checks, p.FailingCheck = "failure", stages.PrFailingCheck{Name: checks, Digest: checks, Branch: "feature"}
 					}
 					now := p
-					if late == "running" {
-						now.Checks = "pending"
-					}
+					now.Checks = cmp.Or(map[string]string{"running": "pending"}[late], p.Checks)
 					s.deploy.forge = &statusForge{status: now}
 					if checks != "notice" {
 						mustDo(t, s.applyPRStatus(ctx, todoNow(s, id), p))
