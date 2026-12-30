@@ -59,8 +59,10 @@ func TestQualityReworkReminderFromTaskReview(t *testing.T) {
 	if last == "" {
 		t.Fatalf("no send to worker %q: %+v", worker, sends)
 	}
-	if !strings.Contains(last, "单点遗漏还是设计问题") || !strings.Contains(last, "逐条给证据") {
-		t.Fatalf("agent rework template missing root-cause decision:\n%s", last)
+	for _, want := range []string{"单点遗漏还是设计问题", "每条验收标准的证据", "PR 链接、CI 结果、截图", "线上验证的命令和输出"} {
+		if !strings.Contains(last, want) {
+			t.Fatalf("agent rework template missing %q:\n%s", want, last)
+		}
 	}
 }
 
