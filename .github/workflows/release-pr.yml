@@ -314,7 +314,11 @@ jobs:
           assert result['run_attempt'] == sys.argv[4], 'Android test evidence belongs to another workflow attempt'
           assert result['status'] == 'verified' and result['verified'] is True
           assert {lane: value['status'] for lane, value in result['lanes'].items()} == {
-              'lint-build-test-0': 'verified', 'test-1': 'verified'}
+              'lint-build': 'verified',
+              'test-feature-0': 'verified',
+              'test-core-module': 'verified',
+              'test-feature-1-app': 'verified',
+          }
           PY
       - uses: gradle/actions/setup-gradle@v4
         with:
@@ -548,9 +552,11 @@ jobs:
             --source-sha "$GITHUB_SHA" \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT"
-          printf 'PERSONA_IPA_PATH=%s\n' "$stage/Persona.ipa" >> "$GITHUB_ENV"
-          printf 'PERSONA_IPA_METADATA=%s\n' "$stage/ipa-export.json" >> "$GITHUB_ENV"
-          printf 'PERSONA_IPA_READY=1\n' >> "$GITHUB_ENV"
+          {
+            printf 'PERSONA_IPA_PATH=%s\n' "$stage/Persona.ipa"
+            printf 'PERSONA_IPA_METADATA=%s\n' "$stage/ipa-export.json"
+            printf 'PERSONA_IPA_READY=1\n'
+          } >> "$GITHUB_ENV"
       - name: Persist the exported signed IPA before ASC upload
         if: always() && !cancelled() && env.PERSONA_IPA_READY == '1'
         uses: actions/upload-artifact@v4
