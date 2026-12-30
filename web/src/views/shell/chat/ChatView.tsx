@@ -1158,6 +1158,7 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const shownPending = ephemeral ? visitPending : normalPending;
   const draftKey = ephemeral?.draftKey ?? `${mid}/${sid}`;
   const [typingKey, setTypingKey] = useState<string>();
+  if (typingKey && typingKey !== draftKey) setTypingKey(undefined);
   const typing = typingKey === draftKey;
   const setTyping = useCallback((focused: boolean) => setTypingKey(focused ? draftKey : undefined), [draftKey]);
   const holdDraftFocus = typing && !readOnlySession && !sessionClearing && !session?.deleted && !session?.archived && !archivedHere;
@@ -1417,7 +1418,19 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
   const termKept = terminalState === "open" && !accessRevoked;
   const canKeepTerminal = Boolean(inPage && !assistant && !refused && (hasCurrentTerminal || termKept));
   const openFiles = () => session && togglePanel({ kind: "files", mid, sid, cwd: session.cwd });
-  const [view, setView, openView] = useSessionView(mid, sid, canKeepTerminal && !typing);
+  // Once Chat is shown for this visit (e.g. opened without terminal capability or actively typed in), keep Chat active
+  // across passive terminal capability recovery (including Send button mousedown/focus) until the user switches or leaves.
+  const [chatHeldKey, setChatHeldKey] = useState<string>();
+  if (chatHeldKey && chatHeldKey !== draftKey) setChatHeldKey(undefined);
+  const holdChatView = chatHeldKey === draftKey;
+  const [view, setView, openView] = useSessionView(mid, sid, canKeepTerminal && !holdChatView && !typing);
+  useEffect(() => {
+    if (view === "term") {
+      setChatHeldKey((cur) => (cur === draftKey ? undefined : cur));
+    } else if (inPage && !assistant && (typing || (session && !noRow && !hydrating && !canKeepTerminal))) {
+      setChatHeldKey((cur) => (cur === draftKey ? cur : draftKey));
+    }
+  }, [draftKey, view, inPage, assistant, typing, session, noRow, hydrating, canKeepTerminal]);
   const switchable = Boolean(inPage && !assistant && (canKeepTerminal || view === "term"));
   // The terminal connects when first shown and stays connected while the page is on screen (the chat is hidden under it,
   // not gone: coming back is instant). In the background while chat is shown, it lets the pane go.
@@ -6067,12 +6080,14 @@ function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, star
     () => (showFollowUpToggle ? { steer: interject, busy: interjectSaving, onToggle: toggleFollowUpMode } : undefined),
     [showFollowUpToggle, interject, interjectSaving, toggleFollowUpMode],
   );
-  const holdReadOnlyReason = holdDraftFocus && composerDisabled && !offlineLine && !rawReadOnlyTakeover
-    ? rawReadOnlyContinue && session
-      ? `${terminalResume(session) === "available"
-          ? t("chat-readonly-agent.stopped")
-          : sourceSubtitle(session) || session.read_only_reason || t("chat-readonly-agent.reason")}${sessionMachine?.online === false ? ` ${t("chat-readonly-agent.computer_offline")}` : ""}`
-      : sourceSubtitle(session) || session?.read_only_reason || t("chat-chatview.view_only")
+  const holdReadOnlyReason = holdDraftFocus && composerDisabled && !rawReadOnlyTakeover
+    ? offlineLine
+      ? offlineLine
+      : rawReadOnlyContinue && session
+        ? `${terminalResume(session) === "available"
+            ? t("chat-readonly-agent.stopped")
+            : sourceSubtitle(session) || session.read_only_reason || t("chat-readonly-agent.reason")}${sessionMachine?.online === false ? ` ${t("chat-readonly-agent.computer_offline")}` : ""}`
+        : sourceSubtitle(session) || session?.read_only_reason || t("chat-chatview.view_only")
     : undefined;
   const composerPlaceholder = offlineLine || (
     waitsFirst ? t("chat-chatview.codex_first_placeholder") :

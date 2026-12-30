@@ -12,9 +12,26 @@ import { applyCompleteSessions, reset } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { ChatView } from "../shell/chat/ChatView";
 
-vi.hoisted(() => {
+const media = vi.hoisted(() => {
+  const state = { fine: true, compact: false };
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
   globalThis.IntersectionObserver ??= class { observe() {} unobserve() {} disconnect() {} takeRecords() { return []; } } as unknown as typeof IntersectionObserver;
+  window.matchMedia = ((query: string) => ({
+    get matches() {
+      if (state.compact) {
+        return query.includes("max-width: 639px") || query.includes("max-width: 1023px") || query.includes("coarse");
+      }
+      return state.fine && query.includes("fine");
+    },
+    media: query,
+    onchange: null,
+    addEventListener() {},
+    removeEventListener() {},
+    addListener() {},
+    removeListener() {},
+    dispatchEvent: () => false,
+  })) as typeof window.matchMedia;
+  return state;
 });
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 vi.mock("../session/TerminalPanel", () => ({ TerminalPanel: () => <div data-test-terminal><textarea /></div> }));
@@ -131,13 +148,9 @@ beforeEach(async () => {
   await initI18n("en");
   localStorage.clear();
   setAgentDefaultView("chat");
-  // Desktop fine pointer so Enter sends when enabled and must be blocked when read-only.
-  vi.stubGlobal("matchMedia", (query: string) => ({
-    media: query,
-    matches: query.includes("fine"),
-    addEventListener() {},
-    removeEventListener() {},
-  }));
+  // Desktop fine pointer by default so Enter sends when enabled and must be blocked when read-only.
+  media.fine = true;
+  media.compact = false;
   fetcher = vi.fn(async (url: string, options?: RequestInit) => {
     if (url.includes("/items")) {
       return json({ items: [{ id: "m1", seq: 1, role: "assistant", kind: "text", text: "Ready.", ts: at }] });
@@ -435,5 +448,204 @@ describe("ChatView composer focus preservation on transient read-only refreshes 
     expect(textarea()).toBeNull();
     expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("Temporarily read-only.");
     expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain(t("chat-readonly-agent.start_new"));
+  });
+
+  it("keeps mobile full-screen expanded draft mounted across read-only and offline refreshes during IME composition (P1-1)", async () => {
+    const scrollDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollHeight");
+    Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", {
+      configurable: true,
+      get(this: HTMLTextAreaElement) { return this.value.split("\n").length * 24; },
+    });
+    media.fine = false;
+    media.compact = true;
+    try {
+      const base = writableSession({ session_id: "mobile-expanded" });
+      await open(base);
+      const sevenLines = Array.from({ length: 7 }, (_, i) => `Line ${i + 1}`).join("\n");
+      const inlineBox = await focusAndType(sevenLines);
+      await settle();
+
+      const expandBtn = host.querySelector<HTMLButtonElement>('[data-testid="composer-expand"]');
+      expect(expandBtn).not.toBeNull();
+      await act(async () => {
+        expandBtn!.focus();
+        expandBtn!.click();
+      });
+      await settle();
+
+      const expandedDialog = () => document.querySelector<HTMLElement>('[data-testid="composer-expanded"]');
+      const expandedBox = () => expandedDialog()?.querySelector<HTMLTextAreaElement>("textarea") ?? null;
+      const expandedSend = () => expandedDialog()?.querySelector<HTMLButtonElement>('[data-testid="composer-expanded-send"]') ?? null;
+
+      await vi.waitFor(() => expect(expandedBox()).not.toBeNull());
+      const fullBox = expandedBox()!;
+      expect(document.activeElement).toBe(fullBox);
+      await act(async () => {
+        fullBox.setSelectionRange(5, 11);
+        fullBox.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "汉" }));
+      });
+
+      // 1. Transient read-only refresh (send=false) during IME composition must keep full-screen editor alive.
+      const reason = "Temporarily read-only on mobile.";
+      await refreshSession({
+        ...base,
+        status: "offline",
+        state: "offline",
+        capabilities: { read: true, send: false, terminal: false },
+        read_only_reason: reason,
+      });
+      expect(expandedBox()).toBe(fullBox);
+      expect(fullBox.disabled).toBe(false);
+      expect(document.activeElement).toBe(fullBox);
+      expect(fullBox.selectionStart).toBe(5);
+      expect(fullBox.selectionEnd).toBe(11);
+      expect(expandedDialog()?.textContent).toContain(reason);
+      expect(expandedSend()?.disabled).toBe(true);
+
+      // Mod+Enter and send button click must be blocked while read-only.
+      await act(async () => { expandedSend()!.click(); });
+      const modEnter = await pressKey(fullBox, { key: "Enter", keyCode: 13, ctrlKey: true });
+      expect(modEnter.defaultPrevented).toBe(false); // IME still active
+      await act(async () => {
+        fullBox.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "汉字" }));
+      });
+      const realNow = performance.now();
+      vi.spyOn(performance, "now").mockReturnValue(realNow + 500);
+      const blockedMod = await pressKey(fullBox, { key: "Enter", keyCode: 13, metaKey: true });
+      expect(blockedMod.defaultPrevented).toBe(true);
+      expect(sendCalls()).toHaveLength(0);
+
+      // 2. Offline refresh while full-screen editor is still open & composing also keeps it mounted.
+      await act(async () => {
+        fullBox.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true, data: "测" }));
+        applyCompleteSessions([base], [], { machines: [{ ...machine, online: true }] });
+        root.render(<ChatView mid={base.machine_id} sid={base.session_id} inPage offline="Hub offline" />);
+      });
+      await settle();
+      expect(expandedBox()).toBe(fullBox);
+      expect(document.activeElement).toBe(fullBox);
+      expect(expandedDialog()?.textContent).toContain("Hub offline");
+      expect(expandedSend()?.disabled).toBe(true);
+      expect(sendCalls()).toHaveLength(0);
+
+      // 3. Recovery restores sendability in the same full-screen textarea without auto-sending.
+      await act(async () => {
+        fullBox.dispatchEvent(new CompositionEvent("compositionend", { bubbles: true, data: "测试" }));
+        root.render(<ChatView mid={base.machine_id} sid={base.session_id} inPage />);
+      });
+      await settle();
+      expect(expandedBox()).toBe(fullBox);
+      expect(document.activeElement).toBe(fullBox);
+      expect(expandedSend()?.disabled).toBe(false);
+      expect(sendCalls()).toHaveLength(0);
+      expect(inlineBox).not.toBeNull();
+    } finally {
+      vi.restoreAllMocks();
+      if (scrollDesc) Object.defineProperty(HTMLTextAreaElement.prototype, "scrollHeight", scrollDesc);
+      else delete (HTMLTextAreaElement.prototype as { scrollHeight?: number }).scrollHeight;
+    }
+  });
+
+  it("keeps chat view active after terminal recovers when moving focus to Send button and sending (P1-2)", async () => {
+    act(() => setAgentDefaultView("term"));
+    const noTerm = writableSession({
+      session_id: "s-term-send-btn",
+      capabilities: { read: true, send: true, terminal: false },
+    });
+    await open(noTerm);
+    const box = await focusAndType("Send after terminal recovers");
+
+    // Terminal becomes available mid-visit: stay on Chat.
+    await refreshSession({ ...noTerm, capabilities: { read: true, send: true, terminal: true } });
+    expect(textarea()).toBe(box);
+    expect(box.closest("[inert]")).toBeNull();
+
+    // Moving focus from textarea to Send button (mousedown + blur + focus + click) must NOT flip to Terminal.
+    const btn = sendButton()!;
+    expect(btn).not.toBeNull();
+    await act(async () => {
+      btn.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      box.blur();
+      btn.focus();
+    });
+    await settle();
+    expect(box.closest("[inert]")).toBeNull();
+    expect(host.querySelector("[data-test-terminal]")?.closest("[inert]")).not.toBeNull();
+
+    await act(async () => { btn.click(); });
+    await settle();
+    expect(sendCalls()).toHaveLength(1);
+    expect(box.closest("[inert]")).toBeNull();
+
+    // Explicit header Terminal switch still works on demand.
+    const termBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("lib-terminals.terminal")}"]`);
+    expect(termBtn).not.toBeNull();
+    await act(async () => { termBtn!.click(); });
+    await settle();
+    expect(box.closest("[inert]")).not.toBeNull();
+    expect(host.querySelector("[data-test-terminal]")?.closest("[inert]")).toBeNull();
+  });
+
+  it("invalidates focus-hold across unkeyed ChatView round-trip A (holding) -> B (read-only) -> A (read-only) (P2-1)", async () => {
+    const sessionA = writableSession({ session_id: "chat-a" });
+    const sessionAReadOnly: Session = {
+      ...sessionA,
+      status: "offline",
+      state: "offline",
+      capabilities: { read: true, send: false, terminal: false },
+      read_only_reason: "Chat A became read-only.",
+    };
+    const sessionBReadOnly: Session = writableSession({
+      session_id: "chat-b",
+      status: "offline",
+      state: "offline",
+      capabilities: { read: true, send: false, terminal: false },
+      read_only_reason: "Chat B is read-only.",
+    });
+
+    await open(sessionA);
+    const boxA = await focusAndType("Draft in A");
+    await act(async () => {
+      applyCompleteSessions([sessionAReadOnly, sessionBReadOnly], [], { machines: [machine] });
+    });
+    await settle();
+    expect(textarea()).toBe(boxA);
+
+    // Switch unkeyed ChatView to read-only B (unmounts composer without blur).
+    await act(async () => {
+      root.render(<ChatView mid={machine.id} sid={sessionBReadOnly.session_id} inPage />);
+    });
+    await settle();
+    expect(textarea()).toBeNull();
+    expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("Chat B is read-only.");
+
+    // Switch back to read-only A: stale typingKey must NOT resurrect the editable composer.
+    await act(async () => {
+      root.render(<ChatView mid={machine.id} sid={sessionAReadOnly.session_id} inPage />);
+    });
+    await settle();
+    expect(textarea()).toBeNull();
+    expect(host.querySelector("[data-readonly-agent-line]")?.textContent).toContain("Chat A became read-only.");
+  });
+
+  it("shows offlineLine visibly in composer footer even when a non-empty draft hides the placeholder (P2-2)", async () => {
+    const base = writableSession({ session_id: "offline-draft" });
+    await open(base);
+    const box = await focusAndType("Non-empty draft hides placeholder", [0, 9]);
+
+    await act(async () => {
+      root.render(<ChatView mid={base.machine_id} sid={base.session_id} inPage offline="Computer offline" />);
+    });
+    await settle();
+
+    expect(textarea()).toBe(box);
+    expect(box.disabled).toBe(false);
+    expect(document.activeElement).toBe(box);
+    expect(box.selectionStart).toBe(0);
+    expect(box.selectionEnd).toBe(9);
+    expect(box.value).toBe("Non-empty draft hides placeholder");
+    // Visible text in the composer area (not merely the hidden placeholder attribute) shows offlineLine.
+    expect(host.textContent).toContain("Computer offline");
+    await assertAllSendPathsBlocked(box);
   });
 });
