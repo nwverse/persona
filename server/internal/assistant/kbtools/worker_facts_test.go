@@ -171,7 +171,7 @@ func TestWorkerSearchTimeout(t *testing.T) {
 	start := time.Now()
 	rows, status, _ := search(t.Context(), "warehouse delivery")
 	t.Logf("elapsed %s", time.Since(start))
-	if len(rows) != 0 || status != "unavailable" || time.Since(start) > 1600*time.Millisecond {
+	if len(rows) != 0 || status != "unavailable" || time.Since(start) > memoryapp.SearchTimeout+100*time.Millisecond {
 		t.Fatal(status)
 	}
 }

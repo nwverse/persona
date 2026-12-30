@@ -48,7 +48,8 @@ func TestWorkerSharedSearchBudget(t *testing.T) {
 		{"slow shared search", true, 1600 * time.Millisecond, "ok", 1600 * time.Millisecond, 3 * time.Second},
 		{"shared search near the limit", true, 2900 * time.Millisecond, "ok", 2900 * time.Millisecond, 3 * time.Second},
 		{"shared search over the limit", true, 5 * time.Second, "unavailable", 3 * time.Second, 3 * time.Second},
-		{"switch off keeps 1.5 s", false, 1600 * time.Millisecond, "unavailable", 1500 * time.Millisecond, 0},
+		{"single project near the limit", false, 2500 * time.Millisecond, "ok", 2500 * time.Millisecond, 0},
+		{"single project over the limit", false, 3 * time.Second, "unavailable", 2700 * time.Millisecond, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -61,13 +62,20 @@ func TestWorkerSharedSearchBudget(t *testing.T) {
 				if elapsed := time.Since(start); status != tc.status || elapsed != tc.elapsed || bounds.EngineTimeout != tc.call {
 					t.Fatalf("status=%q elapsed=%s engine=%s", status, elapsed, bounds.EngineTimeout)
 				}
-				if (status == "ok") != (len(rows) == 2) {
+				want := 0
+				if tc.status == "ok" {
+					want = 1
+					if tc.cross {
+						want = 2
+					}
+				}
+				if len(rows) != want {
 					t.Fatal(rows)
 				}
 				// Task openings keep their own budget.
 				start = time.Now()
 				c.HandoffFacts(t.Context(), "browser gate", "atlas", "en", func(context.Context) bool { return true })
-				if elapsed := time.Since(start); elapsed > 2*time.Second || bounds.EngineTimeout != 0 {
+				if elapsed := time.Since(start); elapsed > 2700*time.Millisecond || bounds.EngineTimeout != 0 {
 					t.Fatalf("handoff elapsed=%s engine=%s", elapsed, bounds.EngineTimeout)
 				}
 			})
