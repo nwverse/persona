@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/toolschema"
 )
 
 func listRequest() request {
@@ -40,16 +41,21 @@ func TestToolsCallWholeJSONPage(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, want string
 		folded, upstream  bool
+		errorKind         string
 	}{
-		{"unchanged", small, small, false, false},
-		{"compacted", padding + small, compact, true, false},
-		{"oversized", padding + large, "", false, false},
-		{"folded oversized", padding + large, "", true, false},
-		{"upstream error", "Source unavailable", "Source unavailable", false, true},
-		{"folded upstream error", "Source unavailable", "Source unavailable", true, true},
+		{"unchanged", small, small, false, false, ""},
+		{"compacted", padding + small, compact, true, false, ""},
+		{"oversized", padding + large, "", false, false, ""},
+		{"folded oversized", padding + large, "", true, false, ""},
+		{"upstream error", "Source unavailable", "Source unavailable", false, true, "unavailable"},
+		{"folded upstream error", "Source unavailable", "Source unavailable", true, true, "unavailable"},
+		{"folded argument error", "Invalid limit", "Invalid limit\nparams: limit", true, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reply := proto.TextResult(note, tc.upstream)
+			if tc.errorKind != "" {
+				reply = proto.ErrorResult(tc.errorKind, note, 0)
+			}
 			reply.Content = append(reply.Content, proto.Content{Type: "text", Text: tc.input})
 			body, err := json.Marshal(reply)
 			if err != nil {
@@ -80,12 +86,45 @@ func TestToolsCallWholeJSONPage(t *testing.T) {
 				}
 				return
 			}
-			sizes := fmt.Sprintf("original %d bytes, compacted %d bytes, maximum 768 bytes", len(tc.input), len(large))
+			sizes := fmt.Sprintf("original %d bytes, compacted %d bytes, maximum 768 bytes", len(note)+len(tc.input), len(note)+len(large))
 			if envelope["isError"] != true || !strings.Contains(got, sizes) || !strings.Contains(got, "smaller limit") ||
 				strings.ContainsAny(got, "{}") || strings.Contains(got, "next-page") || strings.Contains(got, "params:") {
 				t.Fatalf("expected a retryable page error, got %.240q", got)
 			}
 		})
+	}
+}
+
+func TestWholeJSONPageRefreshesOutdatedSchema(t *testing.T) {
+	const tool = "repositories_list"
+	old := json.RawMessage(`{"type":"object"}`)
+	fresh := json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`)
+	list := foldReplyBody(t, "current", false, []proto.Tool{{Name: tool, InputSchema: fresh}})
+	body, err := json.Marshal(proto.ErrorResult(toolschema.Outdated, "Refresh the declaration.", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := installFoldRecorder(t, list, body)
+	staged := schemaViews{}
+	ctx := context.WithValue(t.Context(), stagedSchemasKey{}, staged)
+	req := foldCallRequest(t, tool, map[string]any{})
+	req.seen = schemaViews{tool: {hash: toolschema.Fingerprint(old)}}
+	result, rpcErr := handle(ctx, "test", req)
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	envelope := result.(map[string]any)
+	blocks := envelope["content"].([]map[string]any)
+	if envelope["isError"] != true || len(blocks) != 2 || blocks[0]["text"] != "Refresh the declaration." {
+		t.Fatalf("missing schema recovery response: %v", envelope)
+	}
+	raw, ok := strings.CutPrefix(blocks[1]["text"].(string), "Current inputSchema for "+tool+": ")
+	want := toolschema.Fingerprint(fresh)
+	if !ok || want == "" || toolschema.Fingerprint(json.RawMessage(raw)) != want || staged[tool].hash != want {
+		t.Fatalf("fresh schema and staged fingerprint disagree: %q, %v", raw, staged)
+	}
+	if calls := rec.callRequests(); len(calls) != 1 || calls[0]["client_schema_hash"] != toolschema.Fingerprint(old) {
+		t.Fatalf("expected one call using the original fingerprint: %v", calls)
 	}
 }
 
