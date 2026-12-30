@@ -7,14 +7,14 @@ import { NARROW, useMedia } from "./viewport";
 
 export const extensionConversationPlacement = {
   id: "core/navigation.extension-conversation" satisfies WebUIPlacementEntryID,
-  defaults: { regular: "hidden", compact: "hidden" } satisfies Record<UIPlacementFormFactor, UIPlacementVisibility>,
+  defaults: { regular: "pinned", compact: "pinned" } satisfies Record<UIPlacementFormFactor, UIPlacementVisibility>,
 } as const;
 
 const key = "persona.labs.extension_conversation";
 const listeners = new Set<() => void>();
 
 export function discussionEnabled() {
-  try { return localStorage.getItem(key) === "1"; } catch { return false; }
+  try { return localStorage.getItem(key) !== "0"; } catch { return true; }
 }
 
 export function subscribeDiscussion(listener: () => void) {
@@ -22,11 +22,11 @@ export function subscribeDiscussion(listener: () => void) {
 }
 
 export function setDiscussionEnabled(enabled: boolean) {
-  return storePreference(key, enabled ? "1" : null, listeners);
+  return storePreference(key, enabled ? null : "0", listeners);
 }
 
 export function useDiscussionPlacement() {
-  const enabled = useSyncExternalStore(subscribeDiscussion, discussionEnabled, () => false);
+  const enabled = useSyncExternalStore(subscribeDiscussion, discussionEnabled, () => true);
   const scope = useMedia(NARROW) ? "compact" : "regular";
-  return enabled ? "pinned" : extensionConversationPlacement.defaults[scope];
+  return enabled ? extensionConversationPlacement.defaults[scope] : "hidden";
 }

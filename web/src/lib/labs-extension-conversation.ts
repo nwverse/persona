@@ -11,7 +11,7 @@ function discussionDocument(): ConfigurationDocument {
     schema_version: CONFIGURATION_VERSION, id: "extension-conversation", revision: String(enabled),
     title: t("sidepanel.ext_lab_title"),
     groups: [{ id: "discussion", title: t("settings-labs.trial"), fields: [{
-      id: field, kind: "toggle", default: false,
+      id: field, kind: "toggle", default: true,
       title: t("sidepanel.ext_lab_toggle"), description: t("sidepanel.ext_lab_hint"),
       details: [
         { title: t("settings-labs.scope"), description: t("settings-labs.scope_browser") },
@@ -29,7 +29,7 @@ export const extensionConversationSource: ConfigurationSource = {
   async update(update) {
     const refused = checkUpdate(discussionDocument(), update);
     if (refused) throw refused;
-    const enabled = !update.reset?.includes(field) && update.changes?.[field] === true;
+    const enabled = update.reset?.includes(field) ? true : update.changes?.[field] === true;
     if (!setDiscussionEnabled(enabled)) throw new ConfigurationError("storage_failed", t("settings-labs.save_failed"));
     return discussionDocument();
   },

@@ -2,7 +2,8 @@
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
-import { extensionConversationPlacement, setDiscussionEnabled } from "../../lib/extension-conversation-placement";
+import { parseDocument, type ConfigurationUpdate } from "../../lib/configuration/contract";
+import { discussionEnabled, extensionConversationPlacement, setDiscussionEnabled } from "../../lib/extension-conversation-placement";
 import { extensionConversationSource } from "../../lib/labs-extension-conversation";
 import { resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
 import { knownPlace, refreshExtensionPlaces } from "../../lib/extension-slots";
@@ -30,16 +31,33 @@ vi.mock("../../lib/store", async (original) => ({
 }));
 
 const place = { id: "library", placement: "nav_page", extension: "example", title: "Library" };
+const field = "extension_conversation";
+const storageKey = "persona.labs.extension_conversation";
 const features = getState().features;
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 
 afterEach(() => {
   act(() => closePanel());
   getState().features = features;
-  setDiscussionEnabled(false);
   resetManagerChoice();
   vi.unstubAllGlobals();
+  localStorage.removeItem(storageKey);
 });
+
+it.each([[null, true], ["1", true], ["0", false], ["unexpected", true]])("reads a stored discussion preference of %s as %s", (value, enabled) => {
+  if (value !== null) localStorage.setItem(storageKey, value);
+  expect(discussionEnabled()).toBe(enabled);
+});
+
+it("defaults to visible when storage is unavailable", () => {
+  vi.stubGlobal("localStorage", undefined);
+  expect(discussionEnabled()).toBe(true);
+});
+
+async function updateDiscussion(update: Pick<ConfigurationUpdate, "changes" | "reset">) {
+  const { doc: { id, revision, schema_version } } = parseDocument(await extensionConversationSource.read());
+  return parseDocument(await extensionConversationSource.update({ id, revision, schema_version, ...update })).doc;
+}
 
 function Host({ narrow }: { narrow: boolean }) {
   useSidePanelHost();
@@ -49,10 +67,14 @@ function Host({ narrow }: { narrow: boolean }) {
   </>;
 }
 
-it("opts in from Labs, keeps the page across split and modal layouts, and releases the selection on opt-out", async () => {
+it("shows Discuss by default, opens on demand, and supports Labs opt-out, reset, and re-enable", async () => {
   expect(extensionConversationPlacement).toEqual({
-    id: "core/navigation.extension-conversation", defaults: { compact: "hidden", regular: "hidden" },
+    id: "core/navigation.extension-conversation", defaults: { compact: "pinned", regular: "pinned" },
   });
+  expect(localStorage.getItem(storageKey)).toBeNull();
+  const { doc: settings } = parseDocument(await extensionConversationSource.read());
+  expect(settings.groups[0]?.fields[0]).toMatchObject({ id: field, default: true });
+  expect(settings.values[field]).toBe(true);
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -71,10 +93,11 @@ it("opts in from Labs, keeps the page across split and modal layouts, and releas
     if (action) return Response.json({ conversation: intent });
     draws.push(context.conversation_presentations);
     return Response.json({ view: { sections: [{ items: [
-      { type: "button", title: "Discuss", action: { id: "discuss" } },
+      { type: "row", title: "Library dashboard" },
+      ...(context.conversation_presentations?.includes("panel") ? [{ type: "button", title: "Discuss", action: { id: "discuss" } }] : []),
     ] }] } });
   });
-  const discuss = () => [...host.querySelectorAll<HTMLButtonElement>("main button")].find((b) => b.textContent === "Discuss")!;
+  const discuss = () => [...host.querySelectorAll<HTMLButtonElement>("main button")].find((b) => b.textContent === "Discuss");
   const header = () => host.querySelector<HTMLButtonElement>("main header button[aria-pressed]");
   getState().features = ["extension_ui_slots", "extension_ui_conversation_v1"];
   history.replaceState({}, "", "/extension/example/library");
@@ -82,20 +105,13 @@ it("opts in from Labs, keeps the page across split and modal layouts, and releas
   try {
     await act(async () => { root.render(<Host narrow={false} />); });
     await act(async () => { await vi.dynamicImportSettled(); });
-    expect(draws.at(-1)).toBeUndefined();
-    await act(async () => discuss().click());
+    expect(draws.at(-1)).toEqual(["panel"]);
+    expect(discuss()).toBeDefined();
+    expect(resolved).toEqual([]);
     expect(getPanel()).toBeNull();
     expect(header()).toBeNull();
-    await act(async () => {
-      await extensionConversationSource.update({
-        id: "extension-conversation", revision: "false", schema_version: 1, changes: { extension_conversation: true },
-      });
-    });
-    await act(async () => { await vi.dynamicImportSettled(); });
-    expect(discuss()).toBeDefined();
-    expect(draws.at(-1)).toEqual(["panel"]);
-    expect(header()).toBeNull();
-    await act(async () => discuss().click());
+    expect(host.querySelector('[role="separator"],[role="dialog"]')).toBeNull();
+    await act(async () => discuss()!.click());
     await act(async () => { await vi.dynamicImportSettled(); });
     expect(resolved).toEqual([{ intent }]);
     expect(header()?.getAttribute("aria-pressed")).toBe("true");
@@ -110,12 +126,35 @@ it("opts in from Labs, keeps the page across split and modal layouts, and releas
     await act(async () => header()!.click());
     expect(getPanel()).toBeNull();
     expect(header()).toBeNull();
-    await act(async () => discuss().click());
+    await act(async () => discuss()!.click());
     expect(resolved).toEqual([{ intent }, { intent }]);
-    await act(async () => { setDiscussionEnabled(false); });
+    const panel = getPanel();
+    if (panel?.kind !== "extension-conversation") throw new Error("Expected a discussion panel");
+    await act(async () => {
+      expect((await updateDiscussion({ changes: { [field]: false } })).values[field]).toBe(false);
+    });
+    expect(localStorage.getItem(storageKey)).toBe("0");
+    expect(panel.conversation.signal.aborted).toBe(true);
     expect(getPanel()).toBeNull();
     expect(header()).toBeNull();
+    expect(host.querySelector("[data-extension-conversation-panel]")).toBeNull();
+    expect(discuss()).toBeUndefined();
     expect(draws.at(-1)).toBeUndefined();
+    expect(host.textContent).toContain("Library dashboard");
+
+    await act(async () => {
+      expect((await updateDiscussion({ reset: [field] })).values[field]).toBe(true);
+    });
+    expect(discuss()).toBeDefined();
+    expect(getPanel()).toBeNull();
+    await act(async () => { await updateDiscussion({ changes: { [field]: false } }); });
+    expect(discuss()).toBeUndefined();
+    await act(async () => {
+      expect((await updateDiscussion({ changes: { [field]: true } })).values[field]).toBe(true);
+    });
+    expect(discuss()).toBeDefined();
+    expect(getPanel()).toBeNull();
+    expect(resolved).toEqual([{ intent }, { intent }]);
   } finally {
     act(() => root.unmount());
     host.remove();

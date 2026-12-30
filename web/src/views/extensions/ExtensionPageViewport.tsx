@@ -8,6 +8,7 @@ import { PAGES_INDEX, PAGES_UI } from "../../lib/extension-ui-slots";
 import { useChosenManager, useKnownDefault } from "../../lib/manager-choice";
 import { closePanel, isExtensionPanel, usePanel } from "../../lib/panel";
 import { navigate, routeAt, stripExtensionState } from "../../lib/router";
+import { useStore } from "../../lib/store";
 import { cx } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
 import { type ExtensionUI, nameBesideTitle, pageRoute } from "./ExtensionSlots";
@@ -59,7 +60,8 @@ function useExtensionPage({ extension, ui, state: routeState }: PageTarget) {
   const pages = extension === PAGES_UI;
   const owned = pages && ui !== PAGES_INDEX;
   const isNavPage = place?.placement === "nav_page" || (pages && ui === PAGES_INDEX) || navPages.some((p) => p.extension === extension && p.id === ui);
-  const discussion = !extension.startsWith("-") && discussionPlacement === "pinned";
+  const discussionSupported = useStore((s) => s.features.includes("extension_ui_conversation_v1"));
+  const discussion = discussionSupported && !extension.startsWith("-") && discussionPlacement === "pinned";
   const conversationBindingReady = discussion && isNavPage;
   const fallbackUi = place?.fallback_ui && place.fallback_ui !== ui ? place.fallback_ui : undefined;
   const parentUi = fallbackUi ?? navPages.find((p) => p.extension === extension && p.id !== ui)?.id;
