@@ -57,13 +57,66 @@ func TestConversationOfficialSourceContract(t *testing.T) {
 	if err != nil || len(entries) != 2 || entries[0].SourceRef != "conversation:root" || entries[0].Project != "atlas" || entries[0].UpdatedAt != "2020-01-02T10:00:00Z" || !entries[1].Observation || len(entries[1].SourceRefs) != 1 {
 		t.Fatalf("source projection: %v %v", entries, err)
 	}
-	in.Worker = "other"
+	in.Worker = []string{"other"}
 	if entries, err = run(t.Context(), in); err != nil || len(entries) != 0 {
 		t.Fatal("worker received another project")
 	}
-	in.Worker = "atlas"
+	in.Worker = []string{"atlas"}
 	in.Forget = []string{"root"}
 	if entries, err = run(t.Context(), in); err != nil || len(entries) != 0 {
 		t.Fatal("revoked document delivered")
+	}
+}
+
+func TestConversationSharedProjects(t *testing.T) {
+	script := os.Getenv("CONVERSATION_SCRIPT")
+	if script == "" {
+		script = "assets/conversations/run.mjs"
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(script), "node_modules", "@vectorize-io", "hindsight-client")); err != nil {
+		t.Skip("install optional conversation dependencies first")
+	}
+	projects := []string{"atlas", "reef"}
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			w.WriteHeader(404)
+			return
+		}
+		var body struct {
+			Tags  []string
+			Match string `json:"tags_match"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body.Tags) != 2 || body.Tags[0] != "project:atlas" || body.Tags[1] != "project:reef" || body.Match != "any_strict" {
+			t.Error("wrong project tags")
+		}
+		var hits []any
+		for id, project := range map[string]string{"alpha": "atlas", "beta": "reef", "main": "", "private": "other"} {
+			hits = append(hits, map[string]any{"id": id, "document_id": "conversation:" + id, "chunk_id": "chunk", "type": "world", "text": "fact", "metadata": map[string]string{"project": project, "conversation": id}})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"results": hits, "chunks": map[string]any{"chunk": map[string]string{"text": `{"role":"user","timestamp":"2020-01-02T10:00:00Z"}`}}})
+	}))
+	defer s.Close()
+	c := &conversations{input: conversationInput{Endpoint: s.URL, Bank: "example", Projects: projects}, run: nodeRunner(script)}
+	p := entriesV2Params("", nil, "query")
+	p.Scope, p.Visibility, p.CallerScene, p.AllSharedProjects = "worker", "shared", "work_space", true
+	ch := c.lookup(t.Context(), p)
+	if ch == nil {
+		t.Fatal("shared project lookup skipped")
+	}
+	got := <-ch
+	want := map[string]string{"atlas": "conversation:alpha", "reef": "conversation:beta"}
+	if len(got) != 2 {
+		t.Fatalf("got %d shared entries", len(got))
+	}
+	for _, e := range got {
+		if e.Visibility != "shared" || e.SourceRef == "" || e.SourceRef != want[e.Project] || e.Where == nil || e.Where.Mode != "limited" || len(e.Where.Places) != 1 || e.Where.Places[0].Kind != "project" || string(e.Where.Places[0].ID) != e.Project {
+			t.Fatal("invalid shared source or location")
+		}
+		delete(want, e.Project)
+	}
+	c.input.Projects = nil
+	if c.lookup(t.Context(), p) != nil {
+		t.Fatal("empty grant")
 	}
 }

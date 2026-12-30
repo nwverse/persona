@@ -35,7 +35,7 @@ type conversationInput struct {
 	Forget   []string          `json:"forget"`
 	Rows     []conversationRow `json:"rows"`
 	Query    string            `json:"query"`
-	Worker   string            `json:"worker"`
+	Worker   []string          `json:"worker"`
 }
 
 type conversations struct {
@@ -60,6 +60,8 @@ func startConversations(ctx context.Context, c config, dir string, h conversatio
 		IDs: c.ConversationIDs, Projects: c.Projects, Forget: c.Forget,
 	}}
 	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
 		var seen map[string]wire.AssistantConversation
 		for ctx.Err() == nil {
 			rows, err := bridge.sync(ctx, h, seen)
@@ -71,7 +73,7 @@ func startConversations(ctx context.Context, c config, dir string, h conversatio
 			select {
 			case <-ctx.Done():
 				return
-			case <-time.After(time.Minute):
+			case <-ticker.C:
 			}
 		}
 	}()
@@ -106,10 +108,11 @@ func nodeRunner(script string) func(context.Context, conversationInput) ([]label
 
 func (c *conversations) inventory(ctx context.Context, h conversationHub) (map[string]wire.AssistantConversation, error) {
 	rows := map[string]wire.AssistantConversation{}
-	p := wire.AssistantConversationsParams{IncludeArchived: true}
+	p := wire.AssistantConversationsParams{Since: "1970-01-01T00:00:00Z", IncludeArchived: true, Limit: 200}
 	for {
 		page, err := h.AssistantConversations(ctx, p)
 		if err != nil {
+			println("Conversation list failed at offset", p.Offset)
 			return nil, err
 		}
 		for _, r := range page.Items {
@@ -147,6 +150,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 		for {
 			page, err := h.AssistantMessages(ctx, p)
 			if err != nil {
+				println("Conversation page failed after", len(row.Messages), "messages")
 				return nil, err
 			}
 			for _, m := range page.Messages {
@@ -185,14 +189,20 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 
 // The original source owns its entire page and cursor. Only use spare room on page one.
 func (c *conversations) lookup(ctx context.Context, p entriesEnvelope) <-chan []labeledEntry {
-	if c == nil || p.ContractVersion != 2 || p.After != "" || p.AllSharedProjects || p.Topic != "" || p.Query == "" {
+	if c == nil || p.ContractVersion != 2 || p.After != "" || p.Topic != "" || p.Query == "" {
 		return nil
 	}
 	in := c.input
 	in.Query = p.Query
 	switch {
-	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space") && p.Project != "" && slices.Contains(in.Projects, p.Project):
-		in.Worker = p.Project
+	case p.Scope == "worker" && p.Visibility == "shared" && (p.CallerScene == "dev_agent_handoff" || p.CallerScene == "work_space"):
+		if p.AllSharedProjects && validSharedRequest(p) && len(in.Projects) > 0 {
+			in.Worker = in.Projects
+		} else if !p.AllSharedProjects && p.Project != "" && slices.Contains(in.Projects, p.Project) {
+			in.Worker = []string{p.Project}
+		} else {
+			return nil
+		}
 	case p.Scope == "owner" && p.Visibility == "private" && (p.CallerScene == "owner_main" || p.CallerScene == "owner_leader" && p.Project != "" && slices.Contains(in.Projects, p.Project)):
 	default:
 		return nil

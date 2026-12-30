@@ -61,7 +61,7 @@ async function recall() {
   const result = await client.recall(bank, query, {
     types: ['world','experience','observation'], budget: 'mid', maxTokens: 4096,
     queryTimestamp: new Date().toISOString(), includeChunks: true, includeSourceFacts: true,
-    ...(worker && {tags: [tag(worker)], tagsMatch: 'any_strict'}),
+    ...(worker && {tags: worker.map(tag), tagsMatch: 'any_strict'}),
   })
   const entries = []
   for (const hit of result.results.slice(0,10)) {
@@ -69,7 +69,7 @@ async function recall() {
     const sources = observation ? hit.source_fact_ids?.map(id => result.source_facts?.[id]) : [hit]
     if (!sources?.length || (observation && result.source_facts_truncated)) continue
     const project = sources[0]?.metadata?.project
-    if (project === undefined || (project && !projects.includes(project)) || (worker && worker !== project)) continue
+    if (project === undefined || (project && !projects.includes(project)) || (worker && (!project || !worker.includes(project)))) continue
     const refs = []
     let at
     for (const source of sources) {

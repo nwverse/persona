@@ -18,6 +18,9 @@ type conversationFixture struct {
 }
 
 func (h conversationFixture) AssistantConversations(_ context.Context, p wire.AssistantConversationsParams) (wire.AssistantConversationsResult, error) {
+	if p.Since != "1970-01-01T00:00:00Z" {
+		return wire.AssistantConversationsResult{}, errors.New("missing history start")
+	}
 	if !p.IncludeArchived {
 		return wire.AssistantConversationsResult{}, errors.New("archives excluded")
 	}
