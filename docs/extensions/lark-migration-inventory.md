@@ -62,6 +62,7 @@ Paths are relative to `server/internal/modules/lark`. The prefixes `all/` and `e
 | B-L03 | Incremental sync | extensions/lark/syncstore/syncstore.go, extensions/lark/syncstore/accounts.go, extensions/lark/syncstore/copy.go | The extension's cursors, index, outbox, accounts and run states in the host's structured records. A run is stored whole or not at all, whatever its size. |
 | B-L03 | Incremental sync | larksync/reader.go, larksync/service_run.go | Give a run the hub's tables, token and error kinds. One run per account and bot binding across manual, scheduled and IM work. Preserve refresh lock, health and schedule. |
 | B-L03 | Incremental sync | extensions/lark/syncread/syncreadtest/syncreadtest.go | The made-up platform the tests of both sides read from. |
+| B-L04 | Content and search | extensions/lark/syncread/sites.go | Restrict document reads to the configured sites for each binding. |
 | B-L04 | Content and search | extensions/lark/syncread/drive.go, extensions/lark/syncread/content.go, extensions/lark/syncread/search_docs.go, extensions/lark/syncread/search_messages.go, extensions/lark/syncread/members.go | Drive, Wiki, document, minutes and message search windows, linked content and member names follow the binding's current scope. |
 | B-L04 | Content and search | extmgr/lark_docs.go | Preserve the read-only document route, selected CLI profile, links and response projection. |
 | B-L05 | Sync bindings | larksync/service.go, larksync/service_store.go, larksync/service_auth.go, larksync/service_connector.go, larksync/service_register.go, larksync/service_routes.go, extmgr/larksync_host.go | One service per manager owns settings, registration, sealed pending grants, routes, index and archive publication. Drain before reusing checkpoints. Start nothing while the extension has the sync. |
@@ -371,7 +372,7 @@ the node's confirmation path for suspected outbound writes.
 | A-L07 | extensions/lark/syncalgo/linked_queue.go | NewLinkRules, LinkRules.CanonicalEntries, LinkRules.Entries, LinkRules.CompactEntries, LinkRules.Signals, LinkRules.CompactSignals | Preserve discovery order and legacy signal defaults. |
 | A-L07 | extensions/lark/syncalgo/linked_queue.go | LinkRules.Upsert, LinkRules.ResolveWiki, CollectAndTrimPendingLinks, ReadyLinks | Match aliases, cap the queue and order due links. |
 | A-L07 | extensions/lark/syncalgo/markdown.go | DocxBlock.UnmarshalJSON, mdWriter.String, RenderDocx, MarkdownTable, RecordsTable, Bound | Decode rich blocks and render bounded Markdown. |
-| A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
+| A-L07 | extensions/lark/syncalgo/urls.go | TokenFromURL, DocLinkFromURL, SiteLink, TrimLinkURL, MessageFingerprint | Recognize cloud links and match messages across readers. |
 | A-L07 | extensions/lark/syncalgo/names_progress.go | ParseNamesProgress, Tried, Mark, ScanFor, KeepScan, EncodeNamesProgress | Resume member pages and expire old lookup misses. |
 | A-L07 | extensions/lark/syncalgo/scopes.go | ScopesFor, MissingScopesFromError | Name the scopes of a tier, and which of them a refusal means. The hub keeps the table it asks by. |
 | B-L03 | extensions/lark/syncread/syncread.go | NewSyncer, Syncer.Run | Read one binding from its existing cursors. |
@@ -393,6 +394,7 @@ the node's confirmation path for suspected outbound writes.
 | B-L03 | larksync/service_store.go | runStore.Cursors, runStore.Index, runStore.OutboxAfter, runStore.Commit | Give a run its binding's part of the hub's tables. |
 | B-L03 | extensions/lark/syncstore/syncstore.go | New, Store.For, account.Cursors, account.Index, account.OutboxAfter, account.Commit, Store.OutboxAfter, Store.Page, Store.Forget, Store.Prune | One store per process, and each account's part of it. A run over the commit limits goes through a journal. |
 | A-L07 | larksync/reader.go | TokenFromURL, MessageFingerprint | Pass the shared link and fingerprint rules on to the knowledge base. |
+| B-L04 | extensions/lark/syncread/sites.go | BindingSites, Sites.Allows | Check exact hosts and denied suffixes before queuing or reading links. |
 | B-L04 | extensions/lark/syncread/syncread.go | Syncer.ResolveUserNames, Syncer.ResolveNamesWithFallback, Syncer.Media | Resolve names and attachments within the same grant. |
 | B-L05 | larksync/service.go | NewService, Service.PrimaryTier | Share the primary bot and expose its access tier. |
 | B-L05 | larksync/service_connector.go | Service.Connector, syncConnector.ID, syncConnector.Name, syncConnector.Manifest, syncConnector.Changes, syncConnector.ArchiveMedia | Publish one archive connector for committed rows. |
