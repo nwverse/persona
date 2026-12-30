@@ -168,6 +168,8 @@ func hasTags(actual, required []string) bool {
 }
 
 type modelRecord struct {
+	Page *pageProgress `json:"page,omitempty"`
+
 	ID         string   `json:"id"`
 	Scope      scope    `json:"scope"`
 	Visibility string   `json:"visibility"`
@@ -212,6 +214,8 @@ type intent struct {
 }
 
 type bankState struct {
+	PageCharges []int64 `json:"page_charges,omitempty"`
+
 	Epochs     map[string]epochProgress  `json:"epochs,omitempty"`
 	Created    bool                      `json:"created"`
 	Creating   bool                      `json:"creating,omitempty"`

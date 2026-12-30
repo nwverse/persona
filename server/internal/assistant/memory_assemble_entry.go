@@ -79,6 +79,7 @@ type memoryExtensionEntry = memoryapp.Entry
 
 // memoryExtensionBatch joins validated rows with per-source cache diagnostics.
 type memoryExtensionBatch struct {
+	sessionPages     bool
 	Entries          []memoryapp.Entry
 	Trusted          *memoryapp.RecallTodoIndex
 	Tagged           bool

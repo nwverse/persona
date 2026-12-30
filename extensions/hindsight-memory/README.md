@@ -22,6 +22,16 @@ Install the extension and configure it in the host settings form.
 
 Use dedicated banks and one authorized writer per dataset. The bank ID is derived from the configured prefix and the owner, space and dataset coordinates. Scope and visibility are separate strict tag filters inside each bank. The privileged host must supply coordinates from its authenticated scene and data-processing grant. Unrelated service records, untagged records, and observations without verifiable source lineage are excluded from the adapter's recall.
 
+## Standing pages (experimental, off by default)
+
+For owner conversations, set `standing_projects` to comma-separated work project IDs and turn on `standing_pages` in the extension settings. Leave the list empty for rules alone. Use the configured v2 primary with query sharing, the main space, matching dataset, experimental writes and shared document retention enabled. Use a provider that supports mental model trigger tag groups. Keep existing memory sources enabled during evaluation.
+
+The extension builds a rules model and one status model per selected project once each has eligible input. Only explicitly shared, versioned original memory documents qualify. The host checks global rules against current owner approval and project documents against the bound project. Private documents, summaries and worker sessions are excluded. A missing or withdrawn grant suppresses the whole affected page. The current wire limits are 32 source references and 4,096 characters per entry. Leave enough room in the primary and total byte budgets for both pages.
+
+Each session or recovery checkpoint reads the stored answers once without a search or synthesis call. A failed read is logged and skipped. The host allows 150 ms including authorization. Each minute the extension checks for changed inputs, submitting at most one low-budget full synthesis per pass, once per page per hour and at most 24 per bank in a rolling day. These are request limits, not a currency guarantee. An unconfirmed submission stays hidden and is not automatically resubmitted for identical inputs.
+
+To roll back, turn off `standing_pages` on the same version. This stops new reads and maintenance, leaving provider history and the existing purge path intact. Compare the same questions with the previous setup and audit rule fidelity before enabling for regular use.
+
 ## Process protocol
 
 Version `0.1.19` gives this source the globally unique contribution ID `hindsight-memory`. Installations pinned to the earlier `memory` ID need an explicit binding update when upgrading. Keep the same owner, dataset and bank prefix to preserve access to existing data. The RPC namespace remains `memory`.

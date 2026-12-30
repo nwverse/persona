@@ -529,14 +529,16 @@ type reflectRequest struct {
 }
 
 type providerModel struct {
-	ID        string   `json:"id"`
-	BankID    string   `json:"bank_id"`
-	Name      string   `json:"name"`
-	Query     string   `json:"source_query"`
-	Content   string   `json:"content"`
-	Tags      []string `json:"tags"`
-	Stale     bool     `json:"is_stale"`
-	Refreshed string   `json:"last_refreshed_at"`
+	Trigger   modelTrigger `json:"trigger"`
+	Failed    string       `json:"last_refresh_failed_at"`
+	ID        string       `json:"id"`
+	BankID    string       `json:"bank_id"`
+	Name      string       `json:"name"`
+	Query     string       `json:"source_query"`
+	Content   string       `json:"content"`
+	Tags      []string     `json:"tags"`
+	Stale     bool         `json:"is_stale"`
+	Refreshed string       `json:"last_refreshed_at"`
 }
 
 func (m modelRecord) tags() []string {
@@ -602,14 +604,7 @@ func (e *engine) reflect(ctx context.Context, p reflectRequest) (receipt, error)
 		if err := b.save(); err != nil {
 			return receipt{}, err
 		}
-		var response struct {
-			OperationID string `json:"operation_id"`
-		}
-		if exists {
-			err = b.client.request(ctx, http.MethodPost, b.path+"/mental-models/"+id+"/refresh", map[string]string{"mode": "full"}, &response)
-		} else {
-			err = b.client.request(ctx, http.MethodPost, b.path+"/mental-models", map[string]any{"id": id, "name": p.Name, "source_query": p.Query, "tags": m.tags(), "max_tokens": 512, "trigger": map[string]any{"tags_match": "all_strict", "mode": "full", "budget": "low", "fact_types": []string{"world", "experience"}, "exclude_mental_models": true, "refresh_after_consolidation": false}}, &response)
-		}
+		response, err := b.submitModel(ctx, m, p.Name, p.Query, exists, nil)
 		if err != nil || !providerIDPattern.MatchString(response.OperationID) {
 			// Create/refresh has no client operation ID. Do not repeat an
 			// ambiguous submission, which could race a later edit or purge.

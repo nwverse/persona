@@ -65,6 +65,7 @@ func main() {
 func program(client *http.Client) ext.Program {
 	var about struct{ Version string }
 	_ = json.Unmarshal(manifest, &about)
+	var stopPages context.CancelFunc
 	e := &engine{mu: &sync.RWMutex{}}
 	return ext.Program{
 		ID: extensionID, Version: about.Version, Manifest: manifest,
@@ -112,6 +113,16 @@ func program(client *http.Client) ext.Program {
 			e.dir = nextDir
 			e.client = nextClient
 			e.changed = nextChanged
+			if stopPages != nil {
+				stopPages()
+				stopPages = nil
+			}
+			if cfg.pagesOn() {
+				var run context.Context
+				run, stopPages = context.WithCancel(ctx)
+				worker := &engine{cfg: cfg, client: nextClient, dir: nextDir, changed: nextChanged}
+				go worker.maintainPages(run)
+			}
 			e.mu.Unlock()
 			if prevClient != nil && prevClient.http != nil && prevClient != nextClient {
 				prevClient.http.CloseIdleConnections()
@@ -243,6 +254,9 @@ func (e *engine) handleMemory(ctx context.Context, method string, raw json.RawMe
 			return nil, invalid("Invalid memory.entries parameters.")
 		}
 		result, err := e.answerEntries(ctx, env)
+		if err == nil && env.Query == "" && e.currentConfig().pagesOn() {
+			e.addStandingPages(ctx, env, &result)
+		}
 		for i := range result.Entries {
 			entry := &result.Entries[i]
 			entry.SourceRef = portableSource(entry.SourceRef)

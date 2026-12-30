@@ -234,14 +234,20 @@ func (s *Service) standingMemorySectionWith(ctx context.Context, machine, sessio
 	if !personal {
 		return memrecall.ReportStanding(ctx, "", true)
 	}
-	turn, ctx := s.live.standing.Open(machine, session, "").Begin(), memrecall.EnsureStandingTracker(ctx)
+	version := s.live.standing.Open(machine, session, "")
+	turn, ctx := version.Begin(), memrecall.EnsureStandingTracker(ctx)
 	b := s.cachedExtensionMemoryBatch(ctx).standingOnly()
-	selected, snap := turn.Select(b.Entries)
 	f := s.assembleForConversation(ctx, session, memoryapp.RoleStanding)
+	b = s.primaryStanding(ctx, f, b, version)
+	selected, snap := turn.Select(b.Entries)
 	section, entries := "", []proto.AssistantEntry(nil)
 	if b.Entries = selected; len(b.Entries) > 0 {
 		f.renderStanding = true
-		section, entries = memoryapp.StandingAll(s.assembleExtension(ctx, f, b).Entries, f.MemoryLang)
+		render := memoryapp.StandingAll
+		if b.sessionPages {
+			render = memoryapp.StandingPages
+		}
+		section, entries = render(s.assembleExtension(ctx, f, b).Entries, f.MemoryLang)
 		kbtools.ObserveStanding(s.logf, f.MemoryRole, string(f.Scene.CallerScene()), entries, section)
 		s.journalMemory(ctx, session, "", "standing", entries)
 		for _, e := range entries {

@@ -92,9 +92,18 @@ func Standing(entries []proto.AssistantEntry, lang string, limit int) (string, [
 // StandingAll renders every selected standing entry without a byte ceiling. The caller applies scene, sensitivity
 // and applicability selection first; an over-threshold result is reported separately and still sent in full.
 func StandingAll(entries []proto.AssistantEntry, lang string) (string, []proto.AssistantEntry) {
+	return renderStanding(entries, lang, standingLine)
+}
+
+// StandingPages preserves the original line breaks in a session document.
+func StandingPages(entries []proto.AssistantEntry, lang string) (string, []proto.AssistantEntry) {
+	return renderStanding(entries, lang, func(e proto.AssistantEntry) string { return prompts.ContextBody(e.Text) })
+}
+
+func renderStanding(entries []proto.AssistantEntry, lang string, line func(proto.AssistantEntry) string) (string, []proto.AssistantEntry) {
 	d := prompts.StandingMemory{Language: lang, ActiveRecall: memrecall.ActiveRecallEnabled(os.Getenv)}
 	for _, e := range entries {
-		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: standingLine(e)})
+		d.Entries = append(d.Entries, prompts.MemoryEntry{Text: line(e)})
 	}
 	return prompts.RenderStandingMemory(d), entries
 }
@@ -152,6 +161,11 @@ type pinnedState struct {
 // standing set's content fingerprint is unchanged, and refreshes on the next
 // turn whenever standing entries are added, removed, revoked, or edited.
 type Version struct {
+	pagesOnce       sync.Once
+	pagesKey        string
+	pagesGeneration uint64
+	pages           []Entry
+
 	checkpoint  string
 	nextTurn    atomic.Uint64
 	state       atomic.Pointer[pinnedState]
@@ -509,4 +523,19 @@ func standingFingerprint(entries []Entry) [sha256.Size]byte {
 	var sum [sha256.Size]byte
 	copy(sum[:], h.Sum(nil))
 	return sum
+}
+
+// SessionPages pins even an empty result until a new checkpoint. Never
+// borrow a previous audience's answer or one from a revoked provider.
+func (v *Version) SessionPages(key string, generation uint64, load func() []Entry) []Entry {
+	if key == "" {
+		return nil
+	}
+	v.pagesOnce.Do(func() {
+		v.pagesKey, v.pagesGeneration, v.pages = key, generation, load()
+	})
+	if v.pagesKey != key || v.pagesGeneration != generation {
+		return nil
+	}
+	return slices.Clone(v.pages)
 }

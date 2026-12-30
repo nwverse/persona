@@ -21,6 +21,8 @@ import (
 )
 
 type config struct {
+	StandingPages     bool     `json:"standing_pages"`
+	StandingProjects  string   `json:"standing_projects"`
 	DocumentOnly      bool     `json:"document_only_observations"`
 	Endpoint          string   `json:"endpoint"`
 	Enabled           bool     `json:"enabled"`
