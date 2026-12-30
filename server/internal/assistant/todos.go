@@ -896,7 +896,7 @@ func formatTodoWithSupervision(t Todo, supervision *Supervision) Todo {
 	out := t
 	out.Delivery = currentDelivery(t)
 	out.Stage = t.DisplayStage(out.Delivery)
-	out.StageDone = stageDone(out) // before the wire's done_by hides a cancellation
+	out.StageDone = todobook.StageDone(out) // before the wire's done_by hides a cancellation
 	if out.Source != nil && out.Source.ReportFullReply {
 		source := *out.Source
 		source.ReportText = "" // the delivery payload is not part of the to-do list
@@ -1064,6 +1064,13 @@ func (s *Service) todoNowResult(ctx context.Context, id string) (todo Todo, foun
 	}
 	todo, found = s.todos.resident(id)
 	return todo, found, true, nil
+}
+
+// openWork copies the to-dos neither done nor cancelled, by id; the owner's ask rows only when withAsks is set.
+func (b *todoBook) openWork(withAsks bool) []Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.OpenWork(b.todos, withAsks)
 }
 
 // resident is todoNow for a to-do already in memory. It never reads the store, so a transaction may call it.
