@@ -4449,48 +4449,60 @@ the card remains stored but its actions return 404.
 ## Tell Health
 
 `POST /api/v1/assistant/health/tell` (#14714, feature `health_tell`) hands the owner's sentence to Health.
-The core manager stores it in Postgres before answering, without a node call or model work in the receipt path.
-Full and answer-only devices are allowed; extensions and scoped devices are refused before forwarding and again
-by the manager. The source is always `shortcut`; the sentence is not vouched as an in-app owner message or approval.
+The manager forwards it to the claimed Health extension, which stores it before answering, without a node call or model
+work in the receipt path. Full and answer-only devices are allowed; extensions and scoped devices are refused before
+forwarding and again by the manager. The source is always `shortcut`; the sentence is not vouched as an in-app owner
+message or approval.
 
 | Request / response | Contract |
 | --- | --- |
-| Request | `{client_id,text}`; `client_id` is 8–128 ASCII letters, digits, dots, dashes, underscores or colons, reused on every retry. Text is trimmed, must be nonempty valid UTF-8, and is limited to 8 KB; controls except newline and tab are removed. Body limit: 16 KB (invalid input: 400). |
-| First receipt | `202 {id:"tell_<16 hex>",status:"received"}` after the insert commits. Receipt is not delivery or execution. |
+| Request | `{client_id,text}`; `client_id` is 8–128 ASCII letters, digits, dots, dashes, underscores or colons, reused on every retry. Text is trimmed, must be nonempty valid UTF-8 without control characters other than newline and tab, and is limited to 8 KB. Body limit: 16 KB (invalid input: 400). |
+| First receipt | `202 {id,status:"received"}` once the sentence is stored. Receipt is not delivery or execution. |
 | Retry | `200 {id,status,duplicate:true}` for the same client_id, even with different text. The first sentence wins. |
-| States | `received`: waiting; `delivered`: handed to the Health conversation, stored text cleared; `failed`: delivery abandoned, original text retained for recovery. Missing storage: 503; failed insert: 500. |
+| States | `received`: waiting; `delivered`: handed to the Health conversation; `executed`: reserved for a turn known to have run, which no manager reports yet; `failed`: delivery abandoned, original text retained. Missing storage: 503; failed insert: 500. |
 
 Unknown fields are ignored. `space`, `main`, `session_id`, `machine_id`, `source`, `via` and client times cannot
-select a target or change the receipt day. Messages go only to the canonical Health conversation directory on the
-current assistant computer. The first Tell Health message or successfully assembled strength workout report for
-a local day starts that day's training chat; later messages and strength reports continue it. A missing or invalid
-or deleted chat is replaced; an offline computer waits, preserving sentence order without counting attempts.
+select a target or change the receipt day.
 
-Before a continuation is dispatched, its machine and session are saved on the received row. A retry uses only that
-target and the same once-only key, without reselecting the training-chat pointer. Only a definite pre-delivery
-refusal, including `conversation_deleted`, allows a new start; reserving the start clears the old continuation
-target atomically. The hub lookup has no current-connection list-readiness marker. Before a sentence is bound,
-a transient session lookup failure can therefore replace the training pointer and split the day's training across
-chats. An already-bound continuation is not redirected by that lookup failure or a manager restart.
+**Delivery.** The extension owns the sentences, their order and their attempts. It asks the manager to deliver one at a
+time over its process connection, and only the claimed extension's running installation may ask:
 
-The worker runs on receipt and every 30 seconds. Failed attempts for the same row are at least 30 seconds apart;
-new receipts cannot accelerate retries, and later rows keep waiting in order. Continuing a chat uses a stable
-`health-tell:<id>` once-only key; new starts reserve a session ID before dispatch so Claude Code can acknowledge an
-existing start after a restart.
-Other launchers may choose their own IDs: a reported uncertain start is abandoned rather than repeated, but a manager
-restart after a new chat starts and before delivery is recorded can repeat the sentence once. Delivery expires after
-24 hours or five failed attempts. Each worker round sends at most one fixed Health notification for newly abandoned
-rows, saying delivery could not be confirmed without including original text. Responses use
-the existing fixed Health title/body and respect notification settings; even a quick response qualifies for a
-completion notification. Receipt latency and delivery latency are logged separately without sentence content.
+| Host call | Contract |
+| --- | --- |
+| `host.health.tell.deliver` | `{tell_id,text,idempotency_key,received_at}` → `accepted`, `unknown` (it may have gone out) or `disabled` (nothing went out and no attempt is used: Health is off, the computer is offline, or `received_at` is missing). An error means nothing went out, unless the answer itself was lost. |
+| `host.health.tell.receipt` | `{key}` → `found` with `accepted`; `found` alone is a send still in doubt, and not `found` means that nothing has gone out under the key so far. |
 
-The receipt's day uses the manager's receipt time in the owner's time zone. A strength report uses the workout's
+The manager chooses the conversation and accepts no target from the extension. It claims the key in its own send ledger
+(`sent_messages`, the one Inbox replies use) with the chosen conversation before anything goes out, so a key goes out at
+most once across lost answers, a changed training chat and restarts. Only proof that nothing was typed frees the key.
+A new conversation that appears in Health proves nothing: it is listed before its first words are typed. The manager
+keeps the day's or ongoing chat before it records the first sentence as delivered. The extension
+marks a sentence as in doubt before each request and clears the mark on an answer; while it is set the sentence is only
+looked up. Nothing is written to `health_tells`, which is closed after the claim.
+
+Messages go only to the canonical Health conversation directory on the current assistant computer. The first Tell
+Health message or successfully assembled strength workout report for a local day starts that day's training chat; later
+messages and strength reports continue it. A missing, invalid or deleted chat is replaced.
+
+The worker runs every 30 seconds and when a sentence arrives. Failed attempts for the same sentence are at least 30
+seconds apart, and later ones wait in order. Delivery ends as `failed` after 24 hours or five attempts. A sentence in
+doubt is only looked up, and a look-up that fails counts as an attempt too. The last look-up makes it `delivered` when
+the receipt is accepted. After five attempts anything else ends it with `delivery_unknown`, because the last request may
+still be on its way; after 24 hours a sentence without a receipt ends as `expired`. A sentence that ends as `failed`
+hands its turn to the next one in the same round. There is no notification for a failed sentence: it is shown only on the
+extension's Tell page, which says of `delivery_unknown` that delivery is not confirmed. A completed turn uses the existing fixed Health title and body and respects
+notification settings; even a quick response qualifies for a completion notification.
+
+A sentence stored by an extension version that did not yet mark its sends (no `host_receipt` on the record) is never
+sent by the worker: it does not hold up later sentences, ends as `failed` after 24 hours, and until then the owner can
+send it from the Tell page, without waiting out the last try's 30 seconds. An extension that old leaves out `received_at`, so its requests are answered `disabled`.
+
+The receipt's day uses the receipt time in the owner's time zone. A strength report uses the workout's
 start day: a 23:30 workout reported at 00:40 continues the previous day's chat unless a sentence after midnight has
 already opened the new day's chat. A new sentence at 00:10 starts the new day; when it has done so, the late previous-day
 report opens a separate chat. Only the latest day's pointer is retained; an older late report cannot replace it. Simultaneous
-first messages and reports can start separate chats. Tell Health and its capability are mounted with the Health data
-module; without it the route is absent while stored receipts and conversations remain readable. Strength report
-assembly and its training-chat selection require that module.
+first messages and reports can start separate chats. Without a claimed and enabled Health extension the route is absent,
+while stored conversations remain readable. Strength report assembly and its training-chat selection require it too.
 
 ## Ongoing Health conversation
 
@@ -7477,7 +7489,7 @@ hub → node requests:
 | `browser.call` | `{session, script?, look?, full?, screenshot?, timeout_ms?, probe?, secrets?}` → `{output, image?}`: `ego-browser nodejs` (script via stdin) runs the assistant's script in the task space named `session` (`task` and `page` are ready-made), or takes a snapshot for look. The last result line is marked with `@@persona-browser@@` (NUL can't be used: ego drops the whole output); screenshots go separately in `image`. `probe` answers the page's `url` and `title` only. `secrets` (`{ticket, site, items: [{ref, kind}], frame_websites?}`, capability `browser_secret_fill_v1`) are the call's fills: the `secret.stage` ticket (one use: `secret_env_gone` when unknown, used or expired), the approved site (an exact https origin) and the references with their kinds; `frame_websites`, one list per item (its saved websites), lets a field inside a frame of another origin be filled when that frame's origin is on every list (older nodes ignore it and refuse such a field); the output adds `secret_fills`, `secret_fields_cleared` and, when the fields could not all be emptied, `secret_clear_error` (`docs/extensions/secret-providers.md` "Filling a page in the browser") |
 | `plugin.node.have` / `plugin.node.put.begin` / `.chunk` / `.commit` | the plugin's package on this computer (`docs/extensions/extensions.md` ("Programs running on computers")): `{id, version, digest}` → `{have}`; `begin {id, version, digest, size}` → `{upload_id}`, `chunk {upload_id, offset, data}` (in order, 1 MB), `commit {upload_id}`: verifies sha256 and unpacks into `~/.persona/plugins/<id>/<version>/` |
 | `plugin.node.start` / `plugin.node.stop` | `start {id, name, version, command, args?, env?, rpc, http?, keep, lease_seconds, init}` → `{id, version, state, error?}`: starts it (if identical to what is running, leaves it alone and just renews the lease; if a new version doesn't come up within 30 seconds, rolls back to the previous version and reports an error). `init` is the program's `initialize` (config, secrets sent to the computer, never written to disk). `stop {id}` |
-| `plugin.node.sync` / `plugin.node.renew` / `plugin.node.status` | `sync {programs: [{id, version, digest}], installed: [id]}` → `{programs: [state]}`: those not in `programs` are stopped and their packages deleted; those not in `installed` are deleted along with their data. `renew {ids, lease_seconds}`; `status` → `{programs}` |
+| `plugin.node.sync` / `plugin.node.renew` / `plugin.node.status` | `sync {programs: [{id, version, digest}], installed: [slot], retained?: [slot]}` → `{programs: [state]}`: those not in `programs` are stopped and their packages deleted; those not in `installed` are deleted along with their data. `installed` also lists slots that are uninstalled with their data kept; `retained` names the slots of which only the data stays, so that an identity-bound one keeps no rollback package either. The `plugin.node.identity` reply's optional `owned_slots` lists the slots the node has a directory for (`[]`: none; absent: an older node). `renew {ids, lease_seconds}`; `status` → `{programs}` |
 | `agent.skills.apply` | `{skills: [{name, plugin, digest, files?, programs?, granted?}]}` → `{need: [name]}`: the whole set of extension skills the Agents Persona starts on this computer get (`skills[].agents`, `docs/extensions/extensions.md` ("Skills for Agents on every computer")). `digest` is the skill's `p2-` digest; `files` (slash path → base64 contents) come only for a skill the node named in `need`, one skill per call; `programs` name its programs for this platform, at `bin/<name>`. `granted: true` says the manager grants the skill the place of the built-in skill of its name (only the official office package's `persona-office`, `docs/assistant/office.md` ("From the office extension")); the node takes it only for the extension and programs its own table names, and a node before it ignores the field and keeps the built-in. A skill not listed is removed, `[]` removes them all, `null` changes nothing. The node keeps only files that hash to the digest, answers the listed skills it lacks (or whose copy no longer hashes) in `need`, keeps the files that come aside, and only when a call leaves nothing in `need` replaces its kept set with the listed one and writes the next plugin version (so a round makes one version, and a round that stops halfway changes nothing the Agents load); a set it refuses as a whole (a name or path that is not one) changes nothing and is the call's error. Only to a node that announces `agent_skills_v1` |
 | `plugin.node.dial` | `{id, plugin}` → `{}`: connects to this plugin program's HTTP socket and opens a stream `id` (after that, bytes flow over `stream.*` events, same as `port.dial`); if the program isn't running or doesn't serve HTTP it returns `code: not_running` |
 | `plugin.node.call` | `{id, method, params?}` → the program's answer: a plugin protocol method (programs on the hub call it via `nodes.call`); if the program isn't running it returns `code: not_running` |

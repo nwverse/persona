@@ -53,7 +53,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/assistant/tuisubmit"
-	"github.com/nwverse/persona/server/internal/node/assistantrecovery"
 	"github.com/nwverse/persona/server/internal/node/clipshare"
 	"github.com/nwverse/persona/server/internal/node/codexqueue"
 	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
@@ -62,7 +61,9 @@ import (
 	"github.com/nwverse/persona/server/internal/node/hooks/hookreceipt"
 	"github.com/nwverse/persona/server/internal/node/hubwatch"
 	"github.com/nwverse/persona/server/internal/node/larkgate"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/node/machineops"
+	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	filelocal "github.com/nwverse/persona/server/internal/node/machineops/local"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
@@ -197,7 +198,7 @@ type Node struct {
 	// serviceRunner replaces service action commands in tests.
 	serviceRunner *machineServiceRunner
 	// fileReadDeps replaces file.read's filesystem operations in tests.
-	fileReadDeps   *fileReadDependencies
+	fileReadDeps   *filelocal.FileReadDeps
 	workspaceState localws.State
 	// usageSvc owns the lazy disk-usage service (machineops).
 	usageSvc machineops.UsageServiceHolder
@@ -416,7 +417,7 @@ type Node struct {
 	machineMaker      *filelocal.Maker   // mkdir/write/zip/copy/chmod owner (machineops/local)
 	archiveStreams    archiveStreamCache // bounded in-memory cursors for file.archive_entry (file_archive.go)
 	systemInfo        machineops.SystemInfo
-	health            machineHealth // disks and limits near exhaustion, read with the samples (machine_health.go)
+	health            machineops.HealthMonitor // disks and limits near exhaustion, read with the samples (machine_health.go)
 
 	// Streaming uploads and test hooks for machine file browser (machine_files_write.go).
 	mfUps                        machineFileUploads
@@ -467,12 +468,8 @@ type Node struct {
 	agyQuota          compactbeforeinput.AgyQuotaGate
 	agyIdle           agy.IdleCompactor
 	pendingIxSessions atomic.Pointer[map[string]bool]
-	// adoptedFailures: failures a handover carried here, resumed once this connection's session state is loaded.
-	adoptedFailures []adoptedFailure
-	// fallbacks: each conversation's last model switch that answered, and the hold on it (assistant_fallback_hold.go).
-	fallbacks map[string]*assistantFallback
-	// unavailable: launcher + "\x00" + model a recovery found the gateway does not serve, and until when it is skipped.
-	unavailable map[string]time.Time
+	// carriedFailures came with the conversations taken over, resumed once this connection's session state is loaded.
+	carriedFailures []nodeassistant.Carried
 	// recoveryMarks: the client-visible, node-owned record of each protected conversation's model recovery (#7824).
 	// The durable copy lives in session state (state.put); this map is the working one and its hydration source.
 	recoveryMarks map[string]*proto.ModelRecovery
@@ -484,8 +481,8 @@ type Node struct {
 	// resident is the process-long L1 kernel shared by every Node generation (nil on standalone/test Nodes).
 	resident *resident.Resident
 	mgrEpoch resident.ConnEpoch
-	// keeperState is the compat view of the process-long conversation state; read via keeper() (W6-2 moves it).
-	keeperState *assistantKeeper
+	// handsOn is what a resident node's connections hand on to each other; nil when this one is the node's only connection.
+	handsOn *nodeassistant.Resident
 	// Resuming (attach_resume.go): a resident node keeps a connection whose transport ended resumeWindow for the
 	// manager to take back; onPeer is told the connection's peer once it is made.
 	resumeWindow time.Duration
@@ -553,8 +550,11 @@ type Node struct {
 	gateAlways           larkgate.Always // what "Always allow in this session" covers
 	// secrets is a test's own hand-offs; nil: the process's, shared by every connection (secretenv.go handoffs).
 	secrets *secretStage
-	// gateProxies has the proxy that adds the gates' credentials when no keeper does (gateOwner, #1317).
+	// gateProxies has the proxy that adds the gates' credentials when no process-long share owns one (gateOwner, #1317).
 	gateProxies larkgate.Gates
+	// sharedGates is the resident process's gate proxy from residentShare, shared by every connection generation;
+	// nil for a standalone/test Node, which uses gateProxies.
+	sharedGates *larkgate.Gates
 	larkKnown   larkgate.CLI // what this connection learned about lark-cli (larkCLI)
 
 	// assistantPrepared keeps each assistant directory's last prepare state (clicall.go).
@@ -606,19 +606,19 @@ type Node struct {
 // a bare n.<field> selector. Lock discipline is unchanged (n.mu or the field's
 // own mutex); test-pinned assistant fields stay on Node.
 type assistantState struct {
-	cacheWarm            *nodeassistant.WarmPool                             // warm launcher cache pool (assistant_cache_keepalive.go)
-	skillImports         assistantskills.Importer                            // native skill-directory importer
-	compactDoneSnapshots map[string]compactDoneSnapshot                      // Compaction=Done rows for conversations with no live process or transcript (#24951), guarded by mu
-	assistantCategories  map[string]agentexec.CategoriesState                // session id -> last manager-attested categories
-	roundForks           map[string]string                                   // forked supervision round id -> base supervisor id
-	recovery             *assistantrecovery.Registry[*assistantTurnRecovery] // bounded model-failure table, shared by generations/keeper
-	recoveryClosed       bool                                                // the ending Node halted recovery attempts
-	recoveryPersistMu    sync.Mutex                                          // serializes recovery-marker snapshot with state update
-	profileSeedMu        sync.Mutex                                          // orders assistant profile hook-seed across starts
-	assistantSkillsMu    sync.Mutex                                          // native skill dirs/instructions across concurrent prepares
-	resumeSignIn         resumeSignInCache                                   // launcher sign-in per profile for resume
-	ctxOpenTodoIndex     map[string]string                                   // last raw Todo index across compaction (baseline only)
-	ctxTools             map[string][]string                                 // tools the assistant process last started with
+	cacheWarm            *nodeassistant.WarmPool              // warm launcher cache pool (assistant_cache_keepalive.go)
+	skillImports         assistantskills.Importer             // native skill-directory importer
+	compactDoneSnapshots map[string]compactDoneSnapshot       // Compaction=Done rows for conversations with no live process or transcript (#24951), guarded by mu
+	assistantCategories  map[string]agentexec.CategoriesState // session id -> last manager-attested categories
+	roundForks           map[string]string                    // forked supervision round id -> base supervisor id
+	recoveries           *nodeassistant.Recoveries            // shared by generations/keeper
+	recoveryClosed       bool                                 // the ending Node halted recovery attempts
+	recoveryPersistMu    sync.Mutex                           // serializes recovery-marker snapshot with state update
+	profileSeedMu        sync.Mutex                           // orders assistant profile hook-seed across starts
+	assistantSkillsMu    sync.Mutex                           // native skill dirs/instructions across concurrent prepares
+	resumeSignIn         resumeSignInCache                    // launcher sign-in per profile for resume
+	ctxOpenTodoIndex     map[string]string                    // last raw Todo index across compaction (baseline only)
+	ctxTools             map[string][]string                  // tools the assistant process last started with
 }
 
 // activeAskTable returns the process-long ask table for a resident Node, or the
@@ -766,7 +766,7 @@ func New(version string, args ...any) (*Node, error) {
 	if n.deliveryVerifiers, err = loadDeliveryVerifierRegistryFromEnv(); err != nil {
 		n.logger.Printf("delivery verifier configuration rejected: %v", err)
 	}
-	if n.uid, err = LoadMachineUID(dir); err != nil {
+	if n.uid, err = filelocal.LoadMachineUID(dir); err != nil {
 		n.logger.Printf("machine uid: %v", err) // the hubs then treat this computer as theirs alone
 	}
 	n.loadBlockedAgentDirs()     // before the first hook or replay: the hub tells them again once connected (agentdirs.go)
@@ -853,7 +853,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer cancel()
 	n.serveCtx = hooks.WithNodeLife(ctx, ctx)
 	defer func() { n.readonlyReports.Get().RevokeAllOwned() }() // standalone ends grants; resident shares them through carry
-	if n.keeper() != nil {
+	if n.handsOn != nil {
 		defer n.handOverAssistants() // last, once nothing of this connection runs (assistant_keep.go)
 	}
 	defer n.withdraws.looks.Open(ctx)() // nothing of this connection reads transcripts once it has ended
@@ -874,7 +874,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	// Terminal frames have already been scrubbed for both output paths.
 	n.peer.LineFilter = n.scrubRPCLine
 	if n.updater != nil {
-		n.peer.LineWritten = updateResponseWritten(n.updater.ResponseWritten)
+		n.peer.LineWritten = doctor.UpdateResponseWritten(n.updater.ResponseWritten)
 	}
 	// A manager that knows lanes asks for them after node.info (docs/protocol/protocol.md "Lanes"): pongs and answers
 	// then pass file chunks and updates on the way.
@@ -905,7 +905,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	defer n.archiveStreams.closeAll()
 	defer n.closeFulls() // none of the web's full herdr clients outlives this hub connection (fullclient.go)
 	defer func() {
-		if n.keeper() == nil {
+		if n.handsOn == nil {
 			n.existingSourceProxy().Close()
 		}
 	}() // release standalone Node attribution proxy after warm agy pool stops
@@ -950,9 +950,9 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	n.codices.report = func(cfg proto.CodexConfig) { _ = n.peer.Notify("codex.inventory", cfg) }
 	go n.runCodex(ctx)
 	var adopted []*nodeassistant.Process
-	if n.keeper() != nil { // before the state loads: a conversation taken over has lost no background task
+	if n.handsOn != nil { // before the state loads: a conversation taken over has lost no background task
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
-		adopted = n.keeper().adopt(n)
+		adopted = n.takeOverAssistants()
 	}
 	var detachRuntime func()
 	startLocalSession := func() {
@@ -975,7 +975,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.warmTranscripts(ctx)
 	reaped := make(chan struct{})
 	go func() { defer close(reaped); n.reapAssistants(ctx) }()
-	if n.keeper() == nil {
+	if n.handsOn == nil {
 		// The end of this connection is the end of its conversations (stopAtConnectionEnd): returned only once they
 		// have exited, since the process exits right after (`node --stdio`) and they would go on without it (#4259).
 		defer func() {
@@ -2334,7 +2334,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.warm":
 		return ok(n.assistantWarm(p.Cwd, p.Launcher, (modelExecution{Source: p.ModelSource, PlanThen: p.PlanThen, EnforceReadonly: p.EnforceReadonly, Visitor: p.Visitor, Model: p.Model, Effort: p.Effort, UseEffort: p.ModelFingerprint != "", Fingerprint: p.ModelFingerprint, ProcFingerprint: p.ProcFingerprint, ConfigDir: p.ConfigDir, IsMain: p.IsMain, IsLeader: p.IsLeader, MainCompactWindow: p.MainCompact, Interactive: p.Interactive, TUISubmitConfirm: p.TUISubmitConfirm}).withExec(p.Exec).withSupervision(p.SupervisionInstructions).withSupervisionRole(p.SupervisionRole).withDirectLeader(p.DirectLeader).withStyle(p.StyleInstructions).withSessionProfile(p.SessionProfile, p.SystemPrompt)))
 	case "assistant.memory":
-		var a memoryOp
+		var a localext.MemoryOp
 		if err := json.Unmarshal(params, &a); err != nil {
 			return nil, err
 		}
