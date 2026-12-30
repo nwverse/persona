@@ -36,32 +36,31 @@ export class PageBoundary extends Component<{
   }
 
   render() {
-    const retry = <Button tone="secondary" size="sm" icon="retry" onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>;
-    let content = this.props.children;
-    if (this.state.error) {
-      const chunk = isChunkError(this.state.error);
-      content = (
-        <div role="alert" className="flex h-full flex-col items-center justify-center gap-3 px-6 text-center">
-          <p className="text-[14px] font-medium text-ink">{chunk ? t("pageboundary.chunk_title") : t("pageboundary.error_title")}</p>
-          <p className="max-w-[320px] text-[12.5px] text-ink-3">{chunk ? t("pageboundary.chunk_body") : t("pageboundary.error_body")}</p>
-          {retry}
-        </div>
-      );
-    }
+    const error = this.state.error;
+    const stalled = this.props.stalledPhase && !error;
+    const chunk = isChunkError(error);
     return (
       <div className="flex h-full min-h-0 flex-col">
-        {this.props.stalledPhase && !this.state.error && (
+        {(error || stalled) && (
           <div
-            role="status"
-            data-first-screen-stall=""
-            data-phase={this.props.stalledPhase}
-            className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"
+            role={error ? "alert" : "status"}
+            data-first-screen-stall={stalled ? "" : undefined}
+            data-phase={stalled ? this.props.stalledPhase : undefined}
+            className={error
+              ? "flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+              : "flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"}
           >
-            <span className="min-w-0">{t("app.first_screen_stall_detail")}</span>
-            {retry}
+            {error && (
+              <>
+                <p className="text-[14px] font-medium text-ink">{chunk ? t("pageboundary.chunk_title") : t("pageboundary.error_title")}</p>
+                <p className="max-w-[320px] text-[12.5px] text-ink-3">{chunk ? t("pageboundary.chunk_body") : t("pageboundary.error_body")}</p>
+              </>
+            )}
+            {stalled && <span className="min-w-0">{t("app.first_screen_stall_detail")}</span>}
+            <Button tone="secondary" size="sm" icon="retry" onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>
           </div>
         )}
-        <div className="relative min-h-0 flex-1">{content}</div>
+        {!error && <div className="relative min-h-0 flex-1">{this.props.children}</div>}
       </div>
     );
   }
