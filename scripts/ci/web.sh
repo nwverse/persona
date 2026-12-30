@@ -6,14 +6,41 @@ source "$(dirname "$0")/common.sh"
 if [ -z "${PRIVACY_CHECK_RANGE:-}" ] && [ -z "${PRIVACY_GATE_RANGE:-}" ] && [ -n "${CI_BASE_SHA:-}" ]; then
   export PRIVACY_CHECK_RANGE="${CI_BASE_SHA}..HEAD"
 fi
+# Dedicated build-only mode used by the hosted `Web typecheck and build` job so typecheck + full build + core-only
+# build run with 100% dedicated CPU (zero contention against Vitest workers) in parallel with the 12 test shards.
+if [ "${PERSONA_WEB_MODE:-}" = "build-only" ]; then
+  if [ "${CI_WEB_NODE_MODULES_READY:-}" = "1" ] && [ -d web/node_modules/.bin ] && [ -f web/node_modules/vitest/vitest.mjs ]; then
+    echo "Web install: reusing pre-installed web/node_modules"
+  else
+    ci_run 'Web install' 600 bash -c 'cd web && npm ci --no-audit --no-fund'
+  fi
+  core_log="$(mktemp "${TMPDIR:-/tmp}/persona-web-core-build.XXXXXX")"
+  trap 'rm -f "$core_log"' EXIT
+  (
+    set -e
+    ci_run 'Web core-only build' 600 bash -c 'cd web && npm run build:core-only'
+  ) > "$core_log" 2>&1 &
+  core_pid=$!
+  typecheck_rc=0
+  ci_run 'Web typecheck' 300 bash -c 'cd web && PERSONA_TYPECHECK_JOBS="${PERSONA_TYPECHECK_JOBS:-4}" npm run typecheck' || typecheck_rc=$?
+  build_rc=0
+  if [ "$typecheck_rc" -eq 0 ]; then
+    ci_run 'Web build and privacy' 600 bash -c 'cd web && npm run prebuild && PATH="$PWD/node_modules/.bin:$PATH" node scripts/heap.mjs vite build && PATH="$PWD/node_modules/.bin:$PATH" node scripts/build-subapps.mjs' || build_rc=$?
+  fi
+  core_rc=0
+  wait "$core_pid" || core_rc=$?
+  cat "$core_log"
+  if [ "$typecheck_rc" -ne 0 ]; then exit "$typecheck_rc"; fi
+  if [ "$build_rc" -ne 0 ]; then exit "$build_rc"; fi
+  exit "$core_rc"
+fi
 # Unsharded local runs execute every shared check (lint, typecheck, full build and core-only build) plus the full and
 # core-only test suites. On hosted multi-shard runs (N >= 3), shared checks are spread across the first three shards so
-# shard 1/N does not become an unbalanced critical-path outlier:
-# - Shard 1/N runs typecheck + full build concurrently with its full + core-only Vitest slices (neither reads what the
-#   other writes: the build writes web/dist, ../dist/public-share and public/pake).
-# - Shard 2/N runs core-only build concurrently with its core-only Vitest slice (writes web/node_modules/.cache/persona-core-only),
-#   plus its full Vitest slice.
-# - Shard 3/N runs scoped ESLint concurrently with its full Vitest slice (ESLint is read-only), plus its core-only Vitest slice.
+# shard 1/N does not become an unbalanced critical-path outlier (or offloaded to the dedicated build-only job when
+# PERSONA_WEB_SKIP_BUILD_ON_SHARD=1):
+# - Shard 1/N runs typecheck + full build concurrently with its full + core-only Vitest slices (unless offloaded).
+# - Shard 2/N runs core-only build concurrently with its core-only Vitest slice (unless offloaded), plus its full slice.
+# - Shard 3/N runs scoped ESLint concurrently with its full + core-only Vitest slices (ESLint is read-only).
 # - For N == 2, shard 1/2 carries lint + typecheck + full build and shard 2/2 carries core-only build.
 # - Shards 4/N..N/N skip duplicate lint/typecheck/build work and execute only their disjoint Vitest slices.
 RUN_LINT=1
@@ -52,6 +79,10 @@ if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ]; then
       RUN_CORE_ONLY_BUILD=0
       ;;
   esac
+  if [ "${PERSONA_WEB_SKIP_BUILD_ON_SHARD:-}" = "1" ]; then
+    RUN_BUILD=0
+    RUN_CORE_ONLY_BUILD=0
+  fi
 fi
 if [ "${CI_WEB_NODE_MODULES_READY:-}" = "1" ] && [ -d web/node_modules/.bin ] && [ -f web/node_modules/vitest/vitest.mjs ]; then
   echo "Web install: reusing pre-installed web/node_modules"
@@ -82,20 +113,14 @@ if [ "$RUN_BUILD" -eq 1 ]; then
   ) > "$log" 2>&1 &
   build_pid=$!
   tests_rc=0
-  # On multi-shard runs where shard 1 runs 4 concurrent tsc processes alongside Vitest, cap Vitest workers slightly so
-  # tsc does not stall on CPU contention while both streams still finish well under 3 minutes.
-  vitest_extra=""
-  if [ -n "${PERSONA_WEB_TEST_SHARD:-}" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/1" ] && [ "${PERSONA_WEB_TEST_SHARD}" != "1/2" ]; then
-    vitest_extra=" -- --maxWorkers=4"
-  fi
   # The inner watchdog stops and reports its own processes first; the outer runner leaves 20 seconds for that cleanup.
-  ci_run 'Web tests' 920 bash -c "cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test${vitest_extra}" || tests_rc=$?
+  ci_run 'Web tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm test' || tests_rc=$?
   # On multi-shard runs where this shard does not run core-only build, overlap core-only tests with typecheck+build too
   # so shard 1 finishes as soon as max(typecheck+build, tests+core-only-tests) completes.
   core_tests_done=0
   core_tests_rc=0
   if [ "$RUN_CORE_ONLY_BUILD" -eq 0 ] && [ "$tests_rc" -eq 0 ]; then
-    ci_run 'Web core-only tests' 920 bash -c "cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm run test:core-only${vitest_extra}" || core_tests_rc=$?
+    ci_run 'Web core-only tests' 920 bash -c 'cd web && PERSONA_WEB_TEST_TIMEOUT_MS=900000 npm run test:core-only' || core_tests_rc=$?
     core_tests_done=1
   fi
   build_rc=0

@@ -50,6 +50,7 @@ REQUIRED_JOBS = (
     "server / Server other (no tests)",
     "server / Server core-node (no tests)",
     "server / Server core-other (no tests)",
+    "web / Web typecheck and build",
     "web / Web lint, tests and build (1/12)",
     "web / Web lint, tests and build (2/12)",
     "web / Web lint, tests and build (3/12)",

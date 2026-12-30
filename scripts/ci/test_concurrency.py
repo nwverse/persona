@@ -96,13 +96,17 @@ class ConcurrencyTests(unittest.TestCase):
         self.assertIn('workflow_dispatch', workflow('apple-test.yml')['on'])
 
     def test_web_matrix_shards_full_and_core_only_suites(self):
-        job = workflow('web-test.yml')['jobs']['web']
+        jobs = workflow('web-test.yml')['jobs']
+        self.assertIn('build', jobs)
+        self.assertEqual(jobs['build']['env']['PERSONA_WEB_MODE'], 'build-only')
+        job = jobs['web']
         self.assertIn('strategy', job)
         strategy = job['strategy']
         self.assertEqual(int(strategy['max-parallel']), 12)
         self.assertEqual(strategy['fail-fast'], 'false')
         self.assertEqual(strategy['matrix']['shard'], [f'{i}/12' for i in range(1, 13)])
         self.assertEqual(job['env']['PERSONA_WEB_TEST_SHARD'], '${{ matrix.shard }}')
+        self.assertEqual(job['env']['PERSONA_WEB_SKIP_BUILD_ON_SHARD'], '1')
 
     def test_heavy_matrices_keep_all_shards_with_bounded_parallelism(self):
         for filename, job, maximum, size in [('server-test.yml', 'server', 8, 8),
@@ -317,6 +321,29 @@ class ConcurrencyTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
             calls = log.read_text().splitlines()
             self.assertEqual(calls, ['test', 'run test:core-only'])
+
+            # Dedicated build-only mode runs typecheck + prebuild + vite build + subapps + core-only build, no tests.
+            log.unlink(missing_ok=True)
+            fake_exe.write(root / 'bin/node', '#!/usr/bin/env bash\nprintf \'node %s\\n\' "$*" >> "$MOCK_NPM_LOG"\n')
+            build_env = dict(env, PERSONA_WEB_MODE='build-only')
+            build_env.pop('PERSONA_WEB_TEST_SHARD', None)
+            proc = subprocess.run(
+                [host_bash.bash(), str(root / 'scripts/ci/web.sh')],
+                cwd=root,
+                env=build_env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            build_calls = log.read_text().splitlines()
+            self.assertIn('run typecheck', build_calls)
+            self.assertIn('run prebuild', build_calls)
+            self.assertIn('node scripts/heap.mjs vite build', build_calls)
+            self.assertIn('node scripts/build-subapps.mjs', build_calls)
+            self.assertIn('run build:core-only', build_calls)
+            self.assertNotIn('test', build_calls)
+            self.assertNotIn('run test:core-only', build_calls)
 
 
 if __name__ == '__main__':
