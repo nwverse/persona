@@ -249,24 +249,19 @@ func (c *Component) Loop(ctx context.Context) {
 	wake := c.search.wake
 	c.search.mu.Unlock()
 	for {
-		next := c.searchSweep(ctx)
+		next, suppressWake := c.searchSweepWait(ctx)
 		t := time.NewTimer(min(next, searchIdle))
-		if c.hostPressureActive() {
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-t.C:
-			}
-		} else {
-			select {
-			case <-ctx.Done():
-				t.Stop()
-				return
-			case <-wake:
-				t.Stop()
-			case <-t.C:
-			}
+		wakeThisSweep := wake
+		if suppressWake && c.hostPressureActive() {
+			wakeThisSweep = nil
+		}
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return
+		case <-wakeThisSweep:
+			t.Stop()
+		case <-t.C:
 		}
 		select { // at most one sweep a second, however busy the lists are
 		case <-ctx.Done():
@@ -384,12 +379,17 @@ func (c *Component) searchRecheckLimit() int {
 
 // searchSweep reads the conversations that changed and says how soon to look again.
 func (s *Component) searchSweep(ctx context.Context) time.Duration {
-	if s.paused(ctx) {
-		return s.yieldNext()
+	next, _ := s.searchSweepWait(ctx)
+	return next
+}
+
+func (s *Component) searchSweepWait(ctx context.Context) (delay time.Duration, suppressWake bool) {
+	if err := s.pauseReason(ctx); err != nil {
+		return s.yieldNext(searchIdle, err)
 	}
 	st := s.searchDB()
 	if st == nil || !s.searchLoad(ctx, st) {
-		return searchRetryAfter
+		return searchRetryAfter, false
 	}
 	defer s.saveRefusals(ctx)
 	s.pruneRemovedWakeMachines(ctx)
@@ -517,7 +517,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	recheckDone := 0
 	for _, d := range todo {
 		if ctx.Err() != nil {
-			return next
+			return next, false
 		}
 		if time.Since(sweepStart) >= s.sweepBudgetDuration() {
 			budgetStopped = true
@@ -530,7 +530,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			}
 			if recheckDone > 0 {
 				if err := s.searchWaitGap(ctx, searchBackfillGap); err != nil {
-					return next
+					return next, false
 				}
 			}
 			recheckDone++
@@ -626,12 +626,7 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 			}
 		}
 		if yielded {
-			if d := s.hostPressureBackoffDelay(); d > 0 {
-				next = d
-			} else {
-				next = min(next, s.yieldNext())
-			}
-			break
+			return s.yieldNext(next, err)
 		}
 		if budgetStopped {
 			next = 0
@@ -641,19 +636,22 @@ func (s *Component) searchSweep(ctx context.Context) time.Duration {
 	if budgetStopped {
 		next = 0
 	}
-	if staging && !yielded && !budgetStopped && !hadError && ctx.Err() == nil && !s.paused(ctx) {
+	if staging && !yielded && !budgetStopped && !hadError && ctx.Err() == nil {
+		if err := s.pauseReason(ctx); err != nil {
+			return s.yieldNext(next, err)
+		}
 		if caughtUp, ok := s.caughtUpKeys(list); ok {
 			if err := s.swapStaged(ctx, st, caughtUp); err != nil {
 				s.host.Logf("assistant: search index: swap staged rebuild: %v", err)
 				if errors.Is(err, db.ErrSearchRebuildStale) {
 					next = 0 // reload the newer generation now
 				} else {
-					next = min(next, s.yieldNext())
+					next = min(next, searchYieldAfter)
 				}
 			}
 		}
 	}
-	return next
+	return next, false
 }
 
 // deletedSearchKeys resolves which snapshot cursor keys appear in the cached

@@ -52,8 +52,9 @@ func (s hostPressureSample) highReason() (bool, string) {
 	if s.memSome10 >= hostPressureMemSome10High || s.memFull10 >= hostPressureMemFull10High {
 		reasons = append(reasons, "memory_psi")
 	}
+	// For the strict one-tenth threshold, divide total minus one to avoid overflow.
 	if s.memAvailOK && (s.memAvailBytes < hostPressureMinAvailBytes ||
-		(s.memTotalBytes > 0 && s.memAvailBytes*100 < s.memTotalBytes*hostPressureMinAvailPct)) {
+		(s.memTotalBytes > 0 && s.memAvailBytes <= (s.memTotalBytes-1)/(100/hostPressureMinAvailPct))) {
 		reasons = append(reasons, "low_mem_available")
 	}
 	if len(reasons) == 0 {
@@ -107,20 +108,20 @@ func readHostPressureSample(readFile func(string) ([]byte, error)) hostPressureS
 
 func parseHostPSI(raw []byte) (some, full float64) {
 	for _, line := range strings.Split(string(raw), "\n") {
-		kind, rest, ok := strings.Cut(strings.TrimSpace(line), " ")
-		if !ok || (kind != "some" && kind != "full") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || (fields[0] != "some" && fields[0] != "full") {
 			continue
 		}
-		for _, field := range strings.Fields(rest) {
+		for _, field := range fields[1:] {
 			name, value, ok := strings.Cut(field, "=")
 			if !ok || name != "avg10" {
 				continue
 			}
 			n, err := strconv.ParseFloat(value, 64)
-			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 {
+			if err != nil || math.IsNaN(n) || math.IsInf(n, 0) || n < 0 || n > 100 {
 				continue
 			}
-			if kind == "some" {
+			if fields[0] == "some" {
 				some = n
 			} else {
 				full = n
@@ -141,7 +142,7 @@ func parseHostMeminfo(raw []byte) (totalBytes, availBytes uint64, availOK bool) 
 			continue
 		}
 		kb, err := strconv.ParseUint(fields[1], 10, 64)
-		if err != nil {
+		if err != nil || kb > math.MaxUint64/1024 {
 			continue
 		}
 		bytes := kb * 1024
@@ -188,16 +189,16 @@ func (c *Component) hostPressurePaused(ctx context.Context) bool {
 	if reader == nil {
 		return false
 	}
-	now := c.searchNow()
 
+	// Read the clock after taking the snapshot so a racing publication cannot look like a clock rollback.
 	c.search.mu.Lock()
-	needSample := c.search.hostPressure.sampledAt.IsZero() || now.Sub(c.search.hostPressure.sampledAt) >= hostPressureSampleEvery
-	if !needSample {
-		high := c.search.hostPressure.lastHigh
-		c.search.mu.Unlock()
-		return high
-	}
+	sampledAt, cachedHigh := c.search.hostPressure.sampledAt, c.search.hostPressure.lastHigh
 	c.search.mu.Unlock()
+
+	now := c.searchNow()
+	if age := now.Sub(sampledAt); !sampledAt.IsZero() && age >= 0 && age < hostPressureSampleEvery {
+		return cachedHigh
+	}
 
 	sample := readHostPressureSample(reader)
 	high, reason := sample.highReason()
@@ -209,6 +210,12 @@ func (c *Component) hostPressurePaused(ctx context.Context) bool {
 	)
 	c.search.mu.Lock()
 	hp := &c.search.hostPressure
+	// Another sampler may have published while we read proc files without the lock.
+	if hp.sampledAt != sampledAt {
+		high = hp.lastHigh
+		c.search.mu.Unlock()
+		return high
+	}
 	hp.sampledAt = now
 	hp.lastSample = sample
 	hp.lastHigh = high
@@ -269,6 +276,9 @@ func (c *Component) resetHostPressureBackoff(logResume bool) {
 }
 
 func (c *Component) hostPressureActive() bool {
+	if !hostPressureEnabled() {
+		return false
+	}
 	c.search.mu.Lock()
 	active := c.search.hostPressure.lastHigh && c.search.hostPressure.backoff > 0
 	c.search.mu.Unlock()
@@ -276,6 +286,9 @@ func (c *Component) hostPressureActive() bool {
 }
 
 func (c *Component) hostPressureBackoffDelay() time.Duration {
+	if !hostPressureEnabled() {
+		return 0
+	}
 	c.search.mu.Lock()
 	d := c.search.hostPressure.backoff
 	if !c.search.hostPressure.lastHigh {

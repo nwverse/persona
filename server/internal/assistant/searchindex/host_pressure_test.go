@@ -3,15 +3,19 @@ package searchindex
 import (
 	"context"
 	"fmt"
+	"math"
+	"math/big"
 	"os"
 	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"pgregory.net/rapid"
 )
 
 type recordingLogHost struct {
@@ -121,6 +125,18 @@ func TestParseHostPressureAndThresholds(t *testing.T) {
 			},
 			wantHigh:   true,
 			wantReason: "io_psi",
+		},
+		{
+			name:       "IO full alone reaches the threshold",
+			files:      map[string]string{"/proc/pressure/io": "some avg10=6.00\nfull\tavg10=5.00\n"},
+			wantHigh:   true,
+			wantReason: "io_psi",
+		},
+		{
+			name:       "memory full alone reaches the threshold",
+			files:      map[string]string{"/proc/pressure/memory": "some avg10=8.00\nfull\tavg10=5.00\n"},
+			wantHigh:   true,
+			wantReason: "memory_psi",
 		},
 		{
 			name: "high memory PSI some avg10 triggers backoff",
@@ -362,6 +378,10 @@ func TestHostPressureKillSwitchPassThrough(t *testing.T) {
 }
 
 func TestHostPressureContextCancelExitsImmediately(t *testing.T) {
+	synctest.Test(t, testHostPressureContextCancel)
+}
+
+func testHostPressureContextCancel(t *testing.T) {
 	c, h, feed, _, _ := newHostPressureTestRig(t, "cancel")
 	feed.page = 10
 	feed.history["cancel"] = "h1"
@@ -399,13 +419,22 @@ func TestHostPressureContextCancelExitsImmediately(t *testing.T) {
 		close(done)
 	}()
 
+	defer func() {
+		cancel()
+		<-done
+	}()
 	select {
 	case <-backedOff:
 	case <-time.After(time.Second):
 		cancel()
 		t.Fatal("Loop did not enter host pressure backoff")
 	}
+	synctest.Wait()
 	c.Wake()
+	synctest.Wait()
+	if len(c.search.wake) != 1 {
+		t.Fatal("Loop consumed Wake during host pressure backoff")
+	}
 	cancelStart := time.Now()
 	cancel()
 	select {
@@ -415,5 +444,209 @@ func TestHostPressureContextCancelExitsImmediately(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Loop blocked on host pressure backoff after context cancellation")
+	}
+}
+
+func TestHostPressureParserProperties(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		raw := rapid.SliceOf(rapid.Byte()).Draw(t, "raw")
+		for _, data := range [][]byte{raw, fmt.Appendf(nil, "some\tavg10=%s\nfull avg10=%s", raw, raw)} {
+			some, full := parseHostPSI(data)
+			if !(some >= 0 && some <= 100 && full >= 0 && full <= 100) {
+				t.Fatalf("invalid PSI percentages %v, %v", some, full)
+			}
+		}
+		total, avail, ok := parseHostMeminfo(raw)
+		if total%1024 != 0 || avail%1024 != 0 || (!ok && avail != 0) {
+			t.Fatalf("invalid memory sample %d, %d, %v", total, avail, ok)
+		}
+
+		kb := rapid.Uint64().Draw(t, "kb")
+		total, avail, ok = parseHostMeminfo(fmt.Appendf(nil, "MemTotal: %d kB\nMemAvailable: %d kB", kb, kb))
+		if kb > math.MaxUint64/1024 {
+			if ok || total != 0 || avail != 0 {
+				t.Fatalf("accepted overflowing kB value %d", kb)
+			}
+		} else if !ok || total != avail || avail/1024 != kb {
+			t.Fatalf("lost precision converting %d kB", kb)
+		}
+
+		total = rapid.Uint64().Draw(t, "total")
+		avail = rapid.Uint64().Draw(t, "available")
+		s := hostPressureSample{memAvailOK: true, memTotalBytes: total, memAvailBytes: avail}
+		scaled := new(big.Int).Mul(new(big.Int).SetUint64(avail), big.NewInt(10))
+		want := avail < 512<<20 || scaled.Cmp(new(big.Int).SetUint64(total)) < 0
+		if high, _ := s.highReason(); high != want {
+			t.Fatalf("available=%d total=%d high=%v, want %v", avail, total, high, want)
+		}
+	})
+}
+
+func TestHostPressureBackoffProperties(t *testing.T) {
+	t.Setenv(EnvSearchIndexPressureBackoff, "1")
+	rapid.Check(t, func(rt *rapid.T) {
+		c, h, _, _, now := newHostPressureTestRig(t)
+		files := map[string]string{}
+		c.search.hostPressure.readFile = staticProcReader(files)
+		steps := []int{0, 2, 4, 8, 16, 30}
+		level := 0
+		var lastLog time.Time
+		var wantLogs []string
+		for _, high := range rapid.SliceOfN(rapid.Bool(), 1, 40).Draw(rt, "pressure") {
+			*now = now.Add(time.Duration(rapid.IntRange(2, 35).Draw(rt, "seconds")) * time.Second)
+			delete(files, "/proc/pressure/io")
+			if high {
+				files["/proc/pressure/io"] = "full avg10=5"
+				if level == 0 || now.Sub(lastLog) >= 30*time.Second {
+					wantLogs = append(wantLogs, "backoff active")
+					lastLog = *now
+				}
+				level = min(level+1, len(steps)-1)
+			} else if level > 0 {
+				wantLogs = append(wantLogs, "pressure cleared")
+				level = 0
+			}
+			for range 2 {
+				if c.paused(context.Background()) != high || c.hostPressureActive() != high {
+					rt.Fatalf("incorrect pause state for high=%v", high)
+				}
+				if got := c.hostPressureBackoffDelay(); got != time.Duration(steps[level])*time.Second {
+					rt.Fatalf("delay=%s, want %ds", got, steps[level])
+				}
+			}
+		}
+		logs := h.snapshotLogs()
+		if len(logs) != len(wantLogs) {
+			rt.Fatalf("got %d logs, want %v", len(logs), wantLogs)
+		}
+		for i, want := range wantLogs {
+			if !strings.Contains(logs[i], want) {
+				rt.Fatalf("log %d = %s, want %s", i, logs[i], want)
+			}
+		}
+	})
+}
+
+func TestHostPressureOrdinaryPauseRemainsWakeable(t *testing.T) {
+	for _, reason := range []string{"foreground", "pressure check", "pressure hold"} {
+		t.Run(reason, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, _, _, _, now := newHostPressureTestRig(t)
+				files := map[string]string{"/proc/pressure/io": "full avg10=5"}
+				c.search.hostPressure.readFile = staticProcReader(files)
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				for range 5 {
+					c.searchSweep(ctx)
+					*now = now.Add(hostPressureSampleEvery)
+				}
+				if c.hostPressureBackoffDelay() != hostPressureBackoffMax {
+					t.Fatal("expected maximum backoff before ordinary pause")
+				}
+				delete(files, "/proc/pressure/io")
+				switch reason {
+				case "foreground":
+					defer c.ForegroundRead()()
+				case "pressure check":
+					c.SetPressureCheck(func(context.Context) bool { return true })
+				case "pressure hold":
+					c.notePressure(db.ErrPoolSaturated)
+				}
+				if next, suppress := c.searchSweepWait(ctx); next != searchYieldAfter || suppress {
+					t.Fatalf("ordinary pause delay=%s suppressWake=%v", next, suppress)
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					c.Loop(ctx)
+				}()
+				synctest.Wait()
+				c.Wake()
+				synctest.Wait()
+				cancel()
+				<-done
+				if len(c.search.wake) != 0 {
+					t.Fatal("ordinary pause ignored Wake")
+				}
+			})
+		})
+	}
+}
+
+func TestHostPressureDisableWhileActive(t *testing.T) {
+	c, _, _, _, _ := newHostPressureTestRig(t)
+	c.search.hostPressure.readFile = staticProcReader(map[string]string{"/proc/pressure/io": "full avg10=5"})
+	if !c.paused(t.Context()) {
+		t.Fatal("expected host pressure")
+	}
+	t.Setenv(EnvSearchIndexPressureBackoff, "0")
+	if c.hostPressureActive() || c.hostPressureBackoffDelay() != 0 || c.paused(t.Context()) {
+		t.Fatal("disabled switch retained a cached host pause")
+	}
+}
+
+func TestHostPressureBeforeStagedSwap(t *testing.T) {
+	c, _, feed, st, now := newHostPressureTestRig(t, "stage")
+	feed.history["stage"] = "h1"
+	feed.items["stage"] = longConversation(1, "staged")
+	st.RequestResetAt(*now)
+	files := map[string]string{}
+	c.search.hostPressure.readFile = staticProcReader(files)
+	// Raise pressure only after the final page has been marked complete.
+	c.SetPressureCheck(func(context.Context) bool {
+		c.search.mu.Lock()
+		_, complete := c.search.readRev[searchKey{session: "stage"}]
+		c.search.mu.Unlock()
+		if complete {
+			files["/proc/pressure/memory"] = "full avg10=5"
+			*now = now.Add(hostPressureSampleEvery)
+		}
+		return false
+	})
+	next, suppress := c.searchSweepWait(t.Context())
+	if next != 2*time.Second || !suppress || st.swaps != 0 || !c.staging() {
+		t.Fatalf("staged pause delay=%s suppressWake=%v swaps=%d", next, suppress, st.swaps)
+	}
+	if delay, suppress := c.yieldNext(time.Millisecond, errHostPressureYielded); delay != next || !suppress {
+		t.Fatal("short deadline bypassed staging backoff")
+	}
+	c.SetPressureCheck(nil)
+	delete(files, "/proc/pressure/memory")
+	*now = now.Add(next)
+	c.searchSweep(t.Context())
+	if st.swaps != 1 || c.staging() {
+		t.Fatal("staged generation did not swap after recovery")
+	}
+}
+
+func TestHostPressureConcurrentSampleAndClockRollback(t *testing.T) {
+	c, h, _, _, now := newHostPressureTestRig(t)
+	const readers = 8
+	var arrived sync.WaitGroup
+	arrived.Add(readers)
+	c.search.hostPressure.readFile = func(path string) ([]byte, error) {
+		if path != "/proc/pressure/io" {
+			return nil, os.ErrPermission
+		}
+		arrived.Done()
+		arrived.Wait()
+		return []byte("full avg10=5"), nil
+	}
+	var wg sync.WaitGroup
+	for range readers {
+		wg.Go(func() {
+			if !c.paused(t.Context()) {
+				t.Error("concurrent reader missed pressure")
+			}
+		})
+	}
+	wg.Wait()
+	if got := c.hostPressureBackoffDelay(); got != 2*time.Second || len(h.snapshotLogs()) != 1 {
+		t.Fatalf("concurrent samples advanced more than one step: %v", got)
+	}
+	*now = now.Add(-time.Second)
+	c.search.hostPressure.readFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	if c.paused(t.Context()) || c.hostPressureActive() || len(h.snapshotLogs()) != 2 {
+		t.Fatal("clock rollback and permission errors must clear stale pressure")
 	}
 }
