@@ -269,6 +269,9 @@ func TestGoldenChannelMessage(t *testing.T) {
 		// A conversation on the manager's own computer may also name a file in its working directory (#14462).
 		golden(t, "channel_message.images_out_local."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
 			Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, LocalImages: true, Language: l.language, Text: "Show me the chart"}))
+		// A private conversation on the manager's own computer with files_out may attach local files (#14462).
+		golden(t, "channel_message.files_out_local."+l.name, prompts.RenderChannelMessage(prompts.ChannelMessage{Persona: true,
+			Name: "WeChat", Plain: true, Asks: true, ImagesOut: true, LocalImages: true, LocalFiles: true, Language: l.language, Text: "Send the audio file"}))
 	}
 }
 
