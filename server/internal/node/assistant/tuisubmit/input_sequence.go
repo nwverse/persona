@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/managerconf"
 )
 
 func (in tuiPendingInput) orderTime() time.Time {
@@ -101,11 +103,33 @@ func reacceptInput(path string, line []byte, held tuiPendingInput) error {
 	}
 	// A resend can arrive even while the temporary file is being synced.
 	// Publish only into an empty slot, without comparing either clock.
-	err = publishInputFile(acceptedFile(path, held.ID), raw, os.Link)
-	if errors.Is(err, os.ErrExist) {
+	return publishInputFile(acceptedFile(path, held.ID), raw, func(tmp, name string) error {
+		if err := os.Link(tmp, name); !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if _, ok := readAccepted(path, held.ID); ok {
+			return nil
+		}
+		return repairAccepted(path, held.ID, tmp)
+	})
+}
+
+// A resend may have replaced the unreadable file since the first check.
+// Recheck under the same directory lock used by AcceptBridgeInput.
+func repairAccepted(path, id, tmp string) error {
+	unlock, err := managerconf.LockDir(acceptedDir(path))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	if _, ok := readAccepted(path, id); ok {
 		return nil
 	}
-	return err
+	name := acceptedFile(path, id)
+	if err := os.Rename(name, name+".damaged"); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return os.Link(tmp, name)
 }
 
 // Start with acceptance order. Reorder only the slots with hub times so
