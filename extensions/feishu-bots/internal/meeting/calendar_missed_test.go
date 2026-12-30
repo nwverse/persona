@@ -364,3 +364,135 @@ func TestCalendarRefusalWithBrokenBody(t *testing.T) {
 		})
 	}
 }
+
+// emptyRoom makes the roster bot-only until humans is set, with a short grace.
+func (p *probe) emptyRoom(humans *atomic.Bool) {
+	p.fastRoom()
+	p.c.WithHTTP(&http.Client{Transport: joinTransport(func(r *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(r.URL.Path, "/open-apis/vc/v1/meetings/") && !humans.Load() {
+			body := `{"code":0,"data":{"participants":[{"is_bot":true}]}}`
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})})
+}
+
+func (p *probe) fastRoom() {
+	p.m.pollInterval = 10 * time.Millisecond
+	p.m.emptyRoomProbeEvery = 5 * time.Millisecond
+	p.m.emptyRoomGrace = 40 * time.Millisecond
+}
+
+// Leaving an empty room says nothing about the meeting. A manual session may be
+// followed by one automatic join, and a second empty room closes the occurrence.
+func TestCalendarManualEmptyRoomRejoinsOnce(t *testing.T) {
+	for _, peopleReturn := range []bool{true, false} {
+		t.Run(fmt.Sprintf("return=%v", peopleReturn), func(t *testing.T) {
+			p := setupProbe(t)
+			var humans atomic.Bool
+			p.emptyRoom(&humans)
+			if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "manual"); err != nil {
+				t.Fatal(err)
+			}
+			p.idle()
+			p.reason("empty_room_grace")
+			humans.Store(peopleReturn)
+			p.boot()
+			p.fastRoom()
+			p.check(p.recover(), 0)
+			p.check(p.scan(), 1)
+			if !peopleReturn {
+				p.idle()
+				p.reason("empty_room_grace")
+			}
+			for range 3 {
+				p.boot()
+				if peopleReturn {
+					p.check(p.recover(), 1)
+				} else {
+					p.check(p.recover(), 0)
+				}
+				p.check(p.scan(), 0)
+			}
+			p.check(int(p.count.Load()), 2)
+		})
+	}
+}
+
+// An auto-joined occurrence stays closed after an empty room, as before.
+func TestCalendarAutoEmptyRoomStaysClosed(t *testing.T) {
+	p := setupProbe(t)
+	var humans atomic.Bool
+	p.emptyRoom(&humans)
+	p.check(p.scan(), 1)
+	p.idle()
+	p.reason("empty_room_grace")
+	humans.Store(true)
+	for range 3 {
+		p.boot()
+		p.check(p.recover(), 0)
+		p.check(p.scan(), 0)
+	}
+	p.check(int(p.count.Load()), 1)
+}
+
+// Only a polled end may mark the history row as confirmed.
+func TestEndConfirmedOnlyWhenPollingConfirms(t *testing.T) {
+	polled := func(status int, body string) func(*probe) {
+		return func(p *probe) {
+			p.m.pollInterval = 10 * time.Millisecond
+			p.c.WithHTTP(&http.Client{Transport: joinTransport(func(r *http.Request) (*http.Response, error) {
+				if strings.HasSuffix(r.URL.Path, "/events") {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			})})
+		}
+	}
+	session := func(p *probe) *activeSession {
+		p.m.mu.Lock()
+		defer p.m.mu.Unlock()
+		return p.m.activeByMeeting[no]
+	}
+	for _, tc := range []struct {
+		reason    string
+		prepare   func(*probe)
+		stop      func(*probe)
+		confirmed bool
+	}{
+		{"poll:meeting_status_ended", polled(200, `{"code":0,"data":{"status":3}}`), nil, true},
+		{"poll:activity_ended", polled(200, `{"code":0,"data":{"items":[{"event_id":"e","event_type":"meeting_ended"}]}}`), nil, true},
+		{"poll:api_error:121001", polled(200, `{"code":121001,"msg":"gone"}`), nil, true},
+		{"empty_room_grace", func(p *probe) { p.emptyRoom(new(atomic.Bool)) }, nil, false},
+		{"manual_leave", nil, func(p *probe) {
+			if err := p.m.Leave(context.Background(), "a", no); err != nil {
+				p.t.Fatal(err)
+			}
+		}, false},
+		{"unknown", nil, func(p *probe) { session(p).cancel() }, false},
+		{"max_duration", nil, nil, false},
+		{"", nil, func(p *probe) { p.m.StopBot("a") }, false},
+	} {
+		t.Run("reason="+tc.reason, func(t *testing.T) {
+			p := setupProbe(t)
+			if tc.prepare != nil {
+				tc.prepare(p)
+			}
+			if tc.reason == "max_duration" {
+				p.save(store.MeetingRecord{ID: "long", BotID: "a", MeetingID: "9876543210", MeetingNo: no,
+					Status: "active", JoinedAt: p.at.Add(40*time.Millisecond - maxMeetingDuration)})
+				p.check(p.recover(), 1)
+			} else if _, err := p.m.JoinByNumber(context.Background(), p.bot, p.c, no, "", "manual"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.stop != nil {
+				tc.stop(p)
+			}
+			p.idle()
+			rec := p.m.store.ListMeetings("a")[0]
+			if rec.EndReason != tc.reason || rec.EndConfirmed != tc.confirmed || (rec.Status == "ended") != (tc.reason != "") {
+				t.Fatalf("reason=%q confirmed=%v status=%s, want reason=%q confirmed=%v", rec.EndReason, rec.EndConfirmed, rec.Status, tc.reason, tc.confirmed)
+			}
+		})
+	}
+}

@@ -300,6 +300,7 @@ type activeSession struct {
 	lastPollErrLogAt       time.Time
 	hasPollError           bool
 	endReason              string
+	endConfirmed           bool // polling confirmed the end, unlike a leave by the bot itself
 	detached               bool
 	finalized              bool
 	endingConfirming       bool
@@ -2134,6 +2135,9 @@ func (m *Manager) watchLoop(ctx, shutdownCtx context.Context, sess *activeSessio
 			required = strictConfirmCount
 		}
 		if signals >= required {
+			sess.mu.Lock()
+			sess.endConfirmed = true
+			sess.mu.Unlock()
 			stopConfirmTimer()
 			return true, pendingReason
 		}
@@ -3215,7 +3219,7 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 	lines := formatTranscriptLines(sess.transcript)
 	rec := sess.record
 	rec.EndReason = effectiveReason
-	rec.EndConfirmed = true
+	rec.EndConfirmed = sess.endConfirmed
 	botOpenID := sess.botOpenID
 	participants := sess.participants.clone()
 	for _, e := range sess.transcript {
@@ -3225,8 +3229,9 @@ func (m *Manager) finalizeWithReason(sess *activeSession, reason string) {
 		}
 	}
 	sess.mu.Unlock()
-	// Only the single finalizer can turn a confirmed end into a durable
-	// decision. A push merely wakes the poller. Manual leave was saved earlier.
+	// An auto-joined occurrence is closed for auto-join however the watcher
+	// finalized it, including an empty room. A push merely wakes the poller.
+	// Manual leave was saved earlier.
 	if hasCalendarIdentity(rec) && effectiveReason != "manual_leave" {
 		if err := m.markFinalEnd(occurrenceFromRecord(rec)); err != nil {
 			m.logf("feishu-bots: persist confirmed calendar end failed: %v", err)

@@ -424,8 +424,9 @@ type MeetingRecord struct {
 	Topic           string    `json:"topic,omitempty"`
 	Status          string    `json:"status"` // joining | active | ended | failed
 	EndReason       string    `json:"end_reason,omitempty"`
-	// EndConfirmed is set when the live watcher finalized the session. EndReason
-	// keeps the first signal, which may be a push that old versions never verified.
+	// EndConfirmed is set only when polling confirmed that the meeting ended, not
+	// when the bot left by itself. EndReason keeps the first signal, which may be
+	// a push that old versions never verified.
 	EndConfirmed   bool      `json:"end_confirmed,omitempty"`
 	JoinedAt       time.Time `json:"joined_at,omitzero"`
 	EndedAt        time.Time `json:"ended_at,omitzero"`
