@@ -2,6 +2,7 @@ package transcript
 
 import (
 	"crypto/sha256"
+	"fmt"
 	"strings"
 	"time"
 
@@ -56,44 +57,74 @@ func ResumeWindow(items []proto.Item, id string, hash []byte, admitted time.Time
 // possibleRepeat reports whether the uncut form of clip could still be full.
 func possibleRepeat(clip proto.Item, full string) bool {
 	seen := strings.TrimSpace(withoutFinalNote(strings.TrimSpace(DisplayUserPrompt(clip))))
-	if strings.HasPrefix(strings.TrimSpace(full), seen) ||
-		strings.HasPrefix(strings.TrimSpace(StripAutomaticPromptContext(full)), seen) {
+	raw := strings.TrimSpace(full)
+	plain := strings.TrimSpace(StripAutomaticPromptContext(full))
+	if strings.HasPrefix(raw, seen) || strings.HasPrefix(plain, seen) {
 		return true
 	}
-	if !contextCut(seen) {
-		return false
+	return matchesClippedContexts(seen, plain) || (raw != plain && matchesClippedContexts(seen, raw))
+}
+
+// lightContexts keeps the opening tag, a body prefix and the text after
+// each block. Skip only the unseen part of a quoted body in full.
+func matchesClippedContexts(seen, full string) bool {
+	_, leadingEnd := compat.FindLeadingContextBlocks(seen)
+	blocks := compat.FindContextBlocks(full)
+	prev, pos := 0, 0
+	for _, b := range compat.FindContextBlocks(seen) {
+		body := strings.TrimSuffix(seen[b.OpenEnd():b.CloseAt()], "\n")
+		prefix := withoutFinalNote(body)
+		tag := seen[b.Start():b.OpenEnd()]
+		sameTag := len(blocks) > 0 && tag == full[blocks[0].Start():blocks[0].OpenEnd()]
+		if prefix != body && b.End() <= leadingEnd && couldBeAutomatic(b.Attrs()) {
+			// The cut may hide the identifying instruction. Allow either
+			// interpretation when the same tag could be a user quote.
+			if sameTag {
+				return true
+			}
+			prev = b.End()
+			continue
+		}
+		if !sameTag {
+			return false
+		}
+		f := blocks[0]
+		if strings.TrimSpace(seen[prev:b.Start()]) != strings.TrimSpace(full[pos:f.Start()]) {
+			return false
+		}
+		actual := full[f.OpenEnd():f.CloseAt()]
+		if prefix == body {
+			if seen[b.OpenEnd():b.CloseAt()] != actual {
+				return false
+			}
+		} else if !strings.HasPrefix(actual, prefix) {
+			return false
+		}
+		prev, pos = b.End(), f.End()
+		blocks = blocks[1:]
 	}
-	// The cut may have removed the line that identifies an automatic block,
-	// so only the words around the blocks can tell the inputs apart.
-	words := compat.StripContextBlocks(seen, "", true)
-	if open := nestedContextOpen.FindStringIndex(words); open != nil {
-		words = words[:open[0]]
+	tail := strings.TrimSpace(seen[prev:])
+	if prev == leadingEnd {
+		if open := automaticContextOpen.FindStringSubmatch(tail); open != nil && couldBeAutomatic(open[1]) {
+			return true
+		}
 	}
-	return strings.HasPrefix(strings.TrimSpace(compat.StripContextBlocks(full, "", true)), strings.TrimSpace(words))
+	return strings.HasPrefix(strings.TrimSpace(full[pos:]), tail)
+}
+
+func couldBeAutomatic(attrs string) bool {
+	attrs = strings.TrimSpace(attrs)
+	return strings.HasPrefix(attrs, `kind="context" title="`) || strings.HasPrefix(attrs, `kind="compaction-recovery" title="`)
 }
 
 // withoutFinalNote removes only the note that ends s. A user can paste
 // text that already contains one, and what follows it is still visible.
 func withoutFinalNote(s string) string {
-	if i := strings.LastIndex(s, clipNoteStart); i >= 0 && !strings.Contains(s[i+1:], "\n") {
-		return s[:i]
-	}
-	return s
-}
-
-// contextCut reports a context block whose body was shortened in place, or
-// a leading automatic block that lost its closing tag.
-func contextCut(s string) bool {
-	for _, b := range compat.FindContextBlocks(s) {
-		if strings.Contains(s[b.OpenEnd():b.CloseAt()], clipNoteStart) {
-			return true
+	if i := strings.LastIndex(s, clipNotePrefix); i >= 0 {
+		var total int
+		if _, err := fmt.Sscanf(s[i:], clipNoteFormat, &total); err == nil && s[i:] == ClipNote(total) {
+			return s[:i]
 		}
 	}
-	_, end := compat.FindLeadingContextBlocks(s)
-	open := automaticContextOpen.FindStringSubmatch(strings.TrimSpace(s[end:]))
-	if open == nil {
-		return false
-	}
-	attrs := strings.TrimSpace(open[1])
-	return strings.HasPrefix(attrs, `kind="context" title="`) || strings.HasPrefix(attrs, `kind="compaction-recovery" title="`)
+	return s
 }

@@ -58,3 +58,41 @@ func TestSweepPastedClipNoteStillDiffers(t *testing.T) {
 		sweepUnreadEarlier(t, pasted+"A"+body+"B", pasted+"A"+body).expect(t, db.TurnPending, 0, 0)
 	})
 }
+
+func TestSweepClippedFileQuote(t *testing.T) {
+	long := strings.Repeat("x", 40000)
+	quote := func(title, body string) string {
+		return `<persona-context kind="file" title="` + title + `" url="">` + "\n" + body + "\n</persona-context>\ncompare"
+	}
+	latest := quote("A", "start"+long)
+	for _, tc := range []struct {
+		name, earlier string
+		resume        bool
+	}{
+		{"different title", quote("B", "start"+long), true},
+		{"different visible body", quote("A", "other"+long), true},
+		{"identical", latest, false},
+		{"different hidden tail", quote("A", "start"+long+"B"), false},
+		{"shortened handoff", prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Summary: long}) + "\n" + latest, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				h := sweepUnreadEarlier(t, tc.earlier, latest)
+				if tc.resume {
+					h.expect(t, db.TurnResuming, 1, 0)
+				} else {
+					h.expect(t, db.TurnPending, 0, 0)
+				}
+			})
+		})
+	}
+}
+
+func TestSweepSameLineAfterClipNote(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handoff := prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Summary: strings.Repeat("z", 40000)}) + "\n"
+		pasted := "log" + transcript.ClipNote(50000)
+		sweepUnreadEarlier(t, handoff+pasted+"B", pasted+"A").expect(t, db.TurnResuming, 1, 0)
+		sweepUnreadEarlier(t, handoff+pasted+"A", pasted+"A").expect(t, db.TurnPending, 0, 0)
+	})
+}

@@ -44,3 +44,12 @@ func TestPossibleRepeat(t *testing.T) {
 		})
 	}
 }
+
+func TestWithoutFinalNote(t *testing.T) {
+	pasted := "log" + ClipNote(50000) + "B"
+	for _, s := range []string{pasted, pasted + ClipNote(60000)} {
+		if got := withoutFinalNote(s); got != pasted {
+			t.Errorf("got %q, want %q", got, pasted)
+		}
+	}
+}
