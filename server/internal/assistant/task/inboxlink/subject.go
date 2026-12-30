@@ -81,7 +81,11 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 	if s.source == "github" {
 		thread = s.thread
 	}
-	return taskapp.ExtractInboxTaskURLs(direct, s.message, s.texts(), thread, githubOnly)
+	texts := s.texts()
+	if s.source == "larkcli" || s.source == "larkx" || s.hasLark {
+		texts = s.NewestTexts()
+	}
+	return taskapp.ExtractInboxTaskURLs(direct, s.message, texts, thread, githubOnly)
 }
 
 // NewestTexts are the texts that tell what came last, without the older history a context may hold.
