@@ -604,6 +604,89 @@ func scanHTTPHeaderNameColon(s string, pos int) int {
 	return k
 }
 
+// authParamFieldNames lists Digest/Basic/OAuth credential and auth-parameter
+// field names that must stay redacted as auth header continuations while an
+// auth quote is open instead of being classified as independent HTTP headers.
+var authParamFieldNames = map[string]struct{}{
+	"access_token":       {},
+	"algorithm":          {},
+	"api_key":            {},
+	"apikey":             {},
+	"basic":              {},
+	"bearer":             {},
+	"client_secret":      {},
+	"cnonce":             {},
+	"credential":         {},
+	"credentials":        {},
+	"digest":             {},
+	"id_token":           {},
+	"nc":                 {},
+	"nonce":              {},
+	"oauth_consumer_key": {},
+	"oauth_nonce":        {},
+	"oauth_signature":    {},
+	"oauth_token":        {},
+	"opaque":             {},
+	"pass":               {},
+	"passwd":             {},
+	"password":           {},
+	"pwd":                {},
+	"qop":                {},
+	"realm":              {},
+	"refresh_token":      {},
+	"response":           {},
+	"secret":             {},
+	"signature":          {},
+	"token":              {},
+	"uri":                {},
+	"user":               {},
+	"userhash":           {},
+	"username":           {},
+}
+
+// isAuthParamName reports whether name is a credential/auth-parameter field
+// name (ASCII case-insensitive).
+func isAuthParamName(name string) bool {
+	if len(name) < 2 || len(name) > 24 {
+		return false
+	}
+	var buf [24]byte
+	for i := range len(name) {
+		buf[i] = asciiLowerByte(name[i])
+	}
+	_, ok := authParamFieldNames[string(buf[:len(name)])]
+	return ok
+}
+
+// isAuthParamColonLine reports whether s[pos:] begins a credential/
+// auth-parameter line of the form "<name>:" (for example "user: secret_tok_99"
+// or "user:secret_tok_99").
+func isAuthParamColonLine(s string, pos int) bool {
+	k := scanHTTPHeaderNameColon(s, pos)
+	return k >= 0 && isAuthParamName(s[pos:k])
+}
+
+// isAuthParamContinuationLine reports whether s[pos:] begins a non-obs-fold
+// auth-parameter continuation line of the form "<authParam>=..." or
+// "<authParam>:..." (for example `response="secret"` or "token: secret").
+func isAuthParamContinuationLine(s string, pos int) bool {
+	if pos >= len(s) {
+		return false
+	}
+	c := s[pos]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+		return false
+	}
+	k := pos + 1
+	for k < len(s) && isASCIIWordByte(s[k]) {
+		k++
+	}
+	if k >= len(s) || (s[k] != '=' && s[k] != ':') {
+		return false
+	}
+	return isAuthParamName(s[pos:k])
+}
+
 // hasSpacedHTTPHeaderPrefix reports whether s[pos:] begins a header line whose
 // colon is followed by whitespace or end-of-line (e.g. "Host: example.com",
 // "X_Request_ID: abc123", or "Empty:").
@@ -616,16 +699,17 @@ func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
 }
 
 // hasUnmatchedClosingQuoteAhead scans line-by-line from pos (stopping before a
-// blank line, auth header, or spaced HTTP header) to detect whether openQuote
-// has an unmatched closing quote on the current line or a subsequent
-// continuation line (for example "user:secret_tok_99\n\""). Embedded word
-// apostrophes (e.g. "don't") are ignored when openQuote is '\”.
+// blank line, an auth header, or an independent spaced HTTP header that is not
+// a credential/auth-parameter line) to detect whether openQuote has an
+// unmatched closing quote on the current line or a subsequent continuation
+// line (for example "user:secret_tok_99\n\""). Embedded word apostrophes
+// (e.g. "don't") are ignored when openQuote is '\”.
 func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 	for lineStart := pos; lineStart < len(s); {
 		if s[lineStart] == '\r' || s[lineStart] == '\n' {
 			return false
 		}
-		if startsAuthHeaderAt(s, lineStart) || hasSpacedHTTPHeaderPrefix(s, lineStart) {
+		if startsAuthHeaderAt(s, lineStart) || (hasSpacedHTTPHeaderPrefix(s, lineStart) && !isAuthParamColonLine(s, lineStart)) {
 			return false
 		}
 		quotes := 0
@@ -666,7 +750,9 @@ func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
 // looksLikeHTTPHeaderLine reports whether s[pos:] begins an independent HTTP
 // header or labeled diagnostic line (such as "X-Keep: ok", "X_Request_ID: abc",
 // compact "Host:example.com", or a quoted auth header marker) rather than a
-// continuation of an unclosed quoted auth value.
+// continuation of an unclosed quoted auth value. Credential/auth-parameter
+// lines (such as "user: secret_tok_99") are not independent headers while an
+// auth quote is open.
 func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
 	if pos >= len(s) {
 		return false
@@ -676,6 +762,9 @@ func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
 	}
 	k := scanHTTPHeaderNameColon(s, pos)
 	if k < 0 {
+		return false
+	}
+	if openQuote != 0 && isAuthParamName(s[pos:k]) {
 		return false
 	}
 	if k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n' {
@@ -698,9 +787,11 @@ func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
 // strings, comma/semicolon-separated parameters (e.g. Digest auth), RFC 7230
 // obs-fold continuation lines, and malformed unclosed multiline quoted auth
 // continuations while stopping before blank lines or independent HTTP headers.
-// When the entire header was wrapped in outerQuote, consumption stops before
-// the matching unescaped closing quote so following independent lines remain
-// intact.
+// Once the header has continued across a newline, subsequent non-obs-fold
+// auth-parameter continuation lines ("<authParam>=..." or "<authParam>:...")
+// stay redacted as well. When the entire header was wrapped in outerQuote,
+// consumption stops before the matching unescaped closing quote so following
+// independent lines remain intact.
 func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	if outerQuote != 0 {
 		escaped := false
@@ -722,6 +813,7 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	}
 	var quote byte
 	escaped := false
+	continued := false
 	for j := start; j < len(s); j++ {
 		c := s[j]
 		if c == '\r' || c == '\n' {
@@ -732,12 +824,21 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 			if next < len(s) && (s[next] == ' ' || s[next] == '\t') {
 				j = next
 				escaped = false
+				continued = true
 				continue
 			}
-			if quote != 0 && next < len(s) && s[next] != '\r' && s[next] != '\n' && !looksLikeHTTPHeaderLine(s, next, quote) {
-				j = next - 1
-				escaped = false
-				continue
+			if next < len(s) && s[next] != '\r' && s[next] != '\n' {
+				if quote != 0 && !looksLikeHTTPHeaderLine(s, next, quote) {
+					j = next - 1
+					escaped = false
+					continued = true
+					continue
+				}
+				if quote == 0 && continued && isAuthParamContinuationLine(s, next) {
+					j = next - 1
+					escaped = false
+					continue
+				}
 			}
 			return j
 		}

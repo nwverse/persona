@@ -940,6 +940,66 @@ func TestRedactNetworkErrorCompositeAndEscapedJSON(t *testing.T) {
 			forbid:   []string{"prefix_tok", "internal.secret"},
 			mustKeep: []string{"Authorization: [REDACTED]\r\nHost:example.com"},
 		},
+		{
+			name:     "spaced credential auth-parameter line while auth quote is open stays redacted",
+			in:       "Authorization: Basic \"alice\nuser: secret_tok_99\n\"\r\nX-Keep: ok",
+			forbid:   []string{"alice", "secret_tok_99"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nX-Keep: ok"},
+		},
+		{
+			name:     "compact credential auth-parameter line while auth quote is open stays redacted",
+			in:       "Authorization: Basic \"alice\nuser:secret_tok_99\nX-Keep: ok",
+			forbid:   []string{"alice", "secret_tok_99"},
+			mustKeep: []string{"Authorization: [REDACTED]\nX-Keep: ok"},
+		},
+		{
+			name:     "multiple spaced credential auth-parameter lines while auth quote is open stay redacted",
+			in:       "Authorization: Digest username=\"alice\nuser: leak_user_1\npassword: leak_pass_2\ntoken: leak_tok_3\ncnonce: leak_cnonce_4\nnonce: leak_nonce_5\nresponse: leak_resp_6\nX-Keep: ok",
+			forbid:   []string{"alice", "leak_user_1", "leak_pass_2", "leak_tok_3", "leak_cnonce_4", "leak_nonce_5", "leak_resp_6"},
+			mustKeep: []string{"Authorization: [REDACTED]\nX-Keep: ok"},
+		},
+		{
+			name:     "malformed multiline quoted Digest auth with multiple auth-parameter continuation lines stays redacted",
+			in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\nresponse=\"second_secret\"\nX-Keep: ok",
+			forbid:   []string{"alice", "first_secret", "second_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\nX-Keep: ok"},
+		},
+		{
+			name:     "colon-form auth-parameter continuation line after closed multiline quote stays redacted",
+			in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\ntoken: second_secret\nX-Keep: ok",
+			forbid:   []string{"alice", "first_secret", "second_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\nX-Keep: ok"},
+		},
+		{
+			name:     "auth-parameter continuation stops before blank line",
+			in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\n\nBody: ok",
+			forbid:   []string{"alice", "first_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\n\nBody: ok"},
+		},
+		{
+			name:     "auth-parameter continuation stops before a new Authorization header",
+			in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\nAuthorization: Bearer third_secret",
+			forbid:   []string{"alice", "first_secret", "third_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\nAuthorization: [REDACTED]"},
+		},
+		{
+			name:     "auth-parameter continuation stops before an independent HTTP header",
+			in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\nresponse=\"second_secret\"\nHost: example.com\nETag: \"v1\"",
+			forbid:   []string{"alice", "first_secret", "second_secret"},
+			mustKeep: []string{"Authorization: [REDACTED]\nHost: example.com\nETag: \"v1\""},
+		},
+		{
+			name:     "unclosed quoted auth followed by genuine HTTP headers preserves them",
+			in:       "Authorization: Bearer \"unfinished\nUser-Agent: agent/1.0\nETag: \"v1\"\nHost: example.com\nX-Keep: ok\nX_Request_ID: abc123",
+			forbid:   []string{"unfinished"},
+			mustKeep: []string{"Authorization: [REDACTED]\nUser-Agent: agent/1.0\nETag: \"v1\"\nHost: example.com\nX-Keep: ok\nX_Request_ID: abc123"},
+		},
+		{
+			name:     "compact header lookahead does not stop at later spaced auth-parameter line",
+			in:       "Authorization: Basic \"alice\nHost:example.com\nuser: secret_tok_99\n\"\r\nX-Keep: ok",
+			forbid:   []string{"alice", "secret_tok_99"},
+			mustKeep: []string{"Authorization: [REDACTED]\r\nX-Keep: ok"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -957,6 +1017,60 @@ func TestRedactNetworkErrorCompositeAndEscapedJSON(t *testing.T) {
 			}
 			if twice := redactNetworkError(got); twice != got {
 				t.Errorf("not idempotent: once=%q twice=%q", got, twice)
+			}
+		})
+	}
+}
+
+func TestRedactNetworkErrorCredentialAuthParamNames(t *testing.T) {
+	names := []string{
+		"user", "username", "pass", "password", "passwd", "pwd", "secret", "token",
+		"access_token", "refresh_token", "id_token", "api_key", "apikey", "client_secret",
+		"credential", "credentials", "bearer", "basic", "digest", "signature", "realm",
+		"nonce", "cnonce", "response", "opaque", "qop", "nc", "algorithm", "userhash",
+		"uri", "oauth_token", "oauth_signature", "oauth_consumer_key", "oauth_nonce",
+	}
+	for _, name := range names {
+		t.Run(name, func(t *testing.T) {
+			cases := []struct {
+				name     string
+				in       string
+				mustKeep string
+			}{
+				{
+					name:     "spaced colon line while auth quote is open",
+					in:       "Authorization: Basic \"alice\n" + name + ": secret_tok_99\n\"\r\nX-Keep: ok",
+					mustKeep: "Authorization: [REDACTED]\r\nX-Keep: ok",
+				},
+				{
+					name:     "compact colon line while auth quote is open",
+					in:       "Authorization: Basic \"alice\n" + name + ":secret_tok_99\n\"\r\nX-Keep: ok",
+					mustKeep: "Authorization: [REDACTED]\r\nX-Keep: ok",
+				},
+				{
+					name:     "equals continuation line after closed multiline quote",
+					in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\n" + name + "=\"second_secret\"\nX-Keep: ok",
+					mustKeep: "Authorization: [REDACTED]\nX-Keep: ok",
+				},
+				{
+					name:     "colon continuation line after closed multiline quote",
+					in:       "Authorization: Digest username=\"alice\nresponse=\"first_secret\"\n" + name + ": second_secret\nX-Keep: ok",
+					mustKeep: "Authorization: [REDACTED]\nX-Keep: ok",
+				},
+			}
+			for _, tc := range cases {
+				got := redactNetworkError(tc.in)
+				for _, bad := range []string{"alice", "secret_tok_99", "first_secret", "second_secret"} {
+					if strings.Contains(got, bad) {
+						t.Errorf("%s: leaked %q: in=%q out=%q", tc.name, bad, tc.in, got)
+					}
+				}
+				if !strings.Contains(got, tc.mustKeep) {
+					t.Errorf("%s: missing expected %q: in=%q out=%q", tc.name, tc.mustKeep, tc.in, got)
+				}
+				if twice := redactNetworkError(got); twice != got {
+					t.Errorf("%s: not idempotent: once=%q twice=%q", tc.name, got, twice)
+				}
 			}
 		})
 	}
@@ -986,7 +1100,7 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			`\"Proxy-Authorization\":`,
 			`\\\"Authorization\\\":`,
 		}).Draw(rt, "hdr")
-		hdrFormat := rapid.IntRange(0, 8).Draw(rt, "hdrFormat")
+		hdrFormat := rapid.IntRange(0, 11).Draw(rt, "hdrFormat")
 		withURL := rapid.Bool().Draw(rt, "withURL")
 		urlFormat := rapid.IntRange(0, 5).Draw(rt, "urlFormat")
 		withHdr := rapid.Bool().Draw(rt, "withHdr")
@@ -1037,6 +1151,15 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			case 8:
 				// Malformed unclosed multiline Basic value with compact quoted credential continuation (user:"secret").
 				parts = append(parts, fmt.Sprintf("Authorization: Basic \"%s\nuser:\"%s\"\r\nX-Keep: ok", secretUser, secretTok))
+			case 9:
+				// Malformed unclosed multiline quoted Digest auth with multiple quoted auth-parameter continuation lines.
+				parts = append(parts, fmt.Sprintf("Authorization: Digest username=\"%s\nresponse=\"%s\"\nresponse=\"%s\"\r\nX-Keep: ok", secretUser, secretTok, secretTok))
+			case 10:
+				// Spaced credential auth-parameter line while an auth quote is open.
+				parts = append(parts, fmt.Sprintf("Authorization: Basic \"%s\nuser: %s\n\"\r\nX-Keep: ok", secretUser, secretTok))
+			case 11:
+				// Colon-form auth-parameter continuation line after a closed multiline quote.
+				parts = append(parts, fmt.Sprintf("Authorization: Digest username=\"%s\nresponse=\"%s\"\r\ntoken: %s\r\nX-Keep: ok", secretUser, secretTok, secretTok))
 			}
 		}
 		msg := strings.Join(parts, " ")
@@ -1067,10 +1190,10 @@ func TestRedactNetworkErrorRapid(t *testing.T) {
 			}
 		}
 		if withHdr {
-			if strings.Contains(got, secretTok) || ((hdrFormat == 2 || hdrFormat == 3 || hdrFormat == 5 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8) && strings.Contains(got, secretUser)) {
+			if strings.Contains(got, secretTok) || ((hdrFormat == 2 || hdrFormat == 3 || hdrFormat == 5 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8 || hdrFormat == 9 || hdrFormat == 10 || hdrFormat == 11) && strings.Contains(got, secretUser)) {
 				rt.Fatalf("auth header secret leaked: in=%q out=%q", msg, got)
 			}
-			if (hdrFormat == 3 || hdrFormat == 4 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8) && !strings.Contains(got, "\r\nX-Keep: ok") {
+			if (hdrFormat == 3 || hdrFormat == 4 || hdrFormat == 6 || hdrFormat == 7 || hdrFormat == 8 || hdrFormat == 9 || hdrFormat == 10 || hdrFormat == 11) && !strings.Contains(got, "\r\nX-Keep: ok") {
 				rt.Fatalf("following header line lost: in=%q out=%q", msg, got)
 			}
 			if hdrFormat == 7 && !strings.Contains(got, "\r\nHost:example.com") {
