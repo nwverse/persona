@@ -16,6 +16,8 @@ import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEven
 import { createPortal } from "react-dom";
 import { api, ApiError, credentialOwner, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
+import { useAgentRows } from "../../../lib/agents";
+import { onDemand } from "../../../lib/on-demand";
 import { attentionReason, copyableSessionId, externalLink, failureReason, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf, when } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { canAutoRename, startAutoRename, useAgentNaming } from "../../../lib/agent-naming";
@@ -139,6 +141,7 @@ import {
   CONVERSATION_ARCHIVE,
   CONVERSATION_ASK_ON_SIDE,
   CONVERSATION_BACKGROUND_ACTIVITY,
+  CONVERSATION_BOT_CHATS,
   CONVERSATION_CHAT_WIDTH,
   CONVERSATION_DIRECTION_HANDOFF,
   CONVERSATION_REWIND_LIST,
@@ -321,6 +324,7 @@ const ChatSearch = lazyDialog(() => import("../../chat/ChatSearch").then((m) => 
 const DecisionSourceDialog = lazyDialog(() => import("../../chat/DecisionSourceDialog").then((m) => m.DecisionSourceDialog));
 const LinkTodoDialog = lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog));
 const ConversationGroupDialog = lazyOverlay(() => import("../../ConversationGroupEditor").then((m) => m.default));
+const BotChatsDialog = lazyDialog(() => import("../../../pages/bots/BotDialog").then((m) => m.BotChatsDialog));
 const DirectionHandoffDialog = lazyDialog(() => import("../../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../../sharing/SharingDialog").then((m) => m.default));
 const ReviewShareDialog = lazyOverlay(() => import("../../../sharing/ReviewShareDialog").then((m) => m.default));
@@ -330,6 +334,7 @@ const SessionOverview = lazy(() => import("../../chat/SessionOverview").then((m)
 // Full pages opened from a conversation's hand-off card or belonging to an Inbox item load their way-back strip on demand.
 const AgentStatusLine = lazy(() => import("./AgentStatusLine").then((m) => ({ default: m.AgentStatusLine })));
 const HandoffBack = lazy(() => import("../../chat/HandoffBack").then((m) => ({ default: m.HandoffBack })));
+const botHeader = onDemand(() => import("../../chat/BotHeader"));
 const InboxBack = lazy(() => import("../../chat/InboxBack").then((m) => ({ default: m.InboxBack })));
 // the plan's pill and its flyout load once a plan wants it shown, off the first screen
 const PlanPill = lazy(() => import("../../chat/PlanCard").then((m) => ({ default: m.PlanPill })));
@@ -7268,7 +7273,9 @@ export const Header = memo(function Header({
           ? rpgIcons.sessionRpgRole(session)
           : undefined;
   const primaryTab = session && !assistant && !direction ? sessionDisplayTab(session, preferTab) : "";
-  const title = primaryTab || baseTitle;
+  const bots = botHeader.useModule(Boolean(session?.bot && !assistant));
+  const botRow = useAgentRows((rows) => bots?.botRowOf(rows, session));
+  const title = (bots && session?.bot && bots.botChatTitle(session, primaryTab || baseTitle)) || primaryTab || baseTitle;
   // Auto Rename asked (#32843): "Renaming…" until the server's new name arrives, as the sidebar row says
   const naming = useAgentNaming(session?.machine_id, session?.session_id);
   const titleDetail = primaryTab && session ? sessionTitleDetail(session, preferTab) : "";
@@ -7297,7 +7304,7 @@ export const Header = memo(function Header({
   const headerForm = phone ? "compact" : "regular";
   const projected = projectedPlacements?.[headerForm];
   const fixed = projected?.fixed ?? bundledFixedHeader;
-  const paneEyebrow = fixed.controls.has("panel-lead") && chrome?.eyebrow;
+  const paneEyebrow = (fixed.controls.has("panel-lead") && chrome?.eyebrow) || (bots && session?.bot && !chrome?.title && <bots.BotEyebrow session={session} row={botRow} machineName={machineName} />);
   const pageActions = !chrome && actions?.type === ChatHeaderContribution && fixed.controls.has(actions.props.source) && actions;
   const menu = useMenu();
   // the ⋯ menu's Rename…, Rename space… and Delete… open dialogs from a chunk of their own: on its way once it opens (#10382)
@@ -7313,7 +7320,7 @@ export const Header = memo(function Header({
   // archived (the Archived page listed it, or it was archived here): the menu offers Restore instead of archive / delete
   const storedArchived = useArchived(session?.machine_id ?? "", session?.session_id ?? "");
   const archived = session?.unlisted ? undefined : storedArchived;
-  const [dialog, setDialog] = useState<"info" | "rename" | "space" | "delete" | "side" | null>(null);
+  const [dialog, setDialog] = useState<"info" | "rename" | "space" | "delete" | "side" | "bot-chats" | null>(null);
   // the background supervisor is built in (#5082): not renamed here either, as in its row's menu
   const builtIn = useStore((s) => isBackgroundSupervisor(s.assistant, session?.session_id));
   const muted = Boolean(session && !assistant && isMuted(session, mutes));
@@ -7879,6 +7886,8 @@ export const Header = memo(function Header({
   if (widthControl && chatWidth) {
     offeredHeaderActions.push({ id: CONVERSATION_CHAT_WIDTH, ...widthControl.chatWidthAction(chatWidth) });
   }
+  const botChats = bots?.botChatsAction(botRow);
+  if (botChats) offeredHeaderActions.push({ id: CONVERSATION_BOT_CHATS, ...botChats, onSelect: () => setDialog("bot-chats") });
   if (session?.unlisted) {
     offeredHeaderActions = offeredHeaderActions.filter((a) => a.id !== CONVERSATION_SHARE && a.id !== CONVERSATION_PIN && a.id !== CONVERSATION_MUTE);
   }
@@ -8125,11 +8134,12 @@ export const Header = memo(function Header({
         {chrome && panelHeader.backButton}
         {fixed.controls.has("panel-lead") && chrome?.lead}
       </div>
+      {bots && botRow && <bots.BotFace row={botRow} machineName={machineName} />}
       <EyebrowStack eyebrow={paneEyebrow}>
       <div data-chat-title-row className={cx("flex min-w-0", !paneEyebrow && "flex-1", "items-center gap-0.5")}>
         {pinned && !assistant && <span role="img" aria-label={t("chat-chatview.pinned")} title={t("chat-chatview.pinned")} className="mr-1 flex shrink-0 text-ink-3"><Icon name="pin" size={13} /></span>}
         {session?.loop && !assistant && <LoopMark session={session} now={now} onOpen={() => openBackgroundPanel(session.machine_id, session.session_id)} />}
-        {session && !assistant && <AgentDeviceMark session={session} machineName={machineName} />}
+        {session && !assistant && !botRow && <AgentDeviceMark session={session} machineName={machineName} />}
         {rpgIcons && headerRpgRole ? (
           <span data-chat-role-icon={headerRpgRole} className="mr-1.5 flex shrink-0">
             <rpgIcons.RpgRoleIcon role={headerRpgRole} size={26} />
@@ -8297,6 +8307,7 @@ export const Header = memo(function Header({
       {session && <RenameDialog open={dialog === "rename"} onClose={() => setDialog(null)} session={session} />}
       {session && <RenameSpaceDialog open={dialog === "space"} onClose={() => setDialog(null)} session={session} />}
       {session && <DeleteSessionDialog open={dialog === "delete"} onClose={() => setDialog(null)} session={session} machineName={machineName} />}
+      {session && botRow && <BotChatsDialog open={dialog === "bot-chats"} row={botRow} sid={session.session_id} onClose={() => setDialog(null)} />}
       {session && <SideChatDialog open={dialog === "side"} onClose={() => setDialog(null)} session={session} />}
       <LinkTodoDialog open={linkTodoOpen} session={session} onClose={() => setLinkTodoOpen(false)} />
       <DirectionHandoffDialog open={directionHandoffOpen} session={session} onClose={() => setDirectionHandoffOpen(false)} />

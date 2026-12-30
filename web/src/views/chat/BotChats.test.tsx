@@ -1,0 +1,220 @@
+// @vitest-environment jsdom
+// A bot's chats dialog and the strip over its former Home Chat (#50239), over the real REST client.
+import { act } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+vi.hoisted(() => {
+  globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
+  window.matchMedia ??= ((media: string) => ({ matches: false, media, addEventListener() {}, removeEventListener() {} })) as typeof window.matchMedia;
+});
+import { initI18n, t } from "../../i18n";
+import { agentsChanged, refreshAgentSessions, resetAgents, type AgentSession } from "../../lib/agents";
+import { storedPageDraft, storePageDraft } from "../../lib/drafts";
+import type { Session } from "../../lib/types";
+import { BotChatsDialog } from "../../pages/bots/BotDialog";
+import { BotEyebrow, botChatTitle } from "./BotHeader";
+import { SessionRelationBar } from "./SessionRelationBar";
+
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
+const row: AgentSession = {
+  id: "bot_orca-1:endpoint", source: "bot_orca-1", sessionKey: "endpoint", provider: "bot", title: "Helper", canSend: true, unreadCount: 0, rankTimeMs: 1,
+  bot: { botId: "b-1", machineId: "m1", machineName: "Studio", sessionId: "home1", status: "needs_you", needsYou: 1, chatsAvailable: true, waiting: [{ id: "q", sessionId: "side1", chatTitle: "Paint", ask: "Choose a color?" }] },
+};
+const CHATS = [
+  { chatId: "c1", sessionId: "home1", title: "Home", home: true, lastActiveMs: 5 }, { chatId: "c2", sessionId: "side1", title: "Paint", lastActiveMs: 4 }, { chatId: "c0" },
+  { chatId: "c3", sessionId: "run1", title: "Morning check", automatic: true }, { chatId: "c4", title: "Sketch", closed: true, canOpen: true }, { chatId: "c5", title: "Gone", closed: true },
+];
+const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+let host: HTMLDivElement, root: Root;
+let calls: { path: string; method: string; body?: Record<string, string> }[];
+let on: (path: string, method: string) => Response | Promise<Response> | undefined;
+const settle = async () => { for (let i = 0; i < 4; i++) await act(async () => { await new Promise((r) => setTimeout(r, 5)); }); };
+const dialog = () => document.querySelector<HTMLElement>("[role=dialog]");
+const button = (name: string) => [...document.querySelectorAll<HTMLButtonElement>("[role=dialog] button")].find((b) => (b.getAttribute("aria-label") ?? b.textContent)?.includes(name))!;
+const press = async (name: string) => { await act(async () => button(name).click()); await settle(); };
+const posts = () => calls.filter((c) => c.method === "POST");
+const list = (over: object = {}) => answer({ machineId: "m1", botId: "b-1", canCreate: true, chats: CHATS, ...over });
+
+beforeAll(() => initI18n("en"));
+beforeEach(() => {
+  localStorage.clear();
+  sessionStorage.clear();
+  resetAgents();
+  calls = [];
+  on = () => undefined;
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = decodeURIComponent(new URL(url, "https://example.invalid").pathname).replace("/api/v1", ""), method = init?.method ?? "GET";
+    calls.push({ path, method, body: init?.body ? JSON.parse(String(init.body)) : undefined });
+    const own = on(path, method);
+    if (own) return own;
+    if (path.endsWith("/chats") && method === "GET") return list();
+    if (path === "/agents/sessions") return answer({ sessions: [row] });
+    if (path === "/agents") return answer({ sources: [{ source: row.source, enabled: true }] });
+    return answer({});
+  });
+  history.replaceState(null, "", "/s/m1/home1");
+  host = document.createElement("div");
+  document.body.append(host);
+  root = createRoot(host);
+});
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  resetAgents();
+  vi.unstubAllGlobals();
+});
+
+describe("BotChatsDialog", () => {
+  let closed: number;
+  const show = async (over: Partial<AgentSession> = {}, open = true) => {
+    await act(async () => root.render(<BotChatsDialog open={open} onClose={() => { closed++; }} row={{ ...row, ...over }} sid="home1" />));
+    await settle();
+  };
+  beforeEach(() => { closed = 0; });
+
+  it("lists the Home Chat and the other chats, folds runs and closed ones, and marks the open chat and the question", async () => {
+    await show();
+    const links = () => [...dialog()!.querySelectorAll("a")].map((a) => a.getAttribute("href"));
+    expect(dialog()!.textContent).toContain(t("bot-chats.title", { bot: "Helper" }));
+    expect(links()).toEqual(["/s/m1/home1?view=chat", "/s/m1/side1?view=chat"]);
+    expect(dialog()!.querySelector("[aria-current=page]")!.textContent).toContain(t("bot-chats.home"));
+    expect([...dialog()!.querySelectorAll("a")][1].textContent).toContain("Choose a color?");
+    expect(dialog()!.querySelector("[aria-disabled]")!.textContent).toBe(t("bot-chats.new") + t("bot-chats.not_listed"));
+    expect([...dialog()!.querySelectorAll("[aria-expanded]")].map((b) => [b.textContent, b.getAttribute("aria-expanded")])).toEqual([[`${t("bot-chats.automatic")}1`, "false"], [`${t("bot-chats.closed")}2`, "false"]]);
+    await act(async () => [...dialog()!.querySelectorAll("a")][1].click());
+    expect([location.pathname, closed]).toEqual(["/s/m1/side1", 1]);
+  });
+
+  it("brings a closed chat back before it opens it, and leaves one Orca keeps to Orca", async () => {
+    on = (path) => (path.endsWith("/chats/open") ? answer({ machineId: "m1", botId: "b-1", chatId: "c4", sessionId: "old1" }) : undefined);
+    await show();
+    await press(t("bot-chats.closed"));
+    expect(dialog()!.textContent).toContain(`Gone${t("bot-chats.open_in_app", { app: "Orca" })}`);
+    await press("Sketch");
+    expect(posts().map((c) => c.body)).toEqual([{ machineId: "m1", botId: "b-1", chatId: "c4" }]);
+    expect(location.pathname).toBe("/s/m1/old1");
+  });
+
+  it("starts one chat for a double press and opens it", async () => {
+    let release!: (r: Response) => void;
+    on = (path, method) => (path.endsWith("/chats") && method === "POST" ? new Promise((r) => { release = r; }) : undefined);
+    await show();
+    await act(async () => { button(t("bot-chats.new")); document.querySelector<HTMLButtonElement>("[data-testid=bot-chat-new]")!.click(); document.querySelector<HTMLButtonElement>("[data-testid=bot-chat-new]")!.click(); });
+    await settle();
+    expect(posts()).toHaveLength(1);
+    release(answer({ machineId: "m1", botId: "b-1", chatId: "c9", sessionId: "s9" }));
+    await settle();
+    expect([location.pathname, closed]).toEqual(["/s/m1/s9", 1]);
+  });
+
+  it("keeps the same request after a lost answer, says so, and never opens on an error", async () => {
+    let n = 0;
+    on = (path, method) => {
+      if (!path.endsWith("/chats") || method !== "POST") return undefined;
+      if (n++ === 0) return Promise.reject(new TypeError("Failed to fetch"));
+      return answer({ machineId: "m1", botId: "b-1", chatId: "c9", sessionId: "s9" });
+    };
+    await show();
+    await press(t("bot-chats.new"));
+    expect([location.pathname, closed]).toEqual(["/s/m1/home1", 0]);
+    expect(dialog()!.querySelector("[role=alert]")!.textContent).toContain("never a second one");
+    // closed and opened again, it still knows
+    await show({}, false);
+    await show();
+    expect(dialog()!.textContent).toContain(t("bot-chats.unconfirmed_earlier"));
+    await press(t("bot-chats.try_again"));
+    expect(new Set(posts().map((c) => c.body!.clientId)).size).toBe(1);
+    expect([posts().length, location.pathname]).toEqual([2, "/s/m1/s9"]);
+  });
+
+  it("reads the list again when the hub cannot tell, and starts another only on a new press", async () => {
+    on = (path, method) => (path.endsWith("/chats") && method === "POST" ? answer({ error: "unresolved", code: "bot_chat_unresolved" }, 409) : undefined);
+    await show();
+    const reads = calls.filter((c) => c.method === "GET").length;
+    await press(t("bot-chats.new"));
+    expect(dialog()!.querySelector("[role=alert]")!.textContent).toBe(t("bot-chats.unresolved"));
+    expect(calls.filter((c) => c.method === "GET").length).toBeGreaterThan(reads);
+    expect([posts().length, location.pathname]).toEqual([1, "/s/m1/home1"]);
+    await press(t("bot-chats.new"));
+    expect(new Set(posts().map((c) => c.body!.clientId)).size).toBe(2);
+  });
+
+  it("does not take the page anywhere once it is closed", async () => {
+    let release!: (r: Response) => void;
+    on = (path, method) => (path.endsWith("/chats") && method === "POST" ? new Promise((r) => { release = r; }) : undefined);
+    await show();
+    await press(t("bot-chats.new"));
+    act(() => root.render(<p />));
+    history.replaceState(null, "", "/inbox");
+    release(answer({ machineId: "m1", botId: "b-1", chatId: "c9", sessionId: "s9" }));
+    await settle();
+    expect(location.pathname).toBe("/inbox");
+  });
+
+  it("offers no new chat where the hub does not, and none from a list it could not refresh", async () => {
+    on = (path) => (path.endsWith("/chats") ? list({ canCreate: undefined }) : undefined);
+    await show();
+    expect(document.querySelector("[data-testid=bot-chat-new]")).toBeNull();
+    expect(dialog()!.textContent).toContain(t("bot-chats.no_new", { app: "Orca" }));
+    on = (path) => (path.endsWith("/chats") ? answer({ error: "gone", code: "bot_chat_unavailable" }, 409) : undefined);
+    await act(async () => agentsChanged([row.id]));
+    await settle();
+    expect(dialog()!.querySelectorAll("a")).toHaveLength(2); // what it knew stays to be opened
+    expect(dialog()!.querySelector("[role=alert]")!.textContent).toBe(t("bot-chats.read_failed"));
+    on = () => undefined;
+    await press(t("sidebar.retry"));
+    expect(document.querySelector("[data-testid=bot-chat-new]")).toBeTruthy();
+  });
+
+  it("draws only the latest read, and nothing of another bot's", async () => {
+    const held: ((r: Response) => void)[] = [];
+    on = (path) => (path.endsWith("/chats") ? new Promise((r) => { held.push(r); }) : undefined);
+    await show({ id: "bot_orca-2:endpoint" });
+    await act(async () => agentsChanged([]));
+    await settle();
+    expect(held).toHaveLength(2);
+    held[1](list({ chats: [CHATS[0], { chatId: "n", sessionId: "newer", title: "Newer" }] }));
+    await settle();
+    held[0](list());
+    await settle();
+    expect(dialog()!.textContent).toContain("Newer");
+    expect(dialog()!.textContent).not.toContain("Paint");
+  });
+});
+
+describe("a bot's chat page", () => {
+  const session = (home: boolean, over: Partial<Session> = {}): Session => ({ machine_id: "m1", session_id: "home1", title: "Helper", cwd: "/x", status: "idle", state: "idle", bot: { id: "b-1", name: "Helper", home }, ...over }) as Session;
+
+  it("names the bot over the chat, the Home Chat as one, and its computer only where another bot shares the name", async () => {
+    expect(botChatTitle(session(true), "Helper")).toBe(t("bot-chats.home"));
+    expect(botChatTitle(session(true), "War room")).toBe("War room");
+    expect(botChatTitle(session(false), "Paint")).toBe("Paint");
+    await act(async () => { await refreshAgentSessions(); });
+    const draw = () => act(async () => root.render(<BotEyebrow session={session(false)} row={{ ...row, bot: { ...row.bot!, status: "paused" } }} machineName="Studio" />));
+    await draw();
+    expect(host.querySelector("[data-chat-bot]")!.getAttribute("title")).toBe("Helper · Paused");
+    on = (path) => (path === "/agents/sessions" ? answer({ sessions: [row, { ...row, id: "twin", bot: { ...row.bot!, machineId: "m2", machineName: "Attic" } }] }) : undefined);
+    await act(async () => { await refreshAgentSessions(); });
+    await draw();
+    expect(host.querySelector("[data-chat-bot]")!.getAttribute("title")).toBe("Helper · Studio · Paused");
+  });
+
+  it("says when the Home Chat moved, keeps the draft here, and goes over only when asked", async () => {
+    const draw = (s: Session) => act(async () => root.render(<SessionRelationBar session={s} assistant={null} />));
+    await act(async () => { await refreshAgentSessions(); });
+    await draw(session(true));
+    expect(host.innerHTML).toBe("");
+    storePageDraft("m1/home1", "half a sentence");
+    on = (path) => (path === "/agents/sessions" ? answer({ sessions: [{ ...row, bot: { ...row.bot!, sessionId: "home2" } }] }) : undefined);
+    await act(async () => { await refreshAgentSessions(); });
+    await draw(session(false, { title: "Home" }));
+    expect(host.querySelector("[role=status]")!.textContent).toContain(t("bot-chats.moved", { bot: "Helper" }));
+    expect(location.pathname).toBe("/s/m1/home1");
+    await act(async () => host.querySelector("a")!.click());
+    expect([location.pathname, storedPageDraft("m1/home1"), storedPageDraft("m1/home2")]).toEqual(["/s/m1/home2", "half a sentence", ""]);
+    // a chat this tab never showed as the Home Chat has nothing to say
+    await draw(session(false, { session_id: "side1", title: "Paint" }));
+    expect(host.innerHTML).toBe("");
+  });
+});

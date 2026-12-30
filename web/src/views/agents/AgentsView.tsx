@@ -5,7 +5,8 @@ import { AgentAvatar, type AvatarSession } from "./AgentAvatar";
 import { arrangeSessions, togglePin, updateAgentPrefs, useAgentPrefs, providerLabel, useAgentList, type AgentMessage, type Outgoing } from "../../lib/agents";
 import { pendingOutgoing } from "../../lib/agent-outgoing";
 import { fetchMessages, pageRows, personalAgentDraftKey, fetchAgentOutbox, markRead, mergeMessages, onAgentsChanged, sendMessage, setLocalRead, type PageRow } from "../../lib/agent-more";
-import { agentRoute, takeDraftAlong } from "../../lib/agent-bot";
+import { agentRoute, noRoute, takeDraftAlong } from "../../lib/agent-bot";
+import { personalLines } from "../../lib/bot-rows";
 import {
   applyPersonalOutbox,
   discardPersonalOutgoing,
@@ -28,7 +29,7 @@ import { SearchField } from "../../ui/SearchField";
 import { formatDate, t } from "../../i18n";
 import { composing } from "../../lib/send-history";
 import { storedPageDraft, storePageDraft } from "../../lib/drafts";
-import { personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
+import { botWaits, personalOrder, personalSessions, restoreAgentSession, type AgentSession } from "../../lib/agents";
 import { fetchHiddenSessions, personalHideDeps } from "../../lib/agent-more";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
 import { hubHas, useStore } from "../../lib/store";
@@ -85,19 +86,21 @@ function BoundedAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) 
   const prefs = useAgentPrefs();
   const { sessions, loaded, error, hints } = useAgentList();
   const accounts = useAccountGroups();
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- a pin moves its row at once: personalOrder reads the pins
+  const order = useCallback((a: AgentSession, b: AgentSession) => personalOrder(a, b), [prefs.pins]);
   return <div className="flex h-full flex-col">
     <Header title={t("agents-agentsview.title")} sub={t("agents-agentsview.subtitle")} onToggleSidebar={onToggleSidebar} />
     <div className="min-h-0 flex-1 overflow-y-auto"><div className={SESSION_LIST_STYLE.personalPage}>
       {loaded && !error && sessions.length > 0 && <SourceNotice hints={hints} />}
-      <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} providerOptions={accounts.providerOptions} renderRow={(s) => <div className={SESSION_LIST_STYLE.personalRow}>
-        <a href={href(agentRoute(s))} onClick={(e) => onLinkClick(e, agentRoute(s))} className="flex min-w-0 flex-1 items-center gap-2">
+      <PagedSessionList root={personalSessions} path="/agents/sessions" identity={personalIdentity} compare={personalOrder} order={order} needsYou={botWaits} expand={personalLines} event="agents" personal label={accounts.label} accountMark={accounts.accountMark} providerOptions={accounts.providerOptions} renderRow={(s) => <div className={SESSION_LIST_STYLE.personalRow}>
+        <a href={noRoute(s) ? undefined : href(agentRoute(s))} aria-disabled={noRoute(s) || undefined} onClick={(e) => onLinkClick(e, agentRoute(s))} className={cx("flex min-w-0 flex-1 items-center gap-2", noRoute(s) && "pointer-events-none")}>
           {s.bot ? <BotRow s={s} /> : <>
             <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} /><span className={SESSION_LIST_STYLE.personalTitle}>{s.title || t("lib-format.untitled_session")}</span>
             {s.unreadCount > 0 && <span className={SESSION_LIST_STYLE.personalBadge}>{s.unreadCount}</span>}
           </>}
         </a>
         {/* host-protected personal agent pin toggle */}
-        <button type="button" aria-label={t(prefs.pins.includes(s.id) ? "agents-agentsview.unpin" : "agents-agentsview.pin")} onClick={() => updateAgentPrefs((x) => togglePin(x, s.id))} className={SESSION_LIST_STYLE.pinButton}><Icon name="pin" size={SESSION_LIST_METRICS.icon} /></button>
+        {!s.question && <button type="button" aria-label={t(prefs.pins.includes(s.id) ? "agents-agentsview.unpin" : "agents-agentsview.pin")} onClick={() => updateAgentPrefs((x) => togglePin(x, s.id))} className={SESSION_LIST_STYLE.pinButton}><Icon name="pin" size={SESSION_LIST_METRICS.icon} /></button>}
       </div>} />
       {loaded && !error && !sessions.length && hints.map((h) => <p key={h} className="mb-1 px-2 text-[13px] text-ink-3">{h}</p>)}
       <RemovedAgents />
@@ -191,8 +194,8 @@ function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                 <span className="flex-1">{g.label || t("agents-agentsview.group_all")}</span>
                 <span className="tabular-nums">{g.sessions.length}</span>
               </h2>
-              {g.sessions.map((s) => (
-                <a key={s.id} href={href(agentRoute(s))} onClick={(e) => onLinkClick(e, agentRoute(s))} className={SESSION_LIST_STYLE.personalRow}>
+              {g.sessions.flatMap(personalLines).map((s) => (
+                <a key={s.id} href={noRoute(s) ? undefined : href(agentRoute(s))} aria-disabled={noRoute(s) || undefined} onClick={(e) => onLinkClick(e, agentRoute(s))} className={cx(SESSION_LIST_STYLE.personalRow, noRoute(s) && "pointer-events-none")}>
                   {s.bot ? <BotRow s={s} ring="surface" /> : <>
                     <AgentAvatar s={s} size={SESSION_LIST_METRICS.avatar} />
                     <span className={cx("min-w-0 flex-1 truncate text-[13px]", s.unreadCount ? "font-medium text-ink" : "text-ink-2")}>{s.title || t("lib-format.untitled_session")}</span>
@@ -200,7 +203,7 @@ function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     <span className="shrink-0 text-[11px] text-ink-3">{s.rankTimeMs ? ago(new Date(s.rankTimeMs).toISOString()) : ""}</span>
                   </>}
                   {/* host-protected personal agent pin toggle */}
-                  <button
+                  {!s.question && <button
                     type="button"
                     title={prefs.pins.includes(s.id) ? t("agents-agentsview.unpin") : t("agents-agentsview.pin")}
                     aria-label={prefs.pins.includes(s.id) ? t("agents-agentsview.unpin") : t("agents-agentsview.pin")}
@@ -212,7 +215,7 @@ function LegacyAgentList({ onToggleSidebar }: { onToggleSidebar: () => void }) {
                     className={cx("flex size-6 shrink-0 items-center justify-center rounded-[6px] hover:bg-hover", prefs.pins.includes(s.id) ? "text-accent" : "text-ink-3")}
                   >
                     <Icon name="pin" size={SESSION_LIST_METRICS.icon} />
-                  </button>
+                  </button>}
                 </a>
               ))}
             </section>

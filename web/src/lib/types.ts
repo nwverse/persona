@@ -1398,6 +1398,7 @@ export interface GatedCommandSummary {
 }
 
 export interface Interaction {
+  bot?: SessionBot;
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
   /** A card to read: only the place that asked takes its answer. */

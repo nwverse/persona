@@ -2781,3 +2781,12 @@ Measure visible conversation content and list rows separately from the sidebar.
   setting off, gives it for good. Only time tells them apart, so the readiness gate accepts it after five steady minutes
   with every other read answering, and starts the wait again when the answer changes.
 - When a bounded retry ends in an alert, clear the alert on every later success, not only on a manual refresh.
+
+## A control that changes files counts as a new one (#50239)
+
+`changed_ratchets.py --ui-only` compares controls by file, handler and the text of the condition around them. Moving the
+sidebar's Bots section to a lazy file to save first-screen bytes was reported as a dozen new controls, though nothing on
+screen had changed. Leave the controls in the registered file and load what they draw on demand instead: the row's
+content (`views/agents/paged-list.ts` `BotRow`), hooks only a lazy list needs, and functions only lazy pages call. More
+lines of an existing kind are data, not controls: `PagedSessionList`'s `expand` draws a bot's questions with the list's
+own row. A dialog's body belongs in `web/src/pages/`.

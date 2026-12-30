@@ -1,6 +1,10 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
+import { useAgentList } from "../../lib/agents";
+import { newBotHome, noteBotHome } from "../../lib/bot-home";
+import { botChatRoute } from "../../lib/bot-rows";
 import { conversationPage, spacePage } from "../../lib/conversation-page";
+import { useSidebarDerivedNav } from "../../lib/labs";
 import { machineWithHub } from "../../lib/mesh";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
 import { resolveSessionRelations, sessionRelationParent, type RelatedSession, type SessionRelationLink } from "../../lib/session-relations";
@@ -35,33 +39,47 @@ export interface SessionRelationBarProps {
 
 const NO_CONVERSATIONS: Session[] = [];
 
+/** The new Home Chat of the bot whose former one this chat is (#50239). */
+function useNewBotHome(session: Session): string | undefined {
+  const { sessions: rows } = useAgentList();
+  const here = useStore((s) => s.sessions[session.machine_id] ?? NO_CONVERSATIONS);
+  const home = session.bot?.home;
+  useEffect(() => { if (home) noteBotHome(session); }, [home, session]);
+  return newBotHome(session, rows, here);
+}
+
+/** Over a bot's former Home Chat the bar says that the bot has a new one and leads there, and nothing else. Nothing moves
+ *  by itself: what is typed stays here and still goes to this chat. */
 export function SessionRelationBar({ session, assistant }: SessionRelationBarProps) {
-  const cached = useStore((s) => Object.values(s.sessions).flat());
-  const summaries = useStore((s) => s.sessionSummaries);
+  const moved = useNewBotHome(session);
+  const derived = useSidebarDerivedNav() && !moved;
+  const cached = useStore((s) => (derived ? Object.values(s.sessions).flat() : NO_CONVERSATIONS));
+  const summaries = useStore((s) => (derived ? s.sessionSummaries : NO_CONVERSATIONS));
   const todos = useStore((s) => s.todos);
   const machines = useStore((s) => s.machines);
-  const conversations = assistant?.conversations ?? NO_CONVERSATIONS;
-  const parent = sessionRelationParent(session);
+  const conversations = (derived && assistant?.conversations) || NO_CONVERSATIONS;
+  const parent = derived ? sessionRelationParent(session) : undefined;
   const readSiblings = Boolean(parent && !session.todo);
   const { rows: children } = useChildSessions(parent?.mid ?? "", parent?.sid ?? "", readSiblings, readSiblings);
   const machineNames = useMemo(() => new Map(machines.map((m) => [m.id, machineWithHub(m.id, machines)])), [machines]);
   const taskChats = useTaskChatFallback(conversations, assistant?.main, assistant?.background_supervisor);
   const relations = useMemo(() => resolveSessionRelations({
-    session,
+    session: derived ? session : { ...session, todo: undefined },
     sessions: [...cached, ...summaries, ...children],
     conversations,
-    todos,
-    main: assistant?.main ? { sid: assistant.main, mid: assistant.main_machine_id || assistant.machine_id, manager: assistant.manager } : undefined,
+    todos: derived ? todos : [],
+    main: derived && assistant?.main ? { sid: assistant.main, mid: assistant.main_machine_id || assistant.machine_id, manager: assistant.manager } : undefined,
     background: assistant?.background_supervisor,
     taskChats,
     machineNames,
-  }), [session, cached, summaries, children, conversations, assistant, todos, taskChats, machineNames]);
+  }), [derived, session, cached, summaries, children, conversations, assistant, todos, taskChats, machineNames]);
   const { root, parent: direct, todo, currentKey, siblingsTotal, recentAndActive, older, prevSibling, nextSibling, derivedTodos, derivedTotal, derivedActiveCount, derivedRecentAndActive, derivedOlder } = relations;
   const menu = useMenu();
   const derivedMenu = useMenu();
   const [olderOpen, setOlderOpen] = useState(false);
   const [derivedOlderOpen, setDerivedOlderOpen] = useState(false);
   const crumbs: { label: string; to: Route; kind: "main" | "chat" | "todo" }[] = [];
+  if (moved) crumbs.push({ label: t("bot-chats.moved_go"), to: botChatRoute(session.machine_id, moved), kind: "chat" });
   if (root) crumbs.push({ label: root.label, to: relationRoute(root), kind: "main" });
   if (direct) crumbs.push({ label: direct.label, to: relationRoute(direct), kind: "chat" });
   if (todo) crumbs.push({ label: todo.title || t("session-relations.todo"), to: { name: "todos", id: todo.id, manager: todo.manager }, kind: "todo" });
@@ -123,13 +141,14 @@ export function SessionRelationBar({ session, assistant }: SessionRelationBarPro
   const derivedNeeds = derivedRecentAndActive.some((row) => row.state === "needs_you") || derivedTodos.some((td) => td.state === "needs_you");
 
   return (
-    <nav aria-label={t("session-relations.navigation")} className="flex h-8 min-h-8 shrink-0 items-center justify-between gap-1 border-b border-line bg-page px-2 text-submeta">
-      <ol className="flex min-w-0 flex-1 items-center gap-0.5">
+    <nav aria-label={t("session-relations.navigation")} className={cx("flex min-h-8 shrink-0 items-center justify-between gap-1 border-b border-line bg-page text-submeta", moved ? "gap-2 px-3 py-1 sm:px-4" : "h-8 px-2")}>
+      {moved && <p role="status" data-bot-moved className="min-w-0 flex-1 text-xs break-words text-ink-2">{t("bot-chats.moved", { bot: session.bot?.name || t("lib-agents.bot") })}</p>}
+      <ol className={cx("flex min-w-0 items-center gap-0.5", !moved && "flex-1")}>
         {crumbs.map(({ label, to, kind }, i) => (
           <li key={href(to)} className="flex min-w-0 items-center gap-0.5">
             {i > 0 && <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />}
             <a href={href(to)} onClick={(e) => onLinkClick(e, to)} title={label}
-              className="flex h-7 min-w-0 items-center gap-1 rounded-control bg-field px-1.5 text-ink-2 hover:bg-hover hover:text-ink">
+              className={cx("flex h-7 min-w-0 items-center gap-1 rounded-control bg-field px-1.5 text-ink-2 hover:bg-hover hover:text-ink", moved && "touch-hit")}>
               {kind === "main" && <Icon name="arrowLeft" size={12} className="shrink-0" />}
               {kind === "chat" && <Icon name="chat" size={11} className="shrink-0 text-ink-3" />}
               {kind === "todo" && <Icon name="todo" size={11} className="shrink-0 text-ink-3" />}
