@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
-	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/channel"
@@ -122,7 +121,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	if !t.ReadDue(snap.Seen, look.Now) {
 		return
 	}
-	rd, err := s.transcript(&snap).ReadTurnOrLive(ctx, &snap, look.Offline)
+	rd, err := s.transcript(&snap).ReadTurnOrLive(ctx, &snap, look)
 	if err != nil {
 		s.logf("channels: read the answer: %v", err)
 		return // next tick
@@ -190,16 +189,7 @@ func (s *Service) checkChannelReceipt(ctx context.Context, t *channelbook.Turn, 
 		return
 	}
 
-	src := s.transcript(&snap)
-	result, found, err := channel.ReadReceiptStatus(ctx, src, snap, look, step)
-	if err == nil && !found && !look.Offline && !snap.Head && len(snap.MsgIDs) > 0 {
-		var liveErr error
-		result, _, liveErr = channel.ReadReceiptStatus(histguard.WithLiveRead(ctx), src, snap, look, step)
-		if liveErr != nil {
-			s.logf("channels: %s: read live pending receipt: %v", snap.ID, liveErr)
-			return
-		}
-	}
+	result, err := s.transcript(&snap).ReadReceiptOrLive(ctx, snap, look, step)
 	if err != nil {
 		s.logf("channels: %s: read pending receipt: %v", snap.ID, err)
 	}

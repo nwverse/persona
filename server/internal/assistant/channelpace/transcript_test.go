@@ -6,12 +6,25 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type testPage struct {
+	Items     []proto.Item `json:"items"`
+	MoreAfter bool         `json:"more_after"`
+	ToSeq     int          `json:"to_seq"`
+	History   string       `json:"history"`
+}
+
+type tempErr struct{ msg string }
+
+func (e tempErr) Error() string   { return e.msg }
+func (e tempErr) Temporary() bool { return true }
 
 // A turn that ended without words says why, when the conversation says; otherwise the plain line as before.
 func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
@@ -27,15 +40,10 @@ func TestEmptyAnswerSaysWhyItStopped(t *testing.T) {
 }
 
 func TestReadTurnOrLiveRules(t *testing.T) {
-	type page struct {
-		Items     []proto.Item `json:"items"`
-		MoreAfter bool         `json:"more_after"`
-		ToSeq     int          `json:"to_seq"`
-		History   string       `json:"history"`
-	}
+	online := channel.Look{Exists: true, Online: true}
 	for _, tc := range []struct {
 		name      string
-		offline   bool
+		look      channel.Look
 		head      bool
 		msgIDs    []string
 		cached    []proto.Item
@@ -48,6 +56,7 @@ func TestReadTurnOrLiveRules(t *testing.T) {
 	}{
 		{
 			name:   "live fallback finds exact msgID",
+			look:   online,
 			msgIDs: []string{"m1"},
 			live: []proto.Item{
 				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "probe", ClientMsgID: "m1"},
@@ -59,6 +68,7 @@ func TestReadTurnOrLiveRules(t *testing.T) {
 		},
 		{
 			name:   "live fallback ignores probe without exact msgID",
+			look:   online,
 			msgIDs: []string{"m1"},
 			live: []proto.Item{
 				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "probe", ClientMsgID: "other"},
@@ -67,25 +77,47 @@ func TestReadTurnOrLiveRules(t *testing.T) {
 			wantLive: 1,
 		},
 		{
-			name:    "offline skips live read",
-			offline: true,
-			msgIDs:  []string{"m1"},
+			name:   "live fallback ignores empty client_msg_id even with matching probe",
+			look:   online,
+			msgIDs: []string{"m1"},
+			live: []proto.Item{
+				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "probe"},
+				{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "wrong reply"},
+			},
+			wantLive: 1,
+		},
+		{
+			name:   "offline skips live read",
+			look:   channel.Look{Exists: true, Offline: true},
+			msgIDs: []string{"m1"},
 			live: []proto.Item{
 				{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "probe", ClientMsgID: "m1"},
 				{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "live reply"},
 			},
 		},
 		{
+			name:   "missing session and offline device skips live read",
+			look:   channel.Look{Exists: false, Online: false},
+			msgIDs: []string{"m1"},
+		},
+		{
+			name:   "empty msgIDs skips live read",
+			look:   online,
+			msgIDs: nil,
+		},
+		{
 			name:   "head run skips live read",
+			look:   online,
 			head:   true,
 			msgIDs: []string{"m1"},
 		},
 		{
-			name:    "transient live error returned",
-			msgIDs:  []string{"m1"},
-			liveErr: errors.New("boom"),
+			name:     "transient live error returned",
+			look:     online,
+			msgIDs:   []string{"m1"},
+			liveErr:  tempErr{"boom"},
 			wantLive: 1,
-			wantErr: true,
+			wantErr:  true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -94,7 +126,7 @@ func TestReadTurnOrLiveRules(t *testing.T) {
 				if method != assistantwire.DeviceSessionItems {
 					return nil
 				}
-				var p page
+				var p testPage
 				if histguard.LiveRead(ctx) {
 					liveCalls++
 					if tc.liveErr != nil {
@@ -110,13 +142,199 @@ func TestReadTurnOrLiveRules(t *testing.T) {
 				b, _ := json.Marshal(p)
 				return json.Unmarshal(b, out)
 			}, "m", "s")
-			r := &channel.Run{MsgIDs: tc.msgIDs, Probe: "probe", Head: tc.head}
-			rd, err := tr.ReadTurnOrLive(t.Context(), r, tc.offline)
+			r := &channel.Run{MsgIDs: tc.msgIDs, Probe: "probe", Head: tc.head, Started: time.Now()}
+			rd, err := tr.ReadTurnOrLive(t.Context(), r, tc.look)
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
 			}
 			if liveCalls != tc.wantLive || rd.Found != tc.wantFound || rd.Answer != tc.wantAns {
 				t.Fatalf("liveCalls=%d rd=%+v", liveCalls, rd)
+			}
+		})
+	}
+}
+
+func TestReadTurnOrLiveCrossGenerationPaginationRescans(t *testing.T) {
+	liveCalls := 0
+	livePages := []testPage{
+		{Items: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"}}, MoreAfter: true, ToSeq: 1, History: "gen1"},
+		{Items: []proto.Item{{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "wrong gen2 reply"}}, MoreAfter: false, ToSeq: 2, History: "gen2"},
+		{Items: []proto.Item{
+			{ID: "u1b", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"},
+			{ID: "a2b", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "right gen2 reply"},
+		}, MoreAfter: false, ToSeq: 2, History: "gen2"},
+	}
+	tr := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+		if method != assistantwire.DeviceSessionItems {
+			return nil
+		}
+		var p testPage
+		if histguard.LiveRead(ctx) {
+			if liveCalls < len(livePages) {
+				p = livePages[liveCalls]
+			}
+			liveCalls++
+		} else {
+			p.History = "gen1"
+		}
+		b, _ := json.Marshal(p)
+		return json.Unmarshal(b, out)
+	}, "m", "s")
+	r := &channel.Run{MsgIDs: []string{"m1"}, Probe: "q", Base: 0, BaseHistory: "gen1"}
+	rd, err := tr.ReadTurnOrLive(t.Context(), r, channel.Look{Exists: true, Online: true})
+	if err != nil || !rd.Found || !rd.Rescanned || rd.Answer != "right gen2 reply" || liveCalls != 3 {
+		t.Fatalf("rd=%+v err=%v liveCalls=%d", rd, err, liveCalls)
+	}
+}
+
+func TestReadReceiptOrLiveRules(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	completed := []proto.Item{
+		{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "q", ClientMsgID: "m1"},
+		{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "live receipt answer"},
+		{ID: "d3", Seq: 3, Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: "u1", DurationMS: 120}},
+	}
+	for _, tc := range []struct {
+		name     string
+		look     channel.Look
+		deadline bool
+		msgIDs   []string
+		cached   []proto.Item
+		live     []proto.Item
+		liveErr  error
+		wantLive int
+		wantNil  bool
+		wantAns  string
+		wantEnd  channel.End
+		wantErr  bool
+	}{
+		{
+			name:     "saved hit skips live",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			cached:   completed,
+			wantLive: 0,
+			wantAns:  "live receipt answer",
+		},
+		{
+			name:     "deadline saved miss recovers live exact msgID",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			live:     completed,
+			wantLive: 1,
+			wantAns:  "live receipt answer",
+		},
+		{
+			name:     "offline receipt skips live",
+			look:     channel.Look{Now: now, Exists: true, Offline: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			live:     completed,
+			wantEnd:  channel.EndOffline,
+		},
+		{
+			name:     "missing session and offline device skips live",
+			look:     channel.Look{Now: now, Exists: false, Online: false},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			live:     completed,
+			wantEnd:  channel.EndOffline,
+		},
+		{
+			name:     "empty msgIDs skips live",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   nil,
+			wantEnd:  channel.EndGaveUp,
+		},
+		{
+			name:     "transient live error at deadline defers",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			liveErr:  tempErr{"temporary"},
+			wantLive: 1,
+			wantNil:  true,
+			wantErr:  true,
+		},
+		{
+			name:     "context deadline exceeded at deadline defers",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			liveErr:  context.DeadlineExceeded,
+			wantLive: 1,
+			wantNil:  true,
+			wantErr:  true,
+		},
+		{
+			name:     "permanent live error at deadline terminates",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: true,
+			msgIDs:   []string{"m1"},
+			liveErr:  errors.New("permission denied"),
+			wantLive: 1,
+			wantEnd:  channel.EndGaveUp,
+			wantErr:  true,
+		},
+		{
+			name:     "transient live error before deadline defers",
+			look:     channel.Look{Now: now, Exists: true, Online: true},
+			deadline: false,
+			msgIDs:   []string{"m1"},
+			liveErr:  errors.New("temporary"),
+			wantLive: 1,
+			wantNil:  true,
+			wantErr:  true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			liveCalls := 0
+			tr := NewTranscript(func(ctx context.Context, _ string, method string, _ any, out any) error {
+				if method != assistantwire.DeviceSessionItems {
+					return nil
+				}
+				var p testPage
+				if histguard.LiveRead(ctx) {
+					liveCalls++
+					if tc.liveErr != nil {
+						return tc.liveErr
+					}
+					p.Items = tc.live
+					p.History = "gen2"
+				} else {
+					p.Items = tc.cached
+					p.History = "gen1"
+				}
+				if n := len(p.Items); n > 0 {
+					p.ToSeq = p.Items[n-1].Seq
+				}
+				b, _ := json.Marshal(p)
+				return json.Unmarshal(b, out)
+			}, "m", "s")
+			started := now.Add(-time.Minute)
+			if tc.deadline {
+				started = now.Add(-channel.RunMost - time.Second)
+			}
+			r := channel.Run{MsgIDs: tc.msgIDs, Probe: "q", Base: 0, BaseHistory: "gen1", Started: started, Seen: true, ReceiptPending: true}
+			step := r.Check(tc.look)
+			res, err := tr.ReadReceiptOrLive(t.Context(), r, tc.look, step)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err=%v wantErr=%v", err, tc.wantErr)
+			}
+			if liveCalls != tc.wantLive {
+				t.Fatalf("liveCalls=%d want=%d", liveCalls, tc.wantLive)
+			}
+			if tc.wantNil {
+				if res != nil {
+					t.Fatalf("res=%+v want nil", res)
+				}
+				return
+			}
+			if res == nil || res.Answer != tc.wantAns || res.End != tc.wantEnd {
+				t.Fatalf("res=%+v wantAns=%q wantEnd=%q", res, tc.wantAns, tc.wantEnd)
 			}
 		})
 	}

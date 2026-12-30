@@ -2,6 +2,7 @@ package channelpace
 
 import (
 	"context"
+	"errors"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
@@ -50,11 +51,29 @@ func (t Transcript) ReadTurn(ctx context.Context, r *channel.Run) (channel.Readi
 	return rd, err
 }
 
+// canLiveRead reports whether a missed saved-history lookup may fall back to the live transcript.
+func canLiveRead(r *channel.Run, look channel.Look) bool {
+	return !look.Offline && (look.Exists || look.Online) && !r.Head && len(r.MsgIDs) > 0
+}
+
+// transientReadError reports whether err should be retried on a later tick rather than terminating a receipt watch.
+func transientReadError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, channel.ErrHistoryChanged) {
+		return true
+	}
+	var temp interface{ Temporary() bool }
+	if errors.As(err, &temp) && temp.Temporary() {
+		return true
+	}
+	var timeout interface{ Timeout() bool }
+	return errors.As(err, &timeout) && timeout.Timeout()
+}
+
 // ReadTurnOrLive reads r from the cached transcript first. When an online, non-head run with explicit client message
 // IDs is missing from the saved transcript, it re-reads the live source strictly by original client_msg_id.
-func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, offline bool) (channel.Reading, error) {
+func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, look channel.Look) (channel.Reading, error) {
 	rd, err := t.ReadTurn(ctx, r)
-	if err != nil || rd.Found || offline || r.Head || len(r.MsgIDs) == 0 {
+	if err != nil || rd.Found || !canLiveRead(r, look) {
 		return rd, err
 	}
 	live := *r
@@ -67,6 +86,25 @@ func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, offline 
 		return liveRd, nil
 	}
 	return rd, nil
+}
+
+// ReadReceiptOrLive checks a pending receipt from the cached transcript first. When an online, non-head run with
+// explicit client message IDs is missing from the saved transcript, it re-reads the live source strictly by original
+// client_msg_id. Transient live-read errors defer the check so the next tick retries instead of reporting
+// not_delivered, while permanent errors still allow the deadline step to terminate the watch.
+func (t Transcript) ReadReceiptOrLive(ctx context.Context, snap channel.Run, look channel.Look, step channel.Step) (*channel.Result, error) {
+	res, found, err := channel.ReadReceiptStatus(ctx, t, snap, look, step)
+	if err != nil || found || !canLiveRead(&snap, look) {
+		return res, err
+	}
+	liveRes, _, liveErr := channel.ReadReceiptStatus(histguard.WithLiveRead(ctx), t, snap, look, step)
+	if liveErr != nil {
+		if step.Do != channel.Finish || transientReadError(liveErr) {
+			return nil, liveErr
+		}
+		return liveRes, liveErr
+	}
+	return liveRes, nil
 }
 
 // MessageIn: snap's message is in its conversation now (false when that can't be read).
