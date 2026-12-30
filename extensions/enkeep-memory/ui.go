@@ -1437,12 +1437,10 @@ func (a *app) healthV05Section(st *store.State) (wire.Section, bool) {
 	topExcl := memsrc.TopExcludedTraces(traces, 20)
 	if a.standingProfile() == memsrc.StandingProfileNucleus4K {
 		if s, ok := a.nucleus4KStandingSummary(); ok {
-			pending := memsrc.SummarizePendingCorrections(st, traces)
 			items = append(items, secondary(fmt.Sprintf(
-				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）；场合目录 %d 行 / %d B；当场纠正总数 %d、送出 %d、被挡 %d。",
+				"Nucleus 常驻：%d 条 / %d B（主线告警 %d B，超线=%t）；其他对话 %d 条 / %d B（告警 %d B，超线=%t）",
 				s.Count, s.Bytes, s.MainWarnBytes, s.OverMain,
-				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther,
-				s.CatalogCount, s.CatalogBytes, pending.Total, pending.Sent, pending.Blocked)))
+				s.OtherCount, s.OtherBytes, s.OtherWarnBytes, s.OverOther)))
 		} else {
 			items = append(items, secondary("Nucleus 常驻：读取失败，暂时无法统计。"))
 		}

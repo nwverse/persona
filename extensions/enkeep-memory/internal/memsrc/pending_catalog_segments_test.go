@@ -134,3 +134,32 @@ func TestPendingGrantCorrectionStaysBlockedOutsideUnabsorbedPath(t *testing.T) {
 		t.Fatalf("pending summary = %+v", sum)
 	}
 }
+
+func TestPendingDispositionRemovesRowAndUndoRestoresIt(t *testing.T) {
+	e := &entry.Entry{ID: "i-pending-roundtrip", Facet: entry.Interaction, Type: "correction", Status: entry.Candidate,
+		Flags: []string{entry.FlagFastHot + "2026-12-01"}}
+	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
+	compile := func() (bool, PendingCorrectionSummary) {
+		chosen, traces := CompileResidentWithOptions(st, nil, Nucleus4KTotalBudgetBytes, CompileOptions{
+			StandingProfile: StandingProfileNucleus4K, AsOfDay: "2026-12-30", UnifiedLine: true,
+		})
+		found := false
+		for _, c := range chosen {
+			found = found || c.ID == e.ID
+		}
+		return found, SummarizePendingCorrections(st, traces)
+	}
+	if found, sum := compile(); !found || sum.Sent != 1 {
+		t.Fatalf("initial found=%v summary=%+v", found, sum)
+	}
+	e.Flags = nil
+	e.Verdicts = []entry.Verdict{{Disposition: &entry.DispositionRecord{PendingDay: "2026-12-01"}}}
+	if found, sum := compile(); found || sum.Total != 0 {
+		t.Fatalf("after disposition found=%v summary=%+v", found, sum)
+	}
+	e.Verdicts = nil
+	e.Flags = []string{entry.FlagFastHot + "2026-12-01"}
+	if found, sum := compile(); !found || sum.Sent != 1 {
+		t.Fatalf("after undo found=%v summary=%+v", found, sum)
+	}
+}
