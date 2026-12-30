@@ -19,6 +19,7 @@ package rollout
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
 )
@@ -115,6 +116,28 @@ type SessionMeta struct {
 	CLIVersion string    `json:"cli_version"`
 	Originator string    `json:"originator"`
 	Timestamp  time.Time `json:"timestamp"`
+}
+
+// UnmarshalJSON decodes a session_meta payload. The optional timestamp is
+// parsed tolerantly: RFC3339/RFC3339Nano values are preserved and absent,
+// empty or unparseable values become the zero time instead of failing the
+// whole payload.
+func (m *SessionMeta) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("rollout: session_meta payload must be a JSON object")
+	}
+	type alias SessionMeta
+	var raw struct {
+		alias
+		Timestamp json.RawMessage `json:"timestamp"`
+	}
+	if err := json.Unmarshal(trimmed, &raw); err != nil {
+		return err
+	}
+	*m = SessionMeta(raw.alias)
+	m.Timestamp = parseRolloutTimestamp(raw.Timestamp)
+	return nil
 }
 
 // TurnContext is the model/settings context attached before a request.

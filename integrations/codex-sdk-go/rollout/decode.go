@@ -1,14 +1,18 @@
 package rollout
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
+	"strings"
 	"time"
 )
 
 // envelope is the outer line shape. Some writers add "ordinal" next to
-// timestamp/type.
+// timestamp/type. Timestamp stays raw so absent, empty or unparseable values
+// decode to the zero time instead of failing the whole line.
 type envelope struct {
-	Timestamp time.Time       `json:"timestamp"`
+	Timestamp json.RawMessage `json:"timestamp"`
 	Type      string          `json:"type"`
 	Ordinal   int64           `json:"ordinal"`
 	Payload   json.RawMessage `json:"payload"`
@@ -19,13 +23,17 @@ type envelope struct {
 // live file decide whether to skip malformed lines. Decode never panics on
 // unknown or null payloads.
 func Decode(line []byte, offset int64) (*Event, error) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, errors.New("rollout: line must be a JSON object")
+	}
 	var env envelope
-	if err := json.Unmarshal(line, &env); err != nil {
+	if err := json.Unmarshal(trimmed, &env); err != nil {
 		return nil, err
 	}
 	ev := &Event{
 		Offset:    offset,
-		Timestamp: env.Timestamp,
+		Timestamp: parseRolloutTimestamp(env.Timestamp),
 		Type:      env.Type,
 		Ordinal:   env.Ordinal,
 		Payload:   env.Payload,
@@ -43,14 +51,43 @@ func Decode(line []byte, offset int64) (*Event, error) {
 	return ev, nil
 }
 
+// parseRolloutTimestamp decodes an optional RFC3339/RFC3339Nano timestamp
+// string. Absent, empty or unparseable values (including non-string JSON)
+// yield the zero time.
+func parseRolloutTimestamp(raw json.RawMessage) time.Time {
+	s := strings.TrimSpace(parseRolloutString(raw))
+	if s == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return time.Time{}
+	}
+	return t
+}
+
+// parseRolloutString returns the decoded value when raw is a JSON string, and
+// "" when the value is absent or not a string.
+func parseRolloutString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
 func decodePayload(ev *Event, raw json.RawMessage) error {
 	var head struct {
-		Type string `json:"type"`
+		Type json.RawMessage `json:"type"`
 	}
 	if err := json.Unmarshal(raw, &head); err != nil {
 		return err
 	}
-	ev.PayloadType = head.Type
+	ev.PayloadType = parseRolloutString(head.Type)
 
 	switch ev.Type {
 	case TypeSessionMeta:
@@ -93,7 +130,7 @@ func decodePayload(ev *Event, raw json.RawMessage) error {
 		hydrateItem(&it)
 		ev.Item = &it
 	case TypeEventMsg:
-		switch head.Type {
+		switch ev.PayloadType {
 		case PayloadItemCompleted, PayloadItemStarted:
 			var m MessageEvent
 			if err := json.Unmarshal(raw, &m); err != nil {
