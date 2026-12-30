@@ -351,11 +351,16 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 		}})
 	})
 	f.Handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
+		// Scope recovery reads the first revision. The later edit starts with the next search.
+		viewedEdited := edited1
+		if searchRev >= 2 {
+			viewedEdited = edited2
+		}
 		syncreadtest.WriteData(w, map[string]any{"metas": []any{
 			personalMeta("sht000000000003xxxxxxx", "sheets"),
 			map[string]any{
 				"doc_token": "sht000000000008xxxxxxx", "doc_type": "sheet", "title": "sht000000000008xxxxxxx",
-				"owner_id": otherOwner, "latest_modify_time": syncreadtest.Secs(edited2),
+				"owner_id": otherOwner, "latest_modify_time": syncreadtest.Secs(viewedEdited),
 				"url": "https://tenant.feishu.cn/sheets/sht000000000008xxxxxxx",
 			},
 			map[string]any{
@@ -418,7 +423,7 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 	if err != nil || len(res2.Errors) != 0 {
 		t.Fatalf("run 2: err=%v errors=%+v", err, res2.Errors)
 	}
-	if d, ok := docByKey(res2.Docs, wire.KeyDoc+"sht000000000008xxxxxxx"); !ok || !slices.Equal(d.Signals, []string{wire.SignalViewed}) {
+	if d, ok := docByKey(res2.Docs, wire.KeyDoc+"sht000000000008xxxxxxx"); !ok || d.Revision != edited1.Unix() || !slices.Equal(d.Signals, []string{wire.SignalViewed}) {
 		t.Fatalf("run 2 sht000000000008xxxxxxx = %+v (ok=%v), want signals [viewed]", d, ok)
 	}
 	if got := sourceEntries(idx.recs[wire.KeyDoc+"sht000000000008xxxxxxx"].Sources); !slices.Equal(got, []string{wire.EntryDocSearch}) {
@@ -446,7 +451,7 @@ func TestDocSignalsScopeDeferredPreservesSignalsAcrossRevisions(t *testing.T) {
 	if err != nil || len(res3.Errors) != 0 {
 		t.Fatalf("run 3: err=%v errors=%+v", err, res3.Errors)
 	}
-	if d, ok := docByKey(res3.Docs, wire.KeyDoc+"sht000000000008xxxxxxx"); !ok || !slices.Equal(d.Signals, []string{wire.SignalViewed}) {
+	if d, ok := docByKey(res3.Docs, wire.KeyDoc+"sht000000000008xxxxxxx"); !ok || d.Revision != edited2.Unix() || !slices.Equal(d.Signals, []string{wire.SignalViewed}) {
 		t.Errorf("run 3 sht000000000008xxxxxxx = %+v (ok=%v), want signals [viewed] (no spurious mentions)", d, ok)
 	}
 	if got := sourceEntries(idx.recs[wire.KeyDoc+"sht000000000008xxxxxxx"].Sources); slices.Contains(got, wire.EntryMessage) {
