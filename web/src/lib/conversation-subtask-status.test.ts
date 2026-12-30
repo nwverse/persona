@@ -374,7 +374,15 @@ describe("computeConversationSubtaskStatuses", () => {
       mainId: "main",
       now: Date.parse("2026-12-22T10:06:00Z"),
     });
-    expect(doneRes.get("dir-a")).toBeUndefined();
+    expect(doneRes.get("dir-a")).toMatchObject({
+      phase: "idle",
+      needsYou: 0,
+      running: 0,
+      starting: 0,
+      activeCount: 0,
+      userCheck: 0,
+      items: [],
+    });
   });
 
   it("never misclassifies parked, waiting, queued, review, or untouched manual to-dos as active", () => {
@@ -2210,16 +2218,29 @@ describe("computeConversationSubtaskStatuses", () => {
         now: Date.parse("2026-12-22T10:35:00Z"),
       }).get("dir-idle-partial");
 
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 1,
+      });
       expect(status?.items).toEqual([]);
-      expect(status?.userCheck).toBe(1);
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-idle-partial", { needs_you: 0, user_check: 1, running: true }]]),
+        new Map([["dir-idle-partial", status!]]),
+      );
+      expect(merged.get("dir-idle-partial")).toEqual({ needs_you: 0, user_check: 1, running: false });
     });
 
-    it("does not treat background_waiting agents or standalone sessions as running", () => {
+    it("does not treat background_waiting agents (even with working view) or standalone sessions as running", () => {
       const bgWaitingTask = makeTodo({
         id: "t-bg-wait",
         title: "Waiting on background command",
         origin: "dir-bg",
         direction_id: "dir-bg",
+        view: { phase: "working", section: "working", reason: "background", rank: 0 },
         agents: [{ machine_id: "mac", session_id: "s-bg-wait", linked_at: AT }],
       });
       const bgWaitingSession = makeSession({
@@ -2244,20 +2265,34 @@ describe("computeConversationSubtaskStatuses", () => {
           name: "Background wait direction",
           running: true,
           counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
-          tasks: [{ id: "t-bg-wait", title: "Waiting on background command", state: "working", agents: [{ machine_id: "mac", session_id: "s-bg-wait", state: "working" }] }],
+          tasks: [{ id: "t-bg-wait", title: "Waiting on background command", state: "working", agents: [{ machine_id: "mac", session_id: "s-bg-wait", title: "Background waiter", state: "working" }] }],
           sessions: [{ machine_id: "mac", session_id: "s-standalone-wait", title: "Waiter", source: "owner", state: "working" }],
         }],
       };
-      const status = computeConversationSubtaskStatuses({
+      const statuses = computeConversationSubtaskStatuses({
         directionTree: tree,
         todos: [bgWaitingTask],
         sessions: [bgWaitingSession, standaloneWait],
         knownConversationIds: new Set(["dir-bg"]),
         mainId: "main",
         now: Date.parse("2026-12-22T10:35:00Z"),
-      }).get("dir-bg");
+      });
+      const status = statuses.get("dir-bg");
 
-      expect(status).toBeUndefined();
+      expect(status).toMatchObject({
+        phase: "idle",
+        needsYou: 0,
+        running: 0,
+        starting: 0,
+        activeCount: 0,
+        userCheck: 0,
+      });
+      expect(status?.items).toEqual([]);
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-bg", { needs_you: 0, running: true }]]),
+        statuses,
+      );
+      expect(merged.get("dir-bg")).toEqual({ needs_you: 0, running: false });
     });
 
     it("does not treat Core waiting tasks or blocked agents without active turns as running", () => {
@@ -2290,7 +2325,7 @@ describe("computeConversationSubtaskStatuses", () => {
           running: false,
           counts: { working: 0, needs_you: 0, stuck: 0, review: 0, waiting: 2 },
           tasks: [
-            { id: "t-blocked", title: "Blocked on external event", state: "waiting", agents: [{ machine_id: "mac", session_id: "s-blocked", state: "idle" }] },
+            { id: "t-blocked", title: "Blocked on external event", state: "waiting", agents: [{ machine_id: "mac", session_id: "s-blocked", title: "Blocked agent", state: "idle" }] },
             { id: "t-core-wait", title: "Core waiting on external event", state: "waiting", agents: [] },
           ],
         }],
@@ -2332,6 +2367,73 @@ describe("computeConversationSubtaskStatuses", () => {
       }).get("dir-active");
 
       expect(status).toMatchObject({ phase: "running", running: 1, starting: 0, activeCount: 1 });
+    });
+
+    it("keeps Core summary background-working tasks and background_waiting sessions with active subagents/workflows/children running", () => {
+      const coreBgTask = makeTodo({
+        id: "t-core-bg",
+        title: "Core background run",
+        origin: "dir-core-bg",
+        direction_id: "dir-core-bg",
+        phase: "working",
+        working: { reason: "background" },
+      });
+      const coreBgStatus = computeConversationSubtaskStatuses({
+        todos: [coreBgTask],
+        sessions: [],
+        knownConversationIds: new Set(["dir-core-bg"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      }).get("dir-core-bg");
+      expect(coreBgStatus).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+
+      const subagentSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-sub",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        subagents: [{ id: "sa-1", session_id: "s-sub-child", type: "research", running: true, started_at: AT }],
+      });
+      const workflowSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-wf",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        workflows: [{ task_id: "wf-1", name: "deploy", status: "running", running: true }],
+      });
+      const foldedSession = makeSession({
+        machine_id: "mac",
+        session_id: "s-fold",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+        view: { phase: "working", reason: { kind: "background", waiting: true }, counted: false, rank: 32 },
+        children: { total: 1, working: 1, needs_you: 0 },
+      });
+
+      for (const s of [subagentSession, workflowSession, foldedSession]) {
+        const dirId = `dir-${s.session_id}`;
+        const task = makeTodo({
+          id: `t-${s.session_id}`,
+          title: `Task ${s.session_id}`,
+          origin: dirId,
+          direction_id: dirId,
+          agents: [{ machine_id: "mac", session_id: s.session_id, linked_at: AT }],
+        });
+        const got = computeConversationSubtaskStatuses({
+          todos: [task],
+          sessions: [s],
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        }).get(dirId);
+        expect(got).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+      }
     });
   });
 });
