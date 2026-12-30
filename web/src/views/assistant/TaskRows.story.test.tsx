@@ -3,7 +3,8 @@
 import { act, Suspense } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
-import { initI18n } from "../../i18n";
+import { initI18n, t } from "../../i18n";
+import type { QueuedRunningTask } from "../../lib/assistant-overview";
 import { loadPages } from "../../lib/lazy-page";
 import { getState, reset } from "../../lib/store";
 import type { Todo } from "../../lib/todos";
@@ -19,16 +20,18 @@ const now = "2026-12-22T08:00:00Z";
 let host: HTMLDivElement;
 let root: Root;
 
-async function renderRow(more: Partial<Todo>) {
+async function renderRow(more: Partial<Todo>, waitingAfter?: string) {
   const todo = { id: "todo_notes", title: "Publish the release notes", created_at: now, updated_at: now, done_at: null, agents: [], ...more } as Todo;
   Object.assign(getState(), {
     assistant: { manager: "assistant", main: "conv-main", collaboration_roles: false, conversations: [] },
     todos: [todo], sessions: {}, interactions: [], answered: [], sessionSummaries: [],
   });
+  const queued: QueuedRunningTask | undefined = waitingAfter === undefined ? undefined
+    : { item: { kind: "task", todo } as QueuedRunningTask["item"], waitingOnTitles: ["Release verification"], waitingAfter };
   await act(async () => {
     root.render(
       <Suspense fallback={null}>
-        <ProgressTaskRow card={{ id: "card_1", todo_id: todo.id, at: now, updated_at: now, state: "working" }} conversation="conv-main" countsOpen />
+        <ProgressTaskRow card={{ id: "card_1", todo_id: todo.id, at: now, updated_at: now, state: "working" }} conversation="conv-main" countsOpen queued={queued} />
       </Suspense>,
     );
   });
@@ -46,6 +49,7 @@ beforeEach(async () => {
   document.body.append(host);
   root = createRoot(host);
 });
+afterEach(() => { vi.useRealTimers(); });
 
 afterEach(() => {
   act(() => root.unmount());
@@ -57,12 +61,32 @@ afterEach(() => {
 describe("the Story line of an unfinished task row", () => {
   it.each([
     ["not started", {}],
-    ["queued", { phase: "waiting", wait: { kind: "todo_handoff", waiting_on: "Release verification" } }],
+    ["waiting on a prerequisite", { phase: "waiting", wait: { kind: "todo_handoff", waiting_on: "Release verification" } }],
     ["just started", { phase: "working", agents: agents("s1") }],
   ] as [string, Partial<Todo>][])("is absent for a task that is %s", async (_what, more) => {
     expect(await renderRow(more)).not.toBeNull();
     expect(line()).toBeNull();
     expect(host.textContent).not.toContain("verified change");
+  });
+
+  it("is absent for a queued task, which says it is queued and after what", async () => {
+    const after = t("assistant-tasks.overview_waiting_after", { title: "Release verification" });
+    const row = await renderRow({}, after);
+    expect(host.querySelector("[data-task-status]")?.textContent).toBe("Queued");
+    expect(row.textContent).toContain(after);
+    expect(line()).toBeNull();
+    expect(host.textContent).not.toMatch(/verified change|unknown/i);
+  });
+
+  it("shows a new review in a row that has stayed open for more than a day", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date(now) });
+    await renderRow({ agents: agents("s1") });
+    expect(line()).toBeNull();
+    const later = new Date(Date.parse(now) + 26 * 3_600_000);
+    vi.setSystemTime(later);
+    await renderRow({ agents: agents("s1"), supervision: { supervisor: "conv-main", reviews: [{ at: later.toISOString(), verdict: "rework", note: "Fix" }] } });
+    expect(line()?.textContent).toContain("Latest recorded change: Changes requested — Fix");
+    expect(line()?.textContent).toContain("Just now");
   });
 
   it("names the rework as recorded", async () => {

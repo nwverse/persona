@@ -153,9 +153,11 @@ async function runPanorama(browser, width, height, theme) {
     { machine_id: "demo", session_id: "worker-4", title: "Guide writer", state: "working", status: "working", updated_at: NOW },
   ];
   const cards = plan.tasks.map((task, index) => ({ id: `plan:demo-plan:${index}`, plan_id: plan.id, index, todo_id: task.todo_id, at: AT, updated_at: NOW, state: "working" }));
+  const journeyReads = [];
   await context.route("**/api/v1/**", async (route) => {
     const request = route.request();
     const path = new URL(request.url()).pathname.replace(/^\/api\/v1/, "");
+    if (path.endsWith("/journey")) journeyReads.push(path);
     let body = {};
     if (path === "/navigation/placements") body = placements;
     else if (path === "/machines") body = { machines: [{ id: "demo", name: "Example computer", online: true, os: "linux" }] };
@@ -206,6 +208,7 @@ async function runPanorama(browser, width, height, theme) {
     const reworkText = await page.locator('[data-task-story-row="demo-task-4"]').innerText();
     assert(reworkText.includes("Latest recorded change: Changes requested — Add the rollback steps"));
     assert.equal(await page.getByText("Latest verified change: unknown").count(), 0, `${prefix}: no unknown verified change in a list row`);
+    assert.deepEqual(journeyReads, [], `${prefix}: the list reads no Journey`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > document.documentElement.clientWidth), false, `${prefix}: no horizontal overflow`);
     await page.screenshot({ path: join(shots, `${prefix}-running.png`) });
     assert.deepEqual(errors, [], `${prefix}: no page errors`);

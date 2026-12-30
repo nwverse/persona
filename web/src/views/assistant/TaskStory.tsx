@@ -99,7 +99,8 @@ export function TaskStoryLatestChange({ story, todo, now, compact = true, showRe
   const change = story.latestChange;
   const recorded = story.latestRecorded;
   const shown = change ?? recorded;
-  const reported = showReported && story.latestReported && story.latestReported.text !== shown?.text ? story.latestReported : undefined;
+  // one event is said once; a report that merely reads the same as another record keeps its own source and time
+  const reported = showReported && story.latestReported && story.latestReported.id !== shown?.id ? story.latestReported : undefined;
   if (compact && !hasTaskStoryLine(story)) return null;
   return (
     <div data-task-story-latest className={cx("min-w-0 text-label text-ink-2", compact ? "flex flex-wrap items-center gap-x-1.5 gap-y-0.5" : "space-y-1")}>

@@ -212,12 +212,46 @@ describe("Task Story evidence presentation", () => {
     expect(host.textContent).toContain("Latest verified change: unknown");
   });
 
-  it.each([true, false])("words a rework as recorded, not verified (compact: %s)", (compact) => {
-    const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(2), verdict: "rework", round: 1, note: "Cover the empty state" }] } });
-    render(<TaskStoryLatestChange story={taskStory({ todo: row, now: NOW })} todo={row} now={NOW} compact={compact} />);
-    expect(host.textContent).toContain("Latest recorded change: Changes requested — Cover the empty state");
+  const reworked = () => todo({ supervision: { supervisor: "main", reviews: [{ at: at(2), verdict: "rework", round: 1, note: "Fix" }] } });
+
+  it("words a rework in a compact line as recorded, not verified", () => {
+    const row = reworked();
+    render(<TaskStoryLatestChange story={taskStory({ todo: row, now: NOW, reviewSteps: true })} todo={row} now={NOW} compact />);
+    expect(host.textContent).toContain("Latest recorded change: Changes requested — Fix");
     expect(host.textContent).not.toContain("Latest verified change");
     expect(host.querySelector<HTMLElement>("[data-story-verification]")?.dataset).toMatchObject({ storyVerification: "recorded", storyConfidence: "unknown" });
+  });
+
+  it.each([
+    ["is loading", () => new Promise<TodoJourney>(() => {})],
+    ["failed to load", () => Promise.reject(new Error("offline"))],
+    ["comes from an older hub without a Story", () => Promise.resolve({ ...journey, events: [] })],
+  ])("keeps naming the verified change of a reworked task unknown in both full views while its Journey %s", async (_what, read) => {
+    vi.mocked(fetchTodoJourney).mockImplementation(read);
+    const row = reworked();
+    render(<TaskStorySummary todo={row} glance={glance} />);
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toBe("Latest verified change: unknown");
+    render(<TaskStoryScene todo={row} glance={glance} />);
+    await flush();
+    expect(host.querySelector("[data-task-story-latest]")?.textContent).toBe("Latest verified change: unknown");
+  });
+
+  it.each([true, false])("keeps a later report that reads the same as a recorded step (compact: %s)", (compact) => {
+    const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(180), verdict: "rework", note: "Fix" }],
+      progress: { kind: "progress", text: "Changes requested — Fix", at: at(120) } } });
+    render(<TaskStoryLatestChange story={taskStory({ todo: row, now: NOW, reviewSteps: true })} todo={row} now={NOW} compact={compact} />);
+    expect(host.querySelector("[data-story-verification='recorded']")?.textContent).toBe("Latest recorded change: Changes requested — Fix");
+    const reported = host.querySelector<HTMLElement>("[data-task-story-reported]");
+    expect(reported?.textContent).toContain("Reported Changes requested — Fix");
+    expect(reported?.querySelector("time")?.dateTime).toBe(at(120));
+  });
+
+  it("says one event once when it is both the shown change and the report", () => {
+    const claim = { id: "same", text: "Checked", confidence: "reported" as const, at: at(2) };
+    const row = todo();
+    render(<TaskStoryLatestChange story={{ ...taskStory({ todo: row, now: NOW }), latestRecorded: claim, latestReported: claim }} todo={row} now={NOW} compact />);
+    expect(host.querySelector("[data-task-story-reported]")).toBeNull();
+    expect(host.textContent?.split("Checked")).toHaveLength(2);
   });
 
   it("orders the scene, folds origin/prior decisions and keeps raw history out of material Journey", async () => {

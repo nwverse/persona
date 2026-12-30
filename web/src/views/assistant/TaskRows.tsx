@@ -359,10 +359,12 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
         : undefined}
     />
   );
-  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: clock }) : undefined;
+  // the time now, not the mount-time `clock`: a row open for days would take a new review for one from the future
+  const storyNow = Date.now();
+  const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: storyNow, reviewSteps: true }) : undefined;
   const storyLine = story && todo && hasTaskStoryLine(story) ? (
     <div className="pr-3 pb-2.5 pl-10" data-task-story-row={todo.id}>
-      <TaskStoryLatestChange story={story} todo={todo} now={clock} />
+      <TaskStoryLatestChange story={story} todo={todo} now={storyNow} />
     </div>
   ) : null;
   const waitInfo = todo && (todo.wait != null || todo.result_report) ? (

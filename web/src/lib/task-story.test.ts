@@ -321,12 +321,11 @@ describe("read-only Task Story projection", () => {
   describe("recorded review steps in a row without a Journey", () => {
     type Review = NonNullable<NonNullable<Todo["supervision"]>["reviews"]>[number];
     const reviewed = (reviews: Review[], over: Partial<Todo> = {}) =>
-      taskStory({ todo: todo({ supervision: { supervisor: "main", reviews }, ...over }), now: NOW });
+      taskStory({ todo: todo({ supervision: { supervisor: "main", reviews }, ...over }), now: NOW, reviewSteps: true });
 
     it.each([
       ["rework", { note: "Cover the empty state" }, "Changes requested — Cover the empty state"],
       ["parked", { reason: "The vendor replies on Monday", waiting_on: "external_event" }, "Parked: The vendor replies on Monday"],
-      ["parked", { waiting_on: "date" }, "Parked: date"],
       ["needs_user", { reason: "Two rollouts are possible" }, "Decision requested: Two rollouts are possible"],
       ["cancelled", { note: "No longer needed" }, "Task cancelled — No longer needed"],
     ] as const)("projects a %s review as recorded, never verified: %o", (verdict, words, text) => {
@@ -373,14 +372,73 @@ describe("read-only Task Story projection", () => {
 
     it("keeps a newer agent report beside the recorded step, each under its own confidence", () => {
       const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(8), verdict: "rework" }], progress: { kind: "progress", text: "Fixing it", at: at(1) } } });
-      const story = taskStory({ todo: row, now: NOW });
+      const story = taskStory({ todo: row, now: NOW, reviewSteps: true });
       expect(story.latestChange).toBeUndefined();
       expect(story.latestRecorded).toMatchObject({ confidence: "unknown", verification: "recorded" });
       expect(story.latestReported).toMatchObject({ text: "Fixing it", confidence: "reported" });
     });
 
+    // Two moments 800 microseconds apart, inside one millisecond: Date.parse cannot tell them apart.
+    const earlier = "2026-12-23T08:00:00.123100Z";
+    const later = "2026-12-23T08:00:00.123900Z";
+
+    it("orders two steps inside one millisecond by their full precision", () => {
+      expect(reviewed([{ at: later, verdict: "parked", reason: "Later" }, { at: earlier, verdict: "rework", note: "Earlier" }]).latestRecorded?.text).toBe("Parked: Later");
+    });
+
+    it("keeps a step made in the same millisecond as the reopening, after it", () => {
+      const step: Review[] = [{ at: later, verdict: "parked", reason: "Later" }];
+      expect(reviewed(step, { reopened_at: earlier }).latestRecorded?.text).toBe("Parked: Later");
+      expect(reviewed(step, { reopened_at: later }).latestRecorded).toBeUndefined();
+    });
+
+    it("keeps a step made in the same millisecond as an acceptance, after it; at the same instant the acceptance wins", () => {
+      const accepted: Review = { at: earlier, verdict: "accepted" };
+      const story = reviewed([accepted, { at: later, verdict: "parked", reason: "Later" }]);
+      expect(story.latestChange?.text).toBe("Work accepted");
+      expect(story.latestRecorded?.text).toBe("Parked: Later");
+      expect(reviewed([accepted, { at: earlier, verdict: "rework" }]).latestRecorded).toBeUndefined();
+    });
+
+    it.each(["2099-01-01T00:00:00Z", "2026-12-24", "0001-01-01T00:00:00Z"])("never lets an acceptance at %s stand in a row or hide a step", (time) => {
+      const story = reviewed([{ at: at(30), verdict: "rework", note: "Still open" }, { at: time, verdict: "accepted" }]);
+      expect(story.latestRecorded?.text).toBe("Changes requested — Still open");
+      expect(story.latestChange).toBeUndefined();
+    });
+
+    it("lets a real verified change supersede a step even beside one dated far ahead", () => {
+      const pr = (url: string, checked_at: string) => ({ url, title: url.slice(-2), state: "merged", draft: false, review: "approved", checks: "success", conflicts: false, checked_at }) as NonNullable<Todo["pr_status"]>;
+      const story = reviewed([{ at: at(30), verdict: "rework" }], {
+        pr_status: pr("https://example.com/pull/17", "2099-01-01T00:00:00Z"), other_prs: [pr("https://example.com/pull/18", at(5))],
+      });
+      expect(story.latestChange?.text).toContain("18 merged");
+      expect(story.latestRecorded).toBeUndefined();
+    });
+
+    it("does not let a step dated without a time of day replace a real one", () => {
+      expect(reviewed([{ at: at(60 * 40), verdict: "rework", note: "Real" }, { at: "2026-12-23", verdict: "parked", reason: "Date only" }]).latestRecorded?.text)
+        .toBe("Changes requested — Real");
+    });
+
+    it.each([
+      ["en", "Parked: Waiting on external update", "Parked: Scheduled recheck", "Parked: Waiting on a prerequisite", "Waiting", "Needs your call"],
+      ["zh-Hans", "已停放：等外部进展", "已停放：定时复查", "已停放：等前置结果", "等待中", "待你决定"], // i18n-ignore
+      ["ja", "保留：外部の進展待ち", "保留：予定日時に自動確認", "保留：結果待ち", "待機中", "判断待ち"], // i18n-ignore
+    ] as const)("words a step without a reason or note in %s, never as a wire value or unknown", async (language, external, date, handoff, waiting, decision) => {
+      await initI18n(language);
+      const said = (review: Partial<Review>) => reviewed([{ at: at(3), verdict: "parked", ...review }]).latestRecorded?.text;
+      expect([said({ waiting_on: "external_event" }), said({ waiting_on: "date" }), said({ waiting_on: "todo_handoff" })]).toEqual([external, date, handoff]);
+      expect([said({ waiting_on: "someone_else" }), said({ waiting_on: "owner_priority" }), said({})]).toEqual([waiting, waiting, waiting]);
+      expect(said({ verdict: "needs_user" })).toBe(decision);
+    });
+
+    it("stays out of the single-task projection, which has no served Story yet", () => {
+      const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(3), verdict: "rework", note: "Fix" }] } });
+      for (const loaded of [undefined, null, journey([])]) expect(taskStory({ todo: row, journey: loaded, now: NOW }).latestRecorded).toBeUndefined();
+    });
+
     it("has nothing to record for a task that has not started", () => {
-      const story = taskStory({ todo: todo(), now: NOW });
+      const story = taskStory({ todo: todo(), now: NOW, reviewSteps: true });
       expect([story.latestChange, story.latestRecorded, story.latestReported, story.workers]).toEqual([undefined, undefined, undefined, 0]);
     });
   });
