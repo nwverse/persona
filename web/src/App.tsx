@@ -569,8 +569,17 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   const [failedRoute, setFailedRoute] = useState<string | null>(null);
   const routeReady = committedRoute === routeKey;
   const routeError = failedRoute === routeKey;
-  const markRouteReady = useCallback((key: string) => setCommittedRoute(key), []);
+  const markRouteReady = useCallback((key: string) => {
+    setCommittedRoute(key);
+    // A successful commit clears an earlier failure for this route; otherwise coming back to it would keep the
+    // watchdog disabled forever.
+    setFailedRoute((prev) => (prev === key ? null : prev));
+  }, []);
   const markRouteError = useCallback(() => setFailedRoute(routeKey), [routeKey]);
+  useEffect(() => {
+    // The failure belongs to one visit: dropping a stale key when the address changes lets a later visit start fair.
+    setFailedRoute((prev) => (prev === routeKey ? prev : null));
+  }, [routeKey]);
   const tabLinkPath = target?.to ?? "";
   const linkAt = route.name === "session" || route.name === "tab" ? route.at : undefined;
   const linkParent = target?.parent;
@@ -1191,7 +1200,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             <ConnectionPill />
           </div>
         </Collapse>
-        <div className="relative min-h-0 flex-1">
+        <div className="relative flex min-h-0 flex-1 flex-col">
           <PageBoundary page={routeKey} onError={markRouteError} stalledPhase={firstScreenStall}><Suspense fallback={<PageLoading />}><PerAssistant route={route} commitRouteKey={routeKey} onRouteCommit={markRouteReady}>{main}</PerAssistant></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>

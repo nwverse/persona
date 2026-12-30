@@ -50,8 +50,13 @@ export class PageBoundary extends Component<{
   }
 
   render() {
-    // The null first child becomes the recovery row without remounting the stable page layer.
-    if (!this.state.error) return <>{null}<div className="relative h-full min-h-0">{this.props.children}</div></>;
+    // Only the Shell's stall-aware boundary keeps a stable page layer: the null first child becomes the recovery row
+    // without remounting that layer. Every other page boundary passes its children through without an extra wrapper.
+    if (!this.state.error) {
+      return this.props.stalledPhase === undefined
+        ? this.props.children
+        : <>{null}<div className="relative min-h-0 flex-1">{this.props.children}</div></>;
+    }
     const recovery = this.state.error;
     const stalled = recovery instanceof FirstScreenStallRecovery;
     const error = stalled ? null : recovery;
@@ -63,8 +68,8 @@ export class PageBoundary extends Component<{
           data-first-screen-stall={stalled ? "" : undefined}
           data-phase={stalled ? recovery.phase : undefined}
           className={error
-            ? "flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
-            : "flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"}
+            ? "flex h-full min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6 text-center"
+            : "flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"}
         >
           {error && (
             <>
@@ -75,7 +80,7 @@ export class PageBoundary extends Component<{
           {stalled && <span className="min-w-0">{t("app.first_screen_stall_detail")}</span>}
           <Button tone="secondary" size="sm" icon="retry" onClick={() => reloadClearingShell()}>{t("pageboundary.reload")}</Button>
         </div>
-        {stalled && <div className="relative h-full min-h-0">{this.props.children}</div>}
+        {stalled && <div className="relative min-h-0 flex-1">{this.props.children}</div>}
       </>
     );
   }
