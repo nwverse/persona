@@ -1,13 +1,12 @@
 import { useMemo, useSyncExternalStore } from "react";
-import { hasActiveDimensionFilters, useAgentListFilters } from "./agent-list-filters";
-import { useAgentsSnapshot } from "./agents-snapshot";
 import { useActivePlacementDrag } from "./conversation-placement";
 import { useAgentsSidebar } from "./looks";
-import { runtimeAgents } from "./runtime-list";
-import { useAgentSessions } from "./sessions";
-import { isSidebarAgent } from "./sidebar-agent";
-import { useStore } from "./store";
-import type { ProjectedSidebarAgents } from "../views/sidebar-placements";
+
+type SidebarAgentsPlacementLike = {
+  showSection: boolean;
+  explicitPinned?: boolean;
+  showAdd: boolean;
+};
 
 const K = "sidebar.agents.always_show";
 const L = new Set<() => void>();
@@ -24,26 +23,12 @@ export function setAlwaysShowSidebarAgents(on: boolean): void {
 }
 export const useAlwaysShowSidebarAgents = () => useSyncExternalStore(sub, getAlwaysShowSidebarAgents, () => false);
 
-export function useEffectiveSidebarAgentsPlacement(p: ProjectedSidebarAgents, gateAdd = false): ProjectedSidebarAgents {
+export function useEffectiveSidebarAgentsPlacement<T extends SidebarAgentsPlacementLike>(p: T, gateAdd = false): T {
   const always = useAlwaysShowSidebarAgents();
   const agentsOnly = useAgentsSidebar();
-  const filters = useAgentListFilters();
   const drag = useActivePlacementDrag();
-  const sessions = useAgentSessions();
-  const snap = useAgentsSnapshot();
-  const paged = useSyncExternalStore(runtimeAgents.subscribe, runtimeAgents.getSnapshot, runtimeAgents.getSnapshot);
-  const busy = useStore((s) =>
-    !s.loaded ||
-    (s.features.includes("sessions_list") && s.features.includes("sessions_agents_only") && (!paged.loaded || paged.loading) && !paged.error) ||
-    Object.values(s.launches).some((l) => l.phase !== "ready") ||
-    Boolean(s.pins?.sessions.length || s.sessionCounts?.total) ||
-    s.agentSummaries.some(isSidebarAgent) ||
-    s.interactions.some((ix) => !ix.mirror_of && Boolean(ix.session_id)),
-  );
   const shown = p.showSection && (
-    busy || Boolean(p.explicitPinned) || always || agentsOnly ||
-    sessions.some(isSidebarAgent) || paged.error !== null || Boolean(paged.total) || paged.rows.some(isSidebarAgent) ||
-    Boolean(snap?.sessions.some(isSidebarAgent)) || hasActiveDimensionFilters(filters) || drag?.from === "chats"
+    always || Boolean(p.explicitPinned) || agentsOnly || drag?.from === "chats"
   );
   return useMemo(() => (shown === p.showSection ? p : { ...p, showSection: shown, ...(gateAdd ? { showAdd: false } : {}) }), [p, shown, gateAdd]);
 }

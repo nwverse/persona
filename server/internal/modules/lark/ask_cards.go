@@ -624,10 +624,9 @@ func renderInteractivePermission(l i18n.Lang, c *botcard.Card, ix proto.Interact
 // (which show their complete arguments unclipped in Summary) keep their existing
 // behavior. An upstream-truncated preview always fails, as does a preview whose
 // non-empty body exceeds maxMessagePreviewRunes; with no usable preview the card
-// must carry editable text within maxEditInputRunes. MCP preview bodies describe
-// the write rather than replacing its editable payload, so that payload must fit
-// the edit input too. Rendering and the allow callback share this gate so a card
-// whose body was cut or missing cannot approve one click.
+// must carry editable text within maxEditInputRunes. Rendering and the allow
+// callback share this gate so a card whose body was cut or missing cannot
+// approve one click.
 func outwardBodyFullyVisible(ix proto.Interaction) bool {
 	// An exact owner proposal shows its complete arguments in Summary, unclipped;
 	// preparation refuses one that cannot be displayed in full.
@@ -640,9 +639,6 @@ func outwardBodyFullyVisible(ix proto.Interaction) bool {
 	}
 	if p != nil && strings.TrimSpace(p.Body) != "" {
 		if len([]rune(p.Body)) > maxMessagePreviewRunes {
-			return false
-		}
-		if p.Channel == "mcp_outward" && len([]rune(ix.EditableText)) > maxEditInputRunes {
 			return false
 		}
 		return true
@@ -694,18 +690,16 @@ func messagePreviewMarkdown(l i18n.Lang, p *proto.ApprovalMessagePreview) string
 		meta = append(meta, i18n.T(l, "assistant-feishu_cards.message_preview_reply", i18n.Args{"reply": reply}))
 	}
 	body := p.Body
-	original := p.OriginalRunes
-	if original <= 0 {
-		original = len([]rune(body))
-	}
+	knownLength := p.OriginalRunes
+	unknownLength := p.Truncated && knownLength <= 0
 	truncated := p.Truncated
 	reason := strings.TrimSpace(p.TruncationReason)
 	if r := []rune(body); len(r) > maxMessagePreviewRunes {
 		body = string(r[:maxMessagePreviewRunes])
 		truncated = true
 		reason = proto.MessagePreviewTruncationCard
-		if original < len(r) {
-			original = len(r)
+		if knownLength < len(r) {
+			knownLength = len(r)
 		}
 	}
 	if truncated && reason == "" {
@@ -722,7 +716,11 @@ func messagePreviewMarkdown(l i18n.Lang, p *proto.ApprovalMessagePreview) string
 		b.WriteString(botcard.EscapeMarkdown(body))
 	}
 	if truncated {
-		b.WriteString(i18n.T(l, "assistant-feishu_cards.message_preview_truncated", i18n.Args{"reason": reason, "original": original}))
+		if knownLength > 0 && !unknownLength {
+			b.WriteString(i18n.T(l, "assistant-feishu_cards.message_preview_truncated", i18n.Args{"reason": reason, "original": knownLength}))
+		} else {
+			b.WriteString(i18n.T(l, "assistant-feishu_cards.message_preview_truncated_unknown_length", i18n.Args{"reason": reason}))
+		}
 	}
 	return b.String()
 }

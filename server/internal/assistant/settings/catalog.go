@@ -26,6 +26,7 @@ const (
 	ToolSurfaceKey             = "assistant.sota_tool_surface"
 	AgentNotesDispatchKey      = "assistant.agent_notes_dispatch"
 	AgentNotesDispatchBytesKey = "assistant.agent_notes_dispatch_bytes"
+	AgentMemoryCrossProjectKey = "assistant.agent_memory_cross_project"
 	AgentMemorySearchKey       = "assistant.agent_memory_search"
 	// CrossSpaceBorrowKey lets the main conversation read a private space (spaceborrow.Key). Its on or off value shows on
 	// the approval card, and under Autonomous the card still waits for the owner (autonomy's settings gate).
@@ -129,6 +130,7 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		AgentNotesDispatchKey:             LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchKey}, i18n.En),
 		AgentNotesDispatchBytesKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentNotesDispatchBytesKey}, i18n.En),
+		AgentMemoryCrossProjectKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemoryCrossProjectKey}, i18n.En),
 		AgentMemorySearchKey:              LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: AgentMemorySearchKey}, i18n.En),
 		UrgentCallOncallEnabledKey:        LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallEnabledKey}, i18n.En),
 		UrgentCallOncallP0BreakQuietKey:   LocalizeAgentKnowledgeSetting(assistantwire.Setting{Key: UrgentCallOncallP0BreakQuietKey}, i18n.En),
@@ -159,12 +161,14 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		OutboundUserConfirmKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_outbound_user_confirm"),
-			About: "on (the default): under autonomous orchestration, every message sent as the owner (via gated commands or " +
-				"message_send) waits for the owner's card. off: a gated command that is exactly one send or reply whose whole " +
-				"text the card could show, or a message_send resolving to a unique enabled personal (user) sender, goes through " +
-				"the same autonomous checks and leaves the same audit and sent-as-user entries. Scripts, several calls in one " +
-				"command, text past the preview limit, mentions of everyone, bot_invite, ambiguous senders, comments, mail, " +
-				"reactions, privacy-reviewed sends, and every other outward write keep their card (and every message asks while " +
+			About: "on (the default): under autonomous orchestration, every message or outward extension write sent as the owner " +
+				"(via gated commands, message_send, or human_external extension mcp_tools writes) waits for the owner's card. " +
+				"off: a gated command that is exactly one send or reply whose whole text the card could show, a message_send " +
+				"resolving to a unique enabled personal (user) sender, or a human_external extension write with a complete " +
+				"non-truncated preview goes through the same autonomous checks and leaves the same redacted audit and " +
+				"sent-as-user entries. Scripts, several calls in one command, text past the preview limit, mentions of " +
+				"everyone, bot_invite, ambiguous senders, comments, mail, reactions, privacy-reviewed sends, credential/lock " +
+				"writes, and every other outward write keep their card (and every send asks while " +
 				"assistant.approval_inline_preview is off). Only the owner can change this key: even in autonomous mode " +
 				"persona_settings asks for the owner's card",
 			Value: "true or false (default true)",
@@ -569,6 +573,11 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 			About: "off (the default): a supervisor's accepted review closes the task unless it asks the owner to check (user_check). " +
 				"on: every accepted review waits for the owner's own Pass, so no task closes without the owner seeing its result. " +
 				"Applies to reviews from now on",
+			Value: "true or false (default false)",
+		},
+		InboxReconcileOverrideKey: {
+			Title: "Let the assistant close resolved Inbox items with pending replies or suggestions",
+			About: "Off by default. With evidence of resolution, the owner's assistant can close an item even if a reply appears due, a suggestion awaits confirmation or an owner response awaits review. This discards pending suggestions, responses and reminders without sending anything. Undo reopens the item only. Every setting change requires owner confirmation.",
 			Value: "true or false (default false)",
 		},
 		"inbox.todo_forward.enabled": {
@@ -978,6 +987,7 @@ var CardTitleKeys = map[string]string{
 	"web.fonts.mono":                                "title_web_mono",
 	AgentNotesDispatchKey:                           "title_agent_notes_dispatch",
 	AgentNotesDispatchBytesKey:                      "title_agent_notes_dispatch_bytes",
+	AgentMemoryCrossProjectKey:                      "title_agent_memory_cross_project",
 	AgentMemorySearchKey:                            "title_agent_memory_search",
 	"modules":                                       "title_modules",
 	"assistant.standing_authorizations":             "title_standing_authorizations",
@@ -1026,6 +1036,7 @@ var CardTitleKeys = map[string]string{
 	"assistant.inbox_signals":                       "title_inbox_signals",
 	"assistant.auto_supervision_messages":           "title_auto_supervision_messages",
 	"assistant.auto_supervision_mode":               "title_auto_supervision_mode",
+	InboxReconcileOverrideKey:                       "title_inbox_reconcile_override",
 	"inbox.todo_forward.enabled":                    "title_inbox_todo_forward",
 	"tasks.require_owner_acceptance":                "title_require_owner_acceptance",
 	"inbox.triage_cooldown_minutes":                 "title_inbox_triage_cooldown_minutes",
@@ -1090,7 +1101,7 @@ func LocalizeAgentKnowledgeSetting(entry assistantwire.Setting, lang i18n.Lang) 
 		entry.About = i18n.T(lang, prefix+"about_agent_notes_dispatch_bytes")
 		entry.Value = i18n.T(lang, prefix+"value_agent_notes_dispatch_bytes")
 		return entry
-	case AgentMemorySearchKey:
+	case AgentMemorySearchKey, AgentMemoryCrossProjectKey:
 		suffix := strings.TrimPrefix(entry.Key, "assistant.")
 		entry.Title = i18n.T(lang, prefix+"title_"+suffix)
 		entry.About = i18n.T(lang, prefix+"about_"+suffix)

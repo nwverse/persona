@@ -224,7 +224,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		options = append(options, invite)
 	}
 
-	hasSendAsUser := authErr == nil && auth.LoggedIn && !auth.Expired && slices.Contains(auth.GrantedScopes, sendAsUserScope)
+	hasSendAsUser := authErr == nil && auth.LoggedIn && !auth.Expired && adapter.HasSendAsUserScopes(auth.GrantedScopes)
 	if hasSendAsUser || defaultIsUser {
 		userLabel := i18n.T(lang, "assistant-outbound.sender_user_label")
 		if authErr == nil {
@@ -240,9 +240,11 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 		case !auth.LoggedIn || auth.Expired:
 			userOpt.Disabled = true
 			userOpt.UnavailableReason = i18n.T(lang, "assistant-outbound.larkcli_not_signed_in")
-		case !slices.Contains(auth.GrantedScopes, sendAsUserScope):
+		case !adapter.HasSendAsUserScopes(auth.GrantedScopes):
 			userOpt.Disabled = true
 			userOpt.UnavailableReason = i18n.T(lang, "assistant-outbound.larkcli_missing_send_as_user")
+		default:
+			userOpt.Hint = i18n.T(lang, "assistant-outbound.sender_user_app_badge_hint")
 		}
 		options = append(options, userOpt)
 	}
@@ -271,6 +273,7 @@ func (c *Connector) PrepareOutbound(ctx context.Context, req connectorwire.Outbo
 				if !options[i].Disabled {
 					options[i].Disabled = true
 					options[i].UnavailableReason = reason
+					options[i].Hint = ""
 				}
 			}
 		} else {

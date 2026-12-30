@@ -16,9 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
-	"github.com/nwverse/persona/server/internal/assistant/loadadmit"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome"
@@ -105,11 +106,8 @@ func (s *Service) taskRerouteWorkspace(ctx context.Context, task PlanTask, from,
 
 // rerouteCwd keeps the probed repository mapping when a task is persisted on the target machine.
 func (s *Service) rerouteCwd(ctx context.Context, task PlanTask, from, alt Device) string {
-	cwd := models.Rehome(task.Cwd, from, alt)
-	if mapped, ok := s.repoMappedCwd(ctx, task, from, alt); ok {
-		return mapped
-	}
-	return cwd
+	fallback := models.Rehome(task.Cwd, from, alt)
+	return standing.MappedRepoPath(ctx, s, s.admissionSettings(ctx).RepoPaths, from.ID, taskRunDir(task), alt.ID, alt.Name, fallback)
 }
 
 // placeTask names t's machine by its id and makes ~ in its directory that machine's home; false: no such machine.
@@ -204,24 +202,6 @@ func (s *Service) fitTaskLauncher(ctx context.Context, t *PlanTask, m Device, ow
 	t.noteWhy(models.FormatLaunchNotices(resolved, s.lang(ctx)))
 	t.Launcher, t.Model, t.Effort, t.Speed = cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.EffectiveModel(), resolved.Effort, resolved.Speed
 	return agent, nil
-}
-
-// readonlyLaunchersOn lists launchers m permits for read-only work.
-func (s *Service) readonlyLaunchersOn(ctx context.Context, m Device) []string {
-	return s.models().ReadonlyLaunchersOn(ctx, m.ID, m.ClaudeVersion)
-}
-
-// repoMappedCwd maps the source Git remote to the target's configured path; a miss keeps home re-homing.
-func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt Device) (string, bool) {
-	paths := loadadmit.RepoPaths(s.admissionSettings(ctx).RepoPaths)
-	if len(paths) == 0 || task.Cwd == "" {
-		return "", false
-	}
-	identity, ok := standing.ReadIdentity(ctx, s, from.ID, taskRunDir(task))
-	if !ok || identity.Origin == "" {
-		return "", false
-	}
-	return loadadmit.RepoPathForMachines(paths, identity.Origin, alt.ID, alt.Name)
 }
 
 // taskDirectoryExists checks a flexible task's directory, coalescing probes.
@@ -685,7 +665,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	cfg := s.settings(ctx)
 	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim(cfg.Permissions.SavedAutonomous())
 	current, ok := s.todoNow(t.TodoID)
-	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.unreportedEmpty()
+	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.UnreportedEmpty()
 	var rules []string
 	if investigation && !slim {
 		rules = append(rules, prompts.RenderTaskInvestigation())
@@ -711,10 +691,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	}
 	t.verifiedReportChannel = entry.VerifiedEntry()
 	entry.Readonly, entry.Language = t.Readonly, language
-	contract, committed := s.tbriefs.CommittedOfTodo(s, t.TodoID)
-	if !committed && t.Brief != nil {
-		contract = *t.Brief
-	}
+	contract := s.tbriefs.EffectiveOfTodo(s, t.TodoID, t.Brief)
 	criteria := t.DoneWhen
 	if t.Role != roleLeader {
 		criteria = workerPromptCriteria(t)
@@ -723,10 +700,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if len(t.DoneWhen) > 0 {
 			prompt += "\n\n" + prompts.RenderSlimTaskDoneWhen(criteria, language)
 		}
-		rules = append(rules, prompts.RenderSlimTaskHandoff(prompts.SlimTaskHandoff{
-			TaskHandoff: entry, HasTodo: t.TodoID != "", UnderLeader: t.Parent != "",
-			Continues: promptContinues, Investigation: investigation, PlanFirst: t.planFirst, DeliveryPRHint: !t.Readonly && prompts.DeliveryPRHintAllowed(string(contract.WorkModeNow)),
-		}))
+		rules = append(rules, prompts.RenderSlimTaskHandoff(slimTaskHandoffInput(ctx, s, entry, t, contract.WorkModeNow, promptContinues, t.TodoID != "", investigation, ok && current.RolePipeline != nil)))
 	} else {
 		if len(t.DoneWhen) > 0 { // what the supervisor will check (supervise.go)
 			prompt += "\n\n" + prompts.RenderTaskDoneWhen(criteria)
@@ -744,7 +718,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	prompt = taskapp.WithOutOfBounds(prompt, t.OutOfBounds, contract.OutOfBounds, handoff != nil && !freshRerun)
 	// Keep the attachment syntax available even when the task does not explicitly ask for a file (#10511).
 	if slim {
-		rules = append(rules, slimWorkerTaskFiles(t, language))
+		rules = append(rules, taskapp.SlimWorkerTaskFiles(language, []string{t.Prompt, t.Goal, t.Context}, t.DoneWhen))
 	} else {
 		rules = append(rules, prompts.RenderTaskFiles(language))
 	}
@@ -752,15 +726,19 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if delivery {
 		rules = append(rules, prompts.RenderTaskDelivery(string(s.lang(ctx))))
 	}
-	brief := s.closeoutBrief(ctx, m.ID, delivery)
-	if brief != "" {
-		rules = append(rules, brief)
+	supervised := t.Supervisor != "" || t.Parent != "" || ok && current.Supervision != nil && current.Supervision.Supervisor != ""
+	skipCloseout := closeout.SkipBriefForSupervisedTask(supervised, slim, t.verifiedReportChannel, delivery)
+	if !skipCloseout {
+		if brief := s.closeoutBrief(ctx, m.ID, delivery); brief != "" {
+			rules = append(rules, brief)
+		}
 	}
 	// Project, direction and decision context follows the assignment unless skipped.
 	direction := s.taskDirectionOf(ctx, t)
+	includeMemory, slimMemory := knowledge.ProjectMemoryDispatchBehavior(knowledge.ResolveProjectMemoryMode(t.ProjectMemoryMode, t.SkipProjectMemory, slim))
 	background := ""
-	if !t.SkipProjectMemory {
-		background = s.projectHandoffContextForTodo(ctx, m.ID, t.Cwd, direction, s.todoForPlanContext(t))
+	if includeMemory {
+		background = s.projectHandoffContextForTodoMode(ctx, m.ID, t.Cwd, direction, s.todoForPlanContext(t), slimMemory)
 	}
 	var repoPaths []string
 	if t.usesPreparedWorkspace() {
@@ -769,8 +747,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 				continue
 			}
 			repoPaths = append(repoPaths, repo.AbsolutePath)
-			if !t.SkipProjectMemory {
-				if info := s.projectHandoffContext(ctx, m.ID, repo.AbsolutePath, direction); info != "" {
+			if includeMemory {
+				if info := s.projectHandoffContextForTodoMode(ctx, m.ID, repo.AbsolutePath, direction, Todo{}, slimMemory); info != "" {
 					background = strings.TrimSpace(background + "\n\n" + repo.AbsolutePath + "\n" + info)
 				}
 			}
@@ -886,6 +864,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		Terminal                      *devicewire.TaskTerminal `json:"task_terminal,omitempty"`
 		Instead                       *proto.StartInstead      `json:"instead"`
 		ReadonlyReportChannelVerified *bool                    `json:"readonly_report_channel_verified,omitempty"`
+		TaskInstructionChannel        string                   `json:"task_instruction_channel,omitempty"`
 	}
 	picked, _ := params["launcher"].(string)
 	target := dc.ResolveStartTarget(ctx, s.store(), params, t.run != nil || t.HandoffID != "", t.StartOpID)
@@ -962,14 +941,13 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		params[proto.ParamBoundaryConstraints] = t.BoundaryConstraints.Clone()
 	}
 	deferredImages, _ := params["images"].([]proto.Image)
-	deferredText := agentprompt.DeferredTaskPrompt(prompt, params)
 	companionTarget := t.inPane == "" && !t.backendWorkspace() && params["host"] == proto.HostAgy
 	// A role-bearing Companion start must not attach MCP before linkPlanAgent can answer its identity-scoped tools/list.
 	// The real ACP id comes back first; only a Companion that actually answers Starting is activated after the link.
-	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (deferredText != "" || len(deferredImages) > 0) {
+	if companionTarget && (t.Role == roleLeader || t.Parent != "") && (agentprompt.DeferredTaskPrompt(prompt, params) != "" || len(deferredImages) > 0) {
 		params["defer_mcp"] = true
 	}
-	noteDeferredStart := func(session proto.Session) {
+	noteDeferredStart := func(session proto.Session, dedicatedTaskChannel bool) {
 		if params["defer_mcp"] != true || !session.Starting {
 			return
 		}
@@ -979,7 +957,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		if params["enforce_readonly"] == true {
 			permMode = proto.ModeDefault
 		}
-		t.deferredStart = &deferredTaskStart{carried: carried, text: deferredText, images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
+		t.deferredStart = &deferredTaskStart{carried: carried, text: agentprompt.DeferredTaskPromptForChannel(prompt, params, dedicatedTaskChannel), images: append([]proto.Image(nil), deferredImages...), clientMsgID: clientMsgID, permissionMode: permMode}
 	}
 	budgetReserved, budgetCtx := false, ctx
 	callNode := func() error {
@@ -1023,7 +1001,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			taskSrcMachine, taskSrcSessions = s.canonical(spawn.ParentMachine), append([]string{spawn.ParentSession}, taskSrcSessions...)
 		}
 		s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, taskSrcMachine, taskSrcSessions, todo.InboxItem, facts.Origin, carried.dispatch.Inspect(builtPrompt), params, time.Now())
-		deferredText = agentprompt.DeferredTaskPrompt(prompt, params)
+		res.TaskInstructionChannel = ""
 		bindCtx := context.WithValue(carried.dispatch.Bind(budgetCtx), placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
@@ -1051,6 +1029,14 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		})
 	}
 	sentAt := time.Now()
+	if skipCloseout && expectID != "" {
+		s.stages().NoteSlimCloseoutSkip(s.canonical(m.ID), expectID)
+		defer func() {
+			if err != nil {
+				s.stages().ClearSlimCloseoutSkip(s.canonical(m.ID), expectID)
+			}
+		}()
+	}
 	err = start()
 	// Extras the agent it landed on cannot have (ultracode #3596, a start goal: start_defaults.go) are each dropped
 	// once, in whatever order the node refuses them; both refusals come before anything starts.
@@ -1120,7 +1106,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 			s.autonomyEngine().SetSessionContentTaint(s.canonical(mid), sess.SessionID, ct, time.Now())
 		}
 		t.startedAgent = cmp.Or(sess.Agent, fit.Snapshot)
-		noteDeferredStart(sess)
+		noteDeferredStart(sess, !live && res.TaskInstructionChannel != "")
 		if err := checkStopLossPostStart(s, ctx, t.TodoID, mid, cmp.Or(sess.Launcher, sess.Agent, startLauncher), cmp.Or(sess.Model, resolved.EffectiveModel(), t.Model), sess.SessionID); err != nil {
 			return "", "", err
 		}
@@ -1362,10 +1348,6 @@ func (s *Service) saveTaskWhy(ctx context.Context, t *PlanTask, why string) {
 	if t.planID != "" {
 		patchSettlementTask(s, ctx, t.planID, t.planIndex, *t, "save the reason line", func(pt *PlanTask) { pt.Why = why })
 	}
-}
-
-func isCodexRouteProgress(p *TaskProgress) bool {
-	return p != nil && taskapp.IsCodexRouteProgress(p.Kind, p.Text)
 }
 
 // taskKeep is what a start of t keeps of its previous Agent: the dispatch its plan recorded (a retry, a queued or

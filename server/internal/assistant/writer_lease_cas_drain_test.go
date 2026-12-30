@@ -14,7 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/tokens"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -398,10 +400,10 @@ func TestConcurrentRelayWritersPreserveIndependentQueues(t *testing.T) {
 	if ok, err := st.Setting(t.Context(), relayKey, &stored); err != nil || !ok {
 		t.Fatalf("read stored relay: ok=%v err=%v", ok, err)
 	}
-	if len(stored.Queue["conv-1"]) != 1 || stored.Queue["conv-1"][0].Text != "msg-1" {
+	if len(queueIn(stored.Queue, "conv-1")) != 1 || queueIn(stored.Queue, "conv-1")[0].Text != "msg-1" {
 		t.Fatalf("writer 1 relay queue for conv-1 was clobbered: %+v", stored.Queue)
 	}
-	if len(stored.Queue["conv-2"]) != 1 || stored.Queue["conv-2"][0].Text != "msg-2" {
+	if len(queueIn(stored.Queue, "conv-2")) != 1 || queueIn(stored.Queue, "conv-2")[0].Text != "msg-2" {
 		t.Fatalf("writer 2 relay queue for conv-2 was lost: %+v", stored.Queue)
 	}
 }
@@ -423,7 +425,7 @@ func TestConcurrentRelayWritersSameConversationPreserveBothMessages(t *testing.T
 	if ok, err := st.Setting(t.Context(), relayKey, &stored); err != nil || !ok {
 		t.Fatalf("read stored relay: ok=%v err=%v", ok, err)
 	}
-	q := stored.Queue["conv-shared"]
+	q := queueIn(stored.Queue, "conv-shared")
 	if len(q) != 2 {
 		t.Fatalf("expected both messages queued to conv-shared, got %+v", q)
 	}
@@ -698,7 +700,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	if _, err := base.Setting(t.Context(), relayKey, &storedRelay); err != nil {
 		t.Fatal(err)
 	}
-	if len(storedRelay.Queue["conv-stale"]) != 0 {
+	if len(queueIn(storedRelay.Queue, "conv-stale")) != 0 {
 		t.Fatalf("stale manager 1 relay write leaked into store: %+v", storedRelay.Queue)
 	}
 
@@ -807,7 +809,7 @@ func TestShutdownDrainsInflightScheduledAndRelayWork(t *testing.T) {
 		t.Fatalf("expected scheduled run outcome persisted before shutdown returned: ok=%v err=%v runs=%+v", ok, err, storedRuns)
 	}
 	var storedRelay relayState
-	if ok, err := h.st.Setting(t.Context(), relayKey, &storedRelay); err != nil || !ok || len(storedRelay.Queue["conv-relay"]) != 0 {
+	if ok, err := h.st.Setting(t.Context(), relayKey, &storedRelay); err != nil || !ok || len(queueIn(storedRelay.Queue, "conv-relay")) != 0 {
 		t.Fatalf("expected relay queue drained and persisted before shutdown returned: ok=%v err=%v queue=%+v", ok, err, storedRelay.Queue)
 	}
 }
@@ -909,5 +911,41 @@ func TestStartupSweepDrainsRelaysImmediatelyWithoutTickDelay(t *testing.T) {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("Service.Run did not stop cleanly after startup sweep")
+	}
+}
+
+func TestTokenListReadDoesNotBlockHandoverDrain(t *testing.T) {
+	d := newFleetDevs()
+	d.add("box", "Box")
+	d.add("other", "Other")
+	tokenHub := &todoTokenTestHub{Hub: newFakeHub(), bus: BusHub{opts: BusOptions{Devices: d}}}
+	s := newServiceOn(t, readyHub(), newCASTestStore())
+	s.hub = &hubOver{Hub: readyHub(), deviceCall: tokenHub.deviceCall}
+	s.devs = d
+	blockBox := make(chan struct{})
+	d.machines["box"].call = func(method string, _ json.RawMessage) (any, error) {
+		if method == DeviceSessionsList {
+			<-blockBox
+		}
+		return map[string]any{"sessions": []proto.Session{}}, nil
+	}
+	defer close(blockBox)
+	now := time.Now()
+	s.todos.tokens.Reconcile("box", now, nil)
+	s.todos.loaded = true
+	s.todos.todos = map[string]*Todo{"t1": {ID: "t1", Title: "Other work"}}
+	s.todos.activeBySession = map[[2]string]string{{"other", "s1"}: "t1"}
+	rows := tokens.Rows([]proto.Session{{SessionID: "s1", PaneID: "w1:p1", Status: proto.StatusWorking, SpaceKind: host.Herdr}})
+	s.todos.tokens.Reconcile("other", now, rows)
+	waitFor(t, "other token write", func() bool { return len(d.callsTo("other", deviceTodoTokens)) == 1 })
+	done := make(chan bool, 1)
+	go func() { done <- s.drainInflight(time.Second) }()
+	select {
+	case ok := <-done:
+		if !ok {
+			t.Fatal("drain failed while a token list read was stuck")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("drain waited on the stuck token list read")
 	}
 }

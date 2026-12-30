@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"context"
+	"slices"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -52,13 +54,36 @@ func (s *Service) closeoutStart(ctx context.Context, machine string, p assistant
 	if sw := s.triageSwitches(ctx); !sw.Enabled || !sw.Closeout {
 		return out
 	}
-	if p.SessionID == "" || s.isReviewer(machine, p.SessionID) || s.reviewWorktree(machine, p.Cwd) {
+	if p.SessionID == "" || s.isReviewer(machine, p.SessionID) || s.reviewWorktree(machine, p.Cwd) || s.skipSupervisedCloseoutStart(ctx, machine, p.SessionID) {
 		return out
 	}
 	language := answerLanguage(s.hello(ctx).Locale)
 	out.Context = prompts.RenderAgentCloseoutBrief(prompts.AgentCloseoutBrief{Form: s.closeoutForm(machine, language),
 		Language: language, Session: true})
 	return out
+}
+
+func (s *Service) skipSupervisedCloseoutStart(ctx context.Context, machine, sid string) bool {
+	cfg := s.settings(ctx)
+	if !cfg.Prompt.WorkerSlim(cfg.Permissions.SavedAutonomous()) {
+		return false
+	}
+	canon := s.canonical(machine)
+	t, ok := s.taskOf(ctx, canon, sid)
+	if !ok {
+		return s.stages().HasSlimCloseoutSkip(canon, sid)
+	}
+	if t.Supervision == nil || t.Supervision.Supervisor == "" || slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+		return s.canonical(a.MachineID) == canon && a.SessionID == sid && a.Active() && a.Source == sourceLeader
+	}) {
+		return false
+	}
+	st, read := s.stages().Of(ctx, t.ID)
+	if !read {
+		return false
+	}
+	contract, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
+	return closeout.SkipBriefForSupervisedTask(true, true, st.HasVerifiedReportChannel(canon, sid), !st.Readonly && s.deliveryGateForMode(ctx, contract.CompletionModeNow) == deliveryGateLive)
 }
 
 // reviewWorktree: cwd on machine is the copy a running review's reviewer works in (supervise_autoreview.go).
@@ -72,7 +97,7 @@ func (s *Service) reviewWorktree(machine, cwd string) bool {
 		if t.Supervision == nil {
 			continue
 		}
-		if a := t.Supervision.AutoReview; a != nil && a.State == autoRunning && a.MachineID == machine && a.Worktree == cwd {
+		if a := t.Supervision.AutoReview; a != nil && a.State == todobook.AutoRunning && a.MachineID == machine && a.Worktree == cwd {
 			return true
 		}
 	}
@@ -93,7 +118,7 @@ func unfinished(w *proto.WorkState, lang i18n.Lang) *proto.WorkState {
 }
 
 // workShown: a stored work state the lists are told of. One with a phase, and one without that has a closeout: the
-// turn stays Unread (fleet_work.go workState goes by the phase) and its row says why nobody calls it finished. An
+// turn stays Unread (fleet_work.go fleetstate.WorkState goes by the phase) and its row says why nobody calls it finished. An
 // empty phase is what every client already draws as a plain line, where a new phase value would be unknown to them.
 func workShown(w *proto.WorkState) bool {
 	return w.Phase != "" || w.Closeout != nil

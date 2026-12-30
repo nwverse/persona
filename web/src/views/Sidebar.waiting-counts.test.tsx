@@ -25,7 +25,7 @@ import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation
 import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { setRecentCount } from "../lib/sidebar-recent";
-import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, subscribe, upsertSession, useStore } from "../lib/store";
+import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, saveMutes, subscribe, upsertSession, useStore } from "../lib/store";
 import { taskID, taskManagerID } from "../lib/task-core-wire";
 import { taskDetailToTodoRow, taskSummaryToTodo } from "../lib/todo-domain-wire";
 import type { Todo } from "../lib/todos";
@@ -81,6 +81,7 @@ const flush = async () => {
 beforeEach(async () => {
   showFullSidebar();
   localStorage.clear();
+  localStorage.setItem("sidebar.agents.always_show", "1");
   FakeSocket.last = undefined;
   vi.stubGlobal("WebSocket", FakeSocket);
   writeSidebarConversationTreeEnabled(true);
@@ -208,6 +209,11 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     if (second) rows.push("task:delivery-second");
     if (live) rows.unshift("agent:studio/worker");
     if (independent) rows.push("task:todo_od_date");
+    // Progressive disclosure: with nothing to list, no empty Needs you capsule is drawn.
+    if (!rows.length) {
+      expect(tray).toBeNull();
+      return;
+    }
     expect(Number(tray?.querySelector("[data-tray-entry-count]")?.textContent ?? 0)).toBe(rows.length);
     await act(async () => tray!.click());
     await flush();
@@ -1712,7 +1718,7 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     const answers = fetchHub.mock.calls.filter(([url, init]) => String(url) === resolvePath && init?.method === "POST");
     expect(answers.map(([, init]) => JSON.parse(String(init?.body)))).toEqual([{ allow: true }]);
     expect(host.querySelector(row)).toBeNull();
-    expect(needs.textContent).toBe(needsLabel);
+    expect(host.querySelector('[data-assistant-actionbar] [data-tray-entry="needs"]')).toBeNull();
     expect(badge()).toBeNull();
   }, 60_000); // the first test loads the sidebar's on-demand chunks cold (3–5 s here under load)
 
@@ -1751,6 +1757,13 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     act(() => host.querySelector<HTMLButtonElement>('[data-assistant-actionbar] [data-tray-entry="needs"]')!.click());
     await flush();
     expect(host.querySelector('[data-own-ask="budget"]')?.textContent).toContain("Which budget?");
+    // once the direction is muted its card is no longer Main's to count
+    act(() => void saveMutes({ spaces: [], sessions: ["hub/garden"] }));
+    await flush();
+    expect(host.querySelector("[data-main-waiting]")).toBeNull();
+    act(() => void saveMutes({ spaces: [], sessions: [] }));
+    await flush();
+    expect(host.querySelector("[data-main-waiting]")?.getAttribute("data-main-waiting")).toBe(badge);
   });
 
   it("sums only visible rows in the Persona chats header, excluding hidden directions, main plans, and folded recent rows", async () => {

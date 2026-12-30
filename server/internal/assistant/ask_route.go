@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -239,8 +240,8 @@ func (s *Service) openTaskSupervises(ctx context.Context, ix proto.Interaction) 
 	if !found || t.Supervision == nil {
 		return false
 	}
-	switch t.Supervision.state(t) {
-	case reviewAccepted, reviewCancelled:
+	switch t.Supervision.StateOf(t) {
+	case todobook.ReviewAccepted, todobook.ReviewCancelled:
 		return false
 	default:
 		return true
@@ -298,11 +299,11 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if !found || t.Supervision == nil {
 		return nil, "", "", false
 	}
-	switch t.Supervision.state(t) {
-	case reviewAccepted, reviewCancelled:
+	switch t.Supervision.StateOf(t) {
+	case todobook.ReviewAccepted, todobook.ReviewCancelled:
 		return nil, "", "", false
 	}
-	if t.Supervision.state(t) == reviewNeedsUser && !t.Supervision.assigned() {
+	if t.Supervision.StateOf(t) == todobook.ReviewNeedsUser && !t.Supervision.Assigned() {
 		return nil, "", "", false
 	}
 	homeFor := func(id string) string { return s.canonical(s.directionMachine(ctx, cfg, id)) }
@@ -336,7 +337,7 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 			space, _ = s.conversationSpace(ctx, lead)
 		}
 		chain := s.supervisors(ctx).SupervisionChainAbove(ctx, lead, space)
-		if space == "" && !seat.IsSpace() && t.Supervision.assigned() {
+		if space == "" && !seat.IsSpace() && t.Supervision.Assigned() {
 			chain = chain[:min(1, len(chain))]
 		}
 		return chain, t.ID, homeFor(lead), true
@@ -374,7 +375,7 @@ func (s *Service) sideAskSupervisor(ctx context.Context, cfg Settings, t Todo, l
 	if c, ok := s.session(ctx, machine, lead); ok {
 		return c.Assistant && !c.IsDeleted() && !c.Archived && !runtimeSessionLacksSupervisionPolicy(c)
 	}
-	if !t.Supervision.assigned() {
+	if !t.Supervision.Assigned() {
 		return false
 	}
 	if d, ok := s.device(ctx, machine); !ok || !d.Online || !d.Reachable {
@@ -541,7 +542,7 @@ func (s *Service) askTick(now time.Time) {
 	defer s.supervise.askTickMu.Unlock()
 	dead, why := s.relays.setup.Unreachable(), i18n.T(s.lang(context.Background()), "assistant-supervisors.unreachable")
 	holds := cardbook.NewHolds(askHoldFor, askBusyMax, askRemindMax)
-	due := s.fleet.cards.AdvanceOverdue(now, holds, cardSessions{s}, dead.Has, why, s.internalCard)
+	due := s.fleet.cards.AdvanceOverdue(now, holds, &s.fleet.list, dead.Has, why, s.internalCard)
 	if len(due.Check) > 0 {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
@@ -901,25 +902,16 @@ func (s *Service) planApprovalMode(ix proto.Interaction) string {
 	if ix.Kind != proto.IxPlan {
 		return proto.ModeDefault
 	}
-	var ro bool
-	var prevMode string
-	cardSessions{s}.Read(func(states cardbook.SessionStates) { ro, prevMode = states.PlanState(ix.MachineID, ix.SessionID) })
+	canonical := s.canonical(ix.MachineID)
+	ro, prevMode := s.fleet.list.PlanState(ix.MachineID, canonical, ix.SessionID)
 	var livePerm string
-	for _, m := range []string{ix.MachineID, s.canonical(ix.MachineID)} {
+	for _, m := range []string{ix.MachineID, canonical} {
 		if sess, ok := s.nodeSession(m, ix.SessionID); ok && m != "" {
 			ro = ro || sess.ReadOnlyReason != ""
 			livePerm = cmp.Or(livePerm, sess.PermissionMode)
 		}
 	}
 	return cardanswer.ResolvePlanMode(ix.PlanThen, prevMode, livePerm, ro)
-}
-func (s *Service) sessionPlanStateLocked(machine, sid string) (bool, string) {
-	for _, m := range []string{machine, s.canonical(machine)} {
-		if cur := s.fleet.prev[m][sid]; m != "" && sid != "" && (cur.ReadOnly || cur.LastNonPlanMode != "") {
-			return cur.ReadOnly, cur.LastNonPlanMode
-		}
-	}
-	return false, ""
 }
 
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.

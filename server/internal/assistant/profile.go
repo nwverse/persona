@@ -244,7 +244,7 @@ type Settings struct {
 	// Nil / <= 0 defaults to maxReworkRounds (2). Always bounded by [1, maxTotalReworkRounds].
 	MaxReworkRounds *int `json:"max_rework_rounds,omitempty"`
 	// SentinelRecovery enables bounded automatic resume nudges (default on) when a supervised task's turn ends on the
-	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical sigUnjudged stop.
+	// runtime "No response requested." sentinel (#18675). An explicit false restores the historical supervisequeue.SigUnjudged stop.
 	SentinelRecovery *bool `json:"sentinel_recovery,omitempty"`
 	// SentinelRecoveryMaxNudges caps the automatic resume nudges per recovery episode (default 2, clamped to [1,3]).
 	SentinelRecoveryMaxNudges *int  `json:"sentinel_recovery_max_nudges,omitempty"`
@@ -283,6 +283,7 @@ type Settings struct {
 	RoutineRelayPushQuiet   *bool `json:"routine_relay_push_quiet,omitempty"`   // internal decoupled push flag (#37328); nil falls back to legacy coupled condition until migrated
 	AgentNotesDispatch      *bool `json:"agent_notes_dispatch,omitempty"`
 	AgentNotesDispatchBytes *int  `json:"agent_notes_dispatch_bytes,omitempty"`
+	AgentMemoryCrossProject *bool `json:"agent_memory_cross_project,omitempty"`
 	AgentMemorySearch       *bool `json:"agent_memory_search,omitempty"`
 	// TodosV2 retains the old Labs preference for binary rollback.
 	TodosV2 *bool `json:"todos_v2,omitempty"`
@@ -379,6 +380,8 @@ type Settings struct {
 	// InboxSignals: new Inbox messages the judge links to a supervised task reach its supervisor as the signal inbox
 	// (#4293, supervise_inbox.go). nil is off (the default): each one is a supervisor turn.
 	InboxSignals *bool `json:"inbox_signals,omitempty"`
+	// Only the owner-confirmed settings tool writes this grant. Keep it out of profile PATCH.
+	InboxReconcileOverride *bool `json:"inbox_reconcile_override,omitempty"`
 	// InboxTodoForward: deterministically forward PR/Issue Inbox items to the bound open to-do's Agent without LLM
 	// calls (#12492, inbox_forward.go). nil is off (the default): zero automatic forwards until opted in.
 	InboxTodoForward *bool `json:"inbox_todo_forward,omitempty"`
@@ -1264,6 +1267,7 @@ type assistantView struct {
 	AgentNotesDispatchBytes       int      `json:"agent_notes_dispatch_bytes"`
 	assistantwire.ToolBudgetsView          // effective tool and pinned skill budgets
 	AgentBackgroundSearch         bool     `json:"agent_background_search"`
+	AgentMemoryCrossProject       bool     `json:"agent_memory_cross_project"`
 	AgentMemorySearch             bool     `json:"agent_memory_search"`
 	ConversationTopicsContext     bool     `json:"conversation_topics_context"`
 	ConversationTopicsAuto        bool     `json:"conversation_topics_auto"`
@@ -1435,6 +1439,7 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 	}
 	v.Leaders = s.listedDirectionLeaders(ctx, v.Leaders)
 	v.Lists.SetMigrated(false)
+	v.Lists.ClearGroupPinOrigins()
 	v.MainSelection, v.RoutineRelayPushQuiet = "", nil
 	sp := ""
 	if len(space) > 0 {
@@ -1514,9 +1519,10 @@ func (s *Service) viewWithSettingsAndTopics(ctx context.Context, v Settings, wit
 		PromptRuntimeSlim:               v.Prompt.RuntimeSlim(v.Permissions.SavedAutonomous()),
 		UsageTaskOutcomes:               v.UsageOutcomes.On(),
 		AgentNotesDispatch:              v.NotesEnabled(),
-		AgentNotesDispatchBytes:         v.NotesBudget(),
+		AgentNotesDispatchBytes:         settings.AgentNotesDispatchBudget(v.AgentNotesDispatchBytes),
 		ToolBudgetsView:                 v.ToolBudgets.View(),
 		AgentBackgroundSearch:           v.Knowledge.BackgroundSearch(),
+		AgentMemoryCrossProject:         settings.BoolOn(v.AgentMemoryCrossProject),
 		AgentMemorySearch:               settings.BoolOn(v.AgentMemorySearch),
 		ConversationTopicsContext:       v.Topics.Context(),
 		ConversationTopicsAuto:          v.Topics.Auto(),
@@ -1650,7 +1656,7 @@ func (s *Service) viewConversations(ctx context.Context, v Settings, withArchive
 	host := sidebar.NewConversationViewHost(
 		s.device,
 		func(ctx context.Context, machine string) ([]proto.Session, bool) {
-			m, found := s.fleetMachine(machine)
+			m, found := s.fleetMachineByID(machine, false)
 			if !found {
 				return nil, false
 			}
@@ -1735,7 +1741,7 @@ func (s *Service) preserveOfflineConversations(ctx context.Context, v Settings, 
 			return s.fleet.rep.sessions
 		},
 		func(missing []string) map[[2]string]time.Time {
-			return s.seenTimesFor(missing)
+			return s.fleet.list.SeenForIDs(missing)
 		},
 		func(missing []string) map[string]time.Time {
 			return s.tasks.memory.LastActivity(missing)

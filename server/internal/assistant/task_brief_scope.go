@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/proto"
 	"reflect"
@@ -41,8 +42,8 @@ import (
 // sigOverdue: the task's brief passed its clock with no end (briefClock).
 const sigOverdue = "overdue"
 
-// sigEstimateDue: an explicit task_plan/task_scope expect_minutes checkpoint reached its review point (briefClock).
-// Automatic (system_default / learned) estimates remain passive metadata and do not wake supervisors (#21126).
+// sigEstimateDue: an explicit expect_minutes checkpoint reached 1x, or an automatic (learned / system_default)
+// estimate reached its bounded high-floor overrun checkpoint (briefClock, briefs.TaskBrief.EstimateCheckpointAt).
 const sigEstimateDue = "estimate_due"
 
 const (
@@ -339,7 +340,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 			}
 		}
 		// Invalidate the previous review round and its stale Pass card (#28527).
-		if taskapp.ScopeChangeReopensVerification(t.Supervision.state(t), criteriaChanged, contractChanged) {
+		if taskapp.ScopeChangeReopensVerification(t.Supervision.StateOf(t), criteriaChanged, contractChanged) {
 			if err := s.reopenTodo(ctx, t.ID); err != nil {
 				return briefs.NewScopeStepResult(false, fmt.Errorf("scope saved, but restarting personal verification failed: %w; retry task_scope", err))
 			}
@@ -363,7 +364,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 				continue
 			}
 			if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-				if c.preservePendingAnchor && v.State == reviewPending && v.PendingSince == nil && !v.UpdatedAt.IsZero() {
+				if c.preservePendingAnchor && v.State == todobook.ReviewPending && v.PendingSince == nil && !v.UpdatedAt.IsZero() {
 					// Anchor legacy pending_review ledgers before updateSupervision refreshes UpdatedAt so
 					// a done_when-only exemption cannot reset the 10-minute #12648 settle clock.
 					prior := v.UpdatedAt
@@ -371,13 +372,13 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (briefs
 				}
 				v.DoneWhen, v.ExpectMinutes = slices.Clone(briefNow.Criteria), briefNow.ExpectNow
 				if criteriaChanged {
-					v.recordAssignments(o.Agents, ev.At)
+					v.RecordAssignments(o.Agents, ev.At)
 				}
-				if (criteriaChanged || contractChanged) && (v.State == reviewAccepted || v.State == reviewCancelled) {
+				if (criteriaChanged || contractChanged) && (v.State == todobook.ReviewAccepted || v.State == todobook.ReviewCancelled) {
 					// The terminal review covered the old scope (#6880).
 					v.State = ""
 					if v.Round > 0 {
-						v.State = reviewRework
+						v.State = todobook.ReviewRework
 					}
 				}
 				return true
@@ -626,7 +627,7 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 	}
 	now = cmp.Or(now, time.Now().UTC())
 	var skip bool
-	if roundID, start, skip = roundbind.BriefCompletionRoundLazy(roundID, start, prevAt, source, t.Supervision.ResumedAt, func() bool { _, u := unconfirmedStart(ctx, s, t.ID, "", false, false); return u }, now); skip || brief.CompletionFor(roundID, t.ID) != nil {
+	if roundID, start, skip = roundbind.BriefCompletionRoundLazy(roundID, start, prevAt, source, t.Supervision.ResumedAt, func() bool { _, u := s.tasks.turns.Unconfirmed(ctx, t.ID); return u }, now); skip || brief.CompletionFor(roundID, t.ID) != nil {
 		return
 	}
 	actual := max(1, int((now.Sub(start)+time.Minute-1)/time.Minute)) // sub-minute work and an equal timestamp both remain a real, nonzero sample
@@ -640,27 +641,20 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 	}
 }
 
-// estimateDueKey names one automatic estimate revision: the brief and its dispatch / estimate-change timestamp.
-func estimateDueKey(brief briefs.TaskBrief) string {
-	if brief.EstimateClockAt.IsZero() {
-		return ""
-	}
-	return brief.ID + "@" + brief.EstimateClockAt.UTC().Format(time.RFC3339Nano)
-}
+// estimateDueKey names one estimate revision: the brief and its dispatch / estimate-change timestamp.
+func estimateDueKey(brief briefs.TaskBrief) string { return brief.EstimateDueKey() }
 
-// estimateDueCurrent says whether key still names an eligible, unanswered explicit checkpoint deadline on t.
-// Only explicit expect_minutes overrides (from task_plan or task_scope) wake supervisors on estimate_due; automatic
-// (system_default / learned) estimates stay passive metadata for calibration and the fallback overdue clock (#21126).
+// estimateDueCurrent says whether key still names an eligible, unanswered checkpoint deadline on t.
+// Explicit expect_minutes overrides wake at 1x; automatic estimates wake at briefs.TaskBrief.EstimateCheckpointAt.
 func (s *Service) estimateDueCurrent(t Todo, brief briefs.TaskBrief, key string, queuedCopy bool) bool {
-	if t.Supervision == nil || t.DoneAt != nil || brief.EstimateSourceNow != briefs.EstimateOverride || brief.EstimateDueAt.IsZero() ||
-		brief.EstimateDueToldAt != nil && !queuedCopy || key == "" || key != estimateDueKey(brief) {
+	if t.Supervision == nil || t.DoneAt != nil || !brief.EstimateCheckpointEligible(key, queuedCopy) {
 		return false
 	}
 	if tip := s.briefTip(brief.ID); tip != "" && tip != t.ID {
 		return false
 	}
-	switch st := t.Supervision.state(t); st {
-	case reviewPending, reviewNeedsUser, reviewParked, reviewTimedOut, reviewClosing:
+	switch st := t.Supervision.StateOf(t); st {
+	case todobook.ReviewPending, todobook.ReviewNeedsUser, todobook.ReviewParked, reviewTimedOut, reviewClosing, todobook.ReviewUserCheck:
 		return false
 	case "":
 		if roundID, _, ok := brief.RoundFor(t.ID, t.ReopenedAt); ok && brief.CompletionFor(roundID, t.ID) != nil {
@@ -670,21 +664,17 @@ func (s *Service) estimateDueCurrent(t Todo, brief briefs.TaskBrief, key string,
 	return true
 }
 
-// estimateDueSignal raises the one-shot review cue when the current estimate is due. Unlike overdue, no durable mark
-// is written here: an untold cue is re-derived after a restart, then estimateDueTold marks accepted delivery.
+// estimateDueSignal raises the one-shot review cue when the current estimate checkpoint is due.
 func (s *Service) estimateDueSignal(ctx context.Context, t Todo, now time.Time) {
-	if t.Supervision == nil || t.DoneAt != nil {
+	if t.Supervision == nil || t.DoneAt != nil || t.Supervision.StateOf(t) == todobook.ReviewUserCheck {
 		return
-	}
-	if st := t.Supervision.state(t); st == reviewUserCheck {
-		return // accepted by the supervisor and with the owner for their own check: no estimate review cue
 	}
 	brief, ok := s.tbriefs.OfTodo(s, t.ID)
-	if !ok || now.Before(brief.EstimateDueAt) {
+	if !ok {
 		return
 	}
-	if key := estimateDueKey(brief); s.estimateDueCurrent(t, brief, key, false) {
-		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: int(now.Sub(brief.EstimateClockAt).Minutes())}, now)
+	if key, minutes, due := brief.EstimateDueAtNow(now); due && s.estimateDueCurrent(t, brief, key, false) {
+		s.signalAgain(ctx, superviseSignal{Todo: t.ID, Kind: sigEstimateDue, Key: key, At: now, Minutes: minutes}, now)
 	}
 }
 
@@ -695,13 +685,10 @@ func (s *Service) estimateDueTold(ctx context.Context, list []superviseSignal) {
 			continue
 		}
 		brief, ok := s.tbriefs.OfTodo(s, g.Todo)
-		if !ok || brief.EstimateSourceNow != briefs.EstimateOverride || g.Key != estimateDueKey(brief) {
+		if !ok || !brief.EstimateCheckpointEligible(g.Key, false) {
 			continue
 		}
 		if tip := s.briefTip(brief.ID); tip != "" && tip != g.Todo {
-			continue
-		}
-		if brief.EstimateDueTold() != nil {
 			continue
 		}
 		ev := briefs.BriefEvent{At: time.Now().UTC(), Kind: briefs.EventEstimateDue, Todo: g.Todo}
@@ -735,16 +722,16 @@ func (s *Service) clearOverdue(todoID string) {
 	s.clearEstimateDue(todoID)
 }
 
-// briefClock raises estimate_due for explicit expect_minutes checkpoints and overdue at the older brief clock.
-// Automatic (system_default / learned) estimates do not raise estimate_due (#21126). The first is marked only after
-// accepted delivery; the second keeps its existing mark-before-signal behavior. Both run only on the brief tip.
+// briefClock raises estimate_due for explicit 1x checkpoints and automatic overrun checkpoints, and overdue at the older
+// brief clock. The first is marked only after accepted delivery; the second keeps its existing mark-before-signal
+// behavior. Both run only on the brief tip.
 func (s *Service) briefClock(ctx context.Context, t Todo, now time.Time) {
 	s.estimateDueSignal(ctx, t, now)
 	v := t.Supervision
 	if v == nil || t.DoneAt != nil {
 		return
 	}
-	if st := v.state(t); st == reviewNeedsUser || st == reviewPending || st == reviewParked || st == reviewTimedOut || st == reviewClosing || st == reviewUserCheck {
+	if st := v.StateOf(t); st == todobook.ReviewNeedsUser || st == todobook.ReviewPending || st == todobook.ReviewParked || st == reviewTimedOut || st == reviewClosing || st == todobook.ReviewUserCheck {
 		return
 	}
 	brief, ok := s.tbriefs.OfTodo(s, t.ID)
@@ -797,24 +784,6 @@ func (s *Service) briefTip(id string) string {
 	return tip
 }
 
-// LineageStep is one to-do of a brief's lineage: who worked on it, from when to when, and why it stopped ("" while it
-// goes on). Continues is the to-do it took the work over from.
-type LineageStep struct {
-	TodoID    string     `json:"todo_id"`
-	Title     string     `json:"title,omitempty"`
-	Agent     string     `json:"agent,omitempty"`
-	Machine   string     `json:"machine,omitempty"`
-	Session   string     `json:"session_id,omitempty"`
-	Started   time.Time  `json:"started"`
-	Ended     *time.Time `json:"ended,omitempty"`
-	Why       string     `json:"why,omitempty"`
-	Continues string     `json:"continues,omitempty"`
-	// SupersededBy: the to-do that took its work over (Why is then the reason that one gave); it may still be open,
-	// when the other was split off it.
-	SupersededBy string `json:"superseded_by,omitempty"`
-	Current      bool   `json:"current,omitempty"` // the to-do this lineage was asked for
-}
-
 // taskLineage is the chain of to-dos that carried to-do id's work (its brief's to-dos, oldest first).
 func (s *Service) taskLineage(id string) []LineageStep {
 	links := s.tbriefs.MembersOfTodo(id)
@@ -831,8 +800,8 @@ type briefLinks struct {
 func (s *Service) briefLinksWith(cold map[string]Todo) briefLinks {
 	coldLinks := make([]briefs.ColdLink, 0, len(cold))
 	for id, t := range cold {
-		if h := t.historical; h != nil {
-			coldLinks = append(coldLinks, briefs.NewColdLink(id, h.brief, briefs.LinkFromRow(h.link), h.head))
+		if h := t.Historical; h != nil {
+			coldLinks = append(coldLinks, briefs.NewColdLink(id, h.Brief, briefs.LinkFromRow(h.Link), h.Head))
 		}
 	}
 	return briefLinks{Index: s.tbriefs.BuildIndex(coldLinks), cold: cold}
@@ -887,8 +856,8 @@ func (s *Service) withBrief(t Todo) Todo {
 // withBriefFrom is withBrief for one to-do of a list, its lineage read from links (briefLinksWith).
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
 	v, ok := s.tbriefs.From(s, t.ID, links.batch)
-	if h := t.historical; !ok && h != nil && h.brief != nil {
-		v, ok = h.brief.View(), true
+	if h := t.Historical; !ok && h != nil && h.Brief != nil {
+		v, ok = h.Brief.View(), true
 	}
 	if ok {
 		t.Brief = &v
@@ -931,7 +900,7 @@ func (s *Service) continueBriefFor(ctx context.Context, self, supervisor string,
 		epochs := map[string]uint64{}
 		for _, id := range s.tbriefs.Todos(brief.ID) {
 			if t, ok := s.todoNow(id); ok && t.DoneAt == nil && t.Supervision != nil {
-				out[id] = t.Supervision.clone()
+				out[id] = t.Supervision.Clone()
 				epochs[id] = b.roundEpochs[id]
 			}
 		}
@@ -961,7 +930,7 @@ func continuationUnowned(v *Supervision) *Supervision {
 	if v == nil {
 		return nil
 	}
-	out := v.clone()
+	out := v.Clone()
 	out.DoneWhen, out.Criteria, out.ExpectMinutes = nil, nil, 0
 	out.State, out.PendingSince, out.UpdatedAt = "", nil, time.Time{}
 	return out
@@ -971,7 +940,7 @@ func continuationUnowned(v *Supervision) *Supervision {
 // evidence are restored only when the complete before/after/current evidence attributes those exact changes to this
 // continuation and no different scope survives.
 func (r *continuationRollback) restoredLedger(id string, current *Supervision, brief briefs.TaskBrief, epoch uint64) *Supervision {
-	desired := current.clone()
+	desired := current.Clone()
 	desired.DoneWhen, desired.ExpectMinutes = slices.Clone(brief.Criteria), brief.ExpectNow
 	before, after := r.before[id], r.after[id]
 	if before == nil || after == nil || r.beforeEpoch[id] != r.afterEpoch[id] || r.afterEpoch[id] != epoch ||
@@ -981,10 +950,10 @@ func (r *continuationRollback) restoredLedger(id string, current *Supervision, b
 		return desired
 	}
 	expectedState := before.State
-	if r.criteriaChanged && (before.State == reviewAccepted || before.State == reviewCancelled) {
+	if r.criteriaChanged && (before.State == todobook.ReviewAccepted || before.State == todobook.ReviewCancelled) {
 		expectedState = ""
 		if before.Round > 0 {
-			expectedState = reviewRework
+			expectedState = todobook.ReviewRework
 		}
 	}
 	if current.State == after.State && after.State == expectedState {
@@ -992,7 +961,7 @@ func (r *continuationRollback) restoredLedger(id string, current *Supervision, b
 	}
 	expectedCriteria := db.AlignTodoCriteria(after.DoneWhen, before.Criteria)
 	if reflect.DeepEqual(current.Criteria, after.Criteria) && reflect.DeepEqual(after.Criteria, expectedCriteria) {
-		desired.Criteria = before.clone().Criteria
+		desired.Criteria = before.Clone().Criteria
 	}
 	return desired
 }
@@ -1197,7 +1166,7 @@ func (s *Service) recordBriefResult(ctx context.Context, t Todo, checks []Review
 		s.logf("task %s: brief result: %v", t.ID, err)
 		return nil
 	}
-	if verdict == reviewAccepted {
+	if verdict == todobook.ReviewAccepted {
 		source := briefCompletionReview
 		if by == reviewerJudge {
 			source = briefCompletionJudge

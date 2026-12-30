@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -61,7 +62,7 @@ func claudeTranscriptProfile(path string) string { return claude.TranscriptProfi
 
 // Claude looks up --resume in the project directory of the original working directory. A later shell cd is not enough.
 func claudeTranscriptCwd(path string, dirs ...string) string {
-	return claude.TranscriptCwd(path, dirs, claudeProjectName)
+	return claude.TranscriptCwd(path, dirs, nodeassistant.W122GuestClaudeProjectName)
 }
 
 func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
@@ -254,7 +255,7 @@ func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) (string, bool) {
 
 // A wrapper that pins another profile would otherwise override the launch's environment assignment.
 func (n *Node) checkPinnedClaudeProfile(ctx context.Context, launcher, profile string) error {
-	if m, managed := n.managedLauncher(launcher); managed {
+	if m, managed := n.managed.Launcher(launcher); managed {
 		if d, set := providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]; set && !sameScopePath(proto.ExpandHome(d, n.home), profile) {
 			return claudeTakeoverRefusal("fork_only")
 		}

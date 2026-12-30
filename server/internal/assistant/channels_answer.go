@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"strings"
 	"time"
 
@@ -85,7 +87,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	} else if !look.Working {
 		held := s.heldBy(ctx, r.MachineID, r.SessionID)
 		look.Waiting = sess.Status == proto.StatusBlocked || held != nil || s.transientRetryPending(ctx, r.MachineID, sess)
-		look.Failed = !look.Waiting && func() bool { e, _ := turnError(sess); return e != "" }()
+		look.Failed = !look.Waiting && func() bool { e, _ := fleetstate.TurnError(sess); return e != "" }()
 		if held != nil && t.HeldBy(held.ID) { // said once per card, not on every tick
 			s.logf("channels: %s: held by card %s (%s, raised %s ago)", r.ID, held.ID, held.ToolName, s.channels().Now().Sub(held.CreatedAt).Round(time.Second))
 		}
@@ -119,7 +121,7 @@ func (s *Service) checkChannelRun(id string) (mayMirror bool) {
 	if !t.ReadDue(snap.Seen, look.Now) {
 		return
 	}
-	rd, err := s.transcript(&snap).ReadTurn(ctx, &snap)
+	rd, err := s.transcript(&snap).ReadTurnOrLive(ctx, &snap, look)
 	if err != nil {
 		s.logf("channels: read the answer: %v", err)
 		return // next tick
@@ -187,7 +189,7 @@ func (s *Service) checkChannelReceipt(ctx context.Context, t *channelbook.Turn, 
 		return
 	}
 
-	result, err := channel.ReadReceipt(ctx, s.transcript(&snap), snap, look, step)
+	result, err := s.transcript(&snap).ReadReceiptOrLive(ctx, snap, look, step, func() bool { return t.RetryReceiptDeadline(channelpace.DeadlineReceiptRetries) })
 	if err != nil {
 		s.logf("channels: %s: read pending receipt: %v", snap.ID, err)
 	}
@@ -253,7 +255,7 @@ func (s *Service) suggestNext() *suggestnext.Component {
 		SessionWatched: func(machine, sid string) bool {
 			return s.devs != nil && s.devs.Watched(machine, sid)
 		},
-		TurnFailed: func(sess proto.Session) bool { text, _ := latestTurnError(sess); return text != "" },
+		TurnFailed: func(sess proto.Session) bool { text, _ := models.LatestTurnError(sess); return text != "" },
 	}))
 	return s.nextSug.Load()
 }
@@ -348,7 +350,7 @@ func (s *Service) transientRetryPending(ctx context.Context, machine string, ses
 		sess.ReadOnlyReason != "" || sess.HiddenByDirectory() || s.isReviewer(machine, sess.SessionID) {
 		return false
 	}
-	if !turnErrorTransient(sess) && !s.invalidArgumentRecovers(ctx, sess) {
+	if !models.TurnErrorTransient(sess) && !s.invalidArgumentRecovers(ctx, sess) {
 		return false
 	}
 	k := [2]string{machine, sess.SessionID}

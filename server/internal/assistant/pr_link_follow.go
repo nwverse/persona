@@ -5,7 +5,9 @@ import (
 	"strings"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
 
 // Delivery PRs that exist only as repository links (#14049).
@@ -25,7 +27,7 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if prsStillFollowed(*t, now) && (t.Supervision != nil || t.isConcern()) && !isAskTodo(t.ID) {
+		if prsStillFollowed(*t, now) && (t.Supervision != nil || t.IsConcern()) && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -41,13 +43,13 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 		if err != nil {
 			continue // read again after deployRecheck
 		}
-		followed := map[string]bool{normalizePRKey(t.PRURL): true}
+		followed := map[string]bool{taskapp.NormalizePRURL(t.PRURL): true}
 		for _, u := range t.PRs {
-			followed[normalizePRKey(u)] = true
+			followed[taskapp.NormalizePRURL(u)] = true
 		}
 		var add []string
 		for _, u := range delivery {
-			if k := normalizePRKey(u); k != "" && !followed[k] {
+			if k := taskapp.NormalizePRURL(u); k != "" && !followed[k] {
 				followed[k] = true
 				add = append(add, u)
 			}
@@ -99,16 +101,16 @@ func (s *Service) closedPRSuccessors(ctx context.Context, t Todo, closed string)
 		return ""
 	}
 	var merged, other []string
-	seen := map[string]bool{normalizePRKey(closed): true}
+	seen := map[string]bool{taskapp.NormalizePRURL(closed): true}
 	for _, row := range set.Repositories {
 		for _, l := range row.Links {
 			u := strings.TrimSpace(l.CanonicalURL)
-			k := normalizePRKey(u)
+			k := taskapp.NormalizePRURL(u)
 			if l.Kind != "pull_request" || k == "" || seen[k] {
 				continue
 			}
 			seen[k] = true
-			if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
+			if f, ok := todobook.TodoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
 				merged = append(merged, u+" (merged)")
 			} else {
 				other = append(other, u)
@@ -132,7 +134,7 @@ func (s *Service) mergedDeliveryPR(ctx context.Context, id string) string {
 		return ""
 	}
 	for _, u := range delivery {
-		if f, ok := todoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
+		if f, ok := todobook.TodoObservedPRState(t, u); ok && strings.EqualFold(f.State, "merged") {
 			return u
 		}
 	}

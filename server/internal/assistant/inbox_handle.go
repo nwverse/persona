@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -326,12 +328,12 @@ func settleInboxSpawnedTodos(ctx context.Context, s *Service, itemID, trigger st
 				s.logf("inbox: auto-settle spawned todo %s for %s: %v", todoID, itemID, err)
 				return
 			}
-			if out.Supervision != nil && out.Supervision.State == reviewUserCheck {
+			if out.Supervision != nil && out.Supervision.State == todobook.ReviewUserCheck {
 				_, _, _ = s.updateSupervision(ctx, todoID, func(v *Supervision) bool {
-					if v.State != reviewUserCheck {
+					if v.State != todobook.ReviewUserCheck {
 						return false
 					}
-					v.State = reviewAccepted
+					v.State = todobook.ReviewAccepted
 					return true
 				})
 			}
@@ -357,7 +359,7 @@ func inboxTodoHasActiveAgent(ctx context.Context, s *Service, t Todo) bool {
 				return true
 			}
 			_, c, err := s.findAgent(ctx, a.MachineID, a.SessionID)
-			return errors.Is(err, errAgentStateUnknown) || (err == nil && backgroundRunning(c))
+			return errors.Is(err, errAgentStateUnknown) || (err == nil && todoruntime.BackgroundRunning(c))
 		})
 }
 
@@ -377,7 +379,7 @@ func inboxTodoHasUnmergedPR(ctx context.Context, s *Service, t Todo) bool {
 		primaryURL, primaryState = t.PRStatus.URL, t.PRStatus.State
 	}
 	observed := inboxcontext.CollectPRStateInputs(t.PRStatus != nil, primaryURL, primaryState, t.OtherPRs, func(pr stages.TodoPRStatus) (string, string) { return pr.URL, pr.State })
-	return inboxcontext.HasUnmergedPR(t.Delivery != nil && t.Delivery.WaitsForOwner(), delivery, merged, append([]string{t.PRURL}, t.PRs...), observed, normalizePRKey)
+	return inboxcontext.HasUnmergedPR(t.Delivery != nil && t.Delivery.WaitsForOwner(), delivery, merged, append([]string{t.PRURL}, t.PRs...), observed, taskapp.NormalizePRURL)
 }
 
 // richContextSnapshotLocked captures an immutable InboxItem snapshot under b.mu for first-turn AI twin enrichment.
@@ -399,7 +401,7 @@ func inboxContextTasks(raw []Todo) ([]inboxcontext.TaskInput, map[string]Todo) {
 		if t.DoneAt != nil {
 			doneAt = *t.DoneAt
 		}
-		return inboxcontext.NewTaskInput(t.ID, t.Title, "", t.Notes, t.Project, t.DoneAt == nil, t.ItemType == "personal", t.isConcern(), doneAt, t.UpdatedAt)
+		return inboxcontext.NewTaskInput(t.ID, t.Title, "", t.Notes, t.Project, t.DoneAt == nil, t.ItemType == "personal", t.IsConcern(), doneAt, t.UpdatedAt)
 	})
 	return tasks, byID
 }

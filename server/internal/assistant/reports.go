@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
@@ -156,7 +157,7 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 		t.Phase, t.WaitState = cur.Phase, cur.WaitState
 	}
 	brief, _ := s.tbriefs.CommittedOfTodo(s, t.ID)
-	structured := t.hasStructuredDelivery(brief)
+	structured := t.HasStructuredDelivery(brief)
 	urls := taskRepositoryReportLinks(text)
 	references := linkroles.ReferenceReportLinks(text, urls)
 	block := closeout.DeliveryBlock(text)
@@ -230,12 +231,12 @@ func (s *Service) advanceTaskReplyAt(ctx context.Context, t Todo, machine, sessi
 				}
 				current, active := s.openTodoOfAgent(machine, session)
 				if !active || current.ID != t.ID ||
-					!taskRepositoryAgentLinkedAt(current, machine, session).Equal(taskRepositoryAgentLinkedAt(t, machine, session)) ||
+					!todobook.TaskRepositoryAgentLinkedAt(current, machine, session).Equal(todobook.TaskRepositoryAgentLinkedAt(t, machine, session)) ||
 					current.PRURL != t.PRURL && !sameReplyPR(current.PRURL, link.canonical) {
 					return
 				}
 				if s.applyTaskReplyStage(ctx, current, machine, session, text, stage, link, len(accepted) > 0, legacy) {
-					s.tasks.turns.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
+					s.tasks.judging.Go(ctx, t.ID, func(ctx context.Context) { s.askAcceptance(ctx, current, machine, session, text) })
 				}
 			})
 		if err != nil {
@@ -262,7 +263,7 @@ func taskReplyAcceptedPR(pr string, accepted []acceptedReportLink) acceptedRepor
 func (s *Service) applyTaskReplyStage(ctx context.Context, t Todo, machine, session, text, stage string, link acceptedReportLink,
 	hasOwnedPR, legacy bool) bool {
 	pr := link.canonical
-	if stage == "" || t.hasTaskRuntime() {
+	if stage == "" || t.HasTaskRuntime() {
 		if pr != "" && stage == "" {
 			s.writeTaskStage(ctx, t.ID, "", pr, "", false, "", false, false)
 		}
@@ -348,9 +349,9 @@ func (h taskHost) StageStore() stages.Store {
 }
 func (h taskHost) Logf(format string, args ...any) { h.s.logf(format, args...) }
 func (h taskHost) Write(ctx context.Context, write func(context.Context) error) error {
-	return h.s.tasks.turns.judging.Write(ctx, write)
+	return h.s.tasks.judging.Write(ctx, write)
 }
-func (h taskHost) ReportsStopped() bool { return h.s.tasks.turns.judging.Stopped() }
+func (h taskHost) ReportsStopped() bool { return h.s.tasks.judging.Stopped() }
 
 // stageMirrorsLink matches an unbound link to the current or an earlier stage PR. Rows saved before provenance was
 // recorded use the same stage comparison (#17796).
@@ -358,8 +359,8 @@ func stageMirrorsLink(pr string, earlier []string, link repository.TaskLink) boo
 	if link.Provenance == repository.LinkProvenanceExplicit {
 		return false
 	}
-	key := normalizePRKey(link.CanonicalURL)
-	same := func(p string) bool { return normalizePRKey(p) == key }
+	key := taskapp.NormalizePRURL(link.CanonicalURL)
+	same := func(p string) bool { return taskapp.NormalizePRURL(p) == key }
 	return key != "" && (same(pr) || slices.ContainsFunc(earlier, same))
 }
 
@@ -454,7 +455,7 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 	if !verified && stage == "verify" {
 		if t, ok := s.todoNow(id); ok && t.Supervision != nil {
 			v := t.Supervision
-			if v.state(t) == reviewRework || v.state(t) == reviewNeedsUser || userCheckAsked(t) {
+			if v.StateOf(t) == todobook.ReviewRework || v.StateOf(t) == todobook.ReviewNeedsUser || todobook.UserCheckAsked(t) {
 				stage = "deploy" // a keyword cannot pass a check the review left outstanding
 			}
 		}
@@ -483,7 +484,7 @@ func (s *Service) writeTaskStage(ctx context.Context, id, stage, pr, kind string
 	}, func(st stages.TodoStage) {
 		s.todos.mu.Lock()
 		if t := s.todos.todos[id]; t != nil {
-			t.Stage, t.PRURL, t.PRs, t.StageKind, t.stageVerified = st.Stage, st.PR, st.PRs, st.Kind, st.Verified
+			t.Stage, t.PRURL, t.PRs, t.StageKind, t.StageVerified = st.Stage, st.PR, st.PRs, st.Kind, st.Verified
 			t.PRStatus, t.OtherPRs = st.PRStatus, st.OtherPRFacts()
 			t.Delivery = st.Delivery
 			applyRuntime(st, t)
@@ -519,25 +520,25 @@ func (s *Service) readonlyReportStage(ctx context.Context, id string) (stages.To
 
 // SendReports sends the changes noted since the last card: one card, the decisions first. Nothing goes out while the
 // bot is off, unpaired or its reports switch is off (the changes are dropped: a later card says how things are then).
-// A transport failure is not a drop: what it returns goes back to the queue and is retried.
+// A status that cannot be read or a transport failure is no drop: what it returns goes back to the queue and is retried.
 func (h taskHost) SendReports(items []reports.Report) (left []reports.Report, tried bool) {
 	s := h.s
-	ctx, cancel := s.tasks.turns.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
+	ctx, cancel := s.tasks.judging.Detach(context.Background(), 60*time.Second) // 60s report-card budget; also ends on stop
 	defer cancel()
 	if ctx.Err() != nil {
 		s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		return nil, false
 	}
-	if s.writerLease.Held().Err() != nil {
-		return items, false // transient lease lapse: defer without burning retry budget
-	}
-	f, ready := s.chat().Features(ctx)
-	if !ready || !f.Reports {
-		if !ready && s.writerLease.Held().Err() != nil {
-			return items, false
-		} else if !ready && s.tasks.turns.judging.Stopped() {
+	st, err := s.chat().Status(ctx)
+	f := st.Features
+	s.larkModule().WorkbenchOn(f, err == nil && st.Ready)
+	if err != nil || s.writerLease.Held().Err() != nil { // an unread bot is not one that is off: defer without burning retry budget
+		if s.tasks.judging.Stopped() {
 			s.logf("bots: report: stopped before send (%d dropped)", len(items))
 		}
+		return items, false
+	}
+	if !st.Ready || !f.Reports {
 		return nil, false
 	}
 	var keep, asks []reports.Report // asks: decisions whose own card goes out without a line in the report (only_conclusions)
@@ -595,7 +596,7 @@ func (h taskHost) SendReports(items []reports.Report) (left []reports.Report, tr
 	// Every card must land: a failure after some went out requeues the whole batch (reposts early ones, retry-capped).
 	for i, c := range cards {
 		if _, err := s.chat().Post(ctx, larkhost.Target{}, "", c, fallbacks[i], ""); err != nil {
-			if !s.tasks.turns.judging.StoppedErr(err) {
+			if !s.tasks.judging.StoppedErr(err) {
 				if !errors.Is(err, db.ErrWriterLeaseLost) {
 					s.logf("bots: report: %v", err)
 				}
@@ -616,12 +617,12 @@ func (s *Service) postReportAsks(items []reports.Report) (left []reports.Report)
 		if !it.Is(reports.Needs) || it.Ask() == nil || s.botCardOut(it.Ask().ID) {
 			continue
 		}
-		actx, cancel := s.tasks.turns.judging.Detach(context.Background(), 30*time.Second)
+		actx, cancel := s.tasks.judging.Detach(context.Background(), 30*time.Second)
 		stopped, deferNow := actx.Err() != nil, s.writerLease.Held().Err() != nil
 		if !stopped && !deferNow {
 			err := s.larkModule().AskPost(actx, *it.Ask())
 			deferNow = errors.Is(err, roundbind.ErrSendNotStarted)
-			stopped = deferNow && s.tasks.turns.judging.StoppedErr(err)
+			stopped = deferNow && s.tasks.judging.StoppedErr(err)
 		}
 		cancel()
 		if stopped || deferNow {
@@ -844,7 +845,7 @@ func (s *Service) reportItemView(l i18n.Lang, web string, kept stages.TodoStage,
 	}
 	if t.StageKind != "general" {
 		t.Stage, t.Delivery = cmp.Or(t.Stage, kept.Stage), currentDelivery(t)
-		t.Stage = t.displayStage(t.Delivery)
+		t.Stage = t.DisplayStage(t.Delivery)
 		md.WriteString("\n" + taskview.StageBar(l, t.Stage, stageDone(t)))
 	}
 	if text := strings.TrimSpace(it.Text()); text != "" {

@@ -13,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -119,9 +120,7 @@ func TestInboxSignalsLeftOut(t *testing.T) {
 		}},
 		{"unsupervised task", func(t *testing.T, s *Service, todo *Todo, it *record.InboxItem) {
 			plain, err := s.createTodo(ctx, "写周报", "写周报", "conv1", "")
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			*todo, it.Agent.TodoID = plain, plain.ID
 		}},
 		{"Persona's own send", func(_ *testing.T, _ *Service, _ *Todo, it *record.InboxItem) { it.Agent.SentOf = it.Last }},
@@ -167,7 +166,7 @@ func TestInboxSignalDroppedMeanwhile(t *testing.T) {
 		t.Fatal("told after the switch went off")
 	}
 	turnInboxSignalsOn(t, s)
-	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = reviewNeedsUser; return true }); err != nil {
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = todobook.ReviewNeedsUser; return true }); err != nil {
 		t.Fatal(err)
 	}
 	e, ok := s.digestEntry(ctx, g, "")
@@ -209,9 +208,7 @@ func signalFixture(t *testing.T) (context.Context, *Service, *fakeHub, *fakeInbo
 	s, f := newQuietService(t)
 	in := newFakeInbox()
 	f.inbox, in.svc = in, s
-	if err := s.inboxReady(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.inboxReady(ctx))
 	s.superviseTimes.gather = time.Hour
 	turnInboxSignalsOn(t, s)
 	return ctx, s, f, in
@@ -409,9 +406,7 @@ func TestInboxSignalFromTheTwinsPass(t *testing.T) {
 			in := newFakeInbox() // before anything runs in the background that reads the hub
 			f.inbox, in.svc = in, s
 			h := &inboxHub{Service: s, f: f, in: in}
-			if err := h.Service.inboxReady(ctx); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, h.Service.inboxReady(ctx))
 			if on {
 				turnInboxSignalsOn(t, s)
 			}

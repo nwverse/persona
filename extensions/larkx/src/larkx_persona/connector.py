@@ -11,8 +11,10 @@ import re
 import secrets
 import socket
 import sqlite3
+import string
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -25,13 +27,18 @@ from .agent_trusted import (
 from .guest_pace import HOLD_NOTICE_REF, GuestPace
 from .guest_rules import GuestRules
 from .hooks import delivery_id
+from .command_routes import CommandRoute
 from .perspective import PerspectiveConfig, build_perspective_section
+from .reaction_triggers import REPLY_SELF_CHAT, ChatKindConflict, ReactionTriggers, refuse_other_kind
 from .real import (
     PinPreparationError, TYPING_REACTION, HistoryUnreadableError, RateLimitedError, SendPreparationError,
     SendRejectedError, UploadError, AT_ALL_NAME, _post_blocks, normalize_at_all_text, owner_reaction_keys,
     parse_markdown_rich_text,
 )
 from .render import HookConfigChanged
+from .reply_delivery import (
+    DELIVERY_CHAT, DELIVERY_THREAD, requests_chat_delivery, strip_direct_after_trigger, strip_leading_direct_marker,
+)
 from .routes import DIRECT_KINDS, Route, load_route_config, route_file_signature, routes_path
 from .wire import RpcError
 
@@ -130,6 +137,14 @@ AGENT_TYPES = ("TEXT", "POST")
 CHANNEL_IMAGE_MOST = 3 << 20
 CHANNEL_IMAGES_MOST = 4
 AGENT_FRESH_SECONDS = 600
+# How long an external sender may claim a queued offer and how long its report may take. Both stay below the
+# hub's channel.send RPC limit (two minutes for a connector extension) and the 30 s socket read header window.
+OUTBOUND_CLAIM_WAIT_SECONDS = 25
+OUTBOUND_REPORT_WAIT_SECONDS = 25
+# Stored send result when an external sender confirmed delivery but gave no message id.
+EXTERNAL_SEND_RESULT = "__larkx_external__"
+# Short request summary handed to an external-delivery sender (one line, capped).
+HOOK_SUMMARY_MOST = 200
 AGENT_CONTEXT_MESSAGES = 20
 MENTION_CONTEXT_MESSAGES = 50
 MEMBERS_CACHE_SECONDS = 300
@@ -160,6 +175,9 @@ GUEST_BUSY = "guest_busy"
 # answer is final or the supervised work behind a progress update settles. Feishu's own reaction keys.
 REACT_ON_IT = "OnIt"
 REACT_DONE = "DONE"
+# A turn can end without a send callback. Match the hub's ten-minute visitor busy window.
+GUEST_PROGRESS_SECONDS = 600
+GUEST_PROGRESS_LIMIT = 1000
 # The send key a hook delivery claims, once per message id: a message with one is a hook command, not an /agent.
 HOOK_KEY = "hook:"
 HOOK_REPLY_KEY = "hook-reply:"
@@ -695,9 +713,16 @@ class Connector:
         self._sending = set()
         # Un-ID'd forwarded echoes kept until their live copy arrives (or expires), so echoed commands never loop.
         self._pending_forward_echoes = []
+        # Extensions contributing to the exported outbound_sender point (ids only), and their live claim waiters.
+        self._outbound_senders = []
+        self._outbound_waiters = []
+        # The one wait for each offered ref in this process. Every delivery state change happens under the lock.
+        self._outbound_waits = {}
+        self._outbound_lock = threading.RLock()
         self.retention_days = normalize_retention_days(retention_days)
         self.inbox_triage_chats = frozenset()
         self.inbox_exclude_chats = frozenset()
+        self.inbox_chat_hints = []
         self.inbox_exclude_direct_chats = False
         self.auto_react_enabled = False
         self.auto_react_emoji = "OK"
@@ -710,6 +735,9 @@ class Connector:
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
         self.guest_rules = GuestRules({})
+        self.guest_dm_progress = False
+        self._guest_pending = {}  # request -> (account, generation, expiry timer or None while held)
+        self._guest_markers = {}  # recent progress reactions to exclude from owner takeover probes
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
@@ -722,6 +750,9 @@ class Connector:
         # default, hands each one over as it comes in.
         self.guest_pace = None
         self._guest_pacing = False
+        # The user's own reactions that hand a message to the assistant (setting reaction_triggers). None, the default,
+        # leaves the connection's reaction frames unread.
+        self.reaction_triggers = None
         # A request (group or direct chat) carries its topic or reply-chain root as the channel message's thread: the
         # hub keeps one conversation per topic/chain (setting agent_group_topics).
         self.topics = True
@@ -816,6 +847,7 @@ class Connector:
             "login.step": self.login_step, "logout": self.logout,
         }
         self.channel_methods = {"send": self.channel_send, "typing": self.channel_typing, "edit": self.channel_edit}
+        self.reaction_channel_methods = {"send": self.reaction_channel_send, "typing": self.channel_typing}
 
     def forward_message(self, message_id, target_chat_id, *, thread_id=None, cid=None):
         """Forward one existing message through the backend's native single-message operation."""
@@ -825,6 +857,10 @@ class Connector:
         """Turns pacing on; called before start, and only with a delay."""
         self.guest_pace = GuestPace(self, delay, cooldown, debounce, idle_hours, question_chars)
         self.store.index_sent_messages()
+
+    def configure_reaction_triggers(self, rules):
+        """Turns reaction triggers on; called before start, and only with a rule."""
+        self.reaction_triggers = ReactionTriggers(self, rules)
 
     def guest_watch_ready(self):
         """Whether Feishu can be asked about the owner at all. The long connection need not be up: what it did not push
@@ -907,6 +943,7 @@ class Connector:
             self._account_gen += 1
             generation = self._account_gen
             self._reaction_failure = None
+        self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
             self.store.set_meta("messaging_owner", self._account_id)
         self._stop.set()
@@ -916,6 +953,8 @@ class Connector:
         if self.guest_pace is not None:
             self.guest_pace.resume(account["id"], generation=generation)
             self._start_guest_pace()
+        if self.reaction_triggers is not None:
+            self.reaction_triggers.begin()
         if not self._closed:
             threading.Thread(
                 target=self._listen, args=(self._stop, generation), name="larkx-listen", daemon=True,
@@ -935,6 +974,11 @@ class Connector:
                 return False
             return True
 
+    def _account_of(self, generation):
+        """The account signed in as generation, or "" once that session is over."""
+        with self._lock:
+            return self._account_id if self._signed_in and self._account_gen == generation else ""
+
     def _listen(self, stop, generation=None):
         thread = threading.current_thread()
         with self._worker_lock:
@@ -948,7 +992,11 @@ class Connector:
             def on_link(state):
                 self._on_link(state, generation=generation)
 
-            self.backend.listen(on_live, on_link, stop)
+            if self.reaction_triggers is None:
+                self.backend.listen(on_live, on_link, stop)
+            else:
+                self.backend.listen(on_live, on_link, stop,
+                                    on_reaction=lambda event: self.reaction_triggers.pushed(event, generation))
         finally:
             with self._worker_lock:
                 self._workers.discard(threading.current_thread())
@@ -970,6 +1018,28 @@ class Connector:
             self._workers.add(thread)
             thread.start()
 
+    def _start_worker(self, target, name):
+        """Runs target on a thread that close waits for. False when it could not start, or the program is closing."""
+        def work():
+            try:
+                target()
+            finally:
+                with self._worker_lock:
+                    self._workers.discard(threading.current_thread())
+
+        with self._worker_lock:
+            if self._closed:
+                return False
+            thread = threading.Thread(target=work, name=name, daemon=True)
+            self._workers.add(thread)
+            try:
+                thread.start()
+                return True
+            except Exception:  # the system has no thread to give
+                self._workers.discard(thread)
+        self._log("starting %s failed" % name)
+        return False
+
     def close(self):
         """Stop receiving and wait for history writes before closing the store; safe to call more than once."""
         if self.guest_pace is not None:
@@ -981,6 +1051,7 @@ class Connector:
             self._dirty.set()
             self._catch_stop.set()
             self._catch_queue.put(_CATCH_STOP)
+        self._clear_guest_progress()
         if self._catch_thread is not None:
             self._catch_thread.join(30)
             with self._worker_lock:
@@ -1017,7 +1088,7 @@ class Connector:
                     self.store.mark_chat_read(m["chat"], pos)
                 elif pos > 0:
                     self.store.record_incoming_unread(m["chat"], pos)
-                    if not self._guarded_guest(m):
+                    if not self._guarded_guest(m) and not self._progress_command(m, me):
                         self._maybe_auto_react(m, generation=generation)
             if not self._maybe_hook(m, generation=generation, account=me):
                 if not self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me):
@@ -1065,6 +1136,7 @@ class Connector:
             if not self._generation_active(generation):
                 self.store.release_send(key)
                 return
+            self._note_own_reaction(msg_id, emoji)
             self.backend.react(msg_id, emoji)
             self.store.finish_send(key, emoji)
         except Exception as e:
@@ -1082,6 +1154,8 @@ class Connector:
                 self._expired = True
                 self._reaction_failure = None
         self._linked.set()
+        if state == "up" and self.reaction_triggers is not None:
+            self.reaction_triggers.linked()
         if state == "up":
             with self._worker_lock:
                 if not self._closed and (not self._catch_pending or self._catch_pending_gen != generation):
@@ -1252,6 +1326,8 @@ class Connector:
             return True
         if pushed and self._consume_forward_echo(message):
             return True
+        if self._consume_external_echo(message):
+            return True
         # A consumed or reported send id stays outgoing across repeated checks of the same message, even when no
         # local route or hook reply currently tracks sends (an echo consumed by one check must hold for the next).
         sender, ident = message.get("sender"), message.get("id")
@@ -1302,6 +1378,26 @@ class Connector:
         if matched and message.get("id"):
             self.store.record_sent_message("forward-echo:" + str(message["id"]), str(message["id"]), sender)
         return matched
+
+    def _consume_external_echo(self, message):
+        """Recognize an unsuffixed copy of a message an external sender delivered.
+
+        The fingerprint match is best effort; the trigger guard is the loop guarantee. A hit remembers
+        the received id in the sends ledger, confirms the delivery and wakes the wait for its report.
+        """
+        sender = message.get("sender")
+        chat = message.get("chat")
+        ident = message.get("id")
+        if not sender or not chat or not ident:
+            return False
+        fingerprints = echo_fingerprints(message.get("text"), message.get("markdown"), message.get("type"))
+        if not fingerprints:
+            return False
+        with self._outbound_lock:
+            ref = self.store.consume_external_echo(
+                str(sender), str(chat), fingerprints, str(ident), at=message.get("at") or 0, now=time.time())
+            self._wake_delivery(ref)
+        return bool(ref)
 
     def _external_request(self, source, direct=False):
         for rule in self.routes.values():
@@ -1642,6 +1738,44 @@ class Connector:
     def _dispatch_agent_request(self, m, me, request, trigger, route, *, trusted_scope="", generation=None):
         if not self._generation_active(generation, me):
             return False
+        direct_requested = False
+        # A structured command route owns its reset flag before generic delivery-marker parsing. In
+        # particular, reset_flag "--direct" is a command-session token for that rule, not a turn-level
+        # top-level delivery marker.
+        command_route = route if isinstance(route, CommandRoute) else None
+        route_request = request
+        route_body = request
+        route_reset = False
+        if command_route is not None:
+            route_request, route_reset = command_route.request(request)
+            route_body = route_request
+
+        if not trusted_scope and m.get("sender") == me:
+            direct_reset = (
+                command_route is not None
+                and command_route.reset_flag.casefold() == "--direct"
+            )
+            # When --direct is the configured reset token, route.request has already consumed it.
+            # Do not reinterpret that bare token as delivery, but explicit natural-language
+            # delivery wording in the remaining command body still applies.
+            if not direct_reset:
+                route_body, direct_requested = strip_leading_direct_marker(route_request)
+                request = route_body
+                if not direct_requested:
+                    route_body, direct_requested = strip_direct_after_trigger(route_body, trigger)
+                    request = route_body
+            if not direct_requested:
+                direct_requested = requests_chat_delivery(route_body)
+        if not trusted_scope and m.get("sender") == me:
+            try:
+                self.store.record_agent_delivery_mode(
+                    m["id"], account=me, chat=m["chat"], sender=m["sender"],
+                    mode=DELIVERY_CHAT if direct_requested else DELIVERY_THREAD,
+                    source_text=m.get("text") or "", created_at=m.get("at") or time.time(),
+                )
+            except sqlite3.Error as error:
+                self._log("recording the owner's reply delivery mode failed: %s" % type(error).__name__)
+                return False
         custom_thread = ack = ""
         command_reply_in_thread = None
         fields = {}
@@ -1656,7 +1790,10 @@ class Connector:
                     custom_thread, ack = route.session(self.store, m, time.time(), reset, own_chat=own_chat)
                     include_context = route.options.get("include_context", True)
                 else:
-                    request, reset = route.request(request)
+                    if command_route is not None:
+                        request, reset = route_body, route_reset
+                    else:
+                        request, reset = route.request(request)
                     custom_thread = route.thread(self.store, m.get("chat"), m["id"], time.time(), reset)
                     ack = route.ack_text
                     command_reply_in_thread = route.reply_in_thread
@@ -1851,6 +1988,20 @@ class Connector:
                 return True
         return False
 
+    def _progress_command(self, m, me):
+        """A command using progress must not also get the generic acknowledgement before admission."""
+        if not self.guest_dm_progress or m.get("chat_kind") != "dm":
+            return False
+        found = self._guest_request(m, me)
+        return found is not None and found[0] == "agent"
+
+    def _show_guest_progress(self, m, message):
+        guest = message.get("guest") or {}
+        return (self.guest_dm_progress and m.get("chat_kind") == "dm" and guest.get("trigger") == "agent"
+                and guest.get("version") in (2, 3) and not m.get("chat_kind_unknown")
+                and not m.get("recalled") and not m.get("deleted") and not self._is_excluded(m["chat"], "dm")
+                and self.guest_rules.mode_for(m["sender"], m["chat"], False) in ("auto", "all_confirm"))
+
     def _maybe_guest_dm(self, m, prior_chat=None, generation=None, account=None):
         """Hands one live, fresh, allowlisted visitor trigger to the hub. _on_live is the only caller, so history
         catch-up cannot invoke it. Unlike the owner path this gathers no prior messages, members, quote or images."""
@@ -1887,7 +2038,8 @@ class Connector:
             "guest": {"version": 1, "sender_id": m["sender"], "chat_id": m["chat"],
                       "trigger": trigger, "request_id": m["id"]},
         }
-        if guarded:
+        # v1 can acknowledge a policy refusal. Only v2+ distinguishes it from admission.
+        if guarded or (self.guest_dm_progress and trigger == "agent" and m.get("chat_kind") == "dm"):
             message["guest"]["version"] = 3 if self.guest_rules.active else 2
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
@@ -1940,9 +2092,12 @@ class Connector:
                     if not self._generation_active(generation, me):
                         return False
                     try:
+                        progress = self._show_guest_progress(m, message) and not self.store.guest_request(m["id"])
                         self.store.register_guest_request(
                             m["id"], m["chat"], m["sender"], m.get("at") or time.time(), account=me,
                         )
+                        if progress and generation is not None and not self._closed:
+                            self._start_guest_progress(m["id"], me, generation)
                     except Exception as e:
                         self._log("recording a guest request failed: %s" % type(e).__name__)
                 return True
@@ -2052,18 +2207,26 @@ class Connector:
         images = self._agent_images(m, parent if parent and parent["id"] != m["id"] else None, root)
         if images:
             message["images"] = images
+        return self._channel_receive(ID, message, trigger, generation, me)
+
+    def _channel_receive(self, contribution, message, what, generation, account, stop=None):
+        """Hands message to the hub on one of the extension's channels, trying again when the call fails, until stop is
+        set. True once the hub has it."""
         for wait in AGENT_RETRY_SECONDS + [None]:
-            if not self._generation_active(generation, me):
+            if stop is not None and stop.is_set() or not self._generation_active(generation, account):
                 return False
             try:
                 # The hub keeps each message id once: handing it over again after a cut-off call answers it once.
-                self.hub.call(CHANNEL + "receive", {"contribution": ID, "message": message})
+                self.hub.call(CHANNEL + "receive", {"contribution": contribution, "message": message})
                 return True
             except Exception as e:
                 if wait is None:
-                    self._log("handing %s to the hub failed: %s" % (trigger, type(e).__name__))
+                    self._log("handing %s to the hub failed: %s" % (what, type(e).__name__))
                     return False
-                time.sleep(wait)
+                if stop is None:
+                    time.sleep(wait)
+                else:
+                    stop.wait(wait)
 
     def _same_chat_message(self, chat, msg_id):
         """A stored message by id only when it belongs to chat, preventing cross-chat leaks."""
@@ -2075,17 +2238,22 @@ class Connector:
             return None
         return row
 
-    def _fill_missing(self, m, ids):
+    def _fill_missing(self, m, ids, kind=""):
         """Fetches referenced messages not yet in the local store by id, keeping only rows from m's chat.
-        Best effort: the request continues without them on failure."""
+        Best effort: the request continues without them on failure. With kind, one that says its chat is of another
+        kind raises ChatKindConflict and none is kept."""
         missing = [str(x).strip() for x in dict.fromkeys(ids) if x and str(x).strip() not in ("", "0")]
         missing = [x for x in dict.fromkeys(missing) if not self.store.message(x)]
         if not missing or not self._signed_in or not hasattr(self.backend, "messages_by_ids"):
             return
         try:
-            for found in self.backend.messages_by_ids(m["chat"], missing) or []:
-                if isinstance(found, dict) and str(found.get("chat") or "") == str(m["chat"]):
-                    self.on_message(found)
+            rows = [found for found in self.backend.messages_by_ids(m["chat"], missing) or []
+                    if isinstance(found, dict) and str(found.get("chat") or "") == str(m["chat"])]
+            refuse_other_kind(rows, kind)
+            for found in rows:
+                self.on_message(found)
+        except ChatKindConflict:
+            raise
         except Exception as e:
             self._log("fetching messages by id failed: %s" % type(e).__name__)
 
@@ -2446,6 +2614,185 @@ class Connector:
     def channel_reply(self, params):
         return self.channel_send(dict(params, is_async_reply=True))
 
+    # External-delivery extension point (see docs/extensions/extensions.md "Exported extension points").
+    OUTBOUND_SENDER_POINT = "outbound_sender"
+
+    def set_outbound_contributions(self, contributions):
+        """Track the extensions registered at the outbound_sender point (initialize and change events)."""
+        items = (contributions or {}).get(self.OUTBOUND_SENDER_POINT) or []
+        ids = []
+        for item in items:
+            if isinstance(item, dict):
+                ext = str(item.get("extension") or "").strip()
+                if ext and ext not in ids:
+                    ids.append(ext)
+        with self._outbound_lock:
+            if ids != self._outbound_senders:
+                self._outbound_senders = ids
+                self._log("outbound sender registrations: %s" % (", ".join(ids) if ids else "none"))
+
+    def outbound_sender_ids(self):
+        with self._outbound_lock:
+            return list(self._outbound_senders)
+
+    def _cached_open_chat_id(self, chat_id):
+        """The cached open_chat_id only; never fetches chat info to fill it."""
+        chat_id = str(chat_id or "")
+        if not chat_id:
+            return ""
+        now = time.time()
+        with self._lock:
+            cached = self._open_chat_ids.get(chat_id)
+            if cached and now - cached[0] < MEMBERS_CACHE_SECONDS:
+                return str(cached[1] or "")
+        return ""
+
+    @staticmethod
+    def _outbound_summary(text):
+        return " ".join((text or "").split())[:HOOK_SUMMARY_MOST]
+
+    def outbound_claim(self, extension_id, wait=OUTBOUND_CLAIM_WAIT_SECONDS):
+        """Long-poll for one offer for the sole registered sender. Returns None after the wait."""
+        wait = max(1.0, min(float(wait), OUTBOUND_CLAIM_WAIT_SECONDS))
+        with self._outbound_lock:
+            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
+                raise RpcError("no outbound sender registration", "forbidden")
+            waiter = {"extension": extension_id, "event": threading.Event(), "offer": None}
+            self._outbound_waiters.append(waiter)
+        waiter["event"].wait(wait)
+        with self._outbound_lock:
+            # An offer placed as the wait timed out has already taken the waiter off the list.
+            if waiter in self._outbound_waiters:
+                self._outbound_waiters.remove(waiter)
+            return waiter["offer"]
+
+    def _wake_delivery(self, ref):
+        if ref in self._outbound_waits:
+            self._outbound_waits[ref].set()
+
+    def outbound_report(self, extension_id, params):
+        ref = params.get("ref")
+        if not isinstance(ref, str) or not ref:
+            raise RpcError("missing ref", "invalid_params")
+        with self._outbound_lock:
+            if len(self._outbound_senders) != 1 or self._outbound_senders[0] != extension_id:
+                raise RpcError("no outbound sender registration", "forbidden")
+            row = self.store.outbound_delivery(ref)
+            if row is None or row["extension"] != extension_id or row["state"] != "offered":
+                raise RpcError("delivery is unknown or closed", "not_found")
+            if time.time() >= row["deadline"]:
+                raise RpcError("delivery deadline passed", "conflict")
+            ok = params.get("ok") is True
+            if ok:
+                message_id, sent_text = params.get("message_id"), params.get("text")
+                message_id = message_id[:128] if isinstance(message_id, str) and message_id.strip() else ""
+                fingerprints = echo_fingerprints(sent_text) if isinstance(sent_text, str) else ()
+                self.store.settle_outbound_delivery(
+                    ref, "succeeded", message_id=message_id, fingerprint=next(iter(fingerprints), ""))
+            else:
+                self.store.settle_outbound_delivery(ref, "closed")
+            self._wake_delivery(ref)
+            return {"ref": ref, "ok": ok}
+
+    def _external_body_blocked(self, request, text, me):
+        """True when an unsuffixed echo of this body would itself start a command, hook, route or mention."""
+        if not (text or "").strip():
+            return True
+        msg_type = str(request.get("type") or "TEXT")
+        for source in _command_texts_for(msg_type, text):
+            if agent_request(source, self.prefix) is not None:
+                return True
+            if self.hooks is not None and self.hooks.enabled and self.hooks.match(source) is not None:
+                return True
+            for rule in self.routes.values():
+                if rule.key and rule.options.get("direct") and agent_request(
+                        source, rule.command, normalized=True) is not None:
+                    return True
+            for thread in self.command_threads:
+                if agent_request(source, thread.command, normalized=True) is not None:
+                    return True
+        if self.mention and self._text_mentions_self(request, text, me):
+            return True
+        return False
+
+    def _text_mentions_self(self, request, text, me):
+        with self._lock:
+            name = self._account
+        if name and _mention_spans(text, name):
+            return True
+        if "@" in text:
+            try:
+                for target in self._context_mentions(request, text):
+                    if str(target.get("id") or "") == str(me):
+                        return True
+            except Exception as error:
+                self._log("resolving self mention failed: %s" % type(error).__name__)
+        return False
+
+    def _await_delivery(self, key, deadline):
+        """Own the registered wait for key: the confirmed send result, or None with the delivery closed."""
+        self._outbound_waits[key].wait(max(0.0, deadline - time.time()))
+        with self._outbound_lock:
+            del self._outbound_waits[key]
+            # Read the state again: a report or echo may have come in as the wait timed out.
+            row = self.store.outbound_delivery(key)
+            if row["state"] == "succeeded":
+                return row["message_id"] or EXTERNAL_SEND_RESULT
+            self.store.settle_outbound_delivery(key, "closed")
+            return None
+
+    def _resume_delivery(self, key, account, owner):
+        """After a restart, finish the wait an earlier process left and take over its claim.
+
+        Returns (True, result) like _await_delivery, or (False, None) when this process already waits for key or
+        nothing is left to wait for; the unfinished claim then stays an unknown send.
+        """
+        with self._outbound_lock:
+            row = self.store.outbound_delivery(key)
+            if row is None or row["state"] == "closed" or key in self._outbound_waits:
+                return False, None
+            self._outbound_waits[key] = threading.Event()
+            if row["state"] == "succeeded":
+                self._wake_delivery(key)
+        result = self._await_delivery(key, row["deadline"])
+        self.store.reclaim_send(key, account, owner)
+        return True, result
+
+    def _external_deliver(self, key, account, request, body, in_thread):
+        """Offer one answer to the registered sender, once per ref, and wait for its report or echo.
+
+        Returns the confirmed send result, or None when larkx must send the regular suffix message. The trigger
+        check may consult member state, so it runs outside the outbound lock.
+        """
+        fingerprints = echo_fingerprints(body)
+        if not fingerprints:
+            return None
+        if self._external_body_blocked(request, body, account):
+            self._log("external send skipped: body triggers a self command")
+            return None
+        now = time.time()
+        deadline = now + OUTBOUND_REPORT_WAIT_SECONDS
+        offer = {
+            "ref": key, "body": body, "chat_id": request["chat"], "message_id": request["id"],
+            "in_thread": bool(in_thread), "requested_at": rfc3339(request.get("at") or now),
+            "summary": self._outbound_summary(request.get("text") or body), "deadline": rfc3339(deadline),
+        }
+        open_chat_id = self._cached_open_chat_id(request["chat"])
+        if open_chat_id:
+            offer["open_chat_id"] = open_chat_id
+        with self._outbound_lock:
+            waiter = next((w for w in self._outbound_waiters if [w["extension"]] == self._outbound_senders), None)
+            if waiter is None or self.store.outbound_delivery(key) is not None:
+                return None
+            self.store.create_outbound_delivery({
+                "ref": key, "account": account, "chat": request["chat"], "fingerprint": fingerprints.pop(),
+                "extension": waiter["extension"], "created_at": request.get("at") or now, "deadline": deadline})
+            self._outbound_waits[key] = threading.Event()
+            self._outbound_waiters.remove(waiter)
+            waiter["offer"] = offer
+            waiter["event"].set()
+        return self._await_delivery(key, deadline)
+
     def channel_send(self, p):
         """An answer for one /agent: in the chat it was written in, under it, as the user, marked as written by AI. A
         push (kind push, no reply_to) goes only to the user's own chat with themself. A confirmed ref returns its
@@ -2467,16 +2814,32 @@ class Connector:
             if (kept is None or kept["chat"] != guest["chat"] or kept["sender"] != guest["sender"]
                     or kept["sender"] == me or not me or (guest.get("account") or "") != me):
                 raise RpcError("访客请求与原消息不一致", CANNOT_SEND)
-            return self._guest_channel_send(p, ref, raw, guest, signed_in, me)
+            mid = guest["id"]
+            try:
+                result = self._guest_channel_send(p, ref, raw, guest, signed_in, me)
+            except Exception:
+                self._end_guest_progress(mid)
+                raise
+            # Holds are also kind=answer. A suppressed or unconfirmed send is never completion.
+            if ref in (HOLD_NOTICE_REF + mid, "larkxdm:" + mid):
+                done = ref == "larkxdm:" + mid and bool(result.get("message_id"))
+                self._end_guest_progress(mid, done)
+            return result
         request = self.store.message(p.get("reply_to") or "") if p.get("reply_to") else None
         if not signed_in or request is None:
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
+        saved_delivery = self.store.agent_delivery_mode(request["id"])
         if request["sender"] == me:
-            command, route, command_route = self._reply_route(request, me)
+            command, route, command_route = self._reply_route(request, me, saved_delivery)
         else:
             command, route, command_route = self._trusted_reply_route(request, me)
         command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
         target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
+        # Later channel_reply results keep their historical anchor. The per-turn mode belongs to the single
+        # automatic final answer, not to arbitrary future asynchronous replies.
+        top_level = not p.get("is_async_reply") and self._top_level_delivery_allowed(request, me)
+        if top_level:
+            target_root, reply_in_thread = None, False
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
         text = _append_reply_suffix(raw, suffix)
 
@@ -2491,10 +2854,21 @@ class Connector:
                 "is_async_reply": bool(p.get("is_async_reply")),
             })
 
+        def external():
+            if route:
+                route.invalidate(self.store, request, raw)
+            return self._external_deliver("channel:" + ref, me, request, raw, reply_in_thread)
+
+        # An offer places the answer by the request it replies to, which a top-level group message has not.
+        offered = p.get("kind", "answer") == "answer" and getattr(route, "hook", None) is None and not top_level
         out = self._channel_out(
             "channel:" + ref, request["chat"], text, target_root,
             lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread, account=me,
-            render=render if route else None,
+            render=render if route else None, external=external if offered else None,
+            top_level=top_level,
+            verify_top_level=(
+                lambda: self._verify_top_level_delivery(request["id"], request["chat"], me) if top_level else None
+            ),
         )
         with self._session_lock:
             if self._signed_in and self._account_id == me:
@@ -2504,6 +2878,70 @@ class Connector:
                     self._react_done(request["id"])
                     self.store.clear_reaction(me, request["id"])
         return out
+
+    def _verify_top_level_delivery(self, request_id, chat, me):
+        """Recheck the durable owner decision immediately before an unanchored group send."""
+        with self._lock:
+            if not self._signed_in or self._account_id != me or not me:
+                raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+        request = self.store.message(request_id)
+        saved = self.store.agent_delivery_mode(request_id)
+        if (request is None or saved is None or request.get("sender") != me or saved.get("sender") != me
+                or request.get("chat") != chat or saved.get("chat") != chat or saved.get("account") != me
+                or saved.get("delivery_mode") != DELIVERY_CHAT):
+            raise RpcError("顶层回复的本人请求校验失败，消息没有发出。", CANNOT_SEND)
+
+    def _top_level_delivery_allowed(self, request, me):
+        """Owner + matching account + durable explicit request + ordinary group only.
+
+        DMs keep their established quote/topic placement. Topic groups have no ordinary
+        main timeline: an unanchored send would open another topic, so they stay put.
+        Unknown chat modes fail closed to the original reply strategy.
+        """
+        if request.get("sender") != me or not me:
+            return False
+        saved = self.store.agent_delivery_mode(request["id"])
+        if saved is None:
+            return False
+        if saved.get("delivery_mode") != DELIVERY_CHAT:
+            return False
+        if (saved.get("account") != me or saved.get("chat") != request.get("chat")
+                or saved.get("sender") != me):
+            raise RpcError("顶层回复的本人请求校验失败，消息没有发出。", CANNOT_SEND)
+        chat_row = self.store.chat(request["chat"]) or {}
+        said_kind = str(request.get("said_kind") or "").strip().lower()
+        stored_kind = str(chat_row.get("kind") or "").strip().lower()
+        if said_kind == "unknown" or stored_kind == "unknown":
+            return False
+        chat_kind = said_kind or stored_kind
+        if chat_kind != "group" or (stored_kind and stored_kind != "group") or chat_row.get("topic"):
+            return False
+        is_thread_chat = getattr(self.backend, "is_thread_chat", None)
+        if not callable(is_thread_chat):
+            return False
+        try:
+            return not bool(is_thread_chat(request["chat"]))
+        except Exception as error:
+            self._log("reading a chat's topic mode failed: %s" % type(error).__name__)
+            return False
+
+    def reaction_channel_send(self, p):
+        """An answer to a reaction trigger. It never goes to the chat the message is in: it stays in Persona, or also
+        goes to the user's own chat with themself when that rule says so. Nothing marks the original message either."""
+        ref = p.get("ref") or ""
+        if not ref:
+            raise RpcError("channel.send without a ref", "invalid_params")
+        request = self.store.reaction_request(p.get("reply_to") or "") if p.get("reply_to") else None
+        if request is None:
+            raise RpcError("没有可以回复的表情请求", CANNOT_SEND)
+        if request["reply_target"] != REPLY_SELF_CHAT:
+            return {"suppressed": True}
+        with self._lock:
+            me = self._account_id if self._signed_in else ""
+        if not me or request["account"] != me:
+            raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+        text = _append_reply_suffix((p.get("text") or "").rstrip(), self.suffix)
+        return self._channel_out("channel:reaction:" + ref, None, text, None, account=me)
 
     def channel_edit(self, params):
         """An issued receipt can only finish its original request's reaction."""
@@ -2527,7 +2965,11 @@ class Connector:
                 self.store.clear_reaction(me, pending["request"])
         return {}
 
-    def _reply_route(self, request, me):
+    def _reply_route(self, request, me, saved_delivery=None):
+        if (saved_delivery is not None and saved_delivery.get("account") == me
+                and saved_delivery.get("chat") == request.get("chat")
+                and saved_delivery.get("sender") == me and saved_delivery.get("source_text")):
+            request = dict(request, text=saved_delivery["source_text"])
         if self.routes:
             resolved = self._resolve_agent_request(request, me)
             if resolved:
@@ -2718,10 +3160,71 @@ class Connector:
         method = getattr(self.backend, "unreact" if remove else "react", None)
         if method is None:
             return
+        if not remove:
+            self._note_own_reaction(msg_id, key)
         try:
             method(msg_id, key)
+            return True
         except Exception as e:
             self._log("reaction %s on a request failed: %s" % (key, type(e).__name__))
+            return False
+
+    def _note_own_reaction(self, msg_id, key):
+        if self.reaction_triggers is not None:
+            self.reaction_triggers.note_own(msg_id, key)
+
+    def _start_guest_progress(self, mid, account, generation):
+        """Called under _session_lock after the hub accepts a new request, before a fast reply can send."""
+        if len(self._guest_pending) >= GUEST_PROGRESS_LIMIT:
+            held = next((k for k, (_, _, t) in self._guest_pending.items() if t is None), None)
+            if held is None:
+                return  # Keep every live timer so its working reaction can be removed.
+            del self._guest_pending[held]
+        timer = threading.Timer(GUEST_PROGRESS_SECONDS, self._end_guest_progress,
+                                args=(mid,), kwargs={"expiry_generation": generation})
+        timer.daemon = True
+        timer.start()
+        self._guest_pending[mid] = (account, generation, timer)
+        self._mark_guest_progress(mid, REACT_ON_IT)
+
+    def _mark_guest_progress(self, mid, key):
+        # A takeover probe may observe the reaction while the gateway call is still in flight.
+        self._guest_markers[mid] = key
+        if len(self._guest_markers) > GUEST_PROGRESS_LIMIT:
+            completed = next((k for k, v in self._guest_markers.items() if v == REACT_DONE), mid)
+            del self._guest_markers[completed]
+        if not self._react(mid, key):
+            self._guest_markers.pop(mid, None)
+
+    def _end_guest_progress(self, mid, done=False, *, expiry_generation=None):
+        if not self.guest_dm_progress:
+            return
+        with self._session_lock:
+            state = self._guest_pending.get(mid)
+            if state is None or (expiry_generation is not None and state[1] != expiry_generation):
+                return
+            del self._guest_pending[mid]
+            account, generation, timer = state
+            if timer is not None:
+                timer.cancel()
+            if self._closed or not self._generation_active(generation, account):
+                return
+            if timer is not None and self._guest_markers.get(mid) == REACT_ON_IT:
+                self._react(mid, REACT_ON_IT, remove=True)
+                self._guest_markers.pop(mid, None)
+            if done:
+                self._mark_guest_progress(mid, REACT_DONE)
+            else:
+                # A subsequent owner approval or a successful retry can still complete the request.
+                self._guest_pending[mid] = (account, generation, None)
+
+    def _clear_guest_progress(self):
+        with self._session_lock:
+            for _, _, timer in self._guest_pending.values():
+                if timer is not None:
+                    timer.cancel()
+            self._guest_pending.clear()
+            self._guest_markers.clear()
 
     def _react_done(self, msg_id):
         with self._lock:
@@ -2735,15 +3238,28 @@ class Connector:
         self._react(msg_id, REACT_DONE)
 
     def _channel_out(self, key, chat, text, root, mentions=None, reply_in_thread=True, *, account, parent=None,
-                     render=None):
+                     render=None, external=None, top_level=False, verify_top_level=None):
         """Keep the claim while sending and cache the confirmed message id by ref."""
         owner = secrets.token_hex(16)
         claimed, result = self.store.claim_send(key, account=account, owner=owner)
+        external_result = None
+        if not claimed and result == "":
+            claimed, external_result = self._resume_delivery(key, account, owner)
+        elif claimed and external is not None:
+            # Waits for the external sender outside the session lock, so a slow report never blocks other
+            # handovers, message reads or sign-in handling. The account checks below run after the wait.
+            external_result = external()
+        if external_result:
+            # Confirmed out: record it whatever happened to the sign-in meanwhile.
+            self.store.finish_send(key, external_result, owner=owner)
+            result, claimed = external_result, False
         if not claimed:
             if result is None:
                 raise RpcError("无法核对原发送账号，请重新发起请求。", CANNOT_SEND)
             if result == SUPPRESSED_SEND_RESULT:
                 return {"suppressed": True}
+            if result == EXTERNAL_SEND_RESULT:
+                return {"external": True}
             if result:
                 return {"message_id": result}
             raise RpcError(_UNKNOWN_SEND)
@@ -2779,6 +3295,15 @@ class Connector:
             self._sending.update(pending)
             try:
                 if "post" in result or "image_path" in result:
+                    if top_level and verify_top_level is not None:
+                        try:
+                            verify_top_level()
+                        except RpcError as error:
+                            # No backend send has happened yet. Only a definite pre-send refusal is safe to release;
+                            # timeout/unknown outcomes from _send_rendered below keep the claim occupied.
+                            if error.code == CANNOT_SEND:
+                                self.store.release_send(key, owner=owner)
+                            raise
                     ident = self._send_rendered(result, chat, root, reply_in_thread)
                     if ident:
                         self.store.finish_send(key, ident, owner=owner)
@@ -2802,7 +3327,8 @@ class Connector:
                         pending.add((chat, text.rstrip()))
                         self._sending.update(pending)
                 return self._send_channel_claim(key, owner, chat, text, root, mentions, reply_in_thread, parent,
-                                                generation, plain=result.get("plain") is True)
+                                                generation, plain=result.get("plain") is True,
+                                                top_level=top_level, verify_top_level=verify_top_level)
             finally:
                 self._sending.difference_update(pending)
 
@@ -2848,18 +3374,27 @@ class Connector:
         except Exception as error:
             self._log("receipt failed: %s" % type(error).__name__)
 
-    def _send_channel_claim(self, key, owner, chat, text, root, mentions, reply_in_thread, parent, generation, plain=False):
+    def _send_channel_claim(self, key, owner, chat, text, root, mentions, reply_in_thread, parent, generation, plain=False,
+                            top_level=False, verify_top_level=None):
         try:
             mentions = mentions() if mentions and not plain else []
             if not self._signed_in or self._account_gen != generation:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+            if top_level and verify_top_level is not None:
+                verify_top_level()
         except Exception as error:
             self.store.release_send(key, owner=owner)
             if isinstance(error, RpcError):
                 raise
             raise RpcError("消息准备失败，没有发出。", CANNOT_SEND) from error
         try:
-            if parent is not None:
+            if top_level:
+                # Exactly one unanchored ordinary message on the existing automatic final-reply path.
+                if plain:
+                    msg_id = self.backend.send(chat, text, None, reply_in_thread=False, plain=True)
+                else:
+                    msg_id = self.backend.send(chat, text, None, mentions=mentions, reply_in_thread=False)
+            elif parent is not None:
                 msg_id = self.backend.send(chat, text, root, plain_reply_to=parent)
             elif plain:
                 msg_id = self.backend.send(chat, text, root, reply_in_thread=reply_in_thread, plain=True)
@@ -2900,10 +3435,11 @@ class Connector:
         except Exception as e:
             self._log("finding the chat with yourself failed: %s" % type(e).__name__)
             chat = None
-        if not chat:
+        # The backend proved this very id; one it would take a conversion to read is not that id.
+        if not isinstance(chat, str) or not chat.strip():
             raise RpcError("找不到你和自己的私聊", CANNOT_SEND)
-        self._own_chats[me] = str(chat)
-        return str(chat)
+        self._own_chats[me] = chat
+        return chat
 
     def channel_typing(self, _):
         return {}
@@ -3138,6 +3674,12 @@ class Connector:
     # status
 
     def status(self, _):
+        out = self._connection_status()
+        if self.inbox_chat_hints:
+            out["guide"] = out.get("guide", []) + self.inbox_chat_hints
+        return out
+
+    def _connection_status(self):
         with self._lock:
             if self._boot_error:
                 return {"state": "error", "error": "运行环境没装好：" + self._boot_error[:200],
@@ -3412,7 +3954,11 @@ class Connector:
         except (TypeError, ValueError):
             last_position = 0
         try:
-            unread = max(0, int(local.get("unread") or 0))
+            remote_unread = remote.get("unread")
+            if "unread" in remote and remote_unread is not None and not isinstance(remote_unread, bool):
+                unread = max(0, int(remote_unread))
+            else:
+                unread = max(0, int(local.get("unread") or 0))
         except (TypeError, ValueError):
             unread = 0
         members = remote.get("members")
@@ -3493,7 +4039,9 @@ class Connector:
                 if (existing and existing["type"] == m.get("type") == "CARD" and '{"' in existing["text"]
                         and m.get("text", "").startswith("[卡片] ") and '{"' not in m["text"]):
                     self.store.repair_card(m, existing["text"])
-                if not existing:
+                if existing:
+                    self.store.note_said_kind(m)
+                else:
                     mine = bool(self._account_id) and m.get("sender") == self._account_id
                     # Never fan out to one network lookup per sender on a history page.
                     name = "我" if mine else self.store.name(m.get("sender") or "") or UNKNOWN_SENDER
@@ -3571,7 +4119,9 @@ class Connector:
         if (existing and existing["type"] == m.get("type") == "CARD" and '{"' in existing["text"]
                 and m.get("text", "").startswith("[卡片] ") and '{"' not in m["text"]):
             self.store.repair_card(m, existing["text"])
-        if not existing:
+        if existing:
+            self.store.note_said_kind(m)
+        else:
             mine = bool(self._account_id) and m.get("sender") == self._account_id
             name = "我" if mine else self.store.name(m.get("sender") or "") or UNKNOWN_SENDER
             self.store.add_message(m, "" if m.get("type") == "SYSTEM" else name, mine, history_only=True)
@@ -3617,6 +4167,13 @@ class Connector:
         if pos <= 0:
             raise RpcError("找不到该消息的位置，请确认 chat 和 message_id / position。")
 
+        rows = self._messages_around(chat, pos, before, after)
+        reactions = self._owner_reactions_for_messages(rows) if rows else {}
+        return self._format_context_lines(rows, msg_id, anchor_pos=pos, owner_reactions=reactions)
+
+    def _messages_around(self, chat, pos, before, after, kind=""):
+        """The main-stream messages around a position, oldest first, fetching the ones not stored yet. With kind, a
+        fetched one that says its chat is of another kind raises ChatKindConflict and none is kept."""
         lo = max(1, pos - before)
         hi = pos + after
         rows = self.store.messages_range(chat, lo, hi)
@@ -3625,14 +4182,16 @@ class Connector:
         if missing and self._signed_in:
             with self._history_lock:
                 try:
-                    for m in self.backend.history(chat, missing):
-                        if m.get("chat") == chat and m.get("id"):
-                            self._store_history_message(m)
+                    found = [m for m in self.backend.history(chat, missing) if m.get("chat") == chat and m.get("id")]
+                    refuse_other_kind(found, kind)
+                    for m in found:
+                        self._store_history_message(m)
+                except ChatKindConflict:
+                    raise
                 except Exception as e:
                     self._log("fetching context window failed: %s" % type(e).__name__)
             rows = self.store.messages_range(chat, lo, hi)
-        reactions = self._owner_reactions_for_messages(rows) if rows else {}
-        return self._format_context_lines(rows, msg_id, anchor_pos=pos, owner_reactions=reactions)
+        return rows
 
     @staticmethod
     def _format_context_lines(rows, target_id="", anchor_pos=0, owner_reactions=None):
@@ -4443,6 +5002,8 @@ class Connector:
                 done = self._claim(key)
                 if done:
                     return {"text": done}
+                if active:
+                    self._note_own_reaction(mid, kind)
                 (self.backend.react if active else self.backend.unreact)(mid, kind)
                 # HTTP success alone does not confirm the gateway applied the change.
                 current = self.backend.owner_reactions([mid]).get(mid)
@@ -4690,6 +5251,11 @@ class Connector:
                     if not thing.get("done") and thing.get("tier") != "noise" and thing.get("kind") in REACTION_KINDS:
                         asking.append((thing, _unanswered(recent)[:REACTION_CANDIDATES]))
         self._attach_reactions(asking, now)
+        if self.reaction_triggers is not None:
+            try:
+                self.reaction_triggers.poll(now, self._account_gen)
+            except Exception as error:
+                self._log("looking for your reactions failed: %s" % type(error).__name__)
         return {"things": things}
 
     def _read_owner_reactions(self, msgs, now, *, drop_stale=False):
@@ -4726,11 +5292,7 @@ class Connector:
             stale = stale[:REACTION_LOOKUP_MOST]
             with self._lock:
                 gen = self._account_gen
-                failure = self._reaction_failure
-                if failure and failure["generation"] != gen:
-                    self._reaction_failure = None
-                    failure = None
-            if failure and now < failure["next_at"]:
+            if self._reaction_blocked(gen, now):
                 if drop_stale:
                     for i in stale:
                         known.pop(i, None)
@@ -4741,56 +5303,9 @@ class Connector:
                         types = owner_reaction_keys(read.get(i))
                         self.store.set_owner_reactions(i, types, now)
                         known[i] = (types, now)
-                    suppressed = None
-                    with self._lock:
-                        if self._account_gen == gen:
-                            if failure and failure["suppressed"]:
-                                suppressed = (failure["status"] or "unknown", failure["category"], failure["suppressed"])
-                            self._reaction_failure = None
-                    if suppressed:
-                        self._log("reading your reactions recovered: status=%s category=%s suppressed=%d" % suppressed)
+                    self._reaction_recovered(gen)
                 except Exception as e:
-                    status, category = _reaction_error_kind(e, getattr(self.backend, "Expired", None))
-                    status_label = status or "unknown"
-                    prev_summary = None
-                    log_line = None
-                    with self._lock:
-                        if self._account_gen == gen:
-                            current = self._reaction_failure
-                            if current and current["generation"] != gen:
-                                current = None
-                            same = (current and current["status"] == status and current["category"] == category)
-                            if not same:
-                                if current and current["suppressed"]:
-                                    prev_summary = (current["status"] or "unknown", current["category"], current["suppressed"])
-                                current = {"generation": gen, "status": status, "category": category,
-                                           "failures": 0, "next_at": now, "last_log_at": None, "suppressed": 0}
-                            current["failures"] += 1
-                            if category == "recoverable":
-                                delay = REACTION_RETRY_BACKOFF[min(current["failures"] - 1, len(REACTION_RETRY_BACKOFF) - 1)]
-                            elif category == "unknown":
-                                # Allow one immediate retry for an unclassified exception to preserve existing behavior,
-                                # then back off like a recoverable failure if it keeps repeating.
-                                delay = 0 if current["failures"] == 1 else REACTION_RETRY_BACKOFF[
-                                    min(current["failures"] - 2, len(REACTION_RETRY_BACKOFF) - 1)
-                                ]
-                            else:
-                                delay = REACTION_NON_RECOVERABLE_COOLDOWN
-                            current["next_at"] = now + delay
-                            if current["last_log_at"] is not None and now - current["last_log_at"] < REACTION_ERROR_LOG_WINDOW:
-                                current["suppressed"] += 1
-                            else:
-                                retry_part = " retry_in=%ds" % delay if delay else ""
-                                suffix = " suppressed=%d" % current["suppressed"] if current["suppressed"] else ""
-                                log_line = "reading your reactions failed: status=%s category=%s error=%s%s%s" % (
-                                    status_label, category, type(e).__name__, retry_part, suffix)
-                                current["suppressed"] = 0
-                                current["last_log_at"] = now
-                            self._reaction_failure = current
-                    if prev_summary:
-                        self._log("reading your reactions failed: status=%s category=%s suppressed=%d" % prev_summary)
-                    if log_line:
-                        self._log(log_line)
+                    self._reaction_failed(e, gen, now)
                     if drop_stale:
                         for i in stale:
                             known.pop(i, None)
@@ -4798,6 +5313,69 @@ class Connector:
             for i in stale:
                 known.pop(i, None)
         return known
+
+    def _reaction_blocked(self, gen, now):
+        """Whether reaction lookups are cooling down after a failure of this session."""
+        with self._lock:
+            failure = self._reaction_failure
+            if failure and failure["generation"] != gen:
+                self._reaction_failure = failure = None
+            return bool(failure) and now < failure["next_at"]
+
+    def _reaction_recovered(self, gen):
+        suppressed = None
+        with self._lock:
+            if self._account_gen == gen:
+                failure = self._reaction_failure
+                if failure and failure["suppressed"]:
+                    suppressed = (failure["status"] or "unknown", failure["category"], failure["suppressed"])
+                self._reaction_failure = None
+        if suppressed:
+            self._log("reading your reactions recovered: status=%s category=%s suppressed=%d" % suppressed)
+
+    def _reaction_failed(self, e, gen, now):
+        """Classifies one failed reaction lookup and sets how long every reaction lookup waits after it."""
+        status, category = _reaction_error_kind(e, getattr(self.backend, "Expired", None))
+        status_label = status or "unknown"
+        prev_summary = None
+        log_line = None
+        with self._lock:
+            if self._account_gen == gen:
+                current = self._reaction_failure
+                if current and current["generation"] != gen:
+                    current = None
+                same = (current and current["status"] == status and current["category"] == category)
+                if not same:
+                    if current and current["suppressed"]:
+                        prev_summary = (current["status"] or "unknown", current["category"], current["suppressed"])
+                    current = {"generation": gen, "status": status, "category": category,
+                               "failures": 0, "next_at": now, "last_log_at": None, "suppressed": 0}
+                current["failures"] += 1
+                if category == "recoverable":
+                    delay = REACTION_RETRY_BACKOFF[min(current["failures"] - 1, len(REACTION_RETRY_BACKOFF) - 1)]
+                elif category == "unknown":
+                    # Allow one immediate retry for an unclassified exception to preserve existing behavior,
+                    # then back off like a recoverable failure if it keeps repeating.
+                    delay = 0 if current["failures"] == 1 else REACTION_RETRY_BACKOFF[
+                        min(current["failures"] - 2, len(REACTION_RETRY_BACKOFF) - 1)
+                    ]
+                else:
+                    delay = REACTION_NON_RECOVERABLE_COOLDOWN
+                current["next_at"] = now + delay
+                if current["last_log_at"] is not None and now - current["last_log_at"] < REACTION_ERROR_LOG_WINDOW:
+                    current["suppressed"] += 1
+                else:
+                    retry_part = " retry_in=%ds" % delay if delay else ""
+                    suffix = " suppressed=%d" % current["suppressed"] if current["suppressed"] else ""
+                    log_line = "reading your reactions failed: status=%s category=%s error=%s%s%s" % (
+                        status_label, category, type(e).__name__, retry_part, suffix)
+                    current["suppressed"] = 0
+                    current["last_log_at"] = now
+                self._reaction_failure = current
+        if prev_summary:
+            self._log("reading your reactions failed: status=%s category=%s suppressed=%d" % prev_summary)
+        if log_line:
+            self._log(log_line)
 
     def _owner_reactions_for_messages(self, rows):
         """Return {message_id: [reaction_keys]} for the signed-in user's own reactions on rows."""
@@ -5727,6 +6305,7 @@ class Connector:
                 self._history_chats_synced_at = 0.0
                 self._account_gen += 1
                 self._reaction_failure = None
+            self._clear_guest_progress()
             if self.guest_pace is not None:
                 self.guest_pace.forget()
         return {}
@@ -5844,6 +6423,31 @@ def normalize_exclude_chats(value):
     return frozenset(out)
 
 
+_INBOX_CHAT_ISSUES = (
+    ("疑似会话名称", re.compile(r"[\u3400-\u9fff]|[A-Za-z] +[A-Za-z]|^[@#]")),
+    ("空白项或空白字符", re.compile(r"^$|\s")),
+    ("通配符", re.compile(r"[*?＊？]")),
+    ("分隔符", re.compile(r"[,;|，；、｜\t\r\n]")),
+)
+
+
+def inbox_chat_hints(config, triage_chats, exclude_chats):
+    """Check raw entries for common mistakes, but only report overlap between effective IDs."""
+    hints = []
+    for field in ("inbox_triage_chats", "inbox_exclude_chats"):
+        entries = config.get(field)
+        if not isinstance(entries, (list, tuple)):
+            continue
+        issues = [label for label, pattern in _INBOX_CHAT_ISSUES
+                  if any(isinstance(entry, str) and pattern.search(entry) for entry in entries)]
+        if issues:
+            hints.append("%s 里有%s。请用 larkx_chats 查询精确的会话 ID，每项只填一个。" % (field, "、".join(issues)))
+    if not triage_chats.isdisjoint(exclude_chats):
+        hints.append("inbox_triage_chats 和 inbox_exclude_chats 里有相同的会话 ID，排除优先。"
+                     "请用 larkx_chats 核对精确的会话 ID，只在一处保留。")
+    return hints
+
+
 def normalize_auto_react_emoji(value):
     """Feishu emoji key for opt-in auto acknowledgement reactions (defaults to OK)."""
     s = str(value or "").strip()
@@ -5924,13 +6528,57 @@ def _post_echo_texts(post):
     return out
 
 
+_MD_LINK_RE = re.compile(r"!?\[([^\]\n]*)\]\((?:[^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_MD_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+")
+_MD_QUOTE_RE = re.compile(r"^\s{0,3}>\s?")
+_MD_BULLET_RE = re.compile(r"^\s*[-*+]\s+")
+_MD_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+_MD_BOLD_UNDER_RE = re.compile(r"__([^_]+)__")
+_MD_ITALIC_RE = re.compile(r"(?<!\w)\*([^*]+)\*(?!\w)")
+_MD_STRIKE_RE = re.compile(r"~~([^~]+)~~")
+_MD_CODE_FENCE_RE = re.compile(r"```[^\n]*\n?(.*?)```", re.S)
+_MD_CODE_RE = re.compile(r"`([^`]*)`")
+_MD_AUTOLINK_RE = re.compile(r"<(https?://[^\s>]+)>")
+_MD_ESCAPE_RE = re.compile(r"\\([%s])" % re.escape(string.punctuation))
+_WS_RE = re.compile(r"\s+")
+
+
+def _canonical_echo_text(value):
+    """Conservative form of a body for echo matching: keeps every word, number and punctuation mark,
+    only dropping whitespace, escapes and Markdown syntax that a rich-text round trip adds or removes."""
+    text = unicodedata.normalize("NFC", value).replace("\r\n", "\n").replace("\r", "\n")
+    text = _MD_ESCAPE_RE.sub(r"\1", text)
+    text = _MD_CODE_FENCE_RE.sub(lambda m: m.group(1), text)
+    text = _MD_CODE_RE.sub(lambda m: m.group(1), text)
+    text = _MD_LINK_RE.sub(lambda m: m.group(1), text)
+    text = _MD_AUTOLINK_RE.sub(lambda m: m.group(1), text)
+    lines = []
+    for line in text.split("\n"):
+        line = _MD_HEADING_RE.sub("", line)
+        line = _MD_QUOTE_RE.sub("", line)
+        line = _MD_BULLET_RE.sub("", line)
+        line = _MD_BOLD_RE.sub(lambda m: m.group(1), line)
+        line = _MD_BOLD_UNDER_RE.sub(lambda m: m.group(1), line)
+        line = _MD_ITALIC_RE.sub(lambda m: m.group(1), line)
+        line = _MD_STRIKE_RE.sub(lambda m: m.group(1), line)
+        lines.append(line)
+    return _WS_RE.sub("", "".join(lines))
+
+
+def echo_fingerprints(text, markdown="", msg_type=""):
+    """Canonical forms of a sent text, or of a read-back's text and Markdown without a rich-text title line."""
+    forms = {_canonical_echo_text(_command_texts_for(msg_type, value)[-1]) for value in (text, markdown)}
+    return forms - {""}
+
+
 def _command_texts_for(msg_type, text):
     """Where a command may start in text: itself, and for rich text also the body under its title line."""
     text = text or ""
     out = [text]
     if msg_type == "POST":
         first, newline, body = text.lstrip().partition("\n")
-        if newline and (first == "[富文本]" or first.startswith("[富文本] ")):
+        # The decoder's Markdown form has the same line with its punctuation escaped.
+        if newline and re.match(r"(\[富文本\]|\\\[富文本\\\])( |$)", first):
             out.append(body)
     return out
 

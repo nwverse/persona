@@ -9,11 +9,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdaemon"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -60,7 +63,7 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 	if err := c.Send(map[string]any{"jsonrpc": "2.0", "method": "initialized"}); err != nil {
 		return err
 	}
-	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managedLauncher, managedEnv, c.Call)
+	startModel, err := nodeassistant.ResolveCodexStartModel(ctx, c.Process().StartedWith().Agent, c.Process().StartedWith().Launcher, execution.Model, resume, firstNonEmpty(initialHome, n.codexHome()), c.Process().Command(), validateCodexConfigModel, n.managed.Launcher, managedEnv, c.Call)
 	if err != nil {
 		return err
 	}
@@ -92,6 +95,9 @@ func (n *Node) openAssistantCodex(ctx context.Context, c *nodeassistant.CodexCon
 		var config map[string]any
 		if c.Process().StartedWith().Visitor {
 			config = n.codexAssistantConfig(firstNonEmpty(string(link.VisitorID), id, link.Key), codexThreadOptions{})
+			// Allow only the reviewed reply through the runtime approval gate. The
+			// manager still owns the tool catalog and checks the session and request.
+			config["mcp_servers.persona.tools."+assistantwire.LarkxDMReplyTool+".approval_mode"] = "approve"
 			config["shell_environment_policy.inherit"] = "none"
 			config["shell_environment_policy.ignore_default_excludes"] = false
 			config["project_doc_max_bytes"] = 0
@@ -355,15 +361,14 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 	}
 	if turn != "" {
 		// Older Assistant sends omit the choice and merge into the live turn.
-		if explicitQueue(ctx) || waiting || c.Process().CompactionInProgress() || n.steerBlocked(sessionID) {
-			clientID, _ := ctx.Value(sendTraceKey{}).(string)
-			if err := c.QueueInput(ctx, thread, clientID, input); err != nil {
+		if sessionassistant.QueuesExplicitly(ctx) || waiting || c.Process().CompactionInProgress() || n.steerBlocked(sessionID) {
+			if err := c.QueueInput(ctx, thread, sessionexec.SendTrace(ctx), input); err != nil {
 				return err
 			}
 			// Optimistic projection until the thread/queue/changed refresh lands: the list must
 			// show the queued message immediately (#40262). Keep the full wire text (context
 			// included) so Send-now planning matches; projection strips the context block.
-			n.appendCodexQueueText(thread, nodeassistant.CodexInputTextRaw(inputRaw))
+			n.appendCodexQueueText(sessionID, nodeassistant.CodexInputTextRaw(inputRaw))
 			n.refreshAssistantCodexQueue(c, thread)
 			return nil
 		}
@@ -374,8 +379,8 @@ func (n *Node) deliverCodex(ctx context.Context, c *nodeassistant.CodexConn, liv
 			}
 			return nil
 		}
-		if !codexNoActiveTurn(err) {
-			return codexSendError(err)
+		if !codexdaemon.TurnEnded(err) {
+			return codexdaemon.SendError(err)
 		}
 	}
 	_, effort := n.modesOf(sessionID)

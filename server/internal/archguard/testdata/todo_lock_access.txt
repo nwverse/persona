@@ -89,7 +89,6 @@
 (*Service).followLinkedDeliveryPRs: mu
 (*Service).followStagePRs: mu
 (*Service).followUpsHeld: mu
-(*Service).forwardInboxToTodos: mu
 (*Service).groupCountLocked: mu
 (*Service).handOverTask: mu
 (*Service).hasRequestGate: mu
@@ -144,9 +143,6 @@
 (*Service).populatePlanPrerequisites: mu
 (*Service).projectionPipelines: mu
 (*Service).pruneAllStoppedDedup: mu
-(*Service).prunePRMergeWakes: mu
-(*Service).pruneParentCloseoutWakes: mu
-(*Service).pruneTodoReadyWakes: mu
 (*Service).pruneTurns: mu
 (*Service).publishRuntimeStage: mu
 (*Service).publishSourceTodo: mu
@@ -244,14 +240,12 @@
 (*Service).todoOfThread: mu
 (*Service).todoReadyRound: mu
 (*Service).todoRoutes: mu
-(*Service).todoRunsOn: mu
 (*Service).todoScopedWith: mu
 (*Service).todoSupersededFor: mu
 (*Service).todoTakeRefused: mu
 (*Service).todoViewRoutes: mu
 (*Service).ViewWake: mu
 (*Service).todosLoaded: mu
-(*Service).todosOnRuns: mu
 (*Service).todosSaid: mu
 (*Service).touchCriterionObservationMemory: mu
 (*Service).treeTodos: mu
@@ -279,6 +273,7 @@
 (*entrySourcesHost).CardTodoScope: mu
 (*supervisionPolicyHost).SideEligible: mu
 (*todoBook).activeTodoForSession: mu
+(*todoBook).closedWakeIDs: mu
 (*todoBook).memoryReclaimTasks: mu
 (*todoBook).noteResumeCheck: mu
 (*todoBook).observeResumedSessions: mu
@@ -288,6 +283,7 @@
 (*todoBook).takeResumeTerminal: mu
 (*todoBook).unlockMutated: mu
 (*todoBook).warm: mu
+(*todoBook).withActiveRunsRead: mu
 (*todoBook).workspaceHierarchyRows: mu
 (directionHandoffHost).TransferSupervision: mu
 (managedWorkspaceHost).OwnedWorktreeBlocked: mu

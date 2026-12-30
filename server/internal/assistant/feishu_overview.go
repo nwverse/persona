@@ -118,14 +118,14 @@ func (s *Service) overviewTodos(ctx context.Context, l i18n.Lang, web string, ad
 		}
 		md := "**" + botcard.EscapeMarkdown(clip(oneLine(t.Title), 40)) + "**"
 		if t.StageKind != "general" { // general work has no strip, as on the other cards and in the apps (#11590)
-			md += "\n" + taskview.StageBar(l, t.displayStage(currentDelivery(t)), false) // open work: never done
+			md += "\n" + taskview.StageBar(l, t.DisplayStage(currentDelivery(t)), false) // open work: never done
 		}
 		add(md, bs)
 	}
 }
 
 func (s *Service) sessionAssistantLocal(machine, session string) bool {
-	m, ok := s.fleetMachine(machine)
+	m, ok := s.fleetMachineByID(machine, false)
 	sess, found := s.nodeSession(machine, session)
 	return ok && found && fleetIsAssistant(m, sess)
 }

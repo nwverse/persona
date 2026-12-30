@@ -31,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/uistream"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/sourcesubs"
+	"github.com/nwverse/persona/server/internal/extmgr/spacetools"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -73,7 +74,7 @@ func (h *Manager) Run(ctx context.Context) error {
 	h.starting.Store(true)
 	defer h.starting.Store(false)
 	h.refreshLocalDRQuarantine(ctx)
-	h.roleMemberApplied.Store(h.isMember())
+	h.roleMemberApplied.Store(h.memberNow())
 	h.startMail()
 	h.initAgents()
 	h.startConnectorGate(ctx) // the connectors' registry, with the gate's rules: connector_gate and the user's own
@@ -549,12 +550,16 @@ func (h *Manager) Hello(res json.RawMessage) {
 	if !hl.Assistant.DRQuarantine && (wasDR || h.drLocalQuarantined.Load()) {
 		h.refreshLocalDRQuarantine(context.Background())
 	}
-	nowMember := h.isMember()
-	if h.roleMemberApplied.Swap(nowMember) != nowMember && h.startedNow() && h.extensions != nil {
-		go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+	if member := h.memberNow(); h.followRole(member) {
+		if h.startedNow() && h.extensions != nil {
+			go h.runLoop(h.extensions.runtimeContext(nil), h.extensions.roleChanged) // a member's center runs what runs once (mesh_group.go)
+		}
 		go func() {
 			defer h.containPanic()
-			h.restartBot() // the center's Feishu bot answers for the group
+			if member || h.store == nil { // the center's Feishu bot answers for the group; a new host connects with what it reads
+				h.restartBot()
+			}
+			_ = h.loadBotSettings(context.Background())
 			h.sendReport()
 		}()
 	}
@@ -1057,6 +1062,12 @@ func (h *Manager) AgentTools(ctx context.Context, assistant bool) (agents, assis
 			// The assistant owns this tool's prompt definition; the offer only routes execution and approval.
 			continue
 		}
+		if gate := h.toolGate(); gate.Protected(t.ext, string(t.item.ID)) {
+			scope := spacetools.FromContext(ctx, assistant)
+			if _, ok := gate.Dispatch(ctx, scope, t.ext, string(t.item.ID), assistant, scope.Session()); !ok {
+				continue
+			}
+		}
 		def := h.toolDef(ctx, t)
 		if t.agents {
 			extAgentTools = append(extAgentTools, def)
@@ -1137,7 +1148,8 @@ func (h *Manager) CallTool(ctx context.Context, machine, session, name string, a
 	// contribution flipping unoffered→offered after the assistant's discovery check cannot execute an extension tool
 	// from a health/domain space or a guest (the authorization is part of this atomic dispatch decision).
 	if t, ok := h.offered(ctx, name, assistant); ok {
-		if !h.mcpToolCallAllowed(ctx, assistant, t) {
+		t.run, ok = h.toolGate().Dispatch(ctx, spacetools.FromContext(ctx, assistant), t.ext, name, assistant, session)
+		if !ok {
 			return proto.TextResult(name+" is not offered in this conversation", true), true
 		}
 		by := asker{machine, session}

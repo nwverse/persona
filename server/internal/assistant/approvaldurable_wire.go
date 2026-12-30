@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -411,7 +412,7 @@ func resolvePortFor(s *Service) resolvePort { return resolvePort{Base: s, s: s} 
 
 func (p resolvePort) Cards() *cardbook.Book { return &p.s.fleet.cards }
 
-func (p resolvePort) SessionList() cardbook.Sessions { return cardSessions{p.s} }
+func (p resolvePort) SessionList() cardbook.Sessions { return &p.s.fleet.list }
 
 func (p resolvePort) Windows() cardbook.Windows { return p.s.approvalWindows() }
 
@@ -675,12 +676,12 @@ func (f compositeFacts) SameMachine(a, b string) bool {
 
 func (f compositeFacts) CompositeTask(todoID, machine, session string) (found, cancelled, reviewCancelledTask, bound, active bool) {
 	cur, ok := f.s.todoNow(todoID)
-	if !ok || cur.Cancelled() || cur.Supervision.state(cur) == reviewCancelled {
+	if !ok || cur.Cancelled() || cur.Supervision.StateOf(cur) == todobook.ReviewCancelled {
 		return false, false, false, false, false
 	}
 	for _, ag := range cur.Agents {
 		if ag.SessionID == session && (ag.MachineID == machine || f.sameMachine.SameMachine(machine, ag.MachineID)) {
-			return true, false, false, true, ag.active()
+			return true, false, false, true, ag.Active()
 		}
 	}
 	return true, false, false, false, true
@@ -748,11 +749,7 @@ func (s *Service) preparedCardHasLiveOrigin(ctx context.Context, machine, sessio
 		return false
 	}
 	if err := s.conversationAvailable(ctx, machine, session); err == nil {
-		var listed bool
-		s.fleet.mu.Lock()
-		_, listed = s.fleet.prev[machine][session]
-		s.fleet.mu.Unlock()
-		if !listed {
+		if !s.fleet.list.Previous(machine).Listed(session) {
 			if _, ok := s.session(ctx, machine, session); !ok {
 				return false
 			}
@@ -1190,7 +1187,7 @@ func (s *Service) retireInlineApprovalResult(ctx context.Context, to, id string,
 	if a.ID != "" {
 		s.approvals.RetireResult(journalPort(s), ctx, a)
 	}
-	relay.Drop(ctx, &s.relays.mu, relayQueues{s}, to, func(m relayMsg) bool {
+	relay.Drop(ctx, &s.relays.mu, relayQueues{s}, &s.relays.tries, to, func(m relayMsg) bool {
 		return approvaldurable.IsConsumedInline(approvalResultFrom, id, m.From, m.Continuation, m.ContinuationDigest, m.At, matchesContinuation)
 	})
 }

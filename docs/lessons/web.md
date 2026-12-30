@@ -1,5 +1,17 @@
 # Lessons: web UI and interactions
 
+## Hold sidebar scroll across transit routes and async redirects (#50068)
+
+- Sidebar links to tasks and to-dos navigate through `/todos`, which `TodosSplitGateBody` replaces with `/tasks/...` or
+  `/personal-todos/items/...` on split hubs. Leaving `sidebarActiveKey` on `"todos"` during transit flips the active key
+  `"tasks" -> "todos" -> "tasks"`, flashing the top-nav highlight and re-triggering `useSidebarGlide` to scroll back to the
+  top. Map split transit routes to their destination sidebar key using read-only roster/store state (`useTodosSplitReadOnly`,
+  zero fetches).
+- A fixed 2 s `holdSidebarScroll` expires when `readPersonalItem` takes longer than 2 s before redirecting to Personal
+  To-dos, yet an unbound re-armed hold (or a direct `tasks` open) can also leak onto a later `⌘K` or direct link within
+  the 2 s window. Bind the hold to its `nav-stack` entry on initial open and again on the replaced destination inside
+  `carrySidebarTodoScrollHold`, clearing the hold as soon as any later navigation leaves that entry.
+
 ## A single edit and a replaced layout have different undo lifetimes (#45093)
 
 The second edit advances the protected undo revision. Keep the last displaced Web choices in the owner's row so
@@ -1610,7 +1622,7 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
 - **Do not compare the page's own `seen_at` with the hub's**: "Mark all as seen" writes a local `seen_at` into its copy, which would read as "recorded" and drop the mark before the hub ever had it. Remember the value written and ignore it.
 - **A folded unread dot can belong to a side session**: before debugging the seen outbox, compare the parent's own `state` and `seen_at` with `children.sides_unread`. A roots page can return an idle parent in its Unread filter, and the sidebar can draw its folded dot next to the parent's own completion line. Read the folded children with `parent_session_id` to find the unread key. Viewing the parent records only the parent's key; a side is seen when its own chat is viewed. Since #13496 the parent's row names the unread side and opens it, so the user can tell the two cases apart too; a row whose dot stays with no such line is the bug to chase.
 - **A row that reads rows for itself keeps reading until the hub agrees** (#13496): the sidebar's parent row reads its side rows to name an unread one, and they are what clears its dot at once when that side is seen. Mounting the reader only while the row looks Unread would drop those rows the moment they clear it, and the row would fall back to the hub's older `sides_unread` for a round trip (green again). Keep it on the hub's rollup (or the held rows) instead, and draw nothing while it agrees with the page.
-- **Mark a turn that ends while the chat is shown in the same update that brings it**: a React effect on the session's state runs after the green frame is drawn (and was the only path that re-marked). The store knows which chats are on screen (`viewSession`) and marks them inside `set` while the tab is visible.
+- **Mark a turn that ends while the chat is shown in the same update that brings it**: a React effect on the session's state runs after the green frame is drawn (and was the only path that re-marked). The store knows which chats are on screen (`viewSession`) and marks them inside `set` while the tab is visible and its window has focus (`pageFocused`). Keep data-refresh gates (`pageInFront`, `visibilityState === "visible"`) separate from automatic read receipts so unfocused desktop windows still sync without clearing unread marks, and defer `window` `focus` read catch-up until pointer clicks settle so clicking another sidebar session in an unfocused window does not mark the outgoing session seen.
 
 - A paging fallback must change its data source as well as its component (#6362). `useAgentSessions` exposes only the bounded window on paging hubs, and those hubs suppress full socket snapshots. Pins and groups require a query-free complete `/sessions` read, refreshed by invalidation hints and scoped to the fallback's lifetime. Test a pin beyond the first page without injecting a full socket list. Bulk actions must also accept displayed rows absent from the detail cache: iterating only cached rows silently skips them. Overlay changed local details without replacing newer HTTP rows with unchanged old cache entries.
 - Serializing full-list reads is not throttling (#6362): working agents can continuously invalidate display data, producing back-to-back complete downloads. Enforce a completion-based cooldown with one trailing read at a fixed deadline; preserve immediate reconnects and clear scheduled reads on reset/unmount.
@@ -2769,3 +2781,39 @@ Measure visible conversation content and list rows separately from the sidebar.
   setting off, gives it for good. Only time tells them apart, so the readiness gate accepts it after five steady minutes
   with every other read answering, and starts the wait again when the answer changes.
 - When a bounded retry ends in an alert, clear the alert on every later success, not only on a manual refresh.
+
+## A control that changes files counts as a new one (#50239)
+
+`changed_ratchets.py --ui-only` compares controls by file, handler and the text of the condition around them. Moving the
+sidebar's Bots section to a lazy file to save first-screen bytes was reported as a dozen new controls, though nothing on
+screen had changed. Leave the controls in the registered file and load what they draw on demand instead: the row's
+content (`views/agents/paged-list.ts` `BotRow`), hooks only a lazy list needs, and functions only lazy pages call. More
+lines of an existing kind are data, not controls: `PagedSessionList`'s `expand` draws a bot's questions with the list's
+own row. A dialog's body belongs in `web/src/pages/`.
+
+## A page can leave by itself when its session folds (#50239)
+
+A bot's former Home Chat stayed open for two seconds against a real hub, then the page went to the new Home Chat and the
+draft was out of sight. The mock in the tests had no `folded_under`, so all of them passed. Two rules met: `App.tsx`
+`pageTarget` sends a folded session's address to the row it folds under, and a paged list (`roots=1`) reports a row that
+starts to fold as removed, which also dropped the open chat's details. While two lists disagreed, each of the two chats
+was folded under the other and the redirects looped until React gave up (error 185). When a session may keep its own page,
+test it with the fold fields the hub sends, both orders of the two updates included.
+
+## Two sources for "closed", one of them late (#50239)
+
+A bot's `waiting[].closed` said that a question's chat was closed, and an answer to it went to the bot's Home Chat. After
+one message in that chat Orca had it open again and the next answer stayed there, but the flag did not change back (26 s
+watched on Orca 1.4.327). The chat's own session row changed within about a second. Before a page promises where
+something goes, change the state under it on a real server and see which source follows. Go by the row of the thing
+itself, the one that is sent on every change, and say nothing without it. A copy on a parent's row or on a card is sent
+again only when that changes: later the hub's flag was put right within a second, and a card still kept the chat's old name.
+
+Agreement was not enough. A message sent from the page itself opened the chat at once, while the row went on saying closed
+for a second, longer when its reads were held back: the card promised the Home Chat and the answer stayed. An action of
+the page's own that can change a state takes back what was said about it when it starts, not when the news arrives. To say
+it again, ask the program that owns the state (`GET …/chats` reads Orca), not an index that follows it, and count only what
+was asked after the action ended.
+
+`position: sticky; bottom: 0` stops at the scroll container's padding in Chromium, so rows show below the stuck part. In
+the dialog body give it the padding back as a negative `bottom` (`BotDialog.tsx`).

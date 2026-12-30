@@ -120,9 +120,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			}
 			out := n.receipts.Result(in.HookEventName, hooks.PermissionScope(in), string(in.ToolUseID), hooks.PermissionKey(in))
 			if !req.Resume && in.HookEventName == "PostToolUse" {
-				n.mu.Lock()
-				rows, at := n.sessionProbeList, n.sessionProbeAt
-				n.mu.Unlock()
+				rows, at := n.probeList()
 				if time.Since(at) > sessionProbeInventoryMaxAge {
 					rows = nil
 				}
@@ -131,7 +129,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 					if len(events) > 0 {
 						gp := n.gates()
 						for _, sent := range events {
-							go gp.reportSent(n, sent, nil, false, nil)
+							go gp.ReportSent(gateHost{n}, sent)
 						}
 					}
 					if noRef {
@@ -162,7 +160,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	// An Orca pane is bound only on a machine that enables Orca: elsewhere nothing could drive it, and the hook
 	// reported no pane for it before Orca was a host (a herdr machine behaves as it did).
 	if paneKindOK(n, req.Pane) {
-		n.bindPane(req.Pane, sid)
+		n.bindPaneSeen(req.Pane, sid, time.Now)
 		if in.HookEventName == "SessionStart" {
 			n.noteSessionStart(req.Pane, sid) // rule 2 of a session's owner (ownership.go)
 		}
@@ -173,7 +171,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 	if !req.ReportOnly && in.PermissionMode != "" {
 		n.followClaudeResumeMode(sid, in.PermissionMode, false) // herdr's restore resumes it in this mode (#18250)
 		if in.PermissionMode != proto.ModePlan {
-			n.clearPlanSelfEntered(sid)
+			n.state.clearPlanSelfEntered(sid)
 		}
 	}
 	n.rememberTranscript(in)
@@ -188,7 +186,7 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 			return preToolDecision("deny", reason), nil
 		}
 		if in.ToolName == "EnterPlanMode" {
-			n.enterPlanMode(sid, in.PermissionMode)
+			n.state.enterPlanMode(sid, in.PermissionMode)
 		}
 		if name, ok := compat.PersonaMCPTool(in.ToolName); ok && !n.localToolVisibleThrough(ctx, n.canonicalAssistantSession(sid), name, toolfold.SOTAAuthority(name)) {
 			return preToolDecision("deny", i18n.Err("assistant-tool_visibility.refused").Error()), nil
@@ -317,10 +315,10 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		if n.decided.Grace(ctx, answered) {
 			return nil, nil
 		}
-		decided := &terminalDecided{}
-		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, terminalDecidedKey{}, decided))
+		decided := &hooks.TerminalDecision{}
+		askCtx, endAsk := context.WithCancel(context.WithValue(ctx, hooks.TerminalKey{}, decided))
 		defer endAsk()
-		stopWatch := n.planAfterTerminal(sid, func() {
+		stopWatch := n.watchPlan(sid, planThenWatch, planThenEvery, func() {
 			decided.Store(true) // the card is withdrawn as decided on the computer, not as a hook that went away
 			endAsk()
 		})
@@ -375,16 +373,20 @@ func (n *Node) handleHookWithResult(ctx context.Context, req sockRequest, owns f
 		}
 		var input map[string]any
 		_ = json.Unmarshal(in.ToolInput, &input)
-		n.clearPlanSelfEntered(sid)
+		n.state.clearPlanSelfEntered(sid)
 		n.receipts.Save(ix, res, hooks.PermissionScope(in), hooks.PermissionKey(in))
 		input["answers"] = res.Answers
 		return permissionDecision(map[string]any{"behavior": "allow", "updatedInput": input}), nil
 
 	case in.HookEventName == "PermissionRequest":
 		g := permissionGate{bashGate{n}, req}
-		return permissionOutput(hooks.DecidePermission(ctx, &n.decided, g, g, g, in, ix))
+		return hooks.PermissionOutput(hooks.DecidePermission(ctx, &n.decided, g, g, g, in, ix))
 	}
 	return nil, nil
+}
+
+func permissionDecision(d map[string]any) any {
+	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": d}}
 }
 
 // rememberTranscript keeps the transcript path a hook names for its session.
@@ -430,7 +432,7 @@ func (n *Node) dispatchReadonlyClassifier(ctx context.Context, sid string, fallb
 			return true, valid && larkgate.ProveGateReadOnlyArgs(cfg, i, args, cwd, literal)
 		}
 		if cmd == "lark-cli" {
-			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLIRiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
+			return true, valid && larkgate.ProveLarkCLIReadOnlyArgs(cfg, args, n.larkCLI().RiskIn(ctx, cfg, true), n.isRemoteRuntimeSession(sid), false) == ""
 		}
 		if !valid {
 			return false, false
@@ -492,10 +494,6 @@ func (n *Node) takesReport(in hookInput) bool {
 	}
 	_, ours := n.state.get(sid)
 	return !ours && !n.isAssistantSession(sid)
-}
-
-func permissionDecision(d map[string]any) any {
-	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": d}}
 }
 
 // duplicateQuestionReason goes back to the model when two questions share one text, telling it how to ask again.
@@ -569,9 +567,6 @@ func (n *Node) enterActiveAsk(ctx context.Context, ix proto.Interaction) func() 
 	}
 }
 
-func fileRuleScope(name string, input json.RawMessage) string {
-	return hooks.FileRuleScope(name, input)
-}
 func toolSummary(name string, input json.RawMessage) string { return hooks.ToolSummary(name, input) }
 
 var onePasswordReadTools = nodekit.OnePasswordReadTools

@@ -52,11 +52,16 @@ import type { Interaction, Item, Session } from "../lib/types";
 import type { TaskDetailsResponse, TaskSummary } from "../features/tasks/types";
 import { moduleSwitchedOff, subscribeModuleSwitches } from "./module-switch";
 import { readHubModules, rememberHubModules } from "./module-hub-storage";
+// The manifest is read for its types only: `import type` is erased, so the host pulls none of the module descriptors
+// (and their code) into its runtime graph or the first screen. The ESLint boundary allows this one type-only list
+// import; a value import of the list from core stays refused. The type is what moduleOn's ids are checked against.
+import type { MODULES } from "../modules/index";
 
 import { MODULES_FEATURE } from "./module-flags";
 
-// The hub flag names (the rule above) live in module-flags.ts, so a descriptor can name its flag without the host.
-export { MODULES_FEATURE, moduleFeature } from "./module-flags";
+// The hub flag names and descriptor helper live in module-flags.ts so standalone descriptors can reach them without
+// the host; the host re-exports both for the rest of the app.
+export { MODULES_FEATURE, moduleFeature, defineModule } from "./module-flags";
 
 /** The typed chat slots a module may fill (#13430 `composer_actions`, `chat_accessories`), each drawn by the chat page
  *  where the comment on ChatSlotComponents says. */
@@ -481,9 +486,10 @@ export interface ModuleCode {
 }
 
 /** A module's static descriptor: small, imported at start by the module list, naming what it contributes. */
-export interface ModuleDescriptor {
-  /** Lower-case, hyphenated (#13430 section 2): the directory under src/modules. */
-  id: string;
+export interface ModuleDescriptor<Id extends string = string> {
+  /** Lower-case, hyphenated (#13430 section 2): the directory under src/modules. The generic keeps the literal id
+   *  for the manifest's ModuleId derivation; plain uses default to string. */
+  id: Id;
   /** The hub feature flag that says the hub serves it, `moduleFeature(id)` (`module.<id>`); none for a module that
    *  does not depend on the hub. Off only on a hub that publishes module flags (MODULES_FEATURE) without this one. */
   feature?: string;
@@ -568,6 +574,32 @@ let hubState: () => HubState = () => NO_HUB;
 let managerModules: ManagerModules | undefined;
 let offHubConn: (() => void) | undefined;
 
+// Feature checks for ids with no registered descriptor still read the hub flag (Health after the built-in module's
+// retirement, #41609), so their readers subscribe here instead of the registry key `enabledKey()` keeps.
+const hubStateListeners = new Set<() => void>();
+let lastHubStateKey = "";
+function hubStateKey(s: HubState): string {
+  return [
+    s.conn ?? "",
+    s.loaded ? 1 : 0,
+    s.features.join(","),
+    managerModules?.read(undefined)?.join(",") ?? "",
+  ].join("|");
+}
+function notifyHubState(): void {
+  const key = hubStateKey(hubState());
+  if (key === lastHubStateKey) return;
+  lastHubStateKey = key;
+  hubStateListeners.forEach((l) => l());
+}
+
+/** Notifies when the hub hello/connection or the selected manager's module flags change, including flags for ids the
+ *  registry does not hold. Snapshot readers compare the value they derive themselves. */
+export function subscribeHubState(l: () => void): () => void {
+  hubStateListeners.add(l);
+  return () => { hubStateListeners.delete(l); };
+}
+
 const hasLiveHello = (s: Pick<State, "features"> & Partial<Pick<State, "loaded" | "conn">>) =>
   Boolean(s.features.length || s.loaded || s.conn === "online");
 
@@ -582,10 +614,12 @@ export function connectModuleHub(get: () => HubState, subscribe: (l: () => void)
     const s = get();
     if (s.features !== lastFeatures) rememberHubModules((lastFeatures = s.features));
     if (enabledKey() !== lastEnabled) changed();
+    notifyHubState();
   });
-  const offManager = manager?.subscribe(changed);
+  const offManager = manager?.subscribe(() => { changed(); notifyHubState(); });
   offHubConn = () => { offHello(); offManager?.(); };
   changed();
+  notifyHubState();
 }
 
 const MODULE_ID = /^[a-z][a-z0-9]*(-[a-z0-9]+)*$/;
@@ -749,10 +783,30 @@ export function moduleState(d: ModuleDescriptor, s: HubState = hubState(), manag
   return hubServes(d.feature, s, manager, d.defaultOff === true) ? "on" : "off";
 }
 
-export const moduleOn = (id: string, s?: HubState, manager?: string) => {
+/**
+ * The ids of the modules the Web build's manifest (`src/modules/index.ts`, including `standalone.ts`) registers.
+ * Derived from the descriptors' literal `id` fields rather than a second list: deleting a module from the manifest
+ * removes its id here, so a call still naming it fails type check instead of silently answering "off" for a module
+ * that no longer exists.
+ */
+export type ModuleId = (typeof MODULES)[number]["id"];
+
+/**
+ * Whether the registered module with `id` is on. The id is checked against the build's manifest: code that names a
+ * module the manifest no longer lists does not compile. For an id read from stored or runtime data (layout placement
+ * ids, pool slot owners), use {@link moduleOnRuntimeId}; never cast such a value to {@link ModuleId}.
+ */
+export const moduleOn = (id: ModuleId, s?: HubState, manager?: string): boolean => moduleOnRuntimeId(id, s, manager);
+
+/**
+ * `moduleOn` for ids that come from runtime or stored data rather than a literal in this build (the layout workbench's
+ * `module/<id>/…` placement ids, execution-pools slot owners). An unknown id is off, as before; the manifest-typed
+ * `moduleOn` remains the API for code that can name its module statically.
+ */
+export function moduleOnRuntimeId(id: string, s?: HubState, manager?: string): boolean {
   const d = registry.get(id);
   return d !== undefined && moduleState(d, s, manager) === "on";
-};
+}
 
 /** The enabled modules, for code outside React. */
 export function enabledModules(s?: HubState): ModuleDescriptor[] {

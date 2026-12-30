@@ -10,7 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistant/todo/mergetrain"
@@ -60,7 +62,7 @@ func (h taskWorkspaceHost) RunSessions(ctx context.Context, machine string, want
 func (s *Service) decisionStoryNoticeFor(ctx context.Context, t Todo, a *acceptance.Ask) *workspace.StoryNotice {
 	round := awaitingAccept{todo: t.ID, title: t.Title, machine: a.MachineID, session: a.SessionID,
 		since: a.AskedAt, ask: *a, delivery: currentDelivery(t)}
-	if r := triageLatestReview(t.Supervision); t.Supervision.state(t) == reviewUserCheck && r != nil && r.Verdict == reviewAccepted {
+	if r := triageLatestReview(t.Supervision); t.Supervision.StateOf(t) == todobook.ReviewUserCheck && r != nil && r.Verdict == todobook.ReviewAccepted {
 		round.review = r
 	}
 	return taskWorkspaceOf(s).DecisionStoryNotice(ctx, journeyTodo{t: s.withBrief(t)},
@@ -120,7 +122,7 @@ func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[
 			return nil, err
 		}
 		for id, rows := range bindings {
-			out[id] = repository.ExcludedPRKeys(rows, nil, normalizePRKey)
+			out[id] = repository.ExcludedPRKeys(rows, nil, taskapp.NormalizePRURL)
 		}
 		return out, nil
 	}
@@ -130,7 +132,7 @@ func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[
 			if err != nil {
 				return nil, err
 			}
-			out[id] = repository.ExcludedPRKeys(rows, nil, normalizePRKey)
+			out[id] = repository.ExcludedPRKeys(rows, nil, taskapp.NormalizePRURL)
 		}
 	}
 	return out, nil
@@ -139,14 +141,14 @@ func (h taskWorkspaceHost) PRExclusions(ctx context.Context, ids []string) (map[
 func mergeTrainTaskEntries(todo Todo, excluded map[string]bool) []mergetrain.Entry {
 	var entries []mergetrain.Entry
 	add := func(status stages.TodoPRStatus) {
-		if status.State != "open" || excluded[normalizePRKey(status.URL)] {
+		if status.State != "open" || excluded[taskapp.NormalizePRURL(status.URL)] {
 			return
 		}
 		repo, number, pr, ok := mergetrain.ParsePRURL(status.URL)
 		if !ok {
 			return
 		}
-		queuedAt := todo.mergeTrain[pr].QueuedAt
+		queuedAt := todo.MergeTrain[pr].QueuedAt
 		if queuedAt.IsZero() {
 			queuedAt = status.CheckedAt
 			if queuedAt.IsZero() {
@@ -175,7 +177,7 @@ type journeyTodo struct {
 func (j journeyTodo) ID() string    { return j.t.ID }
 func (j journeyTodo) Title() string { return j.t.Title }
 func (j journeyTodo) DTO() any {
-	j.t.Stage = j.t.displayStage(currentDelivery(j.t))
+	j.t.Stage = j.t.DisplayStage(currentDelivery(j.t))
 	return struct {
 		Todo
 		CategoryKnown bool `json:"category_known"`
@@ -195,7 +197,7 @@ func (h taskWorkspaceHost) TaskNow(ctx context.Context, id string, full bool) (w
 	if !ok || err != nil {
 		return nil, ok, err
 	}
-	todo.Supervision = todo.Supervision.view()
+	todo.Supervision = todo.Supervision.View()
 	projectCriterionReviews(&todo)
 	todo.Delivery = currentDelivery(todo)
 	categoryKnown := h.s.decorateTodoCategory(ctx, &todo)

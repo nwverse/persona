@@ -994,7 +994,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
     // With a subtask badge the inline marks still precede it in the right trailing column.
     const withSubtask = drawRow({ ...chats[2]!, session_id: "dir-subtask", title: "Direction Subtask Chat" }, {
-      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, activeCount: 2, userCheck: 0, items: [] },
+      subtask: { phase: "running", needsYou: 0, running: 2, starting: 0, activeCount: 2, userCheck: 0, deferred: 0, deferredItems: [], items: [] },
     });
     const subtaskBadge = withSubtask.querySelector("[data-subtask-badge]");
     const subtaskDirBadge = withSubtask.querySelector("[data-direction-indicator]");
@@ -1127,6 +1127,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
     expect(localStorage.getItem("persona.conversation-topics-bar")).toBe("true");
     expect(localStorage.getItem("persona.sidebar-usage")).toBe("0");
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
   });
 
   it("reorders, hides, and pins header controls while keeping AssistantSwitcher host-protected", () => {
@@ -1527,6 +1528,7 @@ describe("Sidebar and AssistantSwitcherMenu runtime placement wiring", () => {
 
   it("wires Phase 8-1 conversation sections, direction to-dos/details, row todo tag, and synced row metadata with SidebarRowDisplayMenu compatibility", async () => {
     localStorage.clear();
+    localStorage.setItem("sidebar.agents.always_show", "1");
     resetSidebarRowDisplay();
     placementsState.assistant = {
       machine_id: "m1",

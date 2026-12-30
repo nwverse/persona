@@ -194,7 +194,7 @@ func (s *Service) collectSelfCheckUsageThroughput(
 		if entry == nil {
 			machineName := ""
 			if machineKey != "" && machineKey != "unknown" {
-				if m, ok := s.fleetMachine(machineKey); ok {
+				if m, ok := s.fleetMachineByID(machineKey, false); ok {
 					machineName = strings.TrimSpace(m.Name)
 				}
 			}
@@ -589,7 +589,7 @@ func collectSelfCheckEfficiency(
 	entries := make([]indexedSample, 0, len(s.todos.todos))
 	var repoQueryIDs []string
 	for _, t := range s.todos.todos {
-		if t == nil || t.isConcern() {
+		if t == nil || t.IsConcern() {
 			continue
 		}
 		probe := isProbeTodo(t)

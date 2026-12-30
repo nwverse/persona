@@ -26,7 +26,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_syn","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message:send_as_user","im:chat.members:read"]}}}'
+  printf '%s\n' '{"appId":"cli_syn","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Synthetic Owner","tokenStatus":"valid","scopes":["im:chat:read","im:message:readonly","im:message","im:message.send_as_user","im:chat.members:read"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
@@ -197,9 +197,14 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 		if err != nil || len(prepOK.Options) != 2 {
 			t.Fatalf("prepOK = %+v, err=%v", prepOK, err)
 		}
+		wantUserBadgeHint := i18n.T(i18n.En, "assistant-outbound.sender_user_app_badge_hint")
 		for _, opt := range prepOK.Options {
-			if opt.Disabled || opt.Hint != "" {
-				t.Fatalf("all-resolved option %s should be enabled with empty hint: %+v", opt.OptionKey, opt)
+			wantHint := ""
+			if opt.OptionKey == "user" {
+				wantHint = wantUserBadgeHint
+			}
+			if opt.Disabled || opt.Hint != wantHint {
+				t.Fatalf("all-resolved option %s = %+v, want enabled with hint %q", opt.OptionKey, opt, wantHint)
 			}
 		}
 
@@ -696,7 +701,7 @@ if [ "${1:-}" = "--profile" ]; then
   shift 2
 fi
 if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
-  printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message:send_as_user"]}}}'
+  printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message","im:message.send_as_user"]}}}'
   exit 0
 fi
 if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then

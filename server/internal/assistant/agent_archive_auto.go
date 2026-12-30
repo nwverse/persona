@@ -5,6 +5,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -32,7 +34,7 @@ func (s *Service) sessionLinks() archiveread.SessionLinks {
 		for _, a := range t.Agents {
 			agents = append(agents, archiveread.TodoAgentInput{
 				MachineID: a.MachineID, SessionID: a.SessionID,
-				Review: a.Source == sourceReview, Released: a.ReleasedAt != nil, Dismissed: a.DismissedAt != nil,
+				Review: a.Source == todobook.SourceReview, Released: a.ReleasedAt != nil, Dismissed: a.DismissedAt != nil,
 			})
 		}
 		in = append(in, archiveread.TodoLinkInput{DoneAt: t.DoneAt, Facts: facts, URLs: append([]string{t.PRURL}, t.PRs...), Agents: agents})
@@ -41,7 +43,7 @@ func (s *Service) sessionLinks() archiveread.SessionLinks {
 	for key := range s.todos.activeBySession {
 		active[key] = true
 	}
-	return archiveread.BuildSessionLinks(in, active, normalizePRKey)
+	return archiveread.BuildSessionLinks(in, active, taskapp.NormalizePRURL)
 }
 
 func (s *Service) autoArchiveHost() archiveread.SweepHost {

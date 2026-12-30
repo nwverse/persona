@@ -54,7 +54,18 @@ type Service struct {
 	receipts       map[string]writeReceipt
 	receiptOrder   []string
 	inFlightWrites map[string]*inFlightWrite
+
+	// keyNoticeState explains why stored credentials stay locked after Init:
+	// "" (usable or no ciphertext), keyNoticeMissing (no managed key),
+	// keyNoticeUnavailable (hub read failed, retry later) or keyNoticeInvalid.
+	keyNoticeState string
 }
+
+const (
+	keyNoticeMissing     = "missing"
+	keyNoticeUnavailable = "unavailable"
+	keyNoticeInvalid     = "invalid"
+)
 
 type pollerHandle struct {
 	cancel context.CancelFunc
@@ -260,7 +271,14 @@ func (s *Service) newFeishuClient(appID, appSecret, domain string) *feishu.Clien
 	return feishu.NewClient(appID, appSecret, domain)
 }
 
-func (s *Service) ensureKeyRing(ctx context.Context) error {
+// ensureKeyRing loads the hub-managed key. With allowCreate=false it only
+// reads an existing key: when ciphertext is present and the key is missing or
+// the hub is unreachable it never provisions a replacement. allowCreate=true
+// is reserved for an explicit owner action that supplies new credentials
+// (re-entering a bot secret or starting registration/calendar auth); a new
+// key then protects the newly entered values while untouched ciphertext stays
+// sealed and locked.
+func (s *Service) ensureKeyRing(ctx context.Context, allowCreate bool) error {
 	s.mu.Lock()
 	st := s.store
 	eh := s.extHub
@@ -271,16 +289,145 @@ func (s *Service) ensureKeyRing(ctx context.Context) error {
 	if eh == nil {
 		return nil
 	}
-	kr, err := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: eh.Secrets()}, "")
-	if err != nil {
-		return err
-	}
-	if kr != nil {
-		if serr := st.SetKeyRing(kr); serr != nil {
-			s.logf("feishu-bots: keyring setup warning: %v", serr)
+	adapter := hubSecretAdapter{secrets: eh.Secrets()}
+	var kr *store.KeyRing
+	if allowCreate {
+		var err error
+		kr, err = store.EnsureKeyRing(ctx, adapter, "")
+		if err != nil {
+			s.setKeyNotice(keyNoticeUnavailable)
+			return err
+		}
+	} else {
+		var found bool
+		var err error
+		kr, found, err = store.ReadKeyRing(ctx, adapter, "")
+		if err != nil {
+			s.setKeyNotice(keyNoticeUnavailable)
+			return err
+		}
+		if !found {
+			s.setKeyNotice(keyNoticeMissing)
+			return nil
 		}
 	}
+	if kr != nil {
+		s.attachKeyRing(st, kr)
+		s.afterKeyRingLoaded(st)
+	}
 	return nil
+}
+
+// attachKeyRing loads kr into st and records the resulting lock state. A wrong
+// key leaves the affected records quarantined and their ciphertext untouched.
+// It does not start runners or recovery; callers do that once the service is wired.
+func (s *Service) attachKeyRing(st *store.Store, kr *store.KeyRing) {
+	if serr := st.SetKeyRing(kr); serr != nil {
+		s.logf("feishu-bots: keyring setup warning: %v", serr)
+	}
+	if st.HasLockedCiphertext() {
+		s.setKeyNotice(keyNoticeInvalid)
+		return
+	}
+	s.setKeyNotice("")
+}
+
+// afterKeyRingLoaded starts runners and recovery once a key is attached.
+// Recovery helpers skip each still-locked record individually, so a partially
+// unlocking key must not hold back the bots that do open.
+func (s *Service) afterKeyRingLoaded(st *store.Store) {
+	s.syncAllRunners()
+	s.startRecoveryLoops(st)
+}
+
+// initReadKeyRing is the strictly read-only key lookup used during Init.
+func (s *Service) initReadKeyRing(ctx context.Context, st *store.Store, extHub *ext.Hub) {
+	kr, found, err := store.ReadKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, "")
+	if err != nil {
+		s.logf("feishu-bots: read managed key failed: %v", err)
+		s.setKeyNotice(keyNoticeUnavailable)
+		return
+	}
+	if !found {
+		s.setKeyNotice(keyNoticeMissing)
+		return
+	}
+	s.attachKeyRing(st, kr)
+}
+
+// initEnsureKeyRing provisions the managed key for legacy plaintext-only
+// credentials and migrates them to ciphertext. It is never used when sealed
+// ciphertext already exists.
+func (s *Service) initEnsureKeyRing(ctx context.Context, st *store.Store, extHub *ext.Hub) {
+	kr, err := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, "")
+	if err != nil {
+		s.logf("feishu-bots: provision managed key failed: %v", err)
+		s.setKeyNotice(keyNoticeUnavailable)
+		return
+	}
+	if kr != nil {
+		s.attachKeyRing(st, kr)
+	}
+}
+
+func (s *Service) keyNotice() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.keyNoticeState
+}
+
+func (s *Service) setKeyNotice(notice string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.keyNoticeState = notice
+}
+
+// retryKeyRing re-reads the managed key after a transient failure or after
+// the retained space was reconnected. It never creates a key.
+func (s *Service) retryKeyRing(ctx context.Context) error {
+	s.mu.Lock()
+	st := s.store
+	eh := s.extHub
+	s.mu.Unlock()
+	if st == nil {
+		return errors.New("feishu-bots: extension is not initialized")
+	}
+	if st.HasKeyRing() && !st.HasLockedCiphertext() {
+		return nil
+	}
+	if eh == nil {
+		s.setKeyNotice(keyNoticeUnavailable)
+		return errors.New("feishu-bots: hub secrets unavailable")
+	}
+	kr, found, err := store.ReadKeyRing(ctx, hubSecretAdapter{secrets: eh.Secrets()}, "")
+	if err != nil {
+		s.setKeyNotice(keyNoticeUnavailable)
+		return err
+	}
+	if !found {
+		s.setKeyNotice(keyNoticeMissing)
+		return nil
+	}
+	s.attachKeyRing(st, kr)
+	s.afterKeyRingLoaded(st)
+	return nil
+}
+
+// startRecoveryLoops resumes meetings, registrations and calendar auth. It is
+// safe to run again after every successful key unlock: poller starts replace
+// the previous handle per bot, and meeting recovery skips records already
+// running and leaves locked bots' records untouched.
+func (s *Service) startRecoveryLoops(st *store.Store) {
+	s.mu.Lock()
+	runCtx := s.ctx
+	mgr := s.meeting
+	s.mu.Unlock()
+	if runCtx == nil || st == nil || mgr == nil {
+		return
+	}
+	go mgr.RecoverActiveMeetings(runCtx, st.ListBots(), s.clientFor)
+	s.resumePendingRegistrations()
+	s.resumePendingCalendarAuths()
 }
 
 // Program wires the Service into Persona's official Go extension SDK.
@@ -332,20 +479,24 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	if fallbackKey == "" {
 		fallbackKey = ext.Env().Secrets[store.SecretKeyName]
 	}
-	if fallbackKey != "" {
-		if kr, kerr := store.NewKeyRing(fallbackKey); kerr == nil {
-			if serr := st.SetKeyRing(kr); serr != nil {
-				s.logf("feishu-bots: keyring setup warning: %v", serr)
-			}
-		} else {
-			s.logf("feishu-bots: invalid bot_secrets_key: %v", kerr)
-		}
-	} else if st.HasSealedSecrets() && extHub != nil {
-		if kr, kerr := store.EnsureKeyRing(ctx, hubSecretAdapter{secrets: extHub.Secrets()}, ""); kerr == nil && kr != nil {
-			if serr := st.SetKeyRing(kr); serr != nil {
-				s.logf("feishu-bots: keyring setup warning: %v", serr)
-			}
-		}
+	// A valid owner-entered key takes precedence. Otherwise the decision is
+	// based on real ciphertext: any sealed credential means the managed key is
+	// only read (a missing key and a failed read stay distinct and never
+	// provision a replacement while the retained space must stay pristine).
+	// Legacy plaintext-only credentials still get a managed key provisioned and
+	// migrated to ciphertext, as before this change.
+	hasCiphertext := st.HasLockedCiphertext()
+	hasCredentials := st.HasCredentials()
+	manualKR, manualErr := store.NewKeyRing(fallbackKey)
+	switch {
+	case manualErr == nil:
+		s.attachKeyRing(st, manualKR)
+	case hasCiphertext && extHub != nil:
+		s.initReadKeyRing(ctx, st, extHub)
+	case !hasCiphertext && hasCredentials && extHub != nil:
+		s.initEnsureKeyRing(ctx, st, extHub)
+	case strings.TrimSpace(fallbackKey) != "":
+		s.setKeyNotice(keyNoticeInvalid)
 	}
 
 	if hubURL == "" || hubToken == "" {
@@ -395,9 +546,12 @@ func (s *Service) init(ctx context.Context, in *ext.Init, extHub *ext.Hub) (map[
 	s.mu.Unlock()
 
 	s.syncAllRunners()
-	go mgr.RecoverActiveMeetings(runCtx, st.ListBots(), s.clientFor)
-	s.resumePendingRegistrations()
-	s.resumePendingCalendarAuths()
+	// With no keyring at all and ciphertext present, stay fully locked so the
+	// retained space stays pristine. Once a key is available (even if it only
+	// opens some bots), startup recovery runs and skips locked records per item.
+	if st.HasKeyRing() || !st.HasLockedCiphertext() {
+		s.startRecoveryLoops(st)
+	}
 	go s.dynamicJoinPollLoop(runCtx)
 
 	return nil, nil

@@ -3,6 +3,8 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/models"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"maps"
 	"net/http"
 	"strings"
@@ -58,7 +60,7 @@ const (
 
 // interruptCause is the cause of a cut-off turn by its error text (silent: the turn had no output at all).
 func interruptCause(errText string, silent bool) string {
-	return taskapp.InterruptCause(turnErrorCode(errText), silent)
+	return taskapp.InterruptCause(models.TurnErrorCode(errText), silent)
 }
 
 // receiptBatch is what a batch's head says of the whole batch.
@@ -303,7 +305,7 @@ func (s *Service) receiptResolution(it assistantwire.FeedItem, loaded, wentOn bo
 	s.tasks.mu.Lock()
 	working := s.tasks.working[t.ID]
 	s.tasks.mu.Unlock()
-	accepted := t.DoneBy == db.DoneByReview || t.Supervision != nil && t.Supervision.state(t) == reviewAccepted
+	accepted := t.DoneBy == db.DoneByReview || t.Supervision != nil && t.Supervision.StateOf(t) == todobook.ReviewAccepted
 	return taskapp.ReceiptResolution(true, true, true, t.Cancelled(), t.Cancelled() && s.rerouted(t, at),
 		t.DoneAt != nil, accepted, newLinked, wentOn, working.After(at))
 }
@@ -529,7 +531,7 @@ func (s *Service) feedInteractionStore(machine string) (feed.InteractionStore, s
 	if st == nil {
 		return nil, machine
 	}
-	if m, ok := s.fleetMachine(machine); ok {
+	if m, ok := s.fleetMachineByID(machine, false); ok {
 		machine = m.ID
 	}
 	return st, machine
