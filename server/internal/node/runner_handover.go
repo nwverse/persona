@@ -16,6 +16,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
@@ -34,7 +35,7 @@ import (
 // (runnerRuntime) for what the host does not know:
 //
 //   - A hot update's exit (ArmRunnerHandover, then assistantKeeper.stopAll) runs Coordinator.Run: the snapshot stage
-//     stops reading each runner at an exact applied cursor (runnerProcess.handOff) and writes generation N+1
+//     stops reading each runner at an exact applied cursor (nodeassistant.Runner.HandOff) and writes generation N+1
 //     (persona.handover/v2, run/handover); the spawn stage is the exit itself. Nothing is stopped.
 //   - A starting resident (AdoptOrReclaimRunners) keeps the sessions of the generation no node took over yet,
 //     reclaims every other name (noderunner.ReclaimAllExcept), and the first connection's Node takes the generation
@@ -286,7 +287,7 @@ func runnerHandoverArmed() (bool, string, string) {
 var runnerExitWait = 10 * time.Minute
 
 func runnerExit(dataDir string) *sessionexec.ExitHost {
-	return sessionexec.NewExitHost(runnerSessionHost{dataDir: dataDir}, runnerInputs, handOffCompanions, log.Printf)
+	return sessionexec.NewExitHost(runnerSessionHost{dataDir: dataDir}, nodeassistant.InputsWritten, handOffCompanions, log.Printf)
 }
 
 // runRunnerExit returns at Spawn (the durable snapshot owns the readers)
@@ -614,17 +615,17 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	} else {
 		closeRunnerHandover(store, logf)
 	}
-	keep := map[string]bool{}
+	keep, sessions := map[string]bool{}, map[string]bool{} // by runner; by the conversation it serves, which names its record
 	if pending != nil {
 		for _, e := range append(slices.Clone(pending.snap.Entries), pending.snap.Companions...) {
-			keep[string(e.Conv)] = true
+			keep[string(e.Conv)], sessions[runnerEntrySession(e)] = true, true
 		}
 	}
 	if unclear { // an unknown list is not an empty one: nothing is reclaimed on its word
 		listed, err := runnerSessionHost{dataDir: dataDir}.List(ctx)
 		store.KeepUnlisted(listed, err, keep, logf)
 	} else {
-		reclaimUnkeptRunners(ctx, dataDir, keep, records, companions, logf)
+		reclaimUnkeptRunners(ctx, dataDir, keep, sessions, records, companions, logf)
 	}
 	runnerHandover.Lock()
 	runnerHandover.tx = tx
@@ -639,9 +640,9 @@ func adoptOrReclaimRunnersIn(ctx context.Context, dataDir, version string, logf 
 	}
 }
 
-func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
+func reclaimUnkeptRunners(ctx context.Context, dataDir string, keep, sessions map[string]bool, records map[string]legacyRunnerRecord, companions map[string]companionRecord, logf func(string, ...any)) {
 	for conv := range records {
-		if !keep[conv] && !keep[records[conv].rec.ProcKey] {
+		if !sessions[conv] {
 			_ = os.Remove(runnerRecordPath(dataDir, conv))
 		}
 	}

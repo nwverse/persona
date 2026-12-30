@@ -1044,8 +1044,9 @@ real name stays a tap away for the people who need it (#26534, `docs/assistant/m
 Android Overview (#47544) uses the iPhone morning layout for people checking their day. Its date, greeting and work
 summary lead into equal-height pairs of Computers, Tokens today, Knowledge base and Calendar cards. Use one column
 when two readable cards would not fit at the chosen text scale. Use the existing card, hue, sparkline, section and row
-components. Keep the clock column separate from the title in Today. Open personal items in their own calendar and
-preserve the order and visibility of the existing arranged sections.
+components. Keep the clock column separate from the title in Today. Calendar shows only calendar events (#49807).
+The tile and the matching Today row open the same event. Keep personal deadlines and scheduled tasks in Today with
+their own destinations. Preserve the order and visibility of the existing arranged sections.
 
 Web task acceptance uses one inset card per criterion: readable status, original evidence, dated external observations, and reviewer provenance. Existing authenticated file/HTML viewers and image thumbnails open the evidence. Unknown or old PR observations never imply a current merge. Review-list progress counts the criteria marked met by the current ledger, excluding server-expired evidence. The Needs You panel places decisions above optional owner acceptance, retaining their existing separate count meanings; combined tasks appear once, with a compact acceptance summary below their decision. Full detail uses the same order. Revision-bound per-item Pass/Return reuse Button and Dialog; returning requires a reason, preserves that draft on failure, and never changes another criterion or answers a task-level decision.
 
@@ -4636,6 +4637,15 @@ done, not applicable, or deviated (with the reason). It is short on purpose. The
 - [ ] Performance (Apple clients): the review checklist in `docs/apple/performance.md` is pasted and marked; no new main-thread IO, expensive `@State` initial value or work in `body`, and a change to a hot path (chat list, composer, Agents list, pushes, launch, images) attaches before and after numbers.
 
 ## Conversation layout on Apple (#28869)
+
+On iPhone, Main Chat’s **Run History & Details** opens the existing Activity page with recent runs and a
+**Run History** link to the full list. Chats first names **Run History & More** on the way to that page.
+This works with older servers. On a server that offers the shortcut, setting **Conversation Layout ›
+Conversation Header › Run History** to **Move to More** puts the full list directly in the first menu.
+The shortcut starts hidden. Choosing either its own row or Hide keeps the plain Details and More labels.
+Opening a run from either route
+keeps the drawer available and adds a leading Back chevron to return to Main Chat. The drawer highlights
+Main Chat only when that conversation is selected. Selecting it again returns to the latest message (#49815).
 
 People who use Terminal from an Agent conversation can change where the shortcut appears. On iPhone and iPad,
 **Settings › Appearance & Navigation › Conversation Layout** uses the system's inline picker. **Move to More** is

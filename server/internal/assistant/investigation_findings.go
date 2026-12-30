@@ -159,7 +159,7 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 	var version uint64
 	var blocked error
 	_, _, err := s.updateSupervisionGuardedAt(ctx, t.ID, now, func(cur Todo) bool {
-		if cur.closedForGood() || s.activeTodoOf(worker.MachineID, worker.SessionID) != cur.ID {
+		if cur.closedForGood() || s.ActiveTodoOf(worker.MachineID, worker.SessionID) != cur.ID {
 			blocked = errors.New("the task is no longer open for this reporting Agent")
 			return false
 		}
@@ -692,7 +692,7 @@ func (s *Service) findingsTakeoverSupervisor(ctx context.Context, self string, t
 		return "", false
 	}
 	_, deleted, delErr := s.deletedConversation(ctx, machine, sup)
-	inbox, inboxKnown := s.inboxOrigin(ctx, machine, sup)
+	inbox, inboxKnown := s.origins().Inbox(ctx, machine, sup)
 	_, aside, asideKnown, _ := s.asideParent(ctx, machine, sup)
 	if decided, allowed := taskapp.FindingsTakeoverStoreUnavailable(false, false, false, delErr == nil && deleted, inboxKnown && inbox, asideKnown && aside); decided {
 		return origSup, allowed
