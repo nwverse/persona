@@ -158,8 +158,8 @@ func TestStartBotChatAnswersARequestOnce(t *testing.T) {
 }
 
 // An answer that did not come leaves open whether there is a chat: the next try says so and names the chats the bot had
-// before the first, and those other requests led to, on a manager started again too. A refusal that did nothing is no
-// such try. The caller hears a code for each, and no word of the computer's.
+// before the first, and those other requests led to, on a manager started again too. A first try that did nothing is no
+// such try; a later one that did nothing leaves the first as open as it was. The caller hears a code for each, and no word of the computer's.
 func TestStartBotChatAfterALostAnswer(t *testing.T) {
 	kv := &memKV{m: map[string][]byte{}}
 	computer := &chatComputer{chats: proto.OrcaBotChats{CanCreate: true, Chats: []proto.OrcaBotChat{{ChatID: "c1"}, {ChatID: "c2"}}}, start: newChat}
@@ -175,10 +175,11 @@ func TestStartBotChatAfterALostAnswer(t *testing.T) {
 		restart bool
 		retry   bool // what the computer is told
 	}{
-		{"the connection goes", errors.New("read /run/secret.sock: closed"), BotChatUnavailable, 502, false, false},
+		{"it did nothing", &rpc.Error{Code: "refused", Message: "secret"}, BotChatUnavailable, 502, false, false},
+		{"so the next begins anew, and the connection goes", errors.New("read /run/secret.sock: closed"), BotChatUnavailable, 502, false, false},
 		{"it cannot tell", &rpc.Error{Code: "unresolved", Message: "secret"}, BotChatUnresolved, 409, true, true},
-		{"it did nothing", &rpc.Error{Code: "refused", Message: "secret"}, BotChatUnavailable, 502, false, true},
-		{"so the next begins anew", &rpc.Error{Code: "unknown", Message: "secret"}, BotChatUnavailable, 502, false, false},
+		{"it lists no chats just now, which says nothing of the first", &rpc.Error{Code: "unsupported", Message: "secret"}, BotChatUnavailable, 502, false, true},
+		{"nor does a bot it cannot find", &rpc.Error{Code: "not_found", Message: "secret"}, BotChatUnavailable, 502, true, true},
 		{"and answers", nil, "", 200, true, true},
 	} {
 		if step.restart {

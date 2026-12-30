@@ -201,6 +201,9 @@ func botChatCallError(err error) error {
 	return botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot's computer did not do it; try again with the same clientId")
 }
 
+// errBotChatUndecided answers a request that was tried before, while nothing can be found out about that try.
+var errBotChatUndecided = botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot cannot be reached, and it is not known whether its chat was made; try again with the same clientId")
+
 // madeNothing: the computer said that the start did nothing, so the next try begins anew. Of any other error (no answer,
 // the connection gone) that is not known.
 func madeNothing(err error) bool {
@@ -294,7 +297,7 @@ func (b *botChatStartBook) run(ctx context.Context, target botChatTarget, client
 	bot, err := reach()
 	switch {
 	case err != nil && tried:
-		return nil, botChatFail(http.StatusBadGateway, BotChatUnavailable, "the bot cannot be reached, and it is not known whether its chat was made; try again with the same clientId")
+		return nil, errBotChatUndecided
 	case err != nil:
 		return nil, err
 	case !tried:
@@ -319,7 +322,10 @@ func (b *botChatStartBook) run(ctx context.Context, target botChatTarget, client
 	err = bot.chatCall(ctx, "agentbot.chat.start", proto.OrcaBotChatRequest{BotID: proto.OrcaRef(bot.reg.BotID), OperationID: clientID,
 		Known: append(slices.Clone(row.Known), b.madeFor(target, clientID)...), Retry: tried}, &opened)
 	if err != nil {
-		if madeNothing(err) {
+		switch nothing := madeNothing(err); {
+		case nothing && tried: // now; of the try before that says nothing
+			return nil, errBotChatUndecided
+		case nothing:
 			_ = b.put(ctx, clientID, nil) // else the next try only looks first
 		}
 		return nil, botChatCallError(err)
