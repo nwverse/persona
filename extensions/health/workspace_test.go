@@ -32,15 +32,7 @@ func TestWorkspaceManifest(t *testing.T) {
 				!slices.Equal(scope.Operations, []wire.WorkspaceOperation{wire.WorkspaceOperationRead}) || len(scope.Prompts) != 0 {
 				t.Fatalf("unexpected scope: %+v", scope)
 			}
-			var fields struct {
-				Contributes map[string]json.RawMessage `json:"contributes"`
-			}
-			if err := json.Unmarshal(raw, &fields); err != nil {
-				t.Fatal(err)
-			}
-			if _, exists := fields.Contributes["mcp_tools"]; exists {
-				t.Fatal("Health tools belong to the host")
-			}
+			checkHealthReadTools(t, m)
 		})
 	}
 }
