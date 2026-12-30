@@ -22,6 +22,12 @@
   the one for computers passed an empty map that it had never filled, and
   Messages refuses to start when it is told that its connector is off.
 
+- A retained space keeps its ID across a reinstall (#49966). An ownership
+  check also pins the installation time. Exercise a real guest write after
+  restore and check both identifiers. A bound runtime alone can still be
+  pristine. Check state, keys, collection heads and pending batches before
+  replacing its empty space.
+
 - A seeded sandbox on the second start can belong to a brand new server
   (#38391). Freeze the old manager evidence before the first seed and
   exercise three starts. Compare a direct upgrade with the same database
@@ -342,6 +348,11 @@
 - An Excel error and a string can both display `#DIV/0!` (#43990). Check the saved type and value.
   Put an unrelated cell inside an XML extension between a real error and the next implicit address.
   Verify that both error locations survive and that a text lookalike adds no warning.
+
+- The busiest day can have a different leading model from the whole week
+  (#50314). Pass the ranked date back in the reporting time zone. Check
+  records on both sides of local midnight and reject calendar dates the
+  zone skipped instead of letting them roll into an adjacent day.
 
 - A stable sort can hide a tie when the user asks for a short ranking
   (#49987). Count the omitted entries tied with the last visible row before

@@ -276,16 +276,15 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	}
 	owner := strings.TrimSpace(s.hello(ctx).Owner)
 
-	matches := map[string][]todoForwardMatch{}
-	forwards := s.inboxLinks().Forwards(owner, func(it inboxlink.Subject) bool {
-		matches[it.ID()] = idx.forwardMatches(it)
-		return len(matches[it.ID()]) > 0
-	})
-	for _, f := range forwards {
-		for _, m := range matches[f.Item().ID] {
-			s.forwardOneInboxItemToTodo(ctx, f, m)
-		}
+	receipts := &s.inbox.forwards
+	err := receipts.Load(ctx, s.store())
+	if err != nil {
+		s.logf("inbox: todo forward ledger check: %v", err)
 	}
+	inboxlink.ForwardPerTask(s.inboxLinks(), owner, receipts, err == nil, idx.forwardMatches,
+		func(m todoForwardMatch) string { return m.todo.ID },
+		func(f inboxlink.Forward, m todoForwardMatch) bool { return s.forwardStillCurrent(ctx, f, m, m.todo) },
+		func(f inboxlink.Forward, m todoForwardMatch) { s.forwardOneInboxItemToTodo(ctx, f, m) })
 }
 
 func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) map[string][]repository.TaskRepository {
@@ -684,14 +683,14 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	return todoForwardDelivery{status: status, machineID: c.MachineID, sessionID: c.SessionID, clientMsgID: clientMsgID, commitLedger: true}
 }
 
-// A verification notice is not an event delivery. Its identity follows the
-// event across changes of task, supervisor and manager restarts.
+// Each supervisor conversation gets one verification notice per event
+// version, even across task changes and manager restarts.
 func (s *Service) noticeUnconfirmedForward(ctx context.Context, t Todo, it *record.InboxItem, pending inboxTodoForwardRecord, url string, check func() bool) {
 	_, conv := s.resolveFallbackSupervisorConversation(ctx, t)
 	if conv == "" {
 		return
 	}
-	id := namedClientID("inbox verify\n" + it.ID + "\n" + pending.Last)
+	id := namedClientID("inbox verify\n" + it.ID + "\n" + pending.Last + "\n" + conv)
 	_, _, sourceURL, _ := inboxlink.RefOf(it).Parts()
 	text := i18n.T(s.lang(ctx), "assistant-conversations.inbox_verify_delivery", i18n.Args{"url": cmp.Or(sourceURL, url, pending.CanonicalURL)})
 	if !check() {
