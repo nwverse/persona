@@ -35,22 +35,22 @@ func DeliverManual(ctx context.Context, token, next string, edit editManual, sen
 			if a != nil && !BeginManualReworkDispatch(a, time.Now().UTC(), id, round, token, m, s) {
 				return false
 			}
-			d.State, d.Machine, d.Session, d.Reason = "unknown", m, s, ""
+			d.State, d.Machine, d.Session, d.Reason = assistantwire.ReworkUnknown, m, s, ""
 			return true
 		})
 	})
-	finish := func(state, reason string) {
+	finish := func(state assistantwire.ReworkDeliveryState, reason string) {
 		c, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		err := edit(c, token, false, func(d *assistantwire.ManualRework, a *assistantwire.ReworkState, id string, round int) bool {
 			d.State, d.Reason = state, textfmt.Clip(reason, 512)
-			if state == "not_sent" {
+			if state == assistantwire.ReworkNotSent {
 				d.Attempt = next
 			}
 			if a != nil {
-				if state == "sent" {
+				if state == assistantwire.ReworkSent {
 					ConfirmReworkDispatch(a, time.Now().UTC(), token, id, round, machine, session)
-				} else if state == "not_sent" {
+				} else if state == assistantwire.ReworkNotSent {
 					CancelReworkDispatchAttempt(a, token, id, round, machine, session)
 				}
 			}
@@ -58,20 +58,20 @@ func DeliverManual(ctx context.Context, token, next string, edit editManual, sen
 		})
 		if err != nil {
 			logf("saving rework receipt: %v", err)
-		} else if state == "not_sent" && ctx.Err() == nil {
+		} else if state == assistantwire.ReworkNotSent && ctx.Err() == nil {
 			retryKey = next
 		}
 	}
 	confirmed := false
-	ctx = WithReworkDelivered(ctx, func(context.Context, proto.Session) { confirmed = true; finish("sent", "") })
+	ctx = WithReworkDelivered(ctx, func(context.Context, proto.Session) { confirmed = true; finish(assistantwire.ReworkSent, "") })
 	var attempted bool
 	receipt, err := send(context.WithValue(ctx, manualWriteKey{}, &attempted))
 	if !confirmed && err != nil {
-		state := "not_sent"
+		state := assistantwire.ReworkNotSent
 		if !attempted {
 			err = rpc.NotSent(err)
 		} else if unknown(err) {
-			state = "unknown"
+			state = assistantwire.ReworkUnknown
 		}
 		finish(state, err.Error())
 	}
@@ -82,10 +82,10 @@ func DeliverManual(ctx context.Context, token, next string, edit editManual, sen
 // turn. A crash from here until the receipt is conservatively unknown.
 func ClaimManual(ctx context.Context, key, token string, edit editManual) error {
 	return edit(ctx, key, true, func(d *assistantwire.ManualRework, _ *assistantwire.ReworkState, _ string, _ int) bool {
-		if d.State != "not_sent" {
+		if d.State != assistantwire.ReworkNotSent {
 			return false
 		}
-		*d = assistantwire.ManualRework{State: "unknown", Attempt: token}
+		*d = assistantwire.ManualRework{State: assistantwire.ReworkUnknown, Attempt: token}
 		return true
 	})
 }

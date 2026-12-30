@@ -1061,7 +1061,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		if verdict == reviewRework {
 			round, stalled := v.applyReworkAccounting(a.ReworkKind)
 			r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, a.ReworkKind, stalled, a.QualityDefect
-			r.Delivery = assistantwire.ManualRework{Attempt: randomHex(12), State: "not_sent"}
+			r.Delivery = assistantwire.ManualRework{Attempt: randomHex(12), State: assistantwire.ReworkNotSent}
 		}
 		if verdict == reviewAccepted && len(s.investigationReceivedFindings(t.ID)) > 0 {
 			v.applyChecks(checks, r.At, "supervisor:"+lead.SessionID)

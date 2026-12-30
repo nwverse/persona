@@ -964,7 +964,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	}
 	r := v.Reviews[len(v.Reviews)-1]
 	if v.State != reviewRework || r.Verdict != reviewRework || r.Round != v.Round ||
-		r.Delivery.State != "not_sent" || r.Delivery.Attempt == "" || retry != "" && retry != reworkescalation.DeliveryKey(r.Delivery.Attempt) ||
+		r.Delivery.State != assistantwire.ReworkNotSent || r.Delivery.Attempt == "" || retry != "" && retry != reworkescalation.DeliveryKey(r.Delivery.Attempt) ||
 		t.ReopenedAt != nil && r.At.Before(*t.ReopenedAt) {
 		return "", reworkescalation.StaleRetry(s.lang(ctx), retry, db.ErrTodoSupervisionChanged)
 	}

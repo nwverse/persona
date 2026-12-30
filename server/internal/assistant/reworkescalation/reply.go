@@ -112,7 +112,7 @@ func LeaderReply(round, cap, maxTotal int, sent, kind string, stalled int, model
 // ReworkReceipt reports delivery separately from review accounting. Only
 // the latest open, definitively unsent review can offer a retry.
 func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retry, warningOnly bool) string {
-	if d.State == "" || warningOnly && d.State != "unknown" {
+	if d.State == "" || warningOnly && d.State != assistantwire.ReworkUnknown {
 		return ""
 	}
 	args := i18n.Args{"round": round}
@@ -120,7 +120,7 @@ func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retr
 		return " " + i18n.T(lang, "assistant-tasks.rework_delivery_warning", args)
 	}
 	receipt := fmt.Sprintf("rework_delivery: %s (round %d)", d.State, round)
-	if d.State == "unknown" {
+	if d.State == assistantwire.ReworkUnknown {
 		receipt += " " + i18n.T(lang, "assistant-tasks.rework_delivery_warning", args)
 	}
 	if d.Session != "" {
@@ -129,7 +129,7 @@ func ReworkReceipt(lang i18n.Lang, round int, d assistantwire.ManualRework, retr
 	if d.Reason != "" {
 		receipt += fmt.Sprintf(" %q", d.Reason)
 	}
-	if retry && d.State == "not_sent" {
+	if retry && d.State == assistantwire.ReworkNotSent {
 		receipt += " delivery_review_key=" + DeliveryKey(d.Attempt)
 	}
 	return receipt + "\n"

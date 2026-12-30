@@ -1179,7 +1179,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				round, stalled := v.applyReworkAccounting(a.ReworkKind)
 				r.Round, r.ReworkKind, r.StalledReworkRounds, r.QualityDefect = round, a.ReworkKind, stalled, a.QualityDefect
 				if pipelineCommit == nil || !pipelineCommit.Plan.Sync.Rerouted && !pipelineCommit.Plan.Sync.ReadOnlyBlocked {
-					r.Delivery = assistantwire.ManualRework{Attempt: randomHex(12), State: "not_sent"}
+					r.Delivery = assistantwire.ManualRework{Attempt: randomHex(12), State: assistantwire.ReworkNotSent}
 				}
 			}
 			if pipelineWrite != nil && verdict != pipelinePlannedVerdict {
