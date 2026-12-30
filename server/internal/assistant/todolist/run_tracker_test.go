@@ -235,13 +235,12 @@ func TestRouteCardStateChangeAndHelpers(t *testing.T) {
 	var marked []string
 	treeRefreshed := 0
 	events := todolist.RunEvents[fakeTodo]{
-		Tracker:           &tracker,
-		Canonical:         func(m string) string { return m },
-		FoldedUnder:       func(mid, sid string) (string, string) { return "", "" },
-		RLock:             func() {},
-		RUnlock:           func() {},
-		ActiveBySession:   active,
-		Todos:             todos,
+		Tracker:     &tracker,
+		Canonical:   func(m string) string { return m },
+		FoldedUnder: func(mid, sid string) (string, string, string, string) { return "", "", "", "" },
+		ReadRuns: func(fn func(map[[2]string]string, map[string]*fakeTodo)) {
+			fn(active, todos)
+		},
 		Meta:              func(f *fakeTodo) (*time.Time, string) { return f.seenAt, f.partOf },
 		ParkedInteraction: func(f *fakeTodo) string { return f.parkedID },
 		Mark:              func(m string, _ bool) { marked = append(marked, m) },

@@ -109,16 +109,17 @@ func (s *Service) todoRunsChanged(machine string, refreshTree bool) {
 	}
 }
 
+func (b *todoBook) withActiveRunsRead(fn func(map[[2]string]string, map[string]*Todo)) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	fn(b.activeBySession, b.todos)
+}
+
 func (s *Service) todoRunEvents() todolist.RunEvents[Todo] {
 	return todolist.RunEvents[Todo]{
-		Tracker: &s.todoListResponses.runTracker, Canonical: s.canonical,
-		RLock: s.todos.mu.RLock, RUnlock: s.todos.mu.RUnlock,
-		ActiveBySession: s.todos.activeBySession, Todos: s.todos.todos,
-		Meta: func(t *Todo) (*time.Time, string) { return t.SeenAt, t.PartOf },
-		FoldedUnder: func(mid, sid string) (string, string) {
-			um, u, _, _ := s.foldedUnderWithMachine(mid, sid)
-			return um, u
-		},
+		Tracker: &s.todoListResponses.runTracker, Canonical: s.canonical, ReadRuns: s.todos.withActiveRunsRead,
+		Meta:        func(t *Todo) (*time.Time, string) { return t.SeenAt, t.PartOf },
+		FoldedUnder: s.foldedUnderWithMachine,
 		ParkedInteraction: func(t *Todo) string {
 			if t.DoneAt == nil && hasParkInteractionLink(t.Supervision) {
 				return t.Supervision.Parked.Evidence.InteractionID
@@ -133,18 +134,16 @@ func todoRunsChangedForSessions(s *Service, source, machine string, sessions []p
 	return s.runCtx().Err() == nil && s.todoRunEvents().SessionsChanged(source, machine, sessions, refreshTree)
 }
 
-func todoCardStateChanged(s *Service, ix proto.Interaction) { s.todoRunEvents().CardStateChanged(ix) }
-
-func (s *Service) todoRunsOn(machine string) bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return todolist.HasActiveRunOn(machine, s.todos.activeBySession)
+func (s *Service) todoRunsOn(machine string) (ok bool) {
+	s.todos.withActiveRunsRead(func(active map[[2]string]string, _ map[string]*Todo) { ok = todolist.HasActiveRunOn(machine, active) })
+	return ok
 }
 
-func (s *Service) todosOnRuns(machines map[string]bool) map[string]bool {
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	return s.todosAroundLocked(todolist.ActiveRunTodoIDs(machines, s.todos.activeBySession))
+func (s *Service) todosOnRuns(machines map[string]bool) (ids map[string]bool) {
+	s.todos.withActiveRunsRead(func(active map[[2]string]string, _ map[string]*Todo) {
+		ids = s.todosAroundLocked(todolist.ActiveRunTodoIDs(machines, active))
+	})
+	return ids
 }
 
 // A change can affect any ancestor that rolls it up. Read each such row's whole

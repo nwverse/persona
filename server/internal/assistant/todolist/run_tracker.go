@@ -233,10 +233,8 @@ func ActiveRunTodoIDs(machines map[string]bool, activeBySession map[[2]string]st
 type RunEvents[T any] struct {
 	Tracker           *RunTracker
 	Canonical         func(string) string
-	FoldedUnder       func(mid, sid string) (underMid, under string)
-	RLock, RUnlock    func()
-	ActiveBySession   map[[2]string]string
-	Todos             map[string]*T
+	FoldedUnder       func(mid, sid string) (underMid, under, as, side string)
+	ReadRuns          func(func(activeBySession map[[2]string]string, todos map[string]*T))
 	Meta              func(*T) (*time.Time, string)
 	ParkedInteraction func(*T) string
 	Mark              func(machine string, refreshTree bool)
@@ -247,9 +245,10 @@ type RunEvents[T any] struct {
 // SessionsChanged marks machine only when a linked task run changed in a task-list-visible way.
 func (r RunEvents[T]) SessionsChanged(source, machine string, sessions []proto.Session, refreshTree bool) bool {
 	machine = r.Canonical(machine)
-	r.RLock()
-	watched := WatchedRunsOn(machine, r.ActiveBySession, r.Todos, r.Meta)
-	r.RUnlock()
+	var watched map[string][]time.Time
+	r.ReadRuns(func(active map[[2]string]string, todos map[string]*T) {
+		watched = WatchedRunsOn(machine, active, todos, r.Meta)
+	})
 	if !r.Tracker.Changed(source, machine, watched, sessions) {
 		return false
 	}
@@ -260,7 +259,7 @@ func (r RunEvents[T]) SessionsChanged(source, machine string, sessions []proto.S
 // CardStateChanged marks linked task machines and refreshes the direction tree as needed for ix.
 func (r RunEvents[T]) CardStateChanged(ix proto.Interaction) {
 	mid := r.Canonical(ix.MachineID)
-	underMid, under := r.FoldedUnder(mid, ix.SessionID)
+	underMid, under, _, _ := r.FoldedUnder(mid, ix.SessionID)
 	if under == "" && ix.FoldedUnder != "" {
 		under, underMid = ix.FoldedUnder, ix.FoldedUnderMachineID
 	}
@@ -272,10 +271,11 @@ func (r RunEvents[T]) CardStateChanged(ix proto.Interaction) {
 			parentMid = r.Canonical(mid)
 		}
 	}
-	linked := func(machine, sid, side, ixID string) bool {
-		r.RLock()
-		defer r.RUnlock()
-		return CardLinkedToRun(machine, sid, side, ixID, r.ActiveBySession, r.Todos, r.ParkedInteraction)
+	linked := func(machine, sid, side, ixID string) (ok bool) {
+		r.ReadRuns(func(active map[[2]string]string, todos map[string]*T) {
+			ok = CardLinkedToRun(machine, sid, side, ixID, active, todos, r.ParkedInteraction)
+		})
+		return ok
 	}
 	notifyMid, notifyParent := CardNotifyMachines(mid, parentMid, ix.SessionID, under, ix.FoldedSide, ix.ID, linked)
 	if notifyMid {
