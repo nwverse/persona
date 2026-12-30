@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/nwverse/persona/sdk/go/ext"
@@ -8,6 +9,8 @@ import (
 
 func TestSubmittedWritesOverlapAndRecover(t *testing.T) {
 	f, e := newFake(t)
+	var events []string
+	e.changed = func(reason string) { events = append(events, reason) }
 	f.pauseRetain = true
 	a := fixtureGlobalRetain("first", "Ordinary shared note", "shared_with_workers")
 	b := fixtureGlobalRetain("second", "Ordinary private note", "assistant_only")
@@ -25,7 +28,7 @@ func TestSubmittedWritesOverlapAndRecover(t *testing.T) {
 	if n != 2 {
 		t.Fatalf("submissions=%d", n)
 	}
-	restarted := &engine{cfg: e.cfg, client: e.client, dir: e.dir}
+	restarted := &engine{cfg: e.cfg, client: e.client, dir: e.dir, changed: e.changed}
 	for _, p := range []retainRequest{b, a} {
 		r, err := restarted.operationReceipt(t.Context(), receiptRequest{access: access{partition: p.partition, Scopes: []scope{p.Scope}, Visibility: []string{p.Visibility}}, OperationID: p.OperationID})
 		mustComplete(t, r, err)
@@ -34,6 +37,9 @@ func TestSubmittedWritesOverlapAndRecover(t *testing.T) {
 	if err != nil || len(page.Entries) != 1 || page.Entries[0].SourceRef != a.Source.ID {
 		t.Fatalf("shared visibility: %+v %v", page, err)
 	}
+	if len(events) != 0 { // the host cancels running queries on each notice
+		t.Fatalf("ordinary writes sent %v", events)
+	}
 	req := ext.MemoryForgetParams{OwnerID: a.OwnerID, SpaceID: a.SpaceID, DatasetID: a.DatasetID, Source: ext.MemoryRetainSourceRef(a.Source), Scope: ext.MemoryRetainScope(a.Scope), Visibility: a.Visibility, PurgeID: "remove-first"}
 	for i, check := range []bool{true, false, true} {
 		req.Readback = check
@@ -41,5 +47,8 @@ func TestSubmittedWritesOverlapAndRecover(t *testing.T) {
 		if err != nil || r.Remaining == nil || (*r.Remaining == 0) != (i > 0) {
 			t.Fatalf("forget: %+v %v", r, err)
 		}
+	}
+	if !slices.Contains(events, "purge_pending") || !slices.Contains(events, "purge_complete") {
+		t.Fatalf("a purge must stop running queries, got %v", events)
 	}
 }

@@ -564,7 +564,9 @@ func (b *bank) finish(r receipt) (receipt, error) {
 	if err := b.save(); err != nil {
 		return receipt{}, err
 	}
-	if b.changed != nil {
+	// Every query asks the provider, so a new record needs no refresh. The
+	// notice would only cancel a query that is still running.
+	if b.changed != nil && p.Kind != "retain" {
 		b.changed(p.Kind + "_complete")
 	}
 	return r, nil
@@ -575,7 +577,7 @@ func (b *bank) begin(p *intent) error {
 	if err := b.save(); err != nil {
 		return err
 	}
-	if b.changed != nil {
+	if b.changed != nil && p.Kind != "retain" {
 		b.changed(p.Kind + "_pending")
 	}
 	return nil

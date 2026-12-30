@@ -97,8 +97,5 @@ func (b *bank) pollSubmission(ctx context.Context, saved savedReceipt) (receipt,
 		b.state.Generation++
 		return b.save()
 	})
-	if err == nil && b.changed != nil {
-		b.changed("retain_" + r.Status)
-	}
 	return r, err
 }
