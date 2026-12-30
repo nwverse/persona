@@ -49,7 +49,7 @@ describe("which bot a request is for", () => {
 
   it.each(cases)("reads what the hub answers: $name", async ({ response }) => {
     respond = () => answer(response);
-    expect(await lib.fetchBotChats({ rowId: "r", machineId: response.machineId, botId: response.botId })).toEqual({ canCreate: false, ...response });
+    expect(await lib.fetchBotChats({ rowId: "r", machineId: response.machineId, botId: response.botId })).toEqual(response);
   });
 
   it("refuses a list for another bot or computer, and keeps the hub's order in each group", async () => {
