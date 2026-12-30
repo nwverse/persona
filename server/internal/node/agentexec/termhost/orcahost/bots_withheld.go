@@ -48,7 +48,7 @@ type boundChats struct {
 type managerBinds struct {
 	mu    sync.Mutex
 	epoch int64           // of the manager that asks; 0: it says none
-	says  bool            // it says what it binds, so that nothing is learned of it
+	says  bool            // it says what it binds with each roster
 	since time.Time       // its first call
 	named []proto.OrcaRef // the sessions it has asked for by their id
 }
@@ -74,7 +74,7 @@ func (m *managerBinds) asked(ctx context.Context, epoch int64, method string, ra
 	if says := req.Bound != nil; says || epoch != m.epoch || m.says && method == "agentbot.roster" {
 		m.epoch, m.says, m.since, m.named = epoch, says, time.Time{}, nil
 	}
-	if m.says {
+	if req.Bound != nil {
 		return boundChats{chats: req.Bound, said: true}
 	}
 	if req.SessionID != "" && req.BotID == "" && !slices.Contains(m.named, req.SessionID) { // beside a bot it is one this node named
