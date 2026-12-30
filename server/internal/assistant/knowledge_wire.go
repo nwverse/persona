@@ -186,9 +186,7 @@ func (h knowledgeHost) memoryBinding(ctx context.Context, session, project strin
 	writer, _ := s.ext.(interface{ ConversationExtension() string })
 	if err := kbtools.ConversationEligible(s.canReadPersonalMemory(ctx, machine, session), s.conversationAvailable(ctx, machine, session) == nil, space.known && space.space == "",
 		kbtools.ConversationRoleAllowed(main, s.supervisionRoleOf(ctx, session).IsLeader(), project),
-		func() bool {
-			return writer != nil && !s.memoryWriterDenied(ctx, writer.ConversationExtension(), session)
-		}); err != nil || main {
+		writer != nil && !s.memoryWriterDenied(ctx, writer.ConversationExtension(), session)); err != nil || main {
 		return machine, time.Time{}, err
 	}
 	return kbtools.ConversationBinding(ctx, &s.convProjects, s.store(), s.directions().Of(session), machine, session, project)

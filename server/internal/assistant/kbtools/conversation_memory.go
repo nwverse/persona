@@ -35,17 +35,14 @@ func ConversationBinding(ctx context.Context, book *convproject.Book, st convpro
 }
 
 // ConversationEligible names the first rule that keeps a conversation out.
-func ConversationEligible(personal, available, mainSpace, role bool, granted func() bool) error {
+func ConversationEligible(personal, available, mainSpace, role, granted bool) error {
 	for _, rule := range []struct {
 		ok    bool
 		class string
-	}{{personal, "not_owner_on_this_computer"}, {available, "deleted"}, {mainSpace, "private_or_unknown_space"}, {role, "not_main_or_leader"}} {
+	}{{personal, "not_owner_on_this_computer"}, {available, "deleted"}, {mainSpace, "private_or_unknown_space"}, {role, "not_main_or_leader"}, {granted, "sensitive_not_granted"}} {
 		if !rule.ok {
 			return kbwire.ConversationRefused("eligibility", rule.class)
 		}
-	}
-	if !granted() {
-		return kbwire.ConversationRefused("eligibility", "sensitive_not_granted")
 	}
 	return nil
 }
