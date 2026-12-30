@@ -49,13 +49,11 @@ settleSidebarConversationTreeMigration();
 applyLook();
 
 const mount = document.getElementById("root")!;
-let activeRoot: Root | undefined;
+let root: Root | undefined;
 try {
   // The shell uses only inline styles and the product name. Even a missing catalog leaves it visible.
-  const root = createRoot(mount, { onCaughtError: logCaughtError });
-  activeRoot = root;
   const shellCommit = new Promise<ShowPage>((ready) => {
-    root.render(<BootShell ready={ready} />);
+    (root = createRoot(mount, { onCaughtError: logCaughtError })).render(<BootShell ready={ready} />);
   });
   startEarlyReads();
   // app-first includes modules that call t() at evaluation time, including via back-close.
@@ -127,6 +125,6 @@ try {
   }
 } catch (error) {
   // unmount synchronously cancels a pending shell commit before recovery takes over the DOM.
-  activeRoot?.unmount();
+  root?.unmount();
   recoverStartup(mount, error);
 }
