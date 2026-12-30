@@ -402,3 +402,121 @@ func TestConversationCardIdentitySurvivesTitleEdit(t *testing.T) {
 		t.Fatal(delivered)
 	}
 }
+
+func TestConversationIdleWindowIgnoresExcludedItems(t *testing.T) {
+	for _, tc := range []struct {
+		age  time.Duration
+		sent int
+	}{{31 * time.Minute, 1}, {29 * time.Minute, 0}} {
+		now := time.Now()
+		// Last belongs to a supervision message that was not projected.
+		window := kbwire.ConversationWindow{Last: now.Add(-time.Minute), Lines: []kbwire.ConversationLine{
+			{ID: "owner", At: now.Add(-tc.age), Text: "User: example", User: true},
+		}}
+		host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow { return window }}
+		writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}}
+		sent := 0
+		writer.write = func(kbwire.DurableEvent, kbwire.RetainMaterial) error {
+			sent++
+			return nil
+		}
+		for range 3 {
+			c := &Component{host: host, memoryRetainer: writer}
+			if err := c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() {}, func() {}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if sent != tc.sent {
+			t.Fatalf("age %s: sent %d, want %d", tc.age, sent, tc.sent)
+		}
+	}
+}
+
+func TestConversationFailedExtractionBacksOff(t *testing.T) {
+	lines := []kbwire.ConversationLine{{ID: "a", At: time.Unix(1, 0), Text: "User: example", User: true}}
+	host := trialHost{store: &trialCheckpointStore{}, read: func(kbwire.ConversationCursor) kbwire.ConversationWindow {
+		return kbwire.ConversationWindow{Lines: lines}
+	}}
+	writer := &trialWriter{retainTestProvider: &retainTestProvider{}, selected: map[string]string{"main": ""}, status: "failed"}
+	var sent []kbwire.SourceEventID
+	var submitErr error = &kbwire.RetainSubmitted{Operation: "op"}
+	writer.write = func(event kbwire.DurableEvent, _ kbwire.RetainMaterial) error {
+		sent = append(sent, event.EventID)
+		return submitErr
+	}
+	// Every step uses a new component, so only the stored checkpoint can hold it back.
+	step := func() (again bool) {
+		t.Helper()
+		c := &Component{host: host, memoryRetainer: writer}
+		if err := c.stepConversation(t.Context(), &kb.Engine{Store: &kb.Store{}}, host, writer, "writer", "main", "", func() { again = true }, func() {}); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatal(err)
+		}
+		return again
+	}
+	load := func() (cp conversationCheckpoint) {
+		t.Helper()
+		if err := json.Unmarshal(host.store.raw, &cp); err != nil {
+			t.Fatal(err)
+		}
+		return cp
+	}
+	elapse := func() {
+		cp := load()
+		cp.RetryAt = time.Now().Add(-time.Second)
+		host.store.raw, _ = json.Marshal(cp)
+	}
+	held := func(failures int, delay time.Duration) {
+		t.Helper()
+		cp, n := load(), len(sent)
+		if left := time.Until(cp.RetryAt); cp.Failures != failures || left > delay || left < delay-time.Minute || cp.Cursor.After != 0 || len(cp.Done) != 0 {
+			t.Fatalf("failure %d: %+v", failures, cp)
+		}
+		for range 3 {
+			if step() || len(sent) != n {
+				t.Fatalf("failure %d resubmitted early", failures)
+			}
+		}
+	}
+	for i, delay := range []time.Duration{5 * time.Minute, 30 * time.Minute, 2 * time.Hour, 6 * time.Hour, 6 * time.Hour} {
+		step()
+		if len(sent) != i+1 || sent[i] != sent[0] {
+			t.Fatalf("attempt %d: %v", i+1, sent)
+		}
+		if step() {
+			t.Fatal("failure asked for another turn in this round")
+		}
+		held(i+1, delay)
+		elapse()
+	}
+	step()
+	writer.status = "complete"
+	step()
+	step()
+	if cp := load(); len(sent) != 6 || cp.Failures != 0 || !cp.RetryAt.IsZero() || len(cp.Done) != 1 {
+		t.Fatalf("completion: %d %+v", len(sent), cp)
+	}
+
+	// Losing the staged text after a lost reply must not bypass the wait.
+	lines = []kbwire.ConversationLine{{ID: "b", At: time.Unix(2, 0), Text: "User: removed", User: true}}
+	submitErr = context.DeadlineExceeded
+	step()
+	lines = []kbwire.ConversationLine{{ID: "c", At: time.Unix(3, 0), Text: "User: retained", User: true}}
+	submitErr = nil
+	writer.status = "cancelled"
+	if step() || len(sent) != 7 {
+		t.Fatal("regrouped without waiting")
+	}
+	if cp := load(); cp.Failures != 1 || cp.Pending != nil || time.Until(cp.RetryAt) < 4*time.Minute {
+		t.Fatalf("regroup: %+v", cp)
+	}
+	step()
+	if len(sent) != 7 {
+		t.Fatal("regrouped batch sent early")
+	}
+	elapse()
+	step()
+	step()
+	if cp := load(); len(sent) != 8 || cp.Failures != 0 {
+		t.Fatalf("regrouped completion: %d %+v", len(sent), cp)
+	}
+}

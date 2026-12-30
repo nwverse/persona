@@ -38,7 +38,13 @@ type conversationCheckpoint struct {
 	Done    map[string]bool
 	Pending []string
 	Ticket  *kbwire.RetainSubmitted
+	// A failed extraction may already have been billed, so the wait before
+	// the next attempt must survive a restart.
+	Failures int
+	RetryAt  time.Time
 }
+
+var conversationRetryDelays = []time.Duration{5 * time.Minute, 30 * time.Minute, 2 * time.Hour, 6 * time.Hour}
 
 type conversationLine struct {
 	id     string
@@ -228,8 +234,7 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	if !cp.Since.Equal(since) {
 		cp.Since, cp.Cursor, cp.Next = since, kbwire.ConversationCursor{}, kbwire.ConversationCursor{}
 	}
-	save := func() error {
-		again()
+	persist := func() error {
 		return memorypurge.CommitWork(ctx, func() error {
 			_, err := st.UpdateSetting(ctx, key, func(raw json.RawMessage) (json.RawMessage, error) {
 				var old conversationCheckpoint
@@ -241,6 +246,16 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 			})
 			return err
 		})
+	}
+	save := func() error {
+		again()
+		return persist()
+	}
+	// Keep the source out of this round. Its cursor stays before the failed text.
+	backoff := func() error {
+		cp.RetryAt = time.Now().Add(conversationRetryDelays[min(cp.Failures, len(conversationRetryDelays)-1)])
+		cp.Failures++
+		return persist()
 	}
 	complete := func() error {
 		if cp.Done == nil {
@@ -255,6 +270,7 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 		cp.Cards = nil
 		cp.Cursor = cp.Next
 		cp.Pending, cp.Ticket = nil, nil
+		cp.Failures, cp.RetryAt = 0, time.Time{}
 		return save()
 	}
 	if cp.Ticket != nil {
@@ -267,11 +283,14 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 			return complete()
 		case "failed", "cancelled":
 			cp.Ticket = nil
-			return save()
+			return backoff()
 		default:
 			again()
 			return nil
 		}
+	}
+	if time.Now().Before(cp.RetryAt) {
+		return nil
 	}
 	// A reset or a partially delivered oversized message may put completed
 	// lines in this window. Only unseen text counts toward the page budget.
@@ -293,9 +312,13 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 	lines := slices.DeleteFunc(conversationLines(w), func(l conversationLine) bool {
 		return l.card != "" && cp.Done[l.card]
 	})
-	last := w.Last
-	if len(lines) > 0 && lines[len(lines)-1].at.After(last) {
-		last = lines[len(lines)-1].at
+	// Supervision, tool output and other excluded items also advance w.Last.
+	// Only text still waiting to be sent may hold the idle window open.
+	var last time.Time
+	for _, line := range lines {
+		if !cp.Done[line.id] {
+			last = line.at
+		}
 	}
 	ids, body, stamp, err := conversationBatch(lines, cp, !w.Working && !w.More && time.Since(last) >= chatRetainWindow)
 	if errors.Is(err, errRetainChanged) {
@@ -312,9 +335,12 @@ func (c *Component) stepConversation(ctx context.Context, e *kb.Engine, reader c
 		switch status {
 		case "complete":
 			return complete()
-		case "absent", "failed", "cancelled":
+		case "absent":
 			cp.Pending, cp.Cards = nil, nil
 			return save()
+		case "failed", "cancelled":
+			cp.Pending, cp.Cards = nil, nil
+			return backoff()
 		default:
 			again()
 			return nil
