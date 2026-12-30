@@ -45,6 +45,10 @@ func (f *fakeExternalWatchInboxStore) ClaimExternalWatchHit(_ context.Context, i
 	if !ok || cur.Status != w.ExternalWatchActive {
 		return w.ExternalWatch{}, false, nil
 	}
+	if cur.CooldownSeconds > 0 && !cur.LastTriggeredAt.IsZero() &&
+		now.Before(cur.LastTriggeredAt.Add(time.Duration(cur.CooldownSeconds)*time.Second)) {
+		return cur, false, nil
+	}
 	k := string(id) + "\x00" + eventKey
 	if f.hits[k] {
 		return cur, false, nil
