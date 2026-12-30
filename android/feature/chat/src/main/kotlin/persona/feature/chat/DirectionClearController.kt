@@ -426,7 +426,7 @@ class DirectionClearController(
         } catch (error: Exception) {
             if (targetKey != expectedKey) return
             busy = false
-            val terminalClientError = hubCodedFailure(error)?.status in 400..499
+            val terminalClientError = (hubCodedFailure(error)?.status ?: 0) in 400..499
             if (terminalClientError) {
                 attempt = null
                 canRetry = false

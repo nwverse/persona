@@ -73,7 +73,11 @@ class DirectionClearControllerTest {
         override suspend fun deleteMemory(name: String) = Unit
     }
 
-    private class ClientError(override val status: Int, message: String) : Exception(message), HubCodedFailure
+    private class ClientError(
+        override val status: Int,
+        message: String,
+        override val code: String? = null,
+    ) : Exception(message), HubCodedFailure
 
     private fun acceptedReceipt(opId: String, epoch: Long = 4) = DirectionClearAnswer.Receipt(
         200,

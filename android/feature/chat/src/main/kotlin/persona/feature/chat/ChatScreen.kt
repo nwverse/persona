@@ -2327,7 +2327,7 @@ private fun ChatPageActiveFooter(
     if (BuildConfig.FOCUS_LAB && session != null && session.agent == "codex" && session.agentSurface == "desktop" &&
         !ctx.readOnly && !ctx.rewindEdit.branchView.viewingHistory && chrome.actions != null
     ) {
-        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return
+        if (PrivateOutbox(session, chrome.actions, ctx.privateView, ctx.viewSnapshot.items.isEmpty())) return@ChatDirectionClearBridge
     }
     ChatStoppedResumeStatus(
         stoppedAutoResume = ctx.stoppedAutoResume,
