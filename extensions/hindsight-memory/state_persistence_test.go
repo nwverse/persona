@@ -363,7 +363,7 @@ func TestIntentBeginPendingFinishPersistence(t *testing.T) {
 	if err := b.begin(in); err != nil {
 		t.Fatal(err)
 	}
-	if len(events) != 0 { // an ordinary write must not cancel running queries
+	if !slices.Equal(events, []string{"retain_pending"}) {
 		t.Fatalf("begin events = %v", events)
 	}
 	loaded, err := b.loadState()
@@ -384,7 +384,7 @@ func TestIntentBeginPendingFinishPersistence(t *testing.T) {
 	if err != nil || finished.Status != "complete" || finished.OperationID != "op-intent" || finished.BankID != b.id || !slices.Equal(finished.Verified, []string{"readback"}) {
 		t.Fatalf("finish receipt: %+v %v", finished, err)
 	}
-	if len(events) != 0 {
+	if !slices.Equal(events, []string{"retain_pending", "retain_complete"}) {
 		t.Fatalf("finish events = %v", events)
 	}
 	reloaded, err := b.loadState()
