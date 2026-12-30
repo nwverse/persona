@@ -1202,18 +1202,18 @@ func (d *DB) FailTodoForPlanTask(ctx context.Context, id, startError string, at 
 type planClaimCheckKey struct{}
 
 type planClaimCheck struct {
-	matches func(json.RawMessage) bool
+	matches func(json.RawMessage, bool) bool
 	machine string
 	since   time.Time
 }
 
 // WithPlanClaimCheck adds a pure comparison against the locked plan task.
 // A retry can acquire a different queue claim within the same to-do run.
-func WithPlanClaimCheck(ctx context.Context, machine string, since time.Time, check func(json.RawMessage) bool) context.Context {
+func WithPlanClaimCheck(ctx context.Context, machine string, since time.Time, check func(json.RawMessage, bool) bool) context.Context {
 	return context.WithValue(ctx, planClaimCheckKey{}, planClaimCheck{check, machine, since})
 }
 
-func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID, attemptKey string, run *TodoRun) (bool, error) {
+func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, index int, todoID, attemptKey string, run *TodoRun, closed bool) (bool, error) {
 	if planID == "" {
 		return false, nil
 	}
@@ -1236,7 +1236,7 @@ func checkPlanTaskSettlementTx(ctx context.Context, tx pgx.Tx, planID string, in
 	if err := checkPlanTaskSettlementRaw(state, index, raw, todoID, attemptKey, run); err != nil {
 		return false, err
 	}
-	if check != nil && !check(raw) {
+	if check != nil && !check(raw, closed) {
 		return false, ErrStartAttemptSuperseded
 	}
 	return true, nil
@@ -1355,7 +1355,7 @@ func (d *DB) failTodoTx(ctx context.Context, tx pgx.Tx, id, startError string, a
 		}
 	}
 	if settlement != nil {
-		if _, err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, id, settlement.attemptKey, run); err != nil {
+		if _, err := checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, id, settlement.attemptKey, run, false); err != nil {
 			return nil, err
 		}
 		// The link transaction takes the same todo lock. A plan snapshot alone
@@ -2270,7 +2270,7 @@ func (d *DB) linkTodoAgentWithSource(ctx context.Context, todoID, machineID, ses
 		}
 		var planLocked bool
 		if settlement != nil {
-			planLocked, err = checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, todoID, settlement.attemptKey, expected)
+			planLocked, err = checkPlanTaskSettlementTx(ctx, tx, settlement.planID, settlement.index, todoID, settlement.attemptKey, expected, targetDoneAt != nil)
 			if err != nil {
 				return err
 			}

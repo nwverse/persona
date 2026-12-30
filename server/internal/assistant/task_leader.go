@@ -80,14 +80,12 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 	}
 	if ls, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
-			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, !allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, true), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
 		}
 	} else if t.planID != "" {
 		mode.beforeWrite = func() error {
-			if s.startAttemptSuperseded(ctx, t.planID, t.planIndex, t) {
-				return db.ErrStartAttemptSuperseded
-			}
-			return nil
+			todo, _ := s.todoNow(t.TodoID)
+			return s.checkStartSettlement(ctx, t.planID, t.planIndex, t, todo.DoneAt != nil)
 		}
 	}
 	err := s.linkTodoAgentMembership(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, mode, t.run)

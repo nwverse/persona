@@ -40,9 +40,7 @@ func TestRecoverTaskStartsAfterRestart(t *testing.T) {
 			reused := pendingRecoveryTask(t, old, "")
 			reused.ReuseTodo = reused.TodoID
 			p.Tasks = append(p.Tasks, reused)
-			if err := old.savePlan(ctx, p); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, old.savePlan(ctx, p))
 			before := time.Now()
 			restarted, hub := newTaskServiceOn(t, database)
 			hub.mu.Lock()
@@ -54,20 +52,12 @@ func TestRecoverTaskStartsAfterRestart(t *testing.T) {
 				hub.setSessions("box", proto.Session{SessionID: "possibly-started", MachineID: "box", Cwd: "/code/app",
 					Title: p.Tasks[0].Title, Agent: "claude", Status: proto.StatusWorking})
 			}
-			if err := restarted.recoverTaskStarts(ctx, before); err != nil {
-				t.Fatal(err)
-			}
-			if err := restarted.recoverTaskStarts(ctx, before); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, restarted.recoverTaskStarts(ctx, before))
+			mustDo(t, restarted.recoverTaskStarts(ctx, before))
 			again, secondHub := newTaskServiceOn(t, database)
-			if err := again.recoverTaskStarts(ctx, time.Now()); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, again.recoverTaskStarts(ctx, time.Now()))
 			saved, err := again.loadPlan(ctx, p.ID)
-			if err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, err)
 			reason := i18n.T(i18n.En, "assistant-tasks.start_interrupted")
 			if reason == "assistant-tasks.start_interrupted" {
 				t.Fatal("the interruption reason has no translation")
@@ -114,9 +104,7 @@ func TestRunRecoversTaskStarts(t *testing.T) {
 	pt := pendingRecoveryTask(t, old, "plan_run_recovery")
 	p := &TaskPlan{ID: "plan_run_recovery", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{pt},
 		CreatedAt: time.Now().Add(-time.Minute), UpdatedAt: time.Now().Add(-time.Minute)}
-	if err := old.savePlan(context.Background(), p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, old.savePlan(context.Background(), p))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	hub := newFakeHub()
@@ -153,18 +141,14 @@ func TestRecoverTaskStartsUsesWorkspaceBudgetAndKeepsLiveStart(t *testing.T) {
 		pt.WorkspaceResolved = &TaskWorkspaceResolved{Repositories: []BackendLaunchRepository{{}}}
 	}
 	p.Tasks = []PlanTask{interrupted, saved, live, ordinary}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.savePlan(ctx, p))
 	claim, ok := s.tasks.starts.Claim(live.TodoID)
 	if !ok {
 		t.Fatal("could not claim the live start")
 	}
 	t.Cleanup(func() { s.tasks.starts.Finish(claim, proto.Session{}, false) })
 
-	if err := s.recoverTaskStarts(ctx, before); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.recoverTaskStarts(ctx, before))
 	for _, id := range []string{interrupted.TodoID, saved.TodoID} {
 		if todo := todoNow(s, id); todo.StartError == "" {
 			t.Errorf("interrupted workspace start %s was outside the recovery window", id)
@@ -194,9 +178,7 @@ func TestRecoverTaskStartsLeavesOtherTasksAlone(t *testing.T) {
 		pt := pendingRecoveryTask(t, old, p.ID)
 		switch name {
 		case "linked":
-			if err := old.linkTodoAgent(ctx, pt.TodoID, "box", "existing-agent", pt.Title, pt.Cwd, "claude"); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, old.linkTodoAgent(ctx, pt.TodoID, "box", "existing-agent", pt.Title, pt.Cwd, "claude"))
 		case "completed":
 			done := true
 			if _, err := old.editTodo(ctx, pt.TodoID, db.TodoEdit{Done: &done}); err != nil {
@@ -213,9 +195,7 @@ func TestRecoverTaskStartsLeavesOtherTasksAlone(t *testing.T) {
 		case "plan_error":
 			pt.Error = "An earlier start failed."
 		case "todo_error":
-			if err := old.failTodo(ctx, pt.TodoID, "An earlier start failed."); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, old.failTodo(ctx, pt.TodoID, "An earlier start failed."))
 		case "old":
 			p.CreatedAt, p.UpdatedAt = before.Add(-24*time.Hour), before.Add(-24*time.Hour)
 		case "new":
@@ -232,32 +212,22 @@ func TestRecoverTaskStartsLeavesOtherTasksAlone(t *testing.T) {
 			pt.TodoID = ""
 		}
 		p.Tasks = []PlanTask{pt}
-		if err := old.savePlan(ctx, p); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, old.savePlan(ctx, p))
 		controls = append(controls, unchanged{p, original})
 	}
 	// Read the baseline from the database too, so precision and JSON normalization are identical on both sides.
 	baseline, _ := newTaskServiceOn(t, database)
-	if err := baseline.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, baseline.ensureTodosLoaded(ctx))
 	for i := range controls {
 		p, err := baseline.loadPlan(ctx, controls[i].plan.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		controls[i].plan, controls[i].todo = p, todoNow(baseline, controls[i].todo.ID)
 	}
 	restarted, hub := newTaskServiceOn(t, database)
-	if err := restarted.recoverTaskStarts(ctx, before); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.recoverTaskStarts(ctx, before))
 	for _, c := range controls {
 		got, err := restarted.loadPlan(ctx, c.plan.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if !reflect.DeepEqual(got, c.plan) || !reflect.DeepEqual(todoNow(restarted, c.todo.ID), c.todo) {
 			t.Errorf("recovery changed %s: plan=%+v, todo=%+v", c.plan.ID, got, todoNow(restarted, c.todo.ID))
 		}
@@ -305,14 +275,10 @@ func TestRecoverTaskStartsKeepsConcurrentCompletion(t *testing.T) {
 	pt := pendingRecoveryTask(t, old, "plan_completed_during_recovery")
 	p := &TaskPlan{ID: "plan_completed_during_recovery", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{pt},
 		CreatedAt: time.Now().Add(-time.Minute), UpdatedAt: time.Now().Add(-time.Minute)}
-	if err := old.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, old.savePlan(ctx, p))
 	st := &pausingRecoveryCompletionStore{DB: database, stored: make(chan struct{}), release: make(chan struct{}), planRead: make(chan struct{}, 1)}
 	restarted, hub := newTaskServiceOn(t, overrideDB(st.DB, st))
-	if err := restarted.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.ensureTodosLoaded(ctx))
 	// Bound the concurrent operations, not the database fixture's migrations on a shared test server.
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
@@ -336,12 +302,8 @@ func TestRecoverTaskStartsKeepsConcurrentCompletion(t *testing.T) {
 		t.Fatal("recovery did not inspect the old in-memory task")
 	}
 	close(st.release)
-	if err := <-completed; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-recovered; err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, <-completed)
+	mustDo(t, <-recovered)
 	if todo := todoNow(restarted, pt.TodoID); todo.DoneAt == nil || todo.StartError != "" {
 		t.Fatalf("recovery turned a user completion into a failed start: %+v", todo)
 	}
@@ -362,18 +324,14 @@ func TestRecoverTaskStartsTellsSupervisor(t *testing.T) {
 	old.superviseTodo(ctx, pt.TodoID, "conv1", []string{"The checks pass."}, 30)
 	p := &TaskPlan{ID: "plan_supervised", Conversation: "conv1", State: planStarted, Tasks: []PlanTask{pt},
 		CreatedAt: time.Now().Add(-time.Minute), UpdatedAt: time.Now().Add(-time.Minute)}
-	if err := old.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, old.savePlan(ctx, p))
 	before := time.Now()
 	restarted, hub := newQuietServiceOn(t, database)
 	hub.mu.Lock()
 	hub.hello.Locale = string(i18n.En)
 	hub.offline["box"] = true
 	hub.mu.Unlock()
-	if err := restarted.recoverTaskStarts(ctx, before); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, restarted.recoverTaskStarts(ctx, before))
 	waitFor(t, "the interrupted start's supervision message", func() bool { return len(hub.notices()) == 1 })
 	reason := i18n.T(i18n.En, "assistant-tasks.start_interrupted")
 	if notice := hub.notices()[0]; !strings.Contains(notice, reason) || !strings.Contains(notice, pt.Title) {

@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/db"
 )
 
@@ -33,4 +35,65 @@ func TestAdmissionSettlementStopsAtShutdownOrOwnershipChange(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAdmissionRecoveryInterleavings(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var recovery AdmissionRecovery
+		var generation [3]int
+		var settled [3]bool
+		// Each manager owns only the unfinished snapshots it observed on startup.
+		outstanding := map[int]int{}
+		for step := range rapid.IntRange(2, 16).Draw(rt, "steps") {
+			first := step == 0 || rapid.IntRange(0, 5).Draw(rt, "restart") == 0
+			if first {
+				recovery = AdmissionRecovery{}
+				outstanding = map[int]int{}
+				for i, g := range generation {
+					if !settled[i] {
+						outstanding[i] = g
+					}
+				}
+			}
+			replaced := rapid.IntRange(-1, 2).Draw(rt, "replace")
+			if !first && replaced >= 0 {
+				generation[replaced]++
+				settled[replaced] = false
+				delete(outstanding, replaced)
+			}
+			seen := map[int]bool{}
+			failed := false
+			err := recovery.Recover(func(visit VisitAdmission) {
+				for i, g := range generation {
+					if settled[i] {
+						continue
+					}
+					visit("plan", i, "todo", string(rune('a'+g)), func() AdmissionResult {
+						if want, ok := outstanding[i]; !ok || want != g || seen[i] {
+							rt.Fatalf("unexpected settlement %d/%d", i, g)
+						}
+						seen[i] = true
+						switch rapid.IntRange(0, 2).Draw(rt, "outcome") {
+						case 0:
+							failed = true
+							return AdmissionRetry
+						case 1:
+							return AdmissionWaiting
+						}
+						settled[i] = true
+						delete(outstanding, i)
+						return AdmissionSettled
+					})
+				}
+			})
+			for i := range outstanding {
+				if !seen[i] {
+					rt.Fatal("lost outstanding claim")
+				}
+			}
+			if recovery.Load() != (len(outstanding) == 0) || (err != nil) != failed {
+				rt.Fatal("wrong recovery status")
+			}
+		}
+	})
 }

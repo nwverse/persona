@@ -243,9 +243,9 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 				}
 				pt.planID, pt.planIndex = p.ID, i
 				snapshot, _ := json.Marshal([3]any{q, pt.run, pt.StartOpID})
-				visit(p.ID, i, pt.TodoID, string(snapshot), func() bool {
+				visit(p.ID, i, pt.TodoID, string(snapshot), func() taskapp.AdmissionResult {
 					if todo, ok := s.todoNow(pt.TodoID); !ok || todo.DoneAt != nil || todo.Cancelled() || db.TodoPutOff(todo.SomedayUntil) || pt.hasOtherAgent(todo) && !pt.sentAdmission() || s.planRequestGate(pt) != "" {
-						return s.replaceTaskQueue(ctx, pt, nil, queueCAS)
+						return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, nil, queueCAS))
 					}
 					if pt.startAttempt == nil && (pt.reconnectQueued() || pt.StartOpID != "" || q.ReconnectMachine != "") {
 						return s.reconcileAdmissionStart(ctx, p, pt)
@@ -253,7 +253,7 @@ func (s *Service) recoverAdmissionQueueClaimsIn(ctx context.Context, plans []*Ta
 					released := *q
 					released.Claimed = false
 					released.NextAt = startfailure.ReleasedDeadline(q.NextAt, time.Now().UTC(), admissionQueueInterval, pt.reconnectQueued(), q.Key == blockerWaitQueueKey)
-					return s.replaceTaskQueue(ctx, pt, &released, queueCAS)
+					return taskapp.AdmissionWrite(s.replaceTaskQueue(ctx, pt, &released, queueCAS))
 				})
 			}
 		}
@@ -650,10 +650,14 @@ func (t PlanTask) sentAdmission() bool {
 	return t.ordinaryAdmissionClaim() && t.startAttempt == nil && t.StartOpID != ""
 }
 
-// A successful late reply can resolve an interruption after its queue was
-// cleared. A new claim, operation, or run still fences the reply out.
-func (t PlanTask) resolvesInterruption(current PlanTask) bool {
-	return t.sentAdmission() && current.Queue == nil && current.Error != "" &&
+func (t PlanTask) unansweredAdmission(err error) bool {
+	return err != nil && startfailure.LaunchDispatched(t.sentAdmission(), err) && taskStartUnconfirmed(err)
+}
+
+// A cleared queue can accept a late link only for this exact operation.
+// The write also checks for an interruption or a closed to-do under lock.
+func (t PlanTask) matchesClearedLaunch(current PlanTask) bool {
+	return t.sentAdmission() && current.Queue == nil &&
 		current.StartOpID == t.StartOpID && current.run != nil && t.run != nil &&
 		*current.run == *t.run && current.TodoID == t.TodoID && current.startAttempt == nil
 }
@@ -663,29 +667,32 @@ func (t PlanTask) guardAdmission(ctx context.Context, linking bool) context.Cont
 		return ctx
 	}
 	machine, since := taskapp.ClaimTarget(t.sentAdmission(), cmp.Or(t.Queue.ReconnectMachine, t.Machine), t.Queue.NextAt, t.Queue.QueuedAt, time.Now())
-	return db.WithPlanClaimCheck(ctx, machine, since, func(raw json.RawMessage) bool {
+	return db.WithPlanClaimCheck(ctx, machine, since, func(raw json.RawMessage, closed bool) bool {
 		var stored storedPlanTask
 		if json.Unmarshal(raw, &stored) != nil {
 			return false
 		}
 		current := stored.PlanTask
 		current.run, current.startAttempt = stored.Run, stored.StartAttempt
-		return current.StartOpID == t.StartOpID && (sameAdmissionClaim(current, t) || linking && t.resolvesInterruption(current))
+		return current.StartOpID == t.StartOpID && (sameAdmissionClaim(current, t) || linking && (closed || current.Error != "") && t.matchesClearedLaunch(current))
 	})
 }
 
 func (s *Service) recordAdmissionLaunch(ctx context.Context, t *PlanTask, machine string) error {
 	next := *t.Queue
 	next.ReconnectMachine = machine
+	alreadyRecorded := false
 	changed, err := s.editPlanTask(ctx, t.planID, t.planIndex, nil, func(pt *PlanTask) error {
 		if !sameStartSettlement(*pt, *t) {
 			return startfailure.ErrAttemptSuperseded
 		}
+		// A refused option can retry the same target without changing the stored JSON.
+		alreadyRecorded = pt.Queue.ReconnectMachine == machine && pt.StartOpID == t.StartOpID
 		pt.Queue, pt.run = &next, t.run
 		pt.StartOpID, pt.dispatchActionKey = t.StartOpID, t.dispatchActionKey
 		return nil
 	})
-	if err == nil && changed {
+	if err == nil && (changed || alreadyRecorded) {
 		t.Queue = &next
 	} else if err == nil {
 		return startfailure.ErrAttemptSuperseded
@@ -695,10 +702,13 @@ func (s *Service) recordAdmissionLaunch(ctx context.Context, t *PlanTask, machin
 
 // An operation ID lets us ask about a launch even on a node that cannot
 // deduplicate it. An absent or inconclusive answer never authorizes a replay.
-func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask) bool {
+func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt PlanTask) taskapp.AdmissionResult {
 	machine := cmp.Or(pt.Queue.ReconnectMachine, pt.Machine)
 	status, ok := s.queryStartOpStatus(ctx, machine, pt.StartOpID)
 	if ok {
+		if pt.sentAdmission() && status.State == proto.StartStatusPending && time.Now().Before(pt.Queue.NextAt.Add(pt.planStartTimeout())) {
+			return taskapp.AdmissionWaiting
+		}
 		row, _, _ := startfailure.UnkeyedStartOutcome(status, pt.TodoID, machine, "",
 			func() (map[string]bool, bool) { return s.knownTodoSessionIDs(ctx, machine) },
 			func(sid string) proto.Session { row, _ := s.session(ctx, machine, sid); return row },
@@ -706,17 +716,17 @@ func (s *Service) reconcileAdmissionStart(ctx context.Context, p *TaskPlan, pt P
 		if row.SessionID != "" && !(pt.Readonly && startfailure.SessionReportsWritable(row)) {
 			pt.startedAgent = row.Agent
 			if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) || s.linkPlanAgent(ctx, pt, machine, row.SessionID, false) != nil {
-				return false
+				return taskapp.AdmissionRetry
 			}
-			return s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
+			return taskapp.AdmissionWrite(s.patchPlanTask(ctx, p.ID, pt.planIndex, func(current *PlanTask) {
 				if sameStartSettlement(*current, pt) {
 					current.Queue, current.StartOpID, current.dispatchActionKey = nil, "", ""
 				}
-			}) == nil
+			}) == nil)
 		}
 	}
 	if s.startAttemptSuperseded(ctx, p.ID, pt.planIndex, pt) {
-		return false
+		return taskapp.AdmissionRetry
 	}
-	return s.failQueuedStart(ctx, p, pt.planIndex, pt, pt.Queue)
+	return taskapp.AdmissionWrite(s.failQueuedStart(ctx, p, pt.planIndex, pt, pt.Queue))
 }

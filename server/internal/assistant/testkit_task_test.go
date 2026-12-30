@@ -957,22 +957,16 @@ func queuedStartFor(t *testing.T, s *Service, machine, conversation, supervisorS
 	t.Helper()
 	ctx := context.Background()
 	todo, err := s.createTodo(ctx, "排队活", "排队活", conversation, "plan_q")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	s.superviseTodo(ctx, todo.ID, conversation, nil, 0, supervisorSource)
 	task := admissionPlanTask(machine, machineFixed)
 	task.TodoID = todo.ID
 	p := &TaskPlan{ID: "plan_q", Conversation: conversation, State: planStarted,
 		Tasks: []PlanTask{*task}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.savePlan(ctx, p))
 	s.startPlanTask(p.ID, p.Conversation, 0, *task, false)
 	loaded, err := s.loadPlan(ctx, p.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return loaded, todoNow(s, todo.ID)
 }
 
@@ -1023,9 +1017,7 @@ func supervisedQueueHub(t *testing.T) (*Service, *fakeHub, *resourceDevs) {
 func queuedCard(t *testing.T, s *Service, planID string) TaskCard {
 	t.Helper()
 	loaded, err := s.loadPlan(context.Background(), planID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
 	cards, err := s.taskCards(context.Background(), items, map[string]*TaskPlan{planID: loaded})
 	if err != nil || len(cards) != 1 {
@@ -2462,25 +2454,19 @@ func taskRecoveryDatabase(t *testing.T) *db.DB {
 func pendingRecoveryTask(t *testing.T, s *Service, plan string) PlanTask {
 	t.Helper()
 	todo, err := s.createTaskTodo(context.Background(), "Verify the example change", "Run the example checks.", "conv1", plan, "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	return PlanTask{Title: todo.Title, Prompt: todo.Notes, Machine: "box", Cwd: "/code/app", TodoID: todo.ID}
 }
 
 func recoveryReceipts(t *testing.T, s *Service, id string) []receiptBody {
 	t.Helper()
 	items, err := s.feedItems(context.Background(), "conv1", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	var receipts []receiptBody
 	for _, item := range items {
 		if item.Kind == feedReceipt && item.Ref == id {
 			var body receiptBody
-			if err := json.Unmarshal(item.Body, &body); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, json.Unmarshal(item.Body, &body))
 			receipts = append(receipts, body)
 		}
 	}

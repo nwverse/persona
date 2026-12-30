@@ -17,7 +17,34 @@ type PlanTaskSettlementStore interface {
 	LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error)
 }
 
-// AdmissionRecovery remembers only failed claims across startup passes.
+// AdmissionResult separates expected node progress from a failed store edit.
+type AdmissionResult uint8
+
+const (
+	AdmissionRetry AdmissionResult = iota
+	AdmissionWaiting
+	AdmissionSettled
+)
+
+func AdmissionWrite(saved bool) AdmissionResult {
+	if saved {
+		return AdmissionSettled
+	}
+	return AdmissionRetry
+}
+
+// SettlementReadError preserves best-effort checks for unclaimed starts.
+func SettlementReadError(err, missing error, claimed, keyed bool) error {
+	if errors.Is(err, missing) && (claimed || keyed) {
+		return db.ErrStartAttemptSuperseded
+	}
+	if claimed {
+		return err
+	}
+	return nil
+}
+
+// AdmissionRecovery remembers only unfinished claims across startup passes.
 // A new manager takes a fresh snapshot on its first pass.
 type AdmissionRecovery struct {
 	done    atomic.Bool
@@ -34,7 +61,7 @@ type admissionClaim struct {
 func (r *AdmissionRecovery) Load() bool { return r.done.Load() }
 
 // VisitAdmission runs the recovery action only for a claim from the first pass.
-type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() bool)
+type VisitAdmission func(plan string, index int, todo string, snapshot string, apply func() AdmissionResult)
 
 func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	r.mu.Lock()
@@ -44,18 +71,20 @@ func (r *AdmissionRecovery) Recover(scan func(VisitAdmission)) error {
 	}
 	pending := make(map[admissionClaim]bool)
 	var failures []error
-	scan(func(plan string, index int, todo string, snapshot string, apply func() bool) {
+	scan(func(plan string, index int, todo string, snapshot string, apply func() AdmissionResult) {
 		key := admissionClaim{plan, todo, index, snapshot}
 		if r.pending != nil && !r.pending[key] {
 			return
 		}
-		if !apply() {
+		if result := apply(); result != AdmissionSettled {
 			pending[key] = true
-			failures = append(failures, errors.New("could not recover admission claim for "+todo))
+			if result == AdmissionRetry {
+				failures = append(failures, errors.New("could not recover admission claim for "+todo))
+			}
 		}
 	})
 	r.pending = pending
-	r.done.Store(len(failures) == 0)
+	r.done.Store(len(pending) == 0)
 	return errors.Join(failures...)
 }
 
