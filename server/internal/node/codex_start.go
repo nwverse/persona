@@ -58,11 +58,9 @@ func logf(format string, args ...any) { log.Printf(format, args...) }
 
 // codexArgv is how a Codex launcher runs: plain codex, or an alias's words; ok false when the launcher is not Codex's.
 func (n *Node) codexArgv(launcher string) ([]string, bool) {
-	launcherCache.Lock()
-	words, ok := launcherCache.codex[launcher]
-	launcherCache.Unlock()
+	words, ok := mprobe.DefaultDiscovery.CodexArgv(launcher)
 	if ok {
-		return append([]string(nil), words...), true
+		return words, true
 	}
 	if m, ok := n.managed.Launcher(launcher); ok && m.AgentType() == "codex" {
 		return []string{n.bin, "launch", launcher}, true
@@ -83,10 +81,7 @@ func (n *Node) codexLauncher(ctx context.Context, launcher string) ([]string, bo
 		}
 		return words, ok // Windows program starts never load POSIX rc files
 	}
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
-	if !loaded && launcher != "claude" {
+	if !mprobe.DefaultDiscovery.Loaded() && launcher != "claude" {
 		_, _ = n.launchers(ctx)
 	}
 	return n.codexArgv(launcher)
@@ -534,7 +529,7 @@ func (n *Node) codexWrapperDoubt(launcher string, argv []string, readOnly bool) 
 	}
 	return nodekit.CodexWrapperDoubt(launcher, argv, n.bin, n.home, scriptMaxSize, readOnly, codexCLIExecutable,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
-		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.codexCanonicalBin())
+		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.codexCanonicalBin())
 }
 
 func (n *Node) codexScriptProgram(path string) (string, string, bool) {

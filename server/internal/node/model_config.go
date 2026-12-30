@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -64,9 +65,7 @@ func (n *Node) runtimePolicyDropped(ctx context.Context, id string) error {
 
 func (n *Node) supervisionRuntimeRefusal(ctx context.Context) error {
 	// Use an existing inventory only. A refusal must not start engines or shell discovery.
-	launcherCache.Lock()
-	list := append([]proto.Launcher(nil), launcherCache.list...)
-	launcherCache.Unlock()
+	list := mprobe.DefaultDiscovery.List()
 	if n.runtimes != nil {
 		list = n.runtimes.withShell(n.runtimes.launchers(), list)
 	}

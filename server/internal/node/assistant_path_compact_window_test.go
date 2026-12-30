@@ -41,14 +41,12 @@ done
 
 func resetPathCompactCaches(t *testing.T, names ...string) {
 	t.Helper()
-	launcherCache.Lock()
-	oldAt, oldList, oldScripts, oldSettings, oldCodex := launcherCache.at, launcherCache.list, launcherCache.scripts, launcherCache.settings, launcherCache.codex
-	launcherCache.at = time.Time{}
-	launcherCache.list = nil
-	launcherCache.scripts = nil
-	launcherCache.settings = nil
-	launcherCache.codex = nil
-	launcherCache.Unlock()
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList(nil)
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoverySettings(nil)
+	tkSetDiscoveryCodex(nil)
 
 	restoreProbe := map[string]func(){}
 	for _, name := range names {
@@ -56,10 +54,6 @@ func resetPathCompactCaches(t *testing.T, names ...string) {
 	}
 
 	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.scripts, launcherCache.settings, launcherCache.codex = oldAt, oldList, oldScripts, oldSettings, oldCodex
-		launcherCache.Unlock()
-
 		for _, restore := range restoreProbe {
 			restore()
 		}

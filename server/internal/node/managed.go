@@ -26,6 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
@@ -142,10 +143,7 @@ func (n *Node) launcherCommandQ(name string, q func(string) string) string {
 		}
 	}
 	if name == "codex" {
-		launcherCache.Lock()
-		words := launcherCache.codex[name]
-		launcherCache.Unlock()
-		if len(words) == 1 && filepath.IsAbs(words[0]) { // the ChatGPT app's codex, which the shell does not find
+		if words, ok := mprobe.DefaultDiscovery.CodexArgv(name); ok && len(words) == 1 && filepath.IsAbs(words[0]) { // the ChatGPT app's codex, which the shell does not find
 			return q(words[0])
 		}
 	}
@@ -237,7 +235,7 @@ func managedSettingsEnv(l proto.ManagedLauncher) map[string]string {
 }
 
 // agentExecutables: where the login shell found each CLI, and did not (#35407); shellAgentPathFunc: a test hook.
-var agentExecutables, shellAgentPathFunc = launchhook.NewExecutableBook(launcherListTTL, launcherRetry, 15*time.Second), shellAgentPath
+var agentExecutables, shellAgentPathFunc = launchhook.NewExecutableBook(mprobe.DiscoveryListTTL, mprobe.DiscoveryRetry, 15*time.Second), shellAgentPath
 
 // agentSystemDirs are the system-wide install directories agentExecutable and commonNodePaths look in (Homebrew,
 // /usr/local). A test that must not find the machine's own install points them elsewhere, as it does PATH and HOME.
@@ -297,9 +295,8 @@ func agentExecutable(bin string) (string, error) {
 	if p := agentExecutableOnDisk(bin); p != "" {
 		return p, nil
 	}
-	launcherCache.Lock() // a changed or refreshed list, or an extra PATH change, looks in the login shell again
-	listed := launchhook.ListedAs(launcherCache.lookups, launcherCache.invalidated)
-	launcherCache.Unlock()
+	lookups, invalidated := mprobe.DefaultDiscovery.Counters() // a changed or refreshed list, or an extra PATH change, looks in the login shell again
+	listed := launchhook.ListedAs(lookups, invalidated)
 	if path := agentExecutables.Find(bin, listed, time.Now(), shellAgentPathFunc); path != "" {
 		return path, nil
 	}

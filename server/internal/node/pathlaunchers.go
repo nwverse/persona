@@ -561,25 +561,10 @@ func logicalLines(text string) []string { return nodekit.LogicalLines(text) }
 // scriptLauncher is where launcher name's script is when it is one on PATH, "" otherwise. The list is read first when
 // it has not been since the node started.
 func (n *Node) scriptLauncher(ctx context.Context, name string) string {
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
-	if !loaded {
+	if !mprobe.DefaultDiscovery.Loaded() {
 		_, _ = n.launchers(ctx)
 	}
-	return n.cachedScriptLauncher(name)
-}
-
-func (n *Node) cachedScriptLauncher(name string) string {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	if p := launcherCache.scripts[name]; p != "" {
-		return p
-	}
-	if name == "codex" && !launcherCache.at.IsZero() {
-		return launcherCache.codexScript
-	}
-	return ""
+	return mprobe.DefaultDiscovery.ScriptPath(name)
 }
 
 func (w wrapper) codexReadonlyUnsupported() bool {

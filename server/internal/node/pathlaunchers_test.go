@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
@@ -128,15 +127,9 @@ func TestWrapperScriptReading(t *testing.T) {
 // withScripts is the launcher list's wrapper scripts for the test, put back after it.
 func withScripts(t *testing.T, scripts map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.scripts, launcherCache.at
-	launcherCache.scripts, launcherCache.at = scripts, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.scripts, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoveryScripts(scripts)
+	tkSetDiscoveryLoaded(true)
 }
 
 // The probe of a wrapper script reads it and never runs it (the real claude would start): the model a send passes goes

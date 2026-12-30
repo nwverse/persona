@@ -272,9 +272,7 @@ fixed() { LAUNCHER_MODEL=fixed-model command claude --model fixed-model "$@" }
 		}
 	}
 	shellLaunchersOf(t, proto.Launcher{Name: "mine"}, proto.Launcher{Name: "fixed"})
-	launcherCache.Lock()
-	launcherCache.settings = map[string]string{}
-	launcherCache.Unlock()
+	tkSetDiscoverySettings(map[string]string{})
 	return home
 }
 

@@ -629,15 +629,10 @@ func (n *Node) launcherOwnSettings(ctx context.Context, launcher string) string 
 		}
 		return "" // personad launch sets its environment and execs claude: no settings of its own
 	}
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
-	if !loaded {
+	if !mprobe.DefaultDiscovery.Loaded() {
 		_, _ = n.launchers(ctx)
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	return launcherCache.settings[launcher]
+	return mprobe.DefaultDiscovery.Settings(launcher)
 }
 
 // mergeLauncherSettings writes the launcher's settings (own: what its alias passes) merged with ours, and says where.

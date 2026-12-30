@@ -428,9 +428,7 @@ func setupFakeAgyWarm(t *testing.T, extraEnv map[string]string) *fakeAgyWarmFixt
 	agygeminidir.ForgetAll() // fixtures reuse launcher names
 	t.Cleanup(agygeminidir.ForgetAll)
 	withShellLaunchers(t)
-	launcherCache.Lock()
-	launcherCache.list = []proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}}
-	launcherCache.Unlock()
+	tkSetDiscoveryList([]proto.Launcher{{Name: "agy", Source: "zshrc", Agent: "agy"}})
 	mprobe.DefaultLauncherCache.ForTestSet("agy", time.Now(), &proto.LauncherDetail{Agent: "agy"})
 	t.Cleanup(func() { mprobe.DefaultLauncherCache.ForTestSet("agy", time.Time{}, nil) })
 	realAgy := filepath.Join(home, ".gemini", "antigravity-cli")
@@ -501,10 +499,9 @@ func agyAgentRow(status, pane, tab, ws, cwd, conv string) map[string]any {
 func withAgyLauncher(t *testing.T) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.at = time.Now()
-	launcherCache.list = append(append([]proto.Launcher(nil), launcherCache.list...), proto.Launcher{Name: agyAgent, Agent: agyAgent})
-	launcherCache.Unlock()
+	tkSetDiscoveryLoaded(true)
+	rows := append(mprobe.DefaultDiscovery.List(), proto.Launcher{Name: agyAgent, Agent: agyAgent})
+	tkSetDiscoveryList(rows)
 }
 
 // agyComesUp plays Antigravity CLI in pane w1:p1 when HERDR_AGENT=agy is typed into the shell.
@@ -558,12 +555,12 @@ func checkClearRollback(t *testing.T, n *Node, f *fakeHerdr, id string) {
 	closesNothing(t, f)
 }
 
-func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, at time.Time) {
+func cacheAgyUsageLaunchers(t *testing.T, launchers []proto.Launcher, scripts map[string]string, loaded bool) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.list, launcherCache.at, launcherCache.scripts = launchers, at, scripts
-	launcherCache.Unlock()
+	tkSetDiscoveryList(launchers)
+	tkSetDiscoveryLoaded(loaded)
+	tkSetDiscoveryScripts(scripts)
 }
 
 // agyCompanionTestDir is a short data directory for the companions of one test, whose runners it reclaims at the end.

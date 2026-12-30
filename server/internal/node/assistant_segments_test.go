@@ -205,26 +205,15 @@ func TestSegmentCheckResolvesDiscoveredShellWrappersAndFailsClosed(t *testing.T)
 	n, _ := runtimeNode(t)
 	now := time.Now()
 
-	launcherCache.Lock()
-	prevAt := launcherCache.at
-	prevList := launcherCache.list
-	prevCodex := launcherCache.codex
-	launcherCache.at = now
-	launcherCache.list = []proto.Launcher{
+	useTestDiscovery(t)
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryList([]proto.Launcher{
 		{Name: "shell-claude-wrap", Source: "zshrc"},
 		{Name: "shell-codex-wrap", Source: "zshrc", Agent: "codex"},
 		{Name: "shell-pi-wrap", Source: "zshrc", Agent: "pi"},
-	}
-	launcherCache.codex = map[string][]string{
+	})
+	tkSetDiscoveryCodex(map[string][]string{
 		"shell-codex-wrap": {"codex", "--profile", "work"},
-	}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at = prevAt
-		launcherCache.list = prevList
-		launcherCache.codex = prevCodex
-		launcherCache.Unlock()
 	})
 
 	probeNames := []string{"shell-claude-wrap", "shell-codex-wrap", "shell-pi-wrap", "shell-cursor-probed", "unregistered-unknown"}

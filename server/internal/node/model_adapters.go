@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
@@ -255,9 +254,7 @@ type nativeAgyAccount struct{ n *Node }
 
 func (a nativeAgyAccount) LauncherVerified(ctx context.Context, refresh bool) bool {
 	rc := launcherRCStamp()
-	launcherCache.Lock()
-	force := refresh || launcherCache.at.IsZero() || launcherCache.failed || time.Since(launcherCache.at) >= launcherListTTL || rc != launcherCache.rc
-	launcherCache.Unlock()
+	force := mprobe.DefaultDiscovery.NeedsRefresh(rc, refresh)
 	if _, err := a.n.shellLaunchers(ctx, force); err != nil {
 		return false
 	}
@@ -277,11 +274,9 @@ func (a nativeAgyAccount) snapshotVerified(rc string) bool {
 	if managed || listed {
 		return false
 	}
-	launcherCache.Lock()
-	ok := !launcherCache.at.IsZero() && !launcherCache.failed && launcherCache.rc == rc &&
-		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
-	bin := launcherCache.agyBin
-	launcherCache.Unlock()
+	bin, snapshotRC, ready, list, scripts, agyEnvs := mprobe.DefaultDiscovery.AgySnapshot()
+	ok := ready && snapshotRC == rc &&
+		agy.NativeLauncherSnapshotVerified(list, scripts, agyEnvs)
 	onPath, _ := exec.LookPath(agyAgent)
 	return ok && agy.NativeLauncherBinaryVerified(bin, onPath) && !agy.ShellRCOverridesAgyAccount(a.n.home)
 }

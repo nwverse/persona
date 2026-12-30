@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"maps"
 	"os"
 	"path/filepath"
@@ -15,7 +14,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
@@ -27,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"golang.org/x/sync/singleflight"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/quota"
@@ -36,53 +33,12 @@ import (
 
 // How long a launcher list read from the login shell is fresh (#19132): a read sources the user's rc files, seconds on some
 // machines (PERSONA_LAUNCHER_SCAN=1 lets an rc file skip what launchers do not need). An edited startup file (launcherRCFiles,
-// checked every launcherRCCheck), a refresh or invalidateLauncherCache reads it again; a failure keeps it launcherRetry.
-const (
-	launcherListTTL = 10 * time.Minute
-	launcherRCCheck = time.Minute
-	launcherRetry   = time.Minute
-)
-
-var launcherCache struct {
-	sync.Mutex
-	at          time.Time
-	failed      bool      // at is when a read failed and the last list was kept (lastLaunchers): fresh launcherRetry
-	rc          string    // launcherRCStamp when the list read at rcAt was read
-	rcAt        time.Time // the read rc belongs to: compared only while at is still that read's
-	rcChecked   time.Time // when rc was last compared with the files
-	list        []proto.Launcher
-	generation  uint64                     // incremented whenever a discovery publishes a new list
-	refreshGate mprobe.LauncherRefreshGate // orders scan starts so refresh:true never reuses a pre-existing scan
-	lookups     uint64                     // incremented by a changed list, a re-read of a wrong one and a refresh: agentExecutable's misses stand while it does
-	invalidated uint64                     // incremented when local PATH/config changes invalidate cached discovery
-	fetch       singleflight.Group         // concurrent asks share the login shell's result, including failure
-	fetching    bool                       // a background refresh (cachedLaunchers) is running
-	// codex: how each Codex launcher runs (codex_start.go), its words as the shell would run them.
-	codex map[string][]string
-	// codexAliases distinguishes configured aliases from the plain PATH/bundled launchers, even when their argv matches.
-	codexAliases map[string]bool
-	// settings: the --settings a Claude alias or wrapper script supplies (launcher_settings.go).
-	settings map[string]string
-	// scripts: where each wrapper script on PATH is (pathlaunchers.go).
-	scripts map[string]string
-	// codexBin, codexScript, shellPath: canonical codex path, wrapper script path, and login-shell PATH.
-	codexBin, codexScript, shellPath string
-	// agyEnvs: static literal env overrides of discovered Antigravity wrappers eligible for isolated ACP channels.
-	agyEnvs map[string]map[string]string
-	// agyBin: resolved canonical agy executable path from login-shell PATH discovery.
-	agyBin string
-}
-
+// checked every mprobe.DiscoveryRCCheck), a refresh or invalidateLauncherCache reads it again; a failure keeps it mprobe.DiscoveryRetry.
 func discoveredAgyWrapperEnv(name string) (map[string]string, bool) {
 	if name == "" {
 		return nil, false
 	}
-	launcherCache.Lock()
-	env, ok := launcherCache.agyEnvs[name]
-	if ok {
-		env = mapsClone(env)
-	}
-	launcherCache.Unlock()
+	env, ok := mprobe.DefaultDiscovery.AgyEnv(name)
 	if !ok || len(env) == 0 {
 		return nil, false
 	}
@@ -93,23 +49,17 @@ func hasDiscoveredAgyWrapperEnv(name string) bool {
 	if name == "" {
 		return false
 	}
-	launcherCache.Lock()
-	env, ok := launcherCache.agyEnvs[name]
-	launcherCache.Unlock()
+	env, ok := mprobe.DefaultDiscovery.AgyEnv(name)
 	return ok && len(env) > 0
 }
 
 // invalidateLauncherCache clears cached shell/PATH launcher discovery after local environment
 // changes (such as node.configure updating extra_path) so the next launchers.list re-scans.
 func invalidateLauncherCache() {
-	launcherCache.Lock()
-	launcherCache.at, launcherCache.failed, launcherCache.shellPath = time.Time{}, false, ""
-	launcherCache.invalidated++
-	launcherCache.Unlock()
+	mprobe.DefaultDiscovery.Invalidate()
 	lastPathScan.Lock()
 	lastPathScan.got = nil
 	lastPathScan.Unlock()
-	mprobe.DefaultLauncherCache.BumpEpoch()
 }
 
 // launcherScript lists the login shell's launchers in one go (sourcing ~/.zshrc takes a while): what the
@@ -190,112 +140,21 @@ func (n *Node) launchers(ctx context.Context, refresh ...bool) ([]proto.Launcher
 
 func (n *Node) shellLaunchers(ctx context.Context, refresh ...bool) ([]proto.Launcher, error) {
 	forced := len(refresh) > 0 && refresh[0]
-	launcherCache.Lock()
-	ticket := launcherCache.refreshGate.Observe(launcherCache.generation)
-	cached := launcherCache.list
-	fresh := launcherListFreshLocked(time.Now())
-	launcherCache.Unlock()
-	if !forced && fresh && cached != nil {
-		return cached, nil
-	}
-
-	type discovery struct {
-		list        []proto.Launcher
-		generation  uint64
-		scanSeq     uint64
-		invalidated uint64
-		published   bool
-	}
-	read := func() (any, error) {
-		// A scan may have completed between the initial cache read and entry into the group.
-		launcherCache.Lock()
-		inv := launcherCache.invalidated
-		current := discovery{
-			list:        launcherCache.list,
-			generation:  launcherCache.generation,
-			scanSeq:     launcherCache.refreshGate.PublishedScan(),
-			invalidated: inv,
-			published:   true,
-		}
-		fresh := launcherListFreshLocked(time.Now())
-		wrong := launcherCache.at.IsZero() // invalidated or made wrong by an rc edit: the login shell may now find more
-		if current.list != nil && fresh && launcherCache.refreshGate.Accepts(ticket, forced, current.generation, current.scanSeq) {
-			launcherCache.Unlock()
-			return current, nil
-		}
-		if err := ctx.Err(); err != nil {
-			launcherCache.Unlock()
-			return nil, err
-		}
-		scanSeq := launcherCache.refreshGate.BeginScan()
-		launcherCache.Unlock()
-		// Only a scan that has started outlives its caller. It can still populate the cache for a later ask.
-		scanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
-		defer cancel()
-		rc := launcherRCStamp() // before the read: an edit during it reads again
-		out, err := scanLaunchersFunc(scanCtx)
-		if err != nil {
-			return nil, err
-		}
-		list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
-		aliases := codexAliasNames(string(out))
-		codexBin, codexScript, shellPath := discoveredCodexPaths(string(out))
-		launcherCache.Lock()
-		published := launcherCache.invalidated == inv
-		var evictProbe map[string]bool
-		if published {
-			evictProbe = make(map[string]bool, len(launcherCache.scripts)+len(scripts)+1)
-			for name := range launcherCache.scripts {
-				evictProbe[name] = true
-			}
-			for name := range scripts {
-				evictProbe[name] = true
-			}
-			if launcherCache.codexScript != "" || codexScript != "" || launcherCache.codexBin != codexBin {
-				evictProbe["codex"] = true
-			}
-			if wrong || !reflect.DeepEqual(launcherCache.list, list) { // an unchanged background read keeps the misses
-				launcherCache.lookups++
-			}
-			launcherCache.at, launcherCache.list, launcherCache.codex, launcherCache.settings = time.Now(), list, codex, settings
-			launcherCache.failed, launcherCache.rc = false, rc
-			launcherCache.rcAt, launcherCache.rcChecked = launcherCache.at, launcherCache.at
-			launcherCache.codexAliases = aliases
-			launcherCache.scripts = scripts
-			launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = codexBin, codexScript, shellPath
-			launcherCache.agyEnvs = agyEnvs
-			launcherCache.agyBin = discoveredAgyBin(string(out))
-			launcherCache.generation++
-			launcherCache.refreshGate.MarkPublished(scanSeq)
-		}
-		current = discovery{list: list, generation: launcherCache.generation, scanSeq: scanSeq, invalidated: inv, published: published}
-		launcherCache.Unlock()
-		if published && len(evictProbe) > 0 {
-			mprobe.DefaultLauncherCache.EvictMany(slices.Sorted(maps.Keys(evictProbe)))
-		}
-		return current, nil
-	}
 	entered, _ := ctx.Value(launcherFetchObserverKey{}).(func())
-	return mprobe.WaitSingleflightRefresh(ctx, &launcherCache.fetch, "shell", entered, read,
-		func(err error) ([]proto.Launcher, error, bool) {
-			if forced {
-				return nil, err, false
-			}
-			list, outErr := lastLaunchers(err)
-			return list, outErr, false
-		},
-		func(v any) ([]proto.Launcher, bool) {
-			got := v.(discovery)
-			launcherCache.Lock()
-			accept := got.published && got.invalidated == launcherCache.invalidated &&
-				launcherCache.refreshGate.Accepts(ticket, forced, got.generation, got.scanSeq)
-			if accept && forced { // a refresh looks again for what the login shell missed, also through another's read
-				launcherCache.lookups++
-			}
-			launcherCache.Unlock()
-			return got.list, accept
-		},
-	)
+	return mprobe.DefaultDiscovery.Refresh(ctx, forced, n.discoveryScan, launcherRCStamp, entered)
+}
+
+// discoveryScan is the shell/parser seam the discovery owner drives.
+func (n *Node) discoveryScan(ctx context.Context) (mprobe.DiscoveryScan, error) {
+	out, err := scanLaunchersFunc(ctx)
+	if err != nil {
+		return mprobe.DiscoveryScan{}, err
+	}
+	list, codex, settings, scripts, agyEnvs := mergeLaunchersWithAgyEnv(string(out))
+	return mprobe.NewDiscoveryScan(list, settings, scripts).
+		WithCodex(codex, codexAliasNames(string(out))).
+		WithCodexPaths(discoveredCodexPaths(string(out))).
+		WithAgy(discoveredAgyBin(string(out)), agyEnvs), nil
 }
 
 var scanLaunchersFunc = func(ctx context.Context) ([]byte, error) {
@@ -325,38 +184,6 @@ func launcherShellOutput(ctx context.Context, script string, env ...string) ([]b
 	cmd.Env = append(cmd.Environ(), env...)
 	// A shell's children can hold stdout open after it dies. Bound the group and the pipe wait (#10952).
 	return oneShot(cmd).Output()
-}
-
-// lastLaunchers answers a failed read of the login shell (launchers): the last list, kept for launcherRetry so the
-// next try is not on every ask while a slow shell stays slow; the error only when there has been no list yet.
-func lastLaunchers(failed error) ([]proto.Launcher, error) {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	if launcherCache.list == nil {
-		return nil, failed
-	}
-	log.Printf("node: %v; keeping the last %d launchers", failed, len(launcherCache.list))
-	launcherCache.at, launcherCache.failed = time.Now(), true
-	return launcherCache.list, nil
-}
-
-// launcherListFreshLocked: the cached list may be answered at now without reading the login shell (launcherListTTL,
-// launcherRetry after a failed read), and none of the shell's startup files changed since it was read (compared every
-// launcherRCCheck at most, before the TTL: a changed one clears at, so even an expired list waits for the read). Called with
-// launcherCache held.
-func launcherListFreshLocked(now time.Time) bool {
-	if !launcherCache.failed && launcherCache.rcAt.Equal(launcherCache.at) && now.Sub(launcherCache.rcChecked) >= launcherRCCheck {
-		launcherCache.rcChecked = now
-		if launcherRCStamp() != launcherCache.rc {
-			launcherCache.at = time.Time{}
-			return false
-		}
-	}
-	ttl := launcherListTTL
-	if launcherCache.failed {
-		ttl = launcherRetry
-	}
-	return now.Sub(launcherCache.at) < ttl
 }
 
 // launcherRCFiles are the startup files the login shell reads itself (loginShellProgram: zsh -ic / -lic, or bash):
@@ -590,27 +417,16 @@ func codexAliasNames(out string) map[string]bool {
 // cachedLaunchers never waits for the login shell: it returns the last list (possibly stale, nil before the first one)
 // and refreshes a missing or old one in the background, telling the hub (launchers.changed) when the list changed.
 func (n *Node) cachedLaunchers() []proto.Launcher {
-	list, _ := n.cachedLaunchersWithSettings()
+	list, _ := mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
 	return n.withAgyProfileLaunchers(list)
 }
 
-func (n *Node) cachedLaunchersWithSettings() ([]proto.Launcher, map[string]string) {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	if (launcherCache.list == nil || !launcherListFreshLocked(time.Now())) && !launcherCache.fetching {
-		launcherCache.fetching = true
-		old := launcherCache.list
-		go func() {
-			list, err := n.shellLaunchers(context.Background())
-			if err == nil && n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
-				_ = n.peer.Notify("launchers.changed", map[string]any{})
-			}
-			launcherCache.Lock()
-			launcherCache.fetching = false
-			launcherCache.Unlock()
-		}()
+// notifyLaunchersChanged tells the hub when a background discovery read
+// changed the launcher list.
+func (n *Node) notifyLaunchersChanged(old, list []proto.Launcher) {
+	if n.peer != nil && !reflect.DeepEqual(old, list) { // whoever got the old list asks again
+		_ = n.peer.Notify("launchers.changed", map[string]any{})
 	}
-	return launcherCache.list, maps.Clone(launcherCache.settings)
 }
 
 // inferLauncher names the launcher of a claude Persona did not start (typed in a terminal), from its canonical
@@ -621,7 +437,7 @@ func (n *Node) inferLauncher(id string) string {
 	if !ok {
 		return ""
 	}
-	cached, cachedSettings := n.cachedLaunchersWithSettings()
+	cached, cachedSettings := mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
 	if env.Settings != "" {
 		if name := matchLauncherBySettings(cached, cachedSettings, env.Settings, n.home); name != "" {
 			return name
@@ -975,16 +791,14 @@ func (n *Node) launchersList(ctx context.Context, params json.RawMessage) (any, 
 	cacheOnly := p.CacheOnly && !forced && p.Host == "" && p.Source == ""
 	var ls []proto.Launcher
 	var err error
-	launcherCache.Lock()
 	// An edited startup file clears at like an invalidation: that list is wrong, not just old.
-	if !forced && (cacheOnly || launcherListFreshLocked(time.Now()) || !launcherCache.at.IsZero()) {
-		ls = launcherCache.list
+	if cached, ok := mprobe.DefaultDiscovery.CachedForRequest(forced, cacheOnly, launcherRCStamp); ok {
+		ls = cached
 	}
-	launcherCache.Unlock()
 	if ls == nil && !cacheOnly { // only a refresh, or no usable list yet, waits for the login shell
 		ls, err = n.shellLaunchers(ctx, forced)
 	} else if !cacheOnly { // an expired list is answered at once and read again in the background
-		ls, _ = n.cachedLaunchersWithSettings()
+		ls, _ = mprobe.DefaultDiscovery.CachedWithSettings(n.discoveryScan, launcherRCStamp, n.notifyLaunchersChanged)
 	}
 	// Ordinary pickers keep independently usable overlays when shell discovery fails, marking the reply partial.
 	// Forced recovery reads retain the error: a partial catalog is not fresh evidence that an alias disappeared.

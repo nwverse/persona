@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -387,15 +388,10 @@ func (n *Node) secretLaunchOf(launcher string) (secretLaunch, bool) {
 	if !shellcmd.NameRe.MatchString(launcher) {
 		return secretLaunch{}, false
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
-		if l.Name != launcher || l.Agent != "" || l.External != nil {
-			continue
-		}
-		switch l.Source {
+	if source, p, found := mprobe.DefaultDiscovery.SecretLaunch(launcher); found {
+		switch source {
 		case "path":
-			if p := launcherCache.scripts[launcher]; filepath.IsAbs(p) {
+			if filepath.IsAbs(p) {
 				return secretLaunch{script: p}, true
 			}
 		case "", "zshrc":

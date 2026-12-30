@@ -5,6 +5,7 @@ import (
 	"slices"
 	"strings"
 
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -183,12 +184,8 @@ func (n *Node) agentKindOf(name, given string) string {
 	if m, ok := n.managed.Launcher(name); ok {
 		return m.AgentType()
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
-		if l.Name == name && l.Agent != "" {
-			return l.Agent
-		}
+	if agent, ok := mprobe.DefaultDiscovery.AgentType(name); ok {
+		return agent
 	}
 	return launcherAgentType(name)
 }

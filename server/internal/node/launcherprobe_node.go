@@ -25,9 +25,11 @@ func runLoginShellOutput(ctx context.Context, script string) (string, error) {
 var launcherProbeTimeout = 15 * time.Second
 
 // nodeProber supplies the node-side probe machinery to the cache owner.
-type nodeProber struct{ n *Node }
+type nodeProber struct {
+	n *Node
+	mprobe.ScriptFileProber
+}
 
-func (p nodeProber) ScriptFile(name string) string  { return p.n.cachedScriptLauncher(name) }
 func (p nodeProber) Fingerprint(path string) string { return scriptProbeFingerprint(path, p.n.home) }
 func (p nodeProber) Probe(ctx context.Context, name string) (proto.LauncherDetail, string, string, error) {
 	d, err := p.n.keptProbe(ctx, name)
@@ -51,7 +53,7 @@ func (n *Node) launcherProbeCached(ctx context.Context, name string) (proto.Laun
 	if proto.IsExternalLauncher(name) {
 		return proto.LauncherDetail{Agent: "claude", Error: nodeassistant.ExternalRefusal(ctx, "adapter_probe_unsupported").Error()}, nil
 	}
-	return mprobe.DefaultLauncherCache.Lookup(ctx, name, nodeProber{n})
+	return mprobe.DefaultLauncherCache.Lookup(ctx, name, nodeProber{n: n})
 }
 
 // launcherProbe runs the probe on this machine (a login shell, so ~/.zshrc defines the launcher).

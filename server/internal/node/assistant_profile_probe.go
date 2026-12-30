@@ -10,7 +10,7 @@ import (
 
 // The launcher probes on a message's path are kept in nodeassistant.ProfileProbeCache instead of taken again before
 // every message (#8947) and at every start of its conversation's process (#9097). This root file keeps only the *Node
-// adapters that execute probes, supply launcherCache script paths to ShellStamp, and run background renewal.
+// adapters that execute probes, supply discovery script paths to ShellStamp, and run background renewal.
 
 // keptProbe caches the launcher probe, or just the login shell environment when launcher is empty. The mprobe.Probe is
 // shared: read it, never change it. ctx bounds only the wait: the shell is not stopped with it.
@@ -73,14 +73,7 @@ func (n *Node) launcherProfileEnv(ctx context.Context, launcher string) (map[str
 // probes immediately.
 func shellStamp(home, launcher string) (stamp string, settled bool) {
 	var extraScripts []string
-	launcherCache.Lock()
-	if p := launcherCache.scripts[launcher]; p != "" {
-		extraScripts = append(extraScripts, p)
-	}
-	if launcher == "codex" && launcherCache.codexScript != "" {
-		extraScripts = append(extraScripts, launcherCache.codexScript)
-	}
-	launcherCache.Unlock()
+	extraScripts = mprobe.DefaultDiscovery.StampScriptPaths(launcher)
 	return nodeassistant.ShellStamp(home, launcher, extraScripts, func(p string) string {
 		return scriptProbeFingerprint(p, home)
 	})

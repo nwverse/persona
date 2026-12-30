@@ -2,13 +2,13 @@ package node
 
 import (
 	"context"
-	"maps"
 	"os/exec"
 	"slices"
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -35,30 +35,14 @@ func agyPathPlanUnsupported(path string) bool {
 }
 
 func (n *Node) ensureLaunchersLoaded(ctx context.Context) {
-	launcherCache.Lock()
-	loaded := !launcherCache.at.IsZero()
-	launcherCache.Unlock()
-	if !loaded {
+	if !mprobe.DefaultDiscovery.Loaded() {
 		_, _ = n.launchers(ctx)
 	}
 }
 
 func (n *Node) agyCanonicalShellOverridden(ctx context.Context) bool {
 	n.ensureLaunchersLoaded(ctx)
-	launcherCache.Lock()
-	failed := launcherCache.at.IsZero() || launcherCache.failed || launcherCache.scripts[agyAgent] != ""
-	_, proxySafe := launcherCache.agyEnvs[agyAgent]
-	agyBin := launcherCache.agyBin
-	shellTaken := false
-	if !failed && !proxySafe {
-		for _, l := range launcherCache.list {
-			if l.Name == agyAgent && l.Agent == agyAgent && l.Source == "zshrc" && !l.RuntimeFallback {
-				shellTaken = true
-				break
-			}
-		}
-	}
-	launcherCache.Unlock()
+	failed, shellTaken, agyBin := mprobe.DefaultDiscovery.AgyCanonicalState(agyAgent)
 	if failed || shellTaken || agyPathPlanUnsupported(agyBin) {
 		return true
 	}
@@ -82,7 +66,7 @@ func (n *Node) agyPlanStartAllowed(ctx context.Context, launcher string, argv []
 		return !panebind.AgyPlanArgvConflict(l.Args) && !n.agyCanonicalShellOverridden(ctx)
 	}
 	if launcher == "" || launcher == agyAgent || strings.HasPrefix(launcher, agyProfilePrefix) {
-		return n.cachedScriptLauncher(launcher) == "" && !n.agyCanonicalShellOverridden(ctx)
+		return mprobe.DefaultDiscovery.ScriptPath(launcher) == "" && !n.agyCanonicalShellOverridden(ctx)
 	}
 	return false
 }
@@ -91,9 +75,9 @@ func (n *Node) codexArgvScriptReadonlyUnsupported(launcher string, argv []string
 	if _, managed := n.managed.Launcher(launcher); managed {
 		return false
 	}
-	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, nodekit.CodexShimArgv(argv, n.cachedScriptLauncher("codex")), n.bin, codexCLIExecutable, codexPathReadonlyUnsupported,
+	return nodekit.CodexArgvScriptReadonlyUnsupported(launcher, nodekit.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex")), n.bin, codexCLIExecutable, codexPathReadonlyUnsupported,
 		func(p string) (bool, bool, bool, bool) { return codexScriptStaticAudit(p, n.home) },
-		n.codexScriptProgram, n.cachedScriptLauncher(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCanonicalBin())
+		n.codexScriptProgram, mprobe.DefaultDiscovery.ScriptPath(launcher), n.cachedCodexReadonlyUnsupported("codex"), n.codexCanonicalBin())
 }
 
 // codexReadonlyArgs constrains a terminal Codex without changing other modes or the launcher's own arguments.
@@ -116,14 +100,12 @@ func (n *Node) codexReadonlyArgs(launcher string, argv []string, mode string) ([
 	}
 	// Codex 0.167 no longer accepts the thread API's legacy "untrusted" CLI policy.
 	// "never" disallows approval-based escalation out of the read-only sandbox.
-	return append(slices.Clone(nodekit.CodexShimArgv(argv, n.cachedScriptLauncher("codex"))), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
+	return append(slices.Clone(nodekit.CodexShimArgv(argv, mprobe.DefaultDiscovery.ScriptPath("codex"))), codexCapabilitySpecFor(codexCapReadOnly).cliReadOnlyArgs()...), nil
 }
 
 // codexReadonlyRefusal lists alternatives whose discovered arguments can accept the same read-only constraint.
 func (n *Node) codexReadonlyRefusal(launcher, reason, script string) error {
-	launcherCache.Lock()
-	discovered := maps.Clone(launcherCache.codex)
-	launcherCache.Unlock()
+	discovered := mprobe.DefaultDiscovery.CodexMap()
 	var names []string
 	plain := false
 	for name, argv := range discovered {
@@ -173,9 +155,7 @@ func (n *Node) withManagedCodexReadonly(list []proto.Launcher) []proto.Launcher 
 }
 
 func (n *Node) cachedCodexReadonlyUnsupported(name string) bool {
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
+	for _, l := range mprobe.DefaultDiscovery.List() {
 		if l.Name == name && l.Agent == "codex" && l.ReadonlyUnsupported {
 			return true
 		}

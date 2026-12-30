@@ -48,15 +48,9 @@ func checkRun(t *testing.T, n *Node, params map[string]any) proto.LauncherCheck 
 // withLauncherSettings is the launcher list's --settings for the test, put back after it.
 func withLauncherSettings(t *testing.T, settings map[string]string) {
 	t.Helper()
-	launcherCache.Lock()
-	old, oldAt := launcherCache.settings, launcherCache.at
-	launcherCache.settings, launcherCache.at = settings, time.Now()
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.settings, launcherCache.at = old, oldAt
-		launcherCache.Unlock()
-	})
+	useTestDiscovery(t)
+	tkSetDiscoverySettings(settings)
+	tkSetDiscoveryLoaded(true)
 }
 
 func byName(list []proto.Launcher) map[string]proto.Launcher {
@@ -120,11 +114,7 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 	origPath := os.Getenv("PATH")
 	resetExtraPath(origPath)
 
-	launcherCache.Lock()
-	oldAt, oldList, oldGen, oldInv, oldGate := launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate
-	oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath := launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath
-	oldFailed, oldRC, oldRCAt, oldRCChecked := launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked
-	launcherCache.Unlock()
+	useTestDiscovery(t)
 	lastPathScan.Lock()
 	oldScan := lastPathScan.got
 	lastPathScan.Unlock()
@@ -136,11 +126,6 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 		extraPath.mu.Lock()
 		extraPath.base, extraPath.dirs = nil, nil
 		extraPath.mu.Unlock()
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list, launcherCache.generation, launcherCache.invalidated, launcherCache.refreshGate = oldAt, oldList, oldGen, oldInv, oldGate
-		launcherCache.codex, launcherCache.codexAliases, launcherCache.settings, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = oldCodex, oldAliases, oldSettings, oldScripts, oldCodexBin, oldCodexScript, oldShellPath
-		launcherCache.failed, launcherCache.rc, launcherCache.rcAt, launcherCache.rcChecked = oldFailed, oldRC, oldRCAt, oldRCChecked
-		launcherCache.Unlock()
 		lastPathScan.Lock()
 		lastPathScan.got = oldScan
 		lastPathScan.Unlock()
@@ -151,9 +136,8 @@ func saveAndRestoreNodeLauncherState(t *testing.T) {
 func emptyLauncherCache(t *testing.T) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
-	launcherCache.at, launcherCache.list = time.Time{}, nil
-	launcherCache.Unlock()
+	tkSetDiscoveryLoaded(false)
+	tkSetDiscoveryList(nil)
 }
 
 func confirmedMissingFlag(err error) bool {

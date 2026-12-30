@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -352,10 +353,7 @@ func (n *Node) claudeStreamLocalPlan(launcher, configDir string) orchestrator.Cl
 
 // usageAgyLaunchers uses the existing launcher discovery. A cached list without wrappers needs no background shell scan.
 func (n *Node) usageAgyLaunchers(ctx context.Context) ([]proto.Launcher, map[string]string) {
-	launcherCache.Lock()
-	cached := launcherCache.list
-	scripts := maps.Clone(launcherCache.scripts)
-	launcherCache.Unlock()
+	_, _, _, cached, scripts, _ := mprobe.DefaultDiscovery.AgySnapshot() // the list and the scripts of one scan
 	if cached == nil {
 		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 		defer cancel()

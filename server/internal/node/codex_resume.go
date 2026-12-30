@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexresume"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -177,12 +178,10 @@ func (n *Node) codexCanonicalBin() string {
 	if runtime.GOOS == "windows" {
 		return ""
 	}
-	if p := n.cachedScriptLauncher("codex"); filepath.IsAbs(p) {
+	if p := mprobe.DefaultDiscovery.ScriptPath("codex"); filepath.IsAbs(p) {
 		return p
 	}
-	launcherCache.Lock()
-	loaded, hasAlias, bin := !launcherCache.at.IsZero(), launcherCache.codexAliases["codex"], launcherCache.codexBin
-	launcherCache.Unlock()
+	loaded, hasAlias, bin := mprobe.DefaultDiscovery.CodexCanonicalInfo()
 	if loaded {
 		if filepath.IsAbs(bin) {
 			return bin
@@ -199,9 +198,7 @@ func (n *Node) codexCanonicalBin() string {
 }
 
 func (n *Node) codexLookupPATH() string {
-	launcherCache.Lock()
-	loaded, shellPath := !launcherCache.at.IsZero(), launcherCache.shellPath
-	launcherCache.Unlock()
+	loaded, shellPath := mprobe.DefaultDiscovery.CodexLookupInfo()
 	return nodekit.CodexWrapperLookupPath(loaded, shellPath, os.Getenv("PATH"))
 }
 
@@ -243,7 +240,7 @@ func (n *Node) codexResumeLauncher(ctx context.Context, launcher string) string 
 		}
 		path := nodekit.CodexArgvCommandPath(argv)
 		if path == "" && len(argv) == 1 {
-			if sp := n.cachedScriptLauncher(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
+			if sp := mprobe.DefaultDiscovery.ScriptPath(launcher); sp != "" && (argv[0] == sp || launcher == "codex") {
 				path = sp
 			}
 		}

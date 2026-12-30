@@ -29,6 +29,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/secretref"
@@ -516,12 +517,8 @@ func (n *Node) agyNativeNotLoggedIn(ctx context.Context) bool {
 		return false
 	}
 	n.ensureLaunchersLoaded(ctx)
-	launcherCache.Lock()
-	cachedBin := launcherCache.agyBin
-	snapshotOK := !launcherCache.at.IsZero() && !launcherCache.failed &&
-		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
-	launcherCache.Unlock()
-	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK, agyRuntimeGOOS, agy.KeychainStampFn)
+	cachedBin, _, snapshotOK, list, scripts, agyEnvs := mprobe.DefaultDiscovery.AgySnapshot()
+	return agy.NativeNotLoggedIn(n.home, cachedBin, snapshotOK && agy.NativeLauncherSnapshotVerified(list, scripts, agyEnvs), agyRuntimeGOOS, agy.KeychainStampFn)
 }
 
 // agyRemoteWrapperCheck checks a wrapper or alias that runs agy on remote agents by asking it for its models: agy

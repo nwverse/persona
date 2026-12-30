@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -38,13 +39,11 @@ func ClaudePluginManager(logf func(string, ...any)) *claudeplugin.Manager {
 	}
 	m.FindClaude = func(ctx context.Context) (claudeplugin.Claude, bool) {
 		var extra []string
-		launcherCache.Lock()
-		for _, l := range launcherCache.list {
+		for _, l := range mprobe.DefaultDiscovery.List() {
 			if l.Agent == "" || l.Agent == "claude" {
 				extra = append(extra, l.ConfigDir)
 			}
 		}
-		launcherCache.Unlock()
 		m.Dirs = claudePluginDirs(home, data, os.Getenv("CLAUDE_CONFIG_DIR"), extra...)
 		return findClaudeCLI(ctx)
 	}

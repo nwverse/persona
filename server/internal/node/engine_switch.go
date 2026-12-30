@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/node/secgate"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -919,14 +920,7 @@ func (a *planHostAdapter) CachedLauncherModel(name string) string {
 	if l, ok := a.n.managed.Launcher(name); ok {
 		return l.Model
 	}
-	launcherCache.Lock()
-	defer launcherCache.Unlock()
-	for _, l := range launcherCache.list {
-		if l.Name == name {
-			return l.Model
-		}
-	}
-	return ""
+	return mprobe.DefaultDiscovery.ModelOf(name)
 }
 func (a *planHostAdapter) LauncherProbeView(ctx context.Context, name string) (modelswitch.ProbeView, error) {
 	p, err := a.n.launcherProbe(ctx, name)

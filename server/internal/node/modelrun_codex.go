@@ -90,7 +90,7 @@ func (n *Node) modelRunCodexCommand(ctx context.Context, launcher string, args [
 	var bin string
 	var launch mprobe.Probe
 	var err error
-	if words, ok := n.codexArgv(launcher); ok && len(words) == 1 && filepath.IsAbs(words[0]) && n.cachedScriptLauncher(launcher) == "" {
+	if words, ok := n.codexArgv(launcher); ok && len(words) == 1 && filepath.IsAbs(words[0]) && mprobe.DefaultDiscovery.ScriptPath(launcher) == "" {
 		bin = words[0]
 		launch, err = mprobe.ShellEnvProbe(ctx, runLoginShellOutput)
 		if err == nil {
