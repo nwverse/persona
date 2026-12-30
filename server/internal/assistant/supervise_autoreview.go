@@ -1001,7 +1001,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	if err := codereview.ClaimManual(ctx, r.Delivery.Attempt, token, edit); err != nil {
 		return "", err
 	}
-	cap, modelLed := s.maxReworkRounds(ctx), s.modelLedOrchestration(ctx)
+	cap, modelLed := s.maxReworkRounds(ctx), s.autonomousOrchestration(ctx)
 	text := agentdelivery.ReworkText(r.Round, cap, maxTotalReworkRounds, r.ReworkKind, checks, note, leader)
 	reply := reworkescalation.ManualReply(leader)
 	if retry == "" {
