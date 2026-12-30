@@ -14,9 +14,9 @@ func TestTerminalQuotaScopeWiredToProfileSources(t *testing.T) {
 	codexHome := filepath.Join(home, ".codex")
 	n := &Node{
 		mu:      sync.Mutex{},
-		paths:   map[string]string{"s1": claudePath},
 		codices: &codexRegistry{mu: sync.Mutex{}, threads: map[string]codexSource{"t1": {home: codexHome}}},
 	}
+	n.localTranscripts.Paths().Replace(map[string]string{"s1": claudePath}, nil)
 	for _, tc := range []struct {
 		id, agent, want string
 	}{
