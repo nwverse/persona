@@ -1629,21 +1629,21 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
 		reason := "routed to the collaboration pipeline's writable producing stage"
 		stalled := v.stalledReworkRounds()
-		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reason, a.ReworkKind, stalled, modelLed), nil
+		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reason, a.ReworkKind, stalled, modelLed, 0), nil
 	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
 	action, handled, retryCtx := s.reworkEscalate(deliveryCtx, t, v, reworkescalation.LadderKind(a.ReworkKind, a.QualityDefect), text)
 	if handled {
 		stalled := v.stalledReworkRounds()
-		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
+		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed, reworkescalation.QualityReworkCountFromContext(retryCtx)), nil
 	}
 	sent, err := s.sendReviewRework(retryCtx, t, text)
 	if err != nil {
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the agent failed: %v (send it with agent_send)", v.Round, err)
 	}
 	stalled := v.stalledReworkRounds()
-	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed), nil
+	return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, sent, a.ReworkKind, stalled, modelLed, reworkescalation.QualityReworkCountFromContext(retryCtx)), nil
 }
 
 // reworkEscalate reports the ladder action taken, whether it handled delivery or an owner handoff,
