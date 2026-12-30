@@ -2544,6 +2544,14 @@
       ],
       "path_tokens": [],
       "external_refs": []
+    },
+    "desktop/test/link.test.ts": {
+      "reason": "Baseline regression fixture or exact compatibility assertion for a persisted contract.",
+      "tokens": [
+        "jarvis"
+      ],
+      "path_tokens": [],
+      "external_refs": []
     }
   }
 }
