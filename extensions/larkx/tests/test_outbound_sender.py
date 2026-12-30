@@ -435,6 +435,24 @@ class OutboundSenderTest(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIsNone(offer["offer"])
 
+    def test_top_level_group_answer_is_not_offered(self):
+        # An offer cannot say "no quote, no topic", so the owner's explicit placement stays with larkx.
+        self.backend.is_thread_chat = lambda chat: False
+        self.claim_async()
+        for ident, text in (("top", "/agent --direct hello"), ("usual", "/agent hello")):
+            test_agent.CommandThreadTest.receive(
+                self, tc.message(ident, "team", 1, sender=ME, kind="group", text=text))
+        answer = {"text": "body", "kind": "answer"}
+        self.assertTrue(self.c.channel_send({"ref": "top", "reply_to": "top", **answer})["message_id"])
+        self.assertEqual([m[:3] for m in self.backend.sent], [("team", "body\n\n" + self.c.suffix, None)])
+        self.assertIsNone(self.c.store.outbound_delivery("channel:top"))
+        # The same claim takes the next ordinary answer in that group.
+        usual = self.executor.submit(self.c.channel_send, {"ref": "usual", "reply_to": "usual", **answer})
+        self.wait_until(lambda: self.c.store.outbound_delivery("channel:usual"), "the offer")
+        self.assertEqual(self.report("usual", message_id="om_u"), 200)
+        self.assertEqual(usual.result(5), {"message_id": "om_u"})
+        self.assertEqual(len(self.backend.sent), 1)
+
     def test_multiple_registrants_self_send_and_claim_forbidden(self):
         self.c.set_outbound_contributions({"outbound_sender": [
             {"extension": "a", "item": {"id": "1"}},

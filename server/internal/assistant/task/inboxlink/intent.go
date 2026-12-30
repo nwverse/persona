@@ -162,7 +162,8 @@ func (b *ForwardLedger) Finish(ctx context.Context, st ReceiptStore, r ForwardRe
 	b.mu.Lock()
 	pending := maps.Clone(b.pending)
 	b.mu.Unlock()
-	return st.PutSetting(ctx, ForwardIntentKey, pending)
+	savePendingAfterCommit(ctx, st, pending)
+	return nil
 }
 
 func (b *ForwardLedger) State(item, task string) (recorded, active bool, pending ForwardRecord) {
@@ -170,7 +171,8 @@ func (b *ForwardLedger) State(item, task string) (recorded, active bool, pending
 	defer b.mu.Unlock()
 	key := ForwardKey(item, task)
 	_, recorded = b.kept[key]
-	return recorded, b.inFlight[key], b.pending[key]
+	_, active = b.inFlight[key]
+	return recorded, active, b.pending[key]
 }
 
 // Reserve reuses the external route's original claim only when this item and
