@@ -397,7 +397,7 @@ func TestCompactingAStoppedRoomKeepsItsRestrictions(t *testing.T) {
 	}
 	cwd, _ := out.(map[string]any)["cwd"].(string)
 	tools := []string{"meeting_lines", "meeting_earlier", "meeting_topics_set"}
-	if _, err := n.assistantSend(withNewID(withGuestKind(context.Background(), tools, guestMeeting), room), "", cwd, "claude", "the meeting's header", nil, "", ""); err != nil {
+	if _, err := n.assistantSend(sessionassistant.WithNewID(nodekit.WithGuestSpec(context.Background(), tools, guestMeeting, nil), room), "", cwd, "claude", "the meeting's header", nil, "", ""); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { n.stopAssistant(room) })
@@ -612,7 +612,7 @@ func TestColdAssistantCompactionPullsWithheldManagedSecretsAndSanitizes(t *testi
 		if h.count() != 1 {
 			t.Fatalf("launchers.pull count = %d, want 1", h.count())
 		}
-		if got, ok := f.n.managedLauncher(launcher); !ok || got.Withheld || got.APIKey != "sk-compact-pulled-secret" {
+		if got, ok := f.n.managed.Launcher(launcher); !ok || got.Withheld || got.APIKey != "sk-compact-pulled-secret" {
 			t.Fatalf("managedLauncher(%q) = %+v (ok=%v), want pulled secret", launcher, got, ok)
 		}
 		p := f.proc(id)
