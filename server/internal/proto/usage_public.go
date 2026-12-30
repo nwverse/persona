@@ -3,6 +3,9 @@ package proto
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"net"
+	"net/netip"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -39,7 +42,7 @@ func PublicModelName(name string) string {
 		}
 		name = rest
 	}
-	if strings.HasPrefix(name, "/") || utf8.RuneCountInString(name) > maxPublicModelName {
+	if isNetworkAddress(name) || strings.HasPrefix(name, "/") || utf8.RuneCountInString(name) > maxPublicModelName {
 		return ""
 	}
 	if _, after, ok := strings.Cut(name, "@"); ok { // a dated model has an "@" too: claude-3-5-sonnet@20240620
@@ -48,4 +51,18 @@ func PublicModelName(name string) string {
 		}
 	}
 	return name
+}
+
+// isNetworkAddress reports whether name is an IP address or a host with a port. A port has at least two digits here: a
+// model's version ends in one ("claude-v2:1").
+func isNetworkAddress(name string) bool {
+	if _, err := netip.ParseAddr(strings.Trim(name, "[]")); err == nil {
+		return true
+	}
+	_, port, err := net.SplitHostPort(name)
+	if err != nil {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n >= 10
 }

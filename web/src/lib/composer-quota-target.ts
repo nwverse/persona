@@ -46,6 +46,8 @@ export interface QuotaSeat {
   headroom?: number;
   /** "unread": nothing says whether it can take work. "off": taken out of the pool on purpose, so not counted. */
   state: "available" | "cooling" | "paused" | "stale" | "unread" | "off";
+  /** Its reading is out of date, whatever the gateway says of the seat. */
+  stale?: boolean;
   recovery?: QuotaRecovery;
   /** The gateway itself says whether it can use the seat; else its windows are all that is known. */
   reported: boolean;
@@ -168,6 +170,7 @@ function quotaSeat(
   const word = gatewayWord(seat, modelIds);
   const out: QuotaSeat = { key, account, state: "available", reported: Boolean(seat.state) };
   if (word.state === "disabled") return { ...out, state: "off" };
+  if (stale) out.stale = true;
   // Any exhausted window keeps the seat out, whichever cycle the ring follows.
   const exhausted = windows.filter((w) => headroomOf(w) <= 0);
   const cycle = mode === "tightest" ? [] : windows.filter((w) => matchesComposerQuotaWindow(w, mode));

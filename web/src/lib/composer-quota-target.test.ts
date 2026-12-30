@@ -326,18 +326,19 @@ describe("an out-of-date seat next to live ones", () => {
     const gone = old5({});
     const target = pool(resolve([gone, live], agy));
     expect(target).toMatchObject({ total: 2, available: 1, average: 70 });
-    expect(target.seats[1]).toEqual({ key: "old", account: gone, state: "stale", reported: true });
+    expect(target.seats[1]).toEqual({ key: "old", account: gone, state: "stale", stale: true, reported: true });
     const due = { ...old5({}, { stale: false, stale_at: later(-1), sampled_at: later(-7) }) };
-    expect(pool(resolve([due, live], agy)).seats[1]).toEqual({ key: "old", account: due, state: "stale", reported: true });
+    expect(pool(resolve([due, live], agy)).seats[1]).toEqual({ key: "old", account: due, state: "stale", stale: true, reported: true });
   });
 
   it("still has the gateway's own word on it", () => {
     const until = later(3);
     for (const recovers_at of [until, undefined]) {
       const held = old5({ state: "cooling", recovers_at });
-      expect(pool(resolve([held, live], agy)).seats[1]).toEqual({ key: "old", account: held, state: "cooling", reported: true, recovery: { at: recovers_at } });
+      expect(pool(resolve([held, live], agy)).seats[1]).toEqual({ key: "old", account: held, state: "cooling", stale: true, reported: true, recovery: { at: recovers_at } });
     }
-    expect(states(resolve([old5({ state: "paused" }), live], agy))).toEqual({ live: "available", old: "paused" });
+    const paused = old5({ state: "paused" });
+    expect(pool(resolve([paused, live], agy)).seats[1]).toEqual({ key: "old", account: paused, state: "paused", stale: true, reported: true });
   });
 
   it("belongs to the model by the windows it had", () => {

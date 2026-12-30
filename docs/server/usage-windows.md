@@ -407,7 +407,7 @@ manager.
 - **What stays inside**: `source` is `proto.PublicUsageSource`, one stable token for a source on both answers. The ID
   behind it never leaves, because that of a source an extension contributes is made of the extension's and the
   contribution's IDs. The names of models and model pools go through `proto.PublicModelName`: a host in front of a
-  model is cut off, and an address, a path, an email or an internal ID is not sent.
+  model is cut off, and an address (a URL, an IP, a host with a port), a path, an email or an internal ID is not sent.
 - **Which models**: an Antigravity window carries `model_scope`, `gemini` or `claude/gpt`, also where the source names
   the group only in the window's group or in the account's name.
 
@@ -424,7 +424,7 @@ The web's quota ring in the message box draws from these (`web/src/lib/composer-
 - **A resting seat is back** at the latest known end of its holds: its cooldown, the model's own and each window that is
   used up. If any of them gives no time, that is only the earliest it can be. If none does, the time is unknown.
 - **`hide_stale_windows`** holds in a pool as it does for one account: an out-of-date seat keeps its name, its age and the
-  gateway's word on it, but its windows and the resets they gave are gone.
+  gateway's word on it (a cooling or paused one shows both), but its windows and the resets they gave are gone.
 
 Without a certain match it draws nothing.
 

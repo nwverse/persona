@@ -78,13 +78,16 @@ func TestLauncherQuotaRouteGivesNoPrivateNamesAway(t *testing.T) {
 		Models: []proto.ChannelModel{
 			{Canonical: "claude-opus-5-5", QuotaPool: direct},
 			{Canonical: "gateway-a.example.com/claude-sonnet-5-5", QuotaPool: "claude-quota-group"},
+			{Canonical: "claude-haiku-5-5", QuotaPool: "192.0.2.7:8080"},
+			{Canonical: "claude-fable-5-2", QuotaPool: "[2001:db8::7]:8443"},
+			{Canonical: "192.0.2.7:8080", QuotaPool: "claude-quota-group"},
 		},
 		LegacyBindings: []proto.LegacyChannelBinding{{Runtime: "claude", Alias: "channel-claude"}},
 	}, nil); err != nil {
 		t.Fatal(err)
 	}
 	got, err := json.Marshal(s.launcherQuotaRoute(ctx, "m1", proto.Launcher{Name: "channel-claude"}))
-	want := `{"source":"` + proto.PublicUsageSource(direct) + `","provider":"claude","model_pools":{"claude-opus-5-5":"","claude-sonnet-5-5":"claude-quota-group"}}`
+	want := `{"source":"` + proto.PublicUsageSource(direct) + `","provider":"claude","model_pools":{"claude-fable-5-2":"","claude-haiku-5-5":"","claude-opus-5-5":"","claude-sonnet-5-5":"claude-quota-group"}}`
 	if err != nil || string(got) != want {
 		t.Errorf("%s (%v), want %s", got, err, want)
 	}

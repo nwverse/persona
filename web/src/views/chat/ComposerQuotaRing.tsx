@@ -251,15 +251,16 @@ function PoolSeats({ pool, alertAt }: { pool: Extract<ComposerQuotaTarget, { kin
   );
 }
 
-/** Says why a seat rests and until when, and what the protection reserve holds back of its quota. */
-function SeatStatus({ seat: { state, account, window: w, headroom, remaining, recovery } }: { seat: QuotaSeat }) {
+/** Says why a seat rests and until when, what the protection reserve holds back of its quota, and how old its reading is. */
+function SeatStatus({ seat: { state, stale, account, window: w, headroom, remaining, recovery } }: { seat: QuotaSeat }) {
   const back = resetLabel(recovery?.at);
   const parts = [
-    state === "stale" ? age(account?.sampled_at) : state !== "available" && SEAT_STATE[state](),
+    state !== "available" && state !== "stale" && SEAT_STATE[state](),
     // The window's own row already says when it starts over.
     state === "cooling" && (!back ? t("usage.composer_seat_recovery_unknown") : recovery?.atLeast ? t("usage.composer_seat_at_least", { reset: back }) : recovery?.at !== w?.resets_at && back),
     headroom !== undefined && remaining !== undefined && headroom !== remaining && t("usage.composer_seat_schedulable", { headroom: percent(headroom), remaining: percent(remaining) }),
     state === "available" && !w && SEAT_STATE.unread(),
+    (stale || state === "stale") && age(account?.sampled_at),
   ].filter(Boolean);
   return parts.length ? <div className={cx("text-submeta", state === "cooling" ? TONE_TEXT.red : "text-ink-2")}>{parts.join(" · ")}</div> : null;
 }

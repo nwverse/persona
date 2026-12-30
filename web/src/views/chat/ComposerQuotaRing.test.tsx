@@ -410,6 +410,27 @@ describe("behind an account-pool gateway", () => {
     expect(rows()[1].textContent).toBe("Old 已过期 · 9小时前");
   });
 
+  it("dates an out-of-date seat that is cooling or paused too, next to the gateway's word on it", () => {
+    const until = new Date(Date.now() + 1_800_000).toISOString();
+    for (const [place, status] of [
+      [{ state: "cooling", recovers_at: until }, `冷却中 · ${usage.resetLabel(until)}`],
+      [{ state: "cooling" }, "冷却中 · 恢复时间未知"],
+      [{ state: "paused" }, "网关暂不调度"],
+    ] as const) {
+      const old = { ...seat("Old", 0, 0, place), account_label: "Team", stale: true, hide_stale_windows: true, sampled_at: new Date(Date.now() - 9 * 3_600_000).toISOString() };
+      vi.mocked(usage.useUsageWindows).mockReturnValue([seat("Open", 60), old]);
+      relaySession();
+      expect(button().textContent).toBe("1/2 · 60%");
+      if (!dialog()) act(() => button().click());
+      const row = rows()[1];
+      expect(row.dataset.quotaSeat).toBe(place.state);
+      // The whole of the row: no window, no percentage and no reset of the retired reading.
+      expect(row.textContent).toBe(`Old Team${status} · 已过期 · 9小时前`);
+      expect(row.querySelector(".bg-current")).toBeNull();
+      expect(row.textContent).not.toContain(usage.resetLabel(old.windows[0].resets_at));
+    }
+  });
+
   it("turns red with no seat available", () => {
     vi.mocked(usage.useUsageWindows).mockReturnValue([seat("A", 0), seat("B", 5, 10), seat("C", 10, 10), seat("D", 0)]);
     relaySession();
