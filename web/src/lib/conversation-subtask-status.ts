@@ -97,6 +97,8 @@ function hasWorkingTreeAgent(agents: readonly DirectionAgent[] | undefined): boo
 function hasActiveBackgroundWork(s: Session): boolean {
   return Boolean(
     (s.children?.working ?? 0) > 0 ||
+    (s.running_subagents ?? 0) > 0 ||
+    (s.running_workflows ?? 0) > 0 ||
     s.subagents?.some((a) => a.running) ||
     s.workflows?.some((w) => w.running),
   );
@@ -123,8 +125,12 @@ function onlyBackgroundWaiting(todo: Todo | undefined, treeTask: DirectionTask |
       if ((a as DirectionAgent).state === "working") return false;
       continue;
     }
-    if (s.starting || !isPureBackgroundWait(s)) return false;
-    sawLiveWait = true;
+    if (s.starting) return false;
+    if (isPureBackgroundWait(s)) {
+      sawLiveWait = true;
+      continue;
+    }
+    if (agentWorks(a, lookup)) return false;
   }
   return sawLiveWait;
 }
@@ -608,11 +614,12 @@ function classifyTask(
 
     // 3. Live starting agent session.
     // 3. Live or authoritative hub starting.
+    const pureWait = onlyBackgroundWaiting(todo, treeTask, lookup);
     if (hasLiveStartingAgent(todo, treeTask, lookup) || (todo.view?.section === "working" && todo.view.reason === "starting")) {
       return taskResult("starting", userCheck, startingDetail());
     }
     if (todo.view?.section === "working" && ["agent_running", "background"].includes(todo.view.reason ?? "") &&
-      !onlyBackgroundWaiting(todo, treeTask, lookup)) {
+      !pureWait) {
       return taskResult("running", userCheck);
     }
 
@@ -634,7 +641,7 @@ function classifyTask(
     // 6. Active work rolled up from subtasks or Core summary background work. Confirmed pure background waits and
     //    external Core waits stay quiet.
     const coreBackgroundWorking = !todo.view && todo.phase === "working" && todo.working?.reason === "background";
-    if (status === "working" || (status === "waiting" && coreBackgroundWorking && !onlyBackgroundWaiting(todo, treeTask, lookup))) {
+    if (!pureWait && (status === "working" || (status === "waiting" && coreBackgroundWorking))) {
       return taskResult("running", userCheck);
     }
 
@@ -644,7 +651,7 @@ function classifyTask(
     }
 
     // 8. Tree task explicitly in working state with no attached agents yet (hub projects starting tasks here).
-    if (treeTask?.state === "working" && (treeTask.agents?.length ?? 0) === 0 && todo.view?.reason !== "rest" && !isPlaceholderIdle(todo)) {
+    if (treeTask?.state === "working" && (treeTask.agents?.length ?? 0) === 0 && todo.view?.reason !== "rest" && !isPlaceholderIdle(todo) && !pureWait) {
       if (nodeRunning && !nodeHasAnyWorkingAgent) {
         return taskResult("running", userCheck);
       }
@@ -903,19 +910,26 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
       node?.tasks?.some((tk) => hasWorkingTreeAgent(tk.agents)) ||
       node?.sessions?.some((s) => s.state === "working"),
     );
+    const hasTreeTasks = Boolean(node?.tasks?.length);
+    const hasTreeSessions = Boolean(node?.sessions?.length);
+    const listedWorkingCount = (node?.tasks ?? []).filter((tk) => tk.state === "working").length;
+    const hasUnlistedWorkingCount = (node?.counts.working ?? 0) > listedWorkingCount;
     const hasUnresolvedWorkingTreeTask = Boolean(node?.tasks?.some((tk) => {
       if (todosById.has(tk.id) || tk.state !== "working") return false;
       const agents = taskAgents(tk);
       return agents.length === 0 || agents.some((a) => agentWorks(a, lookup, true));
     }));
-    const hasEmptyTasksWithWorkingCount = !node?.tasks?.length && (node?.counts.working ?? 0) > 0;
     const hasLiveNodeSessionWorking = Boolean(node?.sessions?.some((s) => {
       const live = lookup(s.machine_id, s.session_id);
       return live
         ? (!live.starting && !isPureBackgroundWait(live) && (foldedState(live) === "working" || Boolean(live.background_working) || hasActiveBackgroundWork(live)))
         : s.state === "working";
     }));
-    const nodeRunning = Boolean(node?.running && (hasUnresolvedWorkingTreeTask || hasEmptyTasksWithWorkingCount)) || hasLiveNodeSessionWorking;
+    const hasLocalNodeDetails = hasTreeTasks || hasTreeSessions;
+    const treeMarkedRunning = Boolean(node?.running || node?.sessions?.some((s) => s.state === "working"));
+    const nodeRunning = Boolean(
+      node?.running && (!hasLocalNodeDetails || hasUnresolvedWorkingTreeTask || hasUnlistedWorkingCount),
+    ) || hasLiveNodeSessionWorking;
 
     const classified: ClassifiedTask[] = [];
     const requestHidden = (todo: Todo) => ownerRequestElsewhere(todo, convId) ||
@@ -1184,7 +1198,7 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
 
     const activeCount = phase === "idle" ? 0 : phase === "needs_you" ? needsYou : running + starting;
 
-    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds && deferredCount === 0 && !node?.running) continue;
+    if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds && deferredCount === 0 && !treeMarkedRunning) continue;
 
     items.sort((a, b) => PHASE_RANK[a.phase] - PHASE_RANK[b.phase] || a.key.localeCompare(b.key));
     out.set(convId, { phase, needsYou, running, starting, activeCount, userCheck, deferred: deferredCount, deferredItems, items, ...(deliveryChecks > 0 && { deliveryChecks }) });

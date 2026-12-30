@@ -16,6 +16,7 @@ import {
   readDirectionTreeOnce,
   refreshDirectionTree,
   resetDirectionTree,
+  type DirectionTask,
   type DirectionTree,
 } from "./direction-tree";
 import type { TaskPlan } from "./feed";
@@ -2433,6 +2434,268 @@ describe("computeConversationSubtaskStatuses", () => {
           now: Date.parse("2026-12-22T10:35:00Z"),
         }).get(dirId);
         expect(got).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
+      }
+    });
+
+    it("preserves bare node.running when no local task or session details contradict it (#50532)", () => {
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-bare-running",
+          name: "Bare running direction",
+          running: true,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const statuses = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-bare-running"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      expect(statuses.get("dir-bare-running")).toMatchObject({ phase: "running", running: 0, activeCount: 0 });
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-bare-running", { needs_you: 0, running: true }]]),
+        statuses,
+      );
+      expect(merged.get("dir-bare-running")).toEqual({ needs_you: 0, running: true });
+    });
+
+    it("keeps pure background waits quiet across compat flags, tree-only bindings, idle companions, and empty tree agents (#50532)", () => {
+      const cases: Array<{
+        name: string;
+        todo: Todo;
+        treeTask: DirectionTask;
+        sessions: Session[];
+      }> = [
+        {
+          name: "background_waiting without background_working",
+          todo: makeTodo({
+            id: "t-compat-flag",
+            title: "Compat wait",
+            origin: "dir-c1",
+            direction_id: "dir-c1",
+            agents: [{ machine_id: "mac", session_id: "s-c1", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-compat-flag",
+            title: "Compat wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c1", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c1",
+            status: "working",
+            state: "working",
+            background_waiting: true,
+          })],
+        },
+        {
+          name: "view.reason.waiting=true without background_working",
+          todo: makeTodo({
+            id: "t-view-wait",
+            title: "View wait",
+            origin: "dir-c2",
+            direction_id: "dir-c2",
+            agents: [{ machine_id: "mac", session_id: "s-c2", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-view-wait",
+            title: "View wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c2", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c2",
+            status: "working",
+            state: "working",
+            view: { phase: "working", reason: { kind: "background", waiting: true }, counted: false, rank: 32 },
+          })],
+        },
+        {
+          name: "todo without agents while treeTask binds pure-waiting agent and view is working",
+          todo: makeTodo({
+            id: "t-tree-bound",
+            title: "Tree bound wait",
+            origin: "dir-c3",
+            direction_id: "dir-c3",
+            view: { phase: "working", section: "working", reason: "background", rank: 0 },
+          }),
+          treeTask: {
+            id: "t-tree-bound",
+            title: "Tree bound wait",
+            state: "working",
+            agents: [{ machine_id: "mac", session_id: "s-c3", title: "Waiter", state: "working" }],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c3",
+            status: "working",
+            state: "working",
+            background_working: true,
+            background_waiting: true,
+          })],
+        },
+        {
+          name: "pure-waiting agent alongside an idle companion agent",
+          todo: makeTodo({
+            id: "t-mixed-idle",
+            title: "Mixed wait and idle",
+            origin: "dir-c4",
+            direction_id: "dir-c4",
+            view: { phase: "working", section: "working", reason: "background", rank: 0 },
+            agents: [
+              { machine_id: "mac", session_id: "s-c4-wait", linked_at: AT },
+              { machine_id: "mac", session_id: "s-c4-idle", linked_at: AT },
+            ],
+          }),
+          treeTask: {
+            id: "t-mixed-idle",
+            title: "Mixed wait and idle",
+            state: "working",
+            agents: [
+              { machine_id: "mac", session_id: "s-c4-wait", title: "Waiter", state: "working" },
+              { machine_id: "mac", session_id: "s-c4-idle", title: "Done worker", state: "idle" },
+            ],
+          },
+          sessions: [
+            makeSession({
+              machine_id: "mac",
+              session_id: "s-c4-wait",
+              status: "working",
+              state: "working",
+              background_working: true,
+              background_waiting: true,
+            }),
+            makeSession({
+              machine_id: "mac",
+              session_id: "s-c4-idle",
+              status: "idle",
+              state: "idle",
+            }),
+          ],
+        },
+        {
+          name: "todo binds pure-waiting agent while treeTask.agents is empty",
+          todo: makeTodo({
+            id: "t-empty-tree-agents",
+            title: "Empty tree agents wait",
+            origin: "dir-c5",
+            direction_id: "dir-c5",
+            agents: [{ machine_id: "mac", session_id: "s-c5", linked_at: AT }],
+          }),
+          treeTask: {
+            id: "t-empty-tree-agents",
+            title: "Empty tree agents wait",
+            state: "working",
+            agents: [],
+          },
+          sessions: [makeSession({
+            machine_id: "mac",
+            session_id: "s-c5",
+            status: "working",
+            state: "working",
+            background_working: true,
+            background_waiting: true,
+          })],
+        },
+      ];
+
+      for (const tc of cases) {
+        const dirId = tc.todo.direction_id!;
+        const tree: DirectionTree = {
+          directions: [{
+            id: dirId,
+            name: tc.name,
+            running: true,
+            counts: { working: 1, needs_you: 0, stuck: 0, review: 0 },
+            tasks: [tc.treeTask],
+          }],
+        };
+        const statuses = computeConversationSubtaskStatuses({
+          directionTree: tree,
+          todos: [tc.todo],
+          sessions: tc.sessions,
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        });
+        expect(statuses.get(dirId), tc.name).toMatchObject({ phase: "idle", running: 0, starting: 0, activeCount: 0 });
+        const merged = mergeLeaderCountsWithSubtasks(
+          new Map([[dirId, { needs_you: 0, running: true }]]),
+          statuses,
+        );
+        expect(merged.get(dirId)?.running, tc.name).toBe(false);
+      }
+    });
+
+    it("emits settled idle for classic tree standalone pure-waiting sessions even when node.running is false (#50532)", () => {
+      const tree: DirectionTree = {
+        directions: [{
+          id: "dir-classic-wait",
+          name: "Classic standalone wait",
+          running: false,
+          counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+          tasks: [],
+          sessions: [{ machine_id: "mac", session_id: "s-classic", title: "Waiter", source: "owner", state: "working" }],
+        }],
+      };
+      const statuses = computeConversationSubtaskStatuses({
+        directionTree: tree,
+        todos: [],
+        sessions: [makeSession({
+          machine_id: "mac",
+          session_id: "s-classic",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+        })],
+        knownConversationIds: new Set(["dir-classic-wait"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      expect(statuses.get("dir-classic-wait")).toMatchObject({ phase: "idle", running: 0, starting: 0, activeCount: 0 });
+      const merged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-classic-wait", { needs_you: 0, running: true }]]),
+        statuses,
+      );
+      expect(merged.get("dir-classic-wait")).toEqual({ needs_you: 0, running: false });
+    });
+
+    it("keeps background_waiting sessions running when summary counters report running subagents or workflows (#50532)", () => {
+      for (const patch of [
+        { session_id: "s-sum-sub", running_subagents: 1 },
+        { session_id: "s-sum-wf", running_workflows: 1 },
+      ]) {
+        const dirId = `dir-${patch.session_id}`;
+        const task = makeTodo({
+          id: `t-${patch.session_id}`,
+          title: `Task ${patch.session_id}`,
+          origin: dirId,
+          direction_id: dirId,
+          agents: [{ machine_id: "mac", session_id: patch.session_id, linked_at: AT }],
+        });
+        const session = makeSession({
+          machine_id: "mac",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+          ...patch,
+        });
+        const got = computeConversationSubtaskStatuses({
+          todos: [task],
+          sessions: [session],
+          knownConversationIds: new Set([dirId]),
+          mainId: "main",
+          now: Date.parse("2026-12-22T10:35:00Z"),
+        }).get(dirId);
+        expect(got, patch.session_id).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
       }
     });
   });

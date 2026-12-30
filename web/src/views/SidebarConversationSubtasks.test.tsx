@@ -637,4 +637,33 @@ describe("sidebar conversation subtask status indicators", () => {
     expect(statusMark("iter-dir").getAttribute("data-state")).toBe("idle");
     expect(subtaskBadge("iter-dir")).toBeNull();
   });
+
+  it("clears classic tree standalone pure-waiting session spinner when node.running is false (#50532)", async () => {
+    agentSessions = [
+      {
+        machine_id: "mac",
+        session_id: "s-standalone-wait",
+        title: "Standalone waiter",
+        cwd: "/work",
+        status: "working",
+        state: "working",
+        background_working: true,
+        background_waiting: true,
+      },
+    ];
+    tree.directions[3] = {
+      id: "idle-dir",
+      name: "支持 mrap 下载",
+      counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
+      running: false,
+      tasks: [],
+      sessions: [{ machine_id: "mac", session_id: "s-standalone-wait", title: "Standalone waiter", source: "owner", state: "working" }],
+    };
+
+    await renderSidebar("idle-dir");
+
+    expect(statusMark("idle-dir").getAttribute("data-shape")).toBe("dot");
+    expect(statusMark("idle-dir").getAttribute("data-state")).toBe("idle");
+    expect(subtaskBadge("idle-dir")).toBeNull();
+  });
 });
