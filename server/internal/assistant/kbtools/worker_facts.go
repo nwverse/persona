@@ -43,9 +43,9 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 		var ids []proto.AssistantEntryID
 		var counts workerRecallCounts
 		defer func() {
-			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d screened=%d project_denied=%d verified=%d",
+			logf("worker memory at=%s task=%q ids=%q elapsed=%s merged=%d project_denied=%d verified=%d",
 				start.UTC().Format(time.RFC3339Nano), task, ids, time.Since(start),
-				counts.merged, counts.screened, counts.projectDenied, counts.verified)
+				counts.merged, counts.projectDenied, counts.verified)
 		}()
 		entries, ok := c.readSharedFacts(ctx, strings.TrimSpace(query), scope)
 		if !ok {
@@ -125,7 +125,7 @@ func (checks projectChecks) verify(e *kb.Engine, ref, text string) (time.Time, b
 
 // Only aggregate counts reach the journal. Never log queries or rejected text.
 type workerRecallCounts struct {
-	merged, screened, projectDenied, verified int
+	merged, projectDenied, verified int
 }
 
 // readSharedFacts returns the engine's shared candidates in its own order.
@@ -163,8 +163,6 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 	trace.outcome = "todo_denied"
 	ctx, cancel := context.WithTimeout(ctx, memoryapp.HandoffReadTimeout)
 	defer cancel()
-	// Screen the original text before stripping quoted replies; quotes may
-	// contain credentials, while only the user's new text is searched.
 	if !memoryQueryAllowed(query) || c.host.OutwardReader(ctx) || !authorize(ctx) {
 		if !memoryQueryAllowed(query) {
 			trace.outcome = "query_denied"

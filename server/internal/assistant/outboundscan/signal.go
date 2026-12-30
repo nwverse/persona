@@ -157,7 +157,7 @@ func HasCredential(text string) bool {
 // validated separately by hasLongNumericPIISignal so plain Snowflake/platform/chat/task IDs do not false-positive).
 // Plain runs of exactly 10 digits are likewise business/task/order IDs as often as phone numbers, so they are
 // handled by hasPlainPhoneSignal below and only match with phone or financial/identity context.
-var outboundPhoneAndSSN = lazyre.New("(?i)" + strings.Join([]string{
+var outboundPrivacySignals = lazyre.New("(?i)" + strings.Join([]string{
 	// Common mobile / phone numbers and US SSNs.
 	`\b1[3-9](?:[ .-]?[0-9]){9}\b`,
 	// International numbers are matched by outboundInternationalPhoneCandidate and validated in
@@ -170,9 +170,6 @@ var outboundPhoneAndSSN = lazyre.New("(?i)" + strings.Join([]string{
 	`(?:^|[^\w./-])0\d{2,3}[-.]\d{7,8}\b`,
 	`\(0\d{2,3}\)[ .-]?\d{7,8}\b`,
 	`\b\d{3}-\d{2}-\d{4}\b`,
-}, "|"))
-
-var outboundPrivacySignals = lazyre.New("(?i)" + strings.Join([]string{
 	// Fields that identify a particular document, account or medical record.
 	`\b(?:medical records?|patient records?|medical diagnosis|lab results?|prescription|passport number|national id number|social security number|bank account number|routing number)\b`,
 	`\biban\b(?:\s*[:#]?\s*\r?\n\s*|[^\n]{0,16})[a-z]{2}\d{2}(?:[ -]?[a-z0-9]){11,30}\b`,
@@ -236,7 +233,7 @@ var outboundNumericPIIContext = lazyre.New("(?i)" + strings.Join([]string{
 }, "|"))
 
 func HasSignal(normalized string) bool {
-	if HasCredential(normalized) || outboundPhoneAndSSN.MatchString(normalized) || outboundPrivacySignals.MatchString(normalized) {
+	if HasCredential(normalized) || outboundPrivacySignals.MatchString(normalized) {
 		return true
 	}
 	if hasValidIBAN(normalized) || hasInternationalPhoneSignal(normalized) {
@@ -505,19 +502,4 @@ func isValidResidentID(s string) bool {
 		sum += int(s[i]-'0') * residentIDWeights[i]
 	}
 	return last == residentIDCheckChars[sum%11]
-}
-
-// MaskRecallValues reuses outbound detectors without changing outbound policy.
-func MaskRecallValues(text string) string {
-	const mask = "[redacted]"
-	text = apiTokenPattern.ReplaceAllString(text, mask)
-	text = credentialAssignmentPattern.ReplaceAllString(text, mask)
-	text = authHeaderCredentialPattern.ReplaceAllString(text, mask)
-	if hasInternationalPhoneSignal(text) {
-		text = outboundInternationalPhoneCandidate.ReplaceAllString(text, mask)
-	}
-	if hasPlainPhoneSignal(text) {
-		text = outboundContextGatedPhoneCandidate.ReplaceAllString(text, mask)
-	}
-	return outboundPhoneAndSSN.ReplaceAllString(text, mask)
 }

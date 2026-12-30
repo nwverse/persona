@@ -38,10 +38,6 @@ func (scope workerScope) visible(e *kb.Engine, entries []memoryapp.Entry, counts
 	withdrawn := map[string]func(string, time.Time) bool{}
 	var out []workerFact
 	for _, entry := range entries {
-		if text := entry.Assistant("").Text; credentialText(text) || privateFactText(text) {
-			continue
-		}
-		counts.screened++
 		var projects []string
 		if !entry.AllSources(func(ref string) bool {
 			from, ok := scope.source(e, ref)

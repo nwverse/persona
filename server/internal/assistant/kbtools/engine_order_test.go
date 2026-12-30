@@ -37,14 +37,14 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 	const query = "orchard irrigation schedule"
 	read := func(r memorySearchReader) string {
 		var texts []string
-		for _, e := range NewWithSync(h, r).MainFacts(WithMemoryPersonal(t.Context(), true), query, nil) {
+		for _, e := range NewWithSync(h, r).MainFacts(WithMemoryPersonal(t.Context(), true), query) {
 			texts = append(texts, e.Assistant("").Text)
 		}
 		return strings.Join(texts, "|")
 	}
-	// None of these share a word with the question, and one is a credential.
-	got := read(enginePage("Turn the red lever.", "The shed access token is example.", "Rowan has the keys.", "It takes two people."))
-	want := []string{"Turn the red lever.", "Rowan has the keys.", "It takes two people."}
+	// None of these share a word with the question. Wording never drops one.
+	got := read(enginePage("Turn the red lever.", "The engine reads only the first 500 tokens.", "The shed access token is example.", "Rowan has the keys.", "It takes two people."))
+	want := []string{"Turn the red lever.", "The engine reads only the first 500 tokens.", "The shed access token is example.", "Rowan has the keys.", "It takes two people."}
 	at := -1
 	for _, text := range want {
 		next := strings.Index(got, text)
@@ -52,9 +52,6 @@ func TestMainFactsTrustsTheEngine(t *testing.T) {
 			t.Fatalf("%q missing or out of order in %q", text, got)
 		}
 		at = next
-	}
-	if strings.Contains(got, "token") {
-		t.Fatalf("credential delivered: %q", got)
 	}
 	for name, r := range map[string]memorySearchReader{"results": enginePage("Turn the red lever."), "empty": enginePage()} {
 		if got := read(r); strings.Contains(got, "blocked") || strings.Contains(got, "no result") || strings.Contains(got, "Thursday") {
@@ -86,7 +83,7 @@ func TestOwnerRecallCurrentWordsAndOrder(t *testing.T) {
 				}
 				return enginePage("Zulu", "Alpha", "Foxtrot")(p, personal)
 			}))
-			got := c.MainFacts(ctx, q, nil)
+			got := c.MainFacts(ctx, q)
 			section, sent := memoryapp.MainFacts(got, "en", memrecall.NewTurnDedup(), strings.ToLower)
 			if calls != 1 || len(sent) != 3 || strings.Index(section, "Zulu") < 0 || strings.Index(section, "Zulu") >= strings.Index(section, "Alpha") || strings.Index(section, "Alpha") >= strings.Index(section, "Foxtrot") {
 				t.Fatalf("calls=%d sent=%v", calls, sent)
@@ -107,27 +104,12 @@ func TestOwnerRecallSourceOnly(t *testing.T) {
 	}
 }
 
-func TestOwnerRecallMasksValuesBeforeScreenAndProvider(t *testing.T) {
-	ctx := WithMemoryPersonal(t.Context(), true)
-	h := newHost(t)
-	for name, secret := range map[string]string{"key": "sk-" + strings.Repeat("Ab7z", 7), "phone": "138" + "12345678", "password": "password=fixtureValue73", "token": "access token abcdef123456"} {
-		t.Run(name, func(t *testing.T) {
-			var screened string
-			r := &queryRecordingReader{}
-			NewWithSync(h, r).MainFacts(ctx, "check "+secret+" tomorrow", func(_ context.Context, s string) bool { screened = s; return true })
-			if len(r.queries) != 1 || screened != r.queries[0] || !strings.HasPrefix(screened, "check ") || !strings.HasSuffix(screened, " tomorrow") || strings.Contains(screened, secret[len(secret)-7:]) {
-				t.Fatal("sensitive value disclosed or ordinary text lost")
-			}
-		})
-	}
-}
-
 func TestOwnerRecallRejectsGuestAndRoom(t *testing.T) {
 	owner := WithMemoryPersonal(t.Context(), true)
 	for name, ctx := range map[string]context.Context{"guest": kbrel.WithCaller(owner, kbrel.Caller{Known: true, Guest: true}), "room": meetingtools.WithRoomScope(owner), "space": kbrel.WithCaller(owner, kbrel.Caller{Known: true, Space: "room"}), "unknown": kbrel.WithCaller(owner, kbrel.Caller{}), "guestSession": WithGuestMemory(owner, "example")} {
 		t.Run(name, func(t *testing.T) {
 			r := &queryRecordingReader{}
-			if rows := NewWithSync(newHost(t), r).MainFacts(ctx, "hello", nil); len(rows) != 0 || len(r.queries) != 0 {
+			if rows := NewWithSync(newHost(t), r).MainFacts(ctx, "hello"); len(rows) != 0 || len(r.queries) != 0 {
 				t.Fatal("unauthorized read")
 			}
 		})
@@ -160,13 +142,13 @@ func TestOwnerRecallRechecksProjectDuringRead(t *testing.T) {
 				page[0].Entries = append(page[0].Entries, projectHit("orchard"))
 				return page
 			}))
-			rows := c.MainFacts(ctx, "hello", nil)
+			rows := c.MainFacts(ctx, "hello")
 			if len(rows) != tc.want || rows[0].Assistant("").Text != "Still visible" {
 				t.Fatalf("got %d facts", len(rows))
 			}
 			if tc.want == 1 {
 				r := &queryRecordingReader{}
-				NewWithSync(h, r).MainFacts(WithMemoryProject(ctx, p.Slug), "hello", nil)
+				NewWithSync(h, r).MainFacts(WithMemoryProject(ctx, p.Slug), "hello")
 				if len(r.queries) > 0 {
 					t.Error("queried a private or archived project")
 				}
@@ -184,7 +166,7 @@ func TestOwnerRecallArchiveExclusion(t *testing.T) {
 		page[0].Entries[0].SourceRef = ref
 		return page
 	}))
-	rows := c.MainFacts(WithMemoryPersonal(t.Context(), true), "hello", nil)
+	rows := c.MainFacts(WithMemoryPersonal(t.Context(), true), "hello")
 	if len(rows) != 1 || rows[0].Assistant("").Text != "Visible" {
 		t.Fatal("archive exclusion ignored")
 	}

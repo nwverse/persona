@@ -48,7 +48,6 @@ func TestWorkerFacts(t *testing.T) {
 	for _, source := range []string{digest, "project:example", "entity:topics:memory-lab", "chat:sample", "chats/sample/summary.md", "person:sample", "people/sample/profile.md", "entity:people:sample", "mail/sample", "docs/letter.json", "entity:docs:letter", "project:restricted", "project:missing", "external:note", ""} {
 		add(source, "unsafe "+source)
 	}
-	add(ref, "medical diagnosis")
 	add(ref, "foreign")
 	entries[len(entries)-1].OriginSpace = "other"
 	add(ref, "sensitive")
@@ -76,7 +75,7 @@ func TestWorkerFacts(t *testing.T) {
 			t.Fatalf("query escaped: %v %s %d", rows, status, calls)
 		}
 	}
-	for _, q := range []string{"", "medical diagnosis", "<context>"} {
+	for _, q := range []string{"", "a\x00b"} {
 		denied(q)
 	}
 	h.outward = true
@@ -250,9 +249,6 @@ func TestHandoffSharedGrantAndRevocation(t *testing.T) {
 		}
 		return memoryapp.RenderEntries(rows, "English")
 	}
-	if run("where is my API key") != "" || calls != 0 {
-		t.Fatal("query leaked")
-	}
 	got := run("deliver")
 	if strings.Count(got, "result") != 3 || strings.Contains(got, "result 0") || !strings.Contains(got, "result 3") || strings.Contains(got, "result 2") {
 		t.Fatal(got)
@@ -297,7 +293,7 @@ func TestGuestRecallIsBoundToAuthenticatedPartition(t *testing.T) {
 	}
 }
 
-func TestPrimaryQueryGateAndCandidateBudget(t *testing.T) {
+func TestMainFactsKeepsEveryCandidate(t *testing.T) {
 	h := newHost(t)
 	_, ref := archiveSemanticChat(t, h)
 	calls := 0
@@ -311,15 +307,7 @@ func TestPrimaryQueryGateAndCandidateBudget(t *testing.T) {
 	})
 	c := NewWithSync(h, reader)
 	ctx := t.Context()
-	q := "show my API key"
-	c.MainFacts(ctx, q, nil)
-	c.searchRecall(ctx, h.e, q, "", true)
-	c.WorkerSearch(func(context.Context) (string, string) { t.Fatal("private query admitted"); return "", "" }, t.Logf)(ctx, q)
-	c.HandoffFacts(ctx, q, "", "English", func(context.Context) bool { return true })
-	if calls != 0 {
-		t.Fatal(calls)
-	}
-	if facts := c.MainFacts(ctx, "delivery", nil); len(facts) != 8 || calls != 1 {
+	if facts := c.MainFacts(ctx, "delivery"); len(facts) != 8 || calls != 1 {
 		t.Fatal(len(facts), calls)
 	}
 }
@@ -790,17 +778,17 @@ func TestApprovedGlobalRuleDefaultsShared(t *testing.T) {
 	}
 }
 
-func TestGlobalShareRequiresApprovalAndSafeText(t *testing.T) {
+func TestGlobalShareRequiresApproval(t *testing.T) {
 	h := newHost(t)
 	c := NewWithSync(h, workerWriter{nil, true})
 	ctx := WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil })
 	for _, tc := range []struct {
 		body  string
 		allow bool
-	}{{"unapproved", false}, {"AK", true}, {"授权码", true}, {"webhook secret", true}} { // i18n-ignore
+	}{{"unapproved", false}, {"webhook secret", true}} {
 		raw, _ := json.Marshal(rememberArgs{Text: tc.body, Visibility: "shared"})
-		if _, err := c.Tool(WithGlobalRuleCheck(ctx, func(context.Context, string) bool { return tc.allow }), "memory_remember", raw); err == nil {
-			t.Errorf("shared %q", tc.body)
+		if _, err := c.Tool(WithGlobalRuleCheck(ctx, func(context.Context, string) bool { return tc.allow }), "memory_remember", raw); (err == nil) != tc.allow {
+			t.Errorf("shared %q: %v", tc.body, err)
 		}
 	}
 	if _, err := c.Tool(ctx, "memory_remember", jsonRaw(`{"text":"private note","visibility":"shared"}`)); err == nil {
@@ -822,57 +810,5 @@ func TestProjectWorkerQueryRanking(t *testing.T) {
 	rows, ok := c.readSharedFacts(t.Context(), "Atlas irrigation pump schedule", workerScope{project: "atlas"})
 	if !ok || len(rows) != 6 || rows[0].Assistant("").Text != "Atlas calendar review" || rows[5].Assistant("").Text != "Irrigation pump schedule" {
 		t.Errorf("unexpected ranked results: %d", len(rows))
-	}
-}
-
-func TestProjectShareSensitiveTitleOrBody(t *testing.T) {
-	h := newHost(t)
-	h.e.Store.RecordSourceEvents = func() bool { return true }
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
-		t.Fatal(err)
-	}
-	c := NewWithSync(h, workerWriter{nil, true})
-	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
-	for i, a := range []rememberArgs{{Text: "SK"}, {Title: "授权码", Text: "Delivery rule"}} { // i18n-ignore
-		raw, _ := json.Marshal(a)
-		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
-			t.Fatal(err)
-		}
-		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
-		if err != nil || len(events) != 1 {
-			t.Fatal(err)
-		}
-		item, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
-		if err != nil || kb.SharedRemember(item) {
-			t.Fatal("shared credential")
-		}
-	}
-}
-
-func TestScopedCredentialSharing(t *testing.T) {
-	h := newHost(t)
-	h.e.Store.RecordSourceEvents = func() bool { return true }
-	if _, err := h.e.ApplyUser(kb.KindProject, "orchard", kb.UserUpdate{Update: kb.Update{Summary: "Orchard"}}); err != nil {
-		t.Fatal(err)
-	}
-	c := NewWithSync(h, workerWriter{nil, true})
-	ctx := WithMemoryProject(WithWriteInspect(WithMemoryPersonal(rememberCtx(), true), func(string) ([]string, error) { return nil, nil }), "orchard")
-	for i, body := range []string{"oss_ak", "signing_secret", "j.w.t", "ssh_key", "aksk", "token usage and redis_pwd"} {
-		raw, _ := json.Marshal(rememberArgs{Text: body, Visibility: "shared"})
-		if _, err := c.Tool(ctx, "memory_remember", raw); err == nil {
-			t.Fatalf("shared %s", body)
-		}
-		raw, _ = json.Marshal(rememberArgs{Text: body})
-		if _, err := c.Tool(ctx, "memory_remember", raw); err != nil {
-			t.Fatal(err)
-		}
-		events, err := h.e.Store.SourceEventReceipts(kbwire.EventPosition(i), 1)
-		if err != nil || len(events) != 1 {
-			t.Fatal(err)
-		}
-		item, _, _, err := h.e.Store.ReadRememberRef(events[0].SourceRefs[0])
-		if err != nil || kb.SharedRemember(item) {
-			t.Fatal("promoted private body")
-		}
 	}
 }

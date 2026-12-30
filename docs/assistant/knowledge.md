@@ -188,7 +188,7 @@ The first message for an eligible `task_plan` or `agent_start` dispatch includes
 
 `assistant.agent_background_search` adds matching excerpts from project and topic `summary.md` files to search. Missing, unreadable or sensitive entity metadata excludes a summary. Excerpts include up to 1 KiB each and share an 8 KiB budget per search. Turn it on only for Agents that should see generated summaries, which may contain details drawn from private sources. Search opens only project and topic summaries up to 16 KiB and never opens chat archives, people, mail, recordings, timelines, or source records. Each `kind: "background"` result includes its text, file modification time and a reminder that it can be outdated and ranks below the owner's rules. The read tool continues to read only published `agent-notes.md` files.
 
-`assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space and a known owner conversation. A task without a project can retrieve global shared facts. If the task names a project, the project must be live and non-sensitive. Every project linked to a shared document must also pass that check. Visitors and outward-facing conversations are excluded. Queries must pass privacy screening and fit in 256 bytes. The audit records time, task, returned IDs and duration.
+`assistant.agent_memory_search` lets an Agent on the assistant computer query the primary memory engine through `kb_agent_search`. Review all worker-shared material before enabling it. Any eligible task can see global shared facts. Eligibility requires an open linked task in the main space and a known owner conversation. A task without a project can retrieve global shared facts. If the task names a project, the project must be live and non-sensitive. Every project linked to a shared document must also pass that check. Visitors and outward-facing conversations are excluded. Queries must be readable text and fit in 256 bytes. The audit records time, task, returned IDs and duration.
 
 `assistant.agent_memory_cross_project` is an independent, default-off option for active `kb_agent_search` calls. It requires `assistant.agent_memory_search`. With a supporting primary engine, eligible workers can search explicitly shared facts across work projects. The host checks every source once, after the engine answers, and excludes sources it cannot resolve locally, including imported Markdown without a host document. Each result begins with its source slugs, or `[no project]` for a general shared note. These searches have 3 seconds, also when the engine's `timeout_ms` is shorter. Results keep the engine's order. Turning the option off restores the original project scope. Automatic dispatch context is unchanged.
 
@@ -234,7 +234,7 @@ Without a primary, enabled memory extensions supply the usual standing, Inbox, d
 Selecting a primary disables legacy reads, including optional recall and tension briefs. Only scoped engines
 can answer queries. If they fail, local rules and lexical search remain available. Revocation invalidates cached entries.
 Dispatch checks eligibility before and after the provider responds. Only automatic main facts skip
-conversational filler and queries over 2,048 bytes. All configured reads reject credential requests and private query text.
+conversational filler and queries over 2,048 bytes.
 
 ## Why files
 

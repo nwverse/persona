@@ -730,7 +730,7 @@ func (s *Service) longContext(ctx context.Context, p ContextParams, snapshot str
 		add(s.leaderDecisionsSection(ctx, machine, session))
 	} else {
 		if dynamic {
-			// MainFacts owns the per-question read, including privacy preflight.
+			// MainFacts owns the per-question read.
 			snapshot = s.withStandingMemoryWith(ctx, machine, session, snapshot, dedup, personal)
 		} else {
 			snapshot = s.conversationMemory(ctx, p, snapshot, dedup, personal)
@@ -775,7 +775,7 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 			return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
 		})
 	}
-	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithLogger(s.logf)).MainFacts(personal, p.Query, infoTagOf(s).MainQueryScreen(f.Topic, !s.noInfoTag))
+	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithLogger(s.logf)).MainFacts(personal, p.Query)
 	if len(facts) == 0 || pendingClear && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
 		return kbtools.DropAutoInject(ctx, kbtools.InjectAccessChanged) // an empty read keeps its own reason
 	}

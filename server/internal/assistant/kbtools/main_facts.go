@@ -7,24 +7,19 @@ import (
 	"os"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memorycontrols"
-	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
-	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
-	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const narrowLocalKBEnv = "PERSONA_MEMORY_NARROW_LOCAL_KB"
@@ -69,83 +64,16 @@ const mainFactTimeout = memoryapp.MainReadTimeout
 // Reserve time for final checks or a fast fallback after an engine timeout.
 const mainFactFinish = 150 * time.Millisecond
 
-// i18n-ignore: matches credential requests in the original user query.
-var credentialTopic = lazyre.New(`密[码鑰钥碼匙]|秘[钥鑰匙]|授权码|认证头|鉴权(key|串|头|bearer)|authorizationbearer|bearerheader|appsecret|webhooksecret|sessionid|dbpwd|令牌|凭[证据]|口令|私钥|助记词|验证码|pass(word|code|phrase)|(api|private|secret|access|master|encryption|signing|ssh|certificate)key|(api|signing|auth)secret|(access|refresh|bearer|api|auth|login|登录|鉴权)token|clientsecret|recoverycode|one(timepassword|timecode)|seedphrase`)
-
-// Punctuation is folded to spaces before matching. Keep boundaries around
-// the complete label, including when every letter was separated.
-var credentialWord = lazyre.New(credentialWordPattern())
-
-func credentialWordPattern() string {
-	labels := []string{"token", "tokens", "ak", "sk", "aksk", "passwd", "pwd", "jwt", "2fa", "totp", "cookie", "cookies", "bearer", "secret"}
-	for i, label := range labels {
-		labels[i] = strings.Join(strings.Split(label, ""), `\s*`)
-	}
-	return `(?i)\b(?:` + strings.Join(labels, "|") + `)\b`
-}
-
-// i18n-ignore: usage metrics are not authentication tokens.
-var tokenMetric = lazyre.New(`(?i)\btokens?\s*(用量|消耗|统计|usage\b)`)
-
-var credentialSyntax = lazyre.New(`(?i)\b[a-z][a-z0-9+.\-]*://[^/\s:@]+:[^/\s@]+@|\b(?:x[-_]?(?:auth|api|session)[-_]?key|authorization\s*:\s*basic)\b|\b(?:auth|basic)["']?\s*[:=]|\bcurl\b[^\r\n]*?\s(?:--(?:user|cookie)\b|-(?-i:[ub]))`)
-
-func credentialText(text string) bool {
-	text = strings.Map(func(r rune) rune {
-		if unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		if r >= '！' && r <= '～' { // i18n-ignore: full-width ASCII
-			return r - ('！' - '!') // i18n-ignore
-		}
-		return r
-	}, text)
-	if credentialSyntax.MatchString(text) {
-		return true
-	}
-	// Keep word boundaries for short labels. Compact matching handles compound
-	// names, including qualified credentials disguised as usage metrics.
-	if credentialTopic.MatchString(compactQuery(text)) {
-		return true
-	}
-	words := strings.Map(func(r rune) rune {
-		if unicode.IsLetter(r) || unicode.IsDigit(r) {
-			return r
-		}
-		return ' '
-	}, text)
-	return credentialWord.MatchString(tokenMetric.ReplaceAllString(words, " "))
-}
-
-func compactQuery(query string) string {
-	compact := strings.Map(func(r rune) rune {
-		if r >= '！' && r <= '～' {
-			r -= '！' - '!'
-		}
-		if unicode.IsLetter(r) || unicode.IsNumber(r) {
-			return unicode.ToLower(r)
-		}
-		return -1
-	}, query)
-	return compact
-}
-
+// memoryQueryAllowed accepts any readable, non-empty text.
 func memoryQueryAllowed(query string) bool {
-	return !strings.Contains(query, "<") && safeMemoryText(query)
-}
-
-func safeMemoryText(query string) bool {
-	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsRune(query, 0) && !credentialText(query) && !privateFactText(query)
-}
-
-func privateFactText(text string) bool {
-	return kb.PrivateProfileLine(text) || outboundtext.PrivacySignal(text)
+	return strings.TrimSpace(query) != "" && utf8.ValidString(query) && !strings.ContainsRune(query, 0)
 }
 
 // MainFacts serves authenticated owner turns in main and direction conversations.
 // Keep this read separate from shared scene reads and the standing cache.
-func (c *Component) MainFacts(ctx context.Context, query string, screen func(context.Context, string) bool) []memoryapp.Entry {
+func (c *Component) MainFacts(ctx context.Context, query string) []memoryapp.Entry {
 	ctx, finish := BeginAutoInject(ctx)
-	entries := c.mainFacts(ctx, query, screen, localMainFacts)
+	entries := c.mainFacts(ctx, query, localMainFacts)
 	if len(entries) > 0 {
 		// A caller that drops these later records its own reason.
 		injectTraceFrom(ctx).clearReason()
@@ -154,7 +82,7 @@ func (c *Component) MainFacts(ctx context.Context, query string, screen func(con
 	return entries
 }
 
-func (c *Component) mainFacts(ctx context.Context, query string, screen func(context.Context, string) bool, search func(context.Context, *kb.Engine, string) []memoryapp.Entry) []memoryapp.Entry {
+func (c *Component) mainFacts(ctx context.Context, query string, search func(context.Context, *kb.Engine, string) []memoryapp.Entry) []memoryapp.Entry {
 	ctx = withInjectTrace(ctx)
 	reader, ok := c.memorySource.(memorySearchReader)
 	query = strings.TrimSpace(query)
@@ -185,10 +113,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 		return nil
 	}
 	query = stripQuotedReply(query)
-	if personal {
-		query = transcript.MaskSecrets(errreport.MaskSchemeCredentials(outboundscan.MaskRecallValues(query)))
-	}
-	if query == "" || privateFactText(query) || (!personal && credentialText(query)) {
+	if query == "" {
 		noteInjectReason(ctx, injectQueryFiltered)
 		return nil
 	}
@@ -196,11 +121,6 @@ func (c *Component) mainFacts(ctx context.Context, query string, screen func(con
 	trace.queries(asked, len(query))
 	ctx, cancel := context.WithTimeout(ctx, mainFactTimeout)
 	defer cancel()
-	local, ok := reader.(interface{ LocalPrimaryMemory() bool })
-	if screen != nil && (!ok || !local.LocalPrimaryMemory()) && (!screen(ctx, query) || ctx.Err() != nil) {
-		noteInjectReason(ctx, injectScreenDenied)
-		return nil
-	}
 	e, err := c.host.Knowledge(ctx)
 	if err != nil || e == nil || e.Store == nil || ctx.Err() != nil {
 		noteInjectReason(ctx, injectKnowledgeDown)
@@ -277,8 +197,6 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			params.Projects = []string{project}
 		}
 	}
-	// This owner query is already screened. The active-search gate also
-	// rewrites turns and rejects credential terminology.
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = extwire.MemoryTimeoutScopeMain
@@ -306,7 +224,7 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 			continue
 		}
 		text := entry.Assistant("").Text
-		if credentialText(text) || privateFactText(text) || kb.AutomatedStatus(text) {
+		if kb.AutomatedStatus(text) {
 			continue
 		}
 		shared := true
@@ -401,7 +319,7 @@ func collectMainFacts(ctx context.Context, e *kb.Engine, query string, search fu
 			continue
 		}
 		text := strings.TrimSpace(hit.Line)
-		if text == "" || len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+		if text == "" || len(text) > memoryapp.HandoffFactMax || kb.AutomatedStatus(text) {
 			continue
 		}
 		key := fmt.Sprintf("archive-%x", sha256.Sum256([]byte(hit.Path+"\x00"+text)))
@@ -476,7 +394,7 @@ func localDecisions(ctx context.Context, e *kb.Engine, query string) []memoryapp
 			if ctx.Err() != nil {
 				break
 			}
-			if !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+			if kb.AutomatedStatus(text) {
 				continue
 			}
 			path := kb.KindProject + "/" + p.Slug + "/memory.jsonl"
@@ -508,7 +426,7 @@ func mainWorkingFacts(ctx context.Context, query string) []memoryapp.Entry {
 		if ctx.Err() != nil {
 			break
 		}
-		if len(text) > memoryapp.HandoffFactMax || !memoryQueryAllowed(text) || kb.AutomatedStatus(text) {
+		if text == "" || len(text) > memoryapp.HandoffFactMax || kb.AutomatedStatus(text) {
 			continue
 		}
 		row, ok, _ := memoryapp.FromWire(wire.MemoryEntry{ID: fmt.Sprintf("rule-%x", sha256.Sum256([]byte(text))), Text: text, SourceRef: "owner:working-rules", Layer: "fact", Status: "active"})
