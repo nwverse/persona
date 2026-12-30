@@ -525,6 +525,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			agent := prWorker("agent-fb")
 			s, f, task := newBoundPRTask(t, &memStore{}, agent)
+			s.stopSuperviseTimers() // the signals stay pending to be looked at: a digest takes them at once
 			turnPREventsRouteOn(t, s)
 			tc.setup(t, s, f, task)
 			ctx := context.Background()
