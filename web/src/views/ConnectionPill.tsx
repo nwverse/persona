@@ -4,7 +4,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { t } from "../i18n";
 import type { ClientCompatRefusal } from "../lib/api";
-import { reloadClearingShell } from "../lib/chunk-recovery";
+import { reloadClearingShell, reloadPage } from "../lib/chunk-recovery";
+import { firstScreenStallSnapshot, subscribeFirstScreenStall, type FirstScreenPhase } from "../lib/first-screen-watchdog";
 import { BREATHING, connPhase, phaseTitle, phaseTone, type ConnLink, type ConnPhase } from "../lib/connection";
 import { onDemand } from "../lib/on-demand";
 import { navigate } from "../lib/router";
@@ -54,6 +55,8 @@ export interface ConnectionPillViewProps {
   containerRef?: Ref<HTMLDivElement>;
   /** Whether the projected `core/devices.connection-details` disclosure is enabled (defaults to true). */
   allowDetails?: boolean;
+  /** A persistent first-screen wait turns this same control into the manual reload action. */
+  stalledPhase?: FirstScreenPhase | null;
   deps?: ConnectionDetailsDeps;
 }
 
@@ -91,24 +94,27 @@ function CompatRecoveryPill({ issue, deps }: { issue: ClientCompatRefusal; deps?
 }
 
 /** Pure presentational view for the floating connection pill and optional details popover. */
-export function ConnectionPillView({ conn, link, open, onToggle, details, containerRef, allowDetails = true, deps }: ConnectionPillViewProps) {
+export function ConnectionPillView({ conn, link, open, onToggle, details, containerRef, allowDetails = true, stalledPhase = null, deps }: ConnectionPillViewProps) {
   const phase = connPhase(conn, link);
-  const title = phaseTitle(phase);
+  const stalled = stalledPhase !== null;
+  const title = stalled ? t("app.first_screen_stall_action") : phaseTitle(phase);
   return (
     <div ref={containerRef} className="pointer-events-auto relative flex flex-col items-center">
-      {allowDetails ? (
-        /* projected connection-details disclosure trigger */
+      {allowDetails || stalled ? (
+        /* projected connection-details disclosure trigger, or the explicit stalled-screen retry */
         <button
           type="button"
-          onClick={onToggle}
-          aria-haspopup="dialog"
-          aria-expanded={open}
-          aria-label={t("lib-connection.show_details", { state: title })}
+          onClick={stalled ? reloadPage : onToggle}
+          aria-haspopup={stalled ? undefined : "dialog"}
+          aria-expanded={stalled ? undefined : open}
+          aria-label={stalled ? t("app.first_screen_stall") : t("lib-connection.show_details", { state: title })}
           data-connection-pill
+          data-first-screen-stall={stalled ? "" : undefined}
+          data-phase={stalledPhase ?? undefined}
           data-ui-placement={DEVICES_CONNECTION_DETAILS}
           className={PILL_BTN_CLASS}
         >
-          <Dot phase={phase} />
+          <Dot phase={stalled ? "connecting" : phase} />
           {title}
         </button>
       ) : (
@@ -121,7 +127,7 @@ export function ConnectionPillView({ conn, link, open, onToggle, details, contai
           {title}
         </span>
       )}
-      {allowDetails && open && (details ?? <ConnectionDetails conn={conn} link={link} deps={deps} />)}
+      {!stalled && allowDetails && open && (details ?? <ConnectionDetails conn={conn} link={link} deps={deps} />)}
     </div>
   );
 }
@@ -198,6 +204,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
     [publicPlacements, narrow],
   );
   const allowDetails = detailsVis !== "hidden";
+  const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
 
   useEffect(() => {
     if (!allowDetails && open) setOpen(false);
@@ -225,6 +232,7 @@ function ConnectionPillBody({ conn, link, deps }: { conn: Conn; link: ConnLink; 
       onToggle={() => setOpen((o) => !o)}
       containerRef={ref}
       allowDetails={allowDetails}
+      stalledPhase={stall?.phase ?? null}
       deps={deps}
     />
   );

@@ -1,22 +1,22 @@
 import {
-  Suspense,
   useCallback,
   useLayoutEffect,
   useRef,
   useState,
   useSyncExternalStore,
-  type ReactNode,
 } from "react";
-import { t } from "../i18n";
 import { appSocketReady, isOpen, onAppSocket, onAppSocketOpen } from "../lib/store";
-import { reloadPage } from "../lib/chunk-recovery";
 import {
   FirstScreenWatchdog,
+  clearFirstScreenStall,
+  firstScreenPhase,
+  firstScreenStallSnapshot,
   newAnonymousNavigationID,
+  publishFirstScreenStall,
+  subscribeFirstScreenStall,
   type FirstScreenPhase,
 } from "../lib/first-screen-watchdog";
 import { sharedDiagnosticReportQueue } from "../lib/diagnostic-report-queue";
-import { Button, PageLoading } from "../ui/atoms";
 
 function subscribeSocket(listener: () => void): () => void {
   const offHello = onAppSocket(() => listener());
@@ -31,75 +31,38 @@ function socketSnapshot(): string {
   return `${isOpen() ? "open" : "closed"}:${appSocketReady() ? "hello" : "waiting"}`;
 }
 
-/** Marks the first committed content of a navigation; a suspended lazy chunk never reaches this effect. */
-function RouteCommitProbe({
-  navigationID,
-  onCommitted,
-  children,
-}: {
-  navigationID: string;
-  onCommitted: (navigationID: string) => void;
-  children: ReactNode;
-}) {
-  useLayoutEffect(() => {
-    onCommitted(navigationID);
-  }, [navigationID, onCommitted]);
-  return children;
-}
-
-export function FirstScreenStallNotice({
-  phase,
-  onRetry = reloadPage,
-}: {
-  phase: FirstScreenPhase;
-  onRetry?: () => void;
-}) {
-  return (
-    <div
-      role="status"
-      data-first-screen-stall=""
-      data-phase={phase}
-      className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-inset px-3 py-2 text-xs text-ink-2"
-    >
-      <span className="min-w-0">{t("app.first_screen_stall")}</span>
-      <Button tone="secondary" size="sm" icon="retry" onClick={onRetry} className="shrink-0">
-        {t("app.retry")}
-      </Button>
-    </div>
-  );
-}
-
 /**
- * Tracks the visible main-content wait at the route boundary. The notice takes a row above the page instead of
- * replacing it, so drafts, scroll position and partially rendered content stay untouched. Retry is always manual.
+ * Drives the main-route watchdog. `contentRef` goes on the keyed content wrapper inside the existing Suspense
+ * boundary: it commits only when the lazy route content commits, so a suspended chunk keeps routeReady false.
+ * The visible retry action lives in the already-registered connection pill.
  */
-export function FirstScreenMain({
+export function useFirstScreenWatchdog({
   navigationKey,
   criticalDataReady,
-  hideNotice = false,
-  children,
 }: {
   /** Opaque route address used only to detect a new navigation; it is never reported. */
   navigationKey: string;
   criticalDataReady: boolean;
-  /** The full-page offline state already offers its own retry action. */
-  hideNotice?: boolean;
-  children: ReactNode;
-}) {
+}): {
+  navigationID: string;
+  contentRef: (node: HTMLDivElement | null) => void;
+  stalledPhase: FirstScreenPhase | null;
+} {
   const navigation = useRef<{ key: string; id: string } | null>(null);
   if (!navigation.current || navigation.current.key !== navigationKey) {
     navigation.current = { key: navigationKey, id: newAnonymousNavigationID() };
   }
   const navigationID = navigation.current.id;
   const [committedNavigation, setCommittedNavigation] = useState<string | null>(null);
-  const [stall, setStall] = useState<{ navigationID: string; phase: FirstScreenPhase } | null>(null);
-  const onCommitted = useCallback((id: string) => setCommittedNavigation(id), []);
+  const onContent = useCallback((node: HTMLDivElement | null) => {
+    if (node) setCommittedNavigation(navigationID);
+  }, [navigationID]);
 
   const [watchdog] = useState(() => new FirstScreenWatchdog({
     navigationId: navigationID,
     visible: typeof document === "undefined" || document.visibilityState === "visible",
     onStall: (phase, id) => {
-      setStall({ navigationID: id, phase });
+      publishFirstScreenStall({ navigationID: id, phase });
       sharedDiagnosticReportQueue().enqueue(
         { reason: "first_screen_stall", phase, nav_id: id },
         `first_screen_stall:${id}`,
@@ -108,6 +71,7 @@ export function FirstScreenMain({
   }));
 
   const socket = useSyncExternalStore(subscribeSocket, socketSnapshot, socketSnapshot);
+  const stall = useSyncExternalStore(subscribeFirstScreenStall, firstScreenStallSnapshot, firstScreenStallSnapshot);
   const socketOpen = socket.startsWith("open:");
   const helloReceived = socket.endsWith(":hello");
   const routeReady = committedNavigation === navigationID;
@@ -123,22 +87,16 @@ export function FirstScreenMain({
   }, [watchdog]);
 
   useLayoutEffect(() => {
+    clearFirstScreenStall();
     watchdog.setNavigation(navigationID);
-    watchdog.update({ routeReady, socketOpen, helloReceived, criticalDataReady });
+    const readiness = { routeReady, socketOpen, helloReceived, criticalDataReady };
+    watchdog.update(readiness);
+    if (firstScreenPhase(readiness) === null) clearFirstScreenStall(navigationID);
   }, [watchdog, navigationID, routeReady, socketOpen, helloReceived, criticalDataReady]);
 
-  const stalledPhase = stall?.navigationID === navigationID ? stall.phase : null;
-
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      {stalledPhase && !hideNotice && <FirstScreenStallNotice phase={stalledPhase} />}
-      <div className="relative min-h-0 flex-1">
-        <Suspense fallback={<PageLoading />}>
-          <RouteCommitProbe navigationID={navigationID} onCommitted={onCommitted}>
-            {children}
-          </RouteCommitProbe>
-        </Suspense>
-      </div>
-    </div>
-  );
+  return {
+    navigationID,
+    contentRef: onContent,
+    stalledPhase: stall?.navigationID === navigationID ? stall.phase : null,
+  };
 }

@@ -27,6 +27,35 @@ export interface FirstScreenWatchdogOptions {
   onStall?: (phase: FirstScreenPhase, navigationId: string) => void;
 }
 
+export interface FirstScreenStallState {
+  navigationID: string;
+  phase: FirstScreenPhase;
+}
+
+let currentStall: FirstScreenStallState | null = null;
+const stallListeners = new Set<() => void>();
+
+export function firstScreenStallSnapshot(): FirstScreenStallState | null {
+  return currentStall;
+}
+
+export function subscribeFirstScreenStall(listener: () => void): () => void {
+  stallListeners.add(listener);
+  return () => { stallListeners.delete(listener); };
+}
+
+export function publishFirstScreenStall(stall: FirstScreenStallState): void {
+  if (currentStall?.navigationID === stall.navigationID && currentStall.phase === stall.phase) return;
+  currentStall = stall;
+  stallListeners.forEach((listener) => listener());
+}
+
+export function clearFirstScreenStall(navigationID?: string): void {
+  if (!currentStall || (navigationID !== undefined && currentStall.navigationID !== navigationID)) return;
+  currentStall = null;
+  stallListeners.forEach((listener) => listener());
+}
+
 /** Returns the visible blocker in priority order, or null once the first screen is ready. */
 export function firstScreenPhase(readiness: FirstScreenReadiness): FirstScreenPhase | null {
   if (!readiness.routeReady) return "lazy_route";

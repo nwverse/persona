@@ -30,6 +30,7 @@
   "connecting": "正在连接…",
   "retry": "重试",
   "first_screen_stall": "主界面加载时间较长。请检查网络连接，或重新加载后再试。",
+  "first_screen_stall_action": "仍在加载 · 重试",
   "tab_gone": "该标签页已不存在",
   "joining": "正在连接 Persona…",
   "session_choices_one": "有 {count} 个会话的 ID 以 {sid} 开头，请选择一个打开",

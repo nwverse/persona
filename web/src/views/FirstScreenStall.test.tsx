@@ -27,17 +27,38 @@ vi.mock("../lib/store", () => ({
   },
 }));
 
-vi.mock("../lib/chunk-recovery", () => ({ reloadPage: mocks.reload }));
+vi.mock("../lib/chunk-recovery", () => ({
+  reloadPage: mocks.reload,
+  reloadClearingShell: mocks.reload,
+}));
 vi.mock("../lib/diagnostic-report-queue", () => ({
   sharedDiagnosticReportQueue: () => ({ enqueue: mocks.enqueue }),
 }));
 
-import { FirstScreenMain } from "./FirstScreenStall";
+import { ConnectionPillView } from "./ConnectionPill";
+import { NO_LINK } from "../lib/connection";
+import { clearFirstScreenStall, useFirstScreenWatchdog } from "./FirstScreenStall";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let root: Root;
 let host: HTMLDivElement;
+
+function Harness({ navigationKey }: { navigationKey: string }) {
+  const firstScreen = useFirstScreenWatchdog({ navigationKey, criticalDataReady: false });
+  return (
+    <div>
+      <div key={firstScreen.navigationID} ref={firstScreen.contentRef}>Main content</div>
+      <ConnectionPillView
+        conn="connecting"
+        link={NO_LINK}
+        open={false}
+        onToggle={() => {}}
+        stalledPhase={firstScreen.stalledPhase}
+      />
+    </div>
+  );
+}
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -47,6 +68,7 @@ beforeEach(() => {
   mocks.listeners.clear();
   mocks.reload.mockReset();
   mocks.enqueue.mockReset();
+  clearFirstScreenStall();
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -55,17 +77,14 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  clearFirstScreenStall();
   vi.useRealTimers();
 });
 
-describe("FirstScreenMain", () => {
-  it("shows a manual retry action after 15 seconds without reloading automatically", () => {
+describe("first-screen stall retry", () => {
+  it("turns the connection pill into a manual reload action only after 15 seconds", () => {
     act(() => {
-      root.render(
-        <FirstScreenMain navigationKey="/persona" criticalDataReady={false}>
-          <div>Main content</div>
-        </FirstScreenMain>,
-      );
+      root.render(<Harness navigationKey="/persona" />);
     });
 
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
@@ -73,8 +92,8 @@ describe("FirstScreenMain", () => {
     expect(host.querySelector("[data-first-screen-stall]")).toBeNull();
     act(() => { vi.advanceTimersByTime(1); });
 
-    const notice = host.querySelector("[data-first-screen-stall]");
-    expect(notice?.getAttribute("data-phase")).toBe("ws_not_open");
+    const retry = host.querySelector("[data-first-screen-stall]");
+    expect(retry?.getAttribute("data-phase")).toBe("ws_not_open");
     expect(mocks.enqueue).toHaveBeenCalledTimes(1);
     expect(mocks.enqueue.mock.calls[0]?.[0]).toMatchObject({
       reason: "first_screen_stall",
@@ -82,9 +101,7 @@ describe("FirstScreenMain", () => {
     });
     expect(mocks.reload).not.toHaveBeenCalled();
 
-    const button = host.querySelector("button");
-    expect(button).not.toBeNull();
-    act(() => { button!.click(); });
+    act(() => { (retry as HTMLButtonElement).click(); });
     expect(mocks.reload).toHaveBeenCalledTimes(1);
 
     act(() => { vi.advanceTimersByTime(60_000); });

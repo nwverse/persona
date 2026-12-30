@@ -8,7 +8,7 @@ import { useCloseOnBack } from "./lib/back-close";
 import { SCRIM_FADE, useLingers } from "./lib/lingers";
 import { PersonalTodosGate, TodosSplitGate } from "./views/TodosSplitGate";
 import { PageBoundary } from "./views/PageBoundary";
-import { FirstScreenMain } from "./views/FirstScreenStall";
+import { useFirstScreenWatchdog } from "./views/FirstScreenStall";
 import { PerAssistant } from "./views/PerAssistant";
 import { lazyDialog, OverlayBoundary, useOpened } from "./views/LazyOverlay";
 import { SplitDropZones } from "./views/after-paint";
@@ -563,6 +563,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
   // the conversation on the page: a session's (`/s/…`), or the pane a tab (`/t/…`) opens on
   const target = useStore((s) => pageTarget(s, route));
   const loaded = useStore((s) => s.loaded);
+  const firstScreen = useFirstScreenWatchdog({ navigationKey: href(route), criticalDataReady: loaded });
   const tabLinkPath = target?.to ?? "";
   const linkAt = route.name === "session" || route.name === "tab" ? route.at : undefined;
   const linkParent = target?.parent;
@@ -1172,13 +1173,13 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
         )}
         {/* a narrow screen has no sidebar on screen: what a module keeps live away from its page is a strip over it (#20622) */}
         {narrow && <ShellLive place="top" />}
-        <Collapse open={conn !== "online" && loaded && !offline} lazy unclipped className="shrink-0">
+        <Collapse open={((conn !== "online" && loaded && !offline) || (firstScreen.stalledPhase !== null && !offline))} lazy unclipped className="shrink-0">
           <div className="flex justify-center px-4 pt-2 pb-1">
             <ConnectionPill />
           </div>
         </Collapse>
         <div className="relative min-h-0 flex-1">
-          <PageBoundary page={href(route)}><FirstScreenMain navigationKey={href(route)} criticalDataReady={loaded} hideNotice={offline}><PerAssistant route={route}>{main}</PerAssistant></FirstScreenMain></PageBoundary>
+          <PageBoundary page={href(route)}><Suspense fallback={<PageLoading />}><div key={firstScreen.navigationID} ref={firstScreen.contentRef} className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>
         {/* Settings › Advanced › Appearance › Phone navigation: Tab bar puts the four main places along the bottom (#16761) */}
