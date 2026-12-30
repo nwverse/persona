@@ -144,9 +144,11 @@ fun RequestEditor(
     val local by store.storage.collectAsStateWithLifecycle()
     val version by store.version.collectAsStateWithLifecycle()
     val storageScope = local?.scope
-    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607).
+    // Delivery-only updates keep what the user typed, including on a page without draft storage (#21607), and so does another
+    // name of the chat that asks or of its bot, which is no part of what is asked (RequestDraftJournal).
     val draftRequest = remember(request) {
-        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null)
+        request.copy(canQueueAnswer = null, answerDelivery = null, answerQueuedAt = null, answerWaitReason = null, canInterruptAnswer = null,
+            sessionTitle = null, bot = null)
     }
     var transient by remember(storageScope, draftRequest) { mutableStateOf(AnswerDraft()) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle

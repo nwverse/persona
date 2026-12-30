@@ -615,6 +615,8 @@ Who it serves: the same people, once a bot talks to them in more than one chat.
   Inbox and notifications: "Helper asks you a question", then the chat. The listed session says whose and which chat it is: a card
   keeps what it was sent with, so it still calls a replaced main chat by its old name, and an older hub's names no bot. Only for a
   chat outside the listed page does the card's own `Interaction.bot` say it.
+  A newer hub sends a waiting card again when its chat's name changes: it is replaced where it stands (the same id and
+  `created_at`), alerts nobody, and what is being written in it stays, also on a page that keeps no drafts.
 - **A new main chat**: when the bot starts another main chat, the page of the old one stays where it is, with its draft, and a
   notice under the header says so with **Open new main chat** (`rememberChatBot`, `replacedHome`). Nothing is retargeted. The page
   remembers that it showed the main chat over a rotation and a restart. The hub then folds the old chat under the new one,
