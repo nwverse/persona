@@ -496,7 +496,7 @@ fun ChatComposer(
     }
     fun send() {
         if (dictate?.active == true) return
-        dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, onSend, directionClear)
+        dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, directionClear, onSend)
     }
     fun pick(command: SlashCommand) {
         state.beginEdit()
@@ -876,8 +876,8 @@ internal fun dispatchComposerSend(
     mainClear: MainChatClear?,
     onPermissions: (() -> Unit)?,
     onWorkflows: (() -> Unit)? = null,
-    onSend: () -> Unit,
     directionClear: DirectionChatClear? = null,
+    onSend: () -> Unit,
 ) {
     val bareClear = !state.hasPickedSavedPrompt &&
         isMainClearCommand(state.value.text, state.attachments.size, extraContent, state.skills.size)

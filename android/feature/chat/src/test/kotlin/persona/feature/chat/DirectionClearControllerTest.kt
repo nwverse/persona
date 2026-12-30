@@ -63,7 +63,7 @@ class DirectionClearControllerTest {
         override suspend fun tasks() = emptyList<ScheduledTask>()
         override suspend fun saveTask(task: ScheduledTask) = task
         override suspend fun deleteTask(id: String) = Unit
-        override suspend fun runTask(id: String) = session
+        override suspend fun runTask(id: String) = SessionKey("mac-1", id)
         override suspend fun freshTask(id: String): ScheduledTask = error("Unexpected fresh")
         override suspend fun runs() = emptyList<Run>()
         override suspend fun notes() = AssistantNotes()

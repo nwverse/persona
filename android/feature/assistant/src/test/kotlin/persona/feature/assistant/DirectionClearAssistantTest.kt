@@ -4,9 +4,10 @@ import androidx.activity.ComponentActivity
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
-import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.navigation3.runtime.NavKey
@@ -109,8 +110,9 @@ class DirectionClearAssistantTest {
     }
 
     private fun openTitleMenu(title: String) {
-        rule.onAllNodesWithText(title).onFirst().performClick()
+        rule.onNode(hasText(title) and hasClickAction()).performClick()
         rule.waitForIdle()
+        rule.onNodeWithText("Details").assertExists()
     }
 
     @Test fun eligibleDirectionOffersTitleMenuAndComposerBridgeAndClears() {

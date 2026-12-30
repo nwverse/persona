@@ -112,7 +112,7 @@ fun LargeWindowComposer(
         if (!covered && dictate?.active != true) {
             // Hardware keyboard send bypasses SendButtonBody's haptics.tapped(onClick), so play the same Tap haptic here.
             haptics(Haptic.Tap)
-            dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, onSend, directionClear)
+            dispatchComposerSend(state, extraContent, mainClear, onPermissions, onWorkflows, directionClear, onSend)
         }
     }
     val sendAction = remember { { currentSubmit() } }
