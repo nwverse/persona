@@ -434,7 +434,7 @@ func (n *Node) notifyLaunchersChanged(old, list []proto.Launcher) {
 // --settings file path (when uniquely matched to a discovered wrapper launcher) or from the endpoint, model, and
 // config directory the scan saw in its environment. It returns "" when the launcher is unknown or ambiguous.
 func (n *Node) inferLauncher(id string) string {
-	env, ok := n.sessionEnv(id)
+	env, ok := n.claudeDirsOwner().SessionEnv(id)
 	if !ok {
 		return ""
 	}

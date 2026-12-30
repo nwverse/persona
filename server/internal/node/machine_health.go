@@ -114,7 +114,7 @@ func (n *Node) machineCredentialGhToken(ctx context.Context, params json.RawMess
 }
 
 func (n *Node) machineClaudeDirsList(ctx context.Context, params json.RawMessage) (any, error) {
-	return map[string]any{"dirs": n.listClaudeDirs()}, nil
+	return map[string]any{"dirs": n.claudeDirsOwner().ListDirs()}, nil
 }
 
 func (n *Node) machineHealthReportsList(ctx context.Context, params json.RawMessage) (any, error) {
