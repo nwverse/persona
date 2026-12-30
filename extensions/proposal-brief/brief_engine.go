@@ -826,34 +826,693 @@ func hasInventedLongNumericID(candidate, rawBody, allowedContext string) bool {
 	return false
 }
 
-// hasInventedURL rejects http(s) URLs in the brief that are not grounded in the
-// source document or the title/ask context. The Core visiblewrite airlock runs
-// the authoritative version; this is the extension's lightweight first guard.
+// hasInventedURL rejects http(s) URLs (raw or HTML-entity-encoded), dangerous
+// URI schemes (javascript:, vbscript:, data:, file:, about:), and
+// protocol-relative links in the brief that are not grounded in the source
+// document or the title/ask context. The Core visiblewrite airlock runs the
+// authoritative version; this is the extension's lightweight first guard.
 func hasInventedURL(candidate, allowedContext string) bool {
-	candURLs := extractHTTPURLs(candidate)
-	if len(candURLs) == 0 {
+	allowed := make(map[string]struct{})
+	addAllowed := func(text string) {
+		for _, u := range extractFullHTTPURLs(text) {
+			if norm := normalizeGroundedURL(u); norm != "" {
+				allowed[norm] = struct{}{}
+			}
+		}
+		for _, dest := range extractSourceLinkDestinations(text) {
+			if norm, ok := groundedLinkDestinationURL(dest); ok {
+				allowed[norm] = struct{}{}
+			}
+		}
+	}
+	addAllowed(allowedContext)
+	if decodedCtx := html.UnescapeString(allowedContext); decodedCtx != allowedContext {
+		addAllowed(decodedCtx)
+	}
+
+	decodedCand := html.UnescapeString(candidate)
+	checkText := func(text string, decoded bool) bool {
+		for _, u := range extractFullHTTPURLs(text) {
+			norm := normalizeGroundedURL(u)
+			if norm == "" {
+				continue
+			}
+			if _, ok := allowed[norm]; ok {
+				continue
+			}
+			// A raw token can contain an HTML entity (for example "&amp;"),
+			// so its decoded form is evaluated before rejecting.
+			if !decoded && strings.ContainsRune(u, '&') && decodedCand != candidate {
+				continue
+			}
+			return true
+		}
+		for _, dest := range extractCandidateLinkDestinations(text) {
+			if isDisallowedLinkDestination(dest, allowed) {
+				return true
+			}
+		}
 		return false
 	}
-	allowed := make(map[string]struct{})
-	for _, u := range extractHTTPURLs(allowedContext) {
-		if norm := normalizeGroundedURL(u); norm != "" {
-			allowed[norm] = struct{}{}
-		}
+
+	if checkText(candidate, false) {
+		return true
 	}
-	for _, u := range candURLs {
-		norm := normalizeGroundedURL(u)
-		if norm == "" {
+	if decodedCand != candidate && checkText(decodedCand, true) {
+		return true
+	}
+	return hasStandaloneDangerousScheme(decodedCand)
+}
+
+// groundedLinkDestinationURL returns the normalized URL a candidate link
+// destination is compared against, mirroring isDisallowedLinkDestination's
+// preprocessing. Clean http(s) destinations only.
+func groundedLinkDestinationURL(rawDest string) (string, bool) {
+	dest := strings.TrimSpace(rawDest)
+	if len(dest) >= 2 && dest[0] == '<' && dest[len(dest)-1] == '>' {
+		dest = strings.TrimSpace(dest[1 : len(dest)-1])
+	}
+	unescaped := strings.TrimSpace(html.UnescapeString(dest))
+	if unescaped == "" {
+		return "", false
+	}
+	compact := stripAllWhitespaceAndInvisible(unescaped)
+	lowCompact := asciiLower(compact)
+	if hasDangerousSchemePrefix(lowCompact) || strings.HasPrefix(lowCompact, "//") {
+		return "", false
+	}
+	if !strings.HasPrefix(lowCompact, "http://") && !strings.HasPrefix(lowCompact, "https://") {
+		return "", false
+	}
+	if compact != unescaped {
+		return "", false
+	}
+	norm := normalizeGroundedURL(unescaped)
+	if norm == "" {
+		return "", false
+	}
+	return norm, true
+}
+
+// extractFullHTTPURLs returns complete http(s) URL forms from source text,
+// keeping balanced parentheses and internal commas or semicolons that
+// extractHTTPURLs truncates at, so grounded links cited in full by candidates
+// stay allowed.
+func extractFullHTTPURLs(s string) []string {
+	var out []string
+	n := len(s)
+	for i := 0; i < n; {
+		if (i == 0 || !isASCIIAlphaByte(s[i-1])) &&
+			((n-i >= 8 && strings.EqualFold(s[i:i+8], "https://")) ||
+				(n-i >= 7 && strings.EqualFold(s[i:i+7], "http://"))) {
+			start := i
+			depth := 0
+			for i < n {
+				r, sz := utf8.DecodeRuneInString(s[i:])
+				if r == '(' {
+					depth++
+					i += sz
+					continue
+				}
+				if r == ')' {
+					if depth == 0 {
+						break
+					}
+					depth--
+					i += sz
+					continue
+				}
+				if isFullURLTerminatorRune(r) {
+					break
+				}
+				i += sz
+			}
+			out = append(out, trimTrailingURLPunctuation(s[start:i]))
 			continue
 		}
-		if _, ok := allowed[norm]; !ok {
+		i++
+	}
+	return out
+}
+
+func isFullURLTerminatorRune(r rune) bool {
+	if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || isLineOrParagraphSeparator(r) {
+		return true
+	}
+	switch r {
+	case '<', '>', '"', '\'', '[', ']', '{', '}', '`',
+		'。', '，', '、', '；', '：', '！', '？', '（', '）', '【', '】', '《', '》', '「', '」':
+		return true
+	}
+	return false
+}
+
+func isDisallowedLinkDestination(rawDest string, allowed map[string]struct{}) bool {
+	dest := strings.TrimSpace(rawDest)
+	if len(dest) >= 2 && dest[0] == '<' && dest[len(dest)-1] == '>' {
+		dest = strings.TrimSpace(dest[1 : len(dest)-1])
+	}
+	unescaped := strings.TrimSpace(html.UnescapeString(dest))
+	if unescaped == "" {
+		return false
+	}
+	compact := stripAllWhitespaceAndInvisible(unescaped)
+	lowCompact := asciiLower(compact)
+	if hasDangerousSchemePrefix(lowCompact) || strings.HasPrefix(lowCompact, "//") {
+		return true
+	}
+	if strings.HasPrefix(lowCompact, "http://") || strings.HasPrefix(lowCompact, "https://") {
+		if compact != unescaped {
+			return true
+		}
+		norm := normalizeGroundedURL(unescaped)
+		if norm == "" {
+			return true
+		}
+		_, ok := allowed[norm]
+		return !ok
+	}
+	return false
+}
+
+func hasDangerousSchemePrefix(lowCompact string) bool {
+	return strings.HasPrefix(lowCompact, "javascript:") ||
+		strings.HasPrefix(lowCompact, "vbscript:") ||
+		strings.HasPrefix(lowCompact, "data:") ||
+		strings.HasPrefix(lowCompact, "file:") ||
+		strings.HasPrefix(lowCompact, "about:")
+}
+
+func stripAllWhitespaceAndInvisible(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.Is(unicode.Cf, r) || unicode.IsControl(r) || isLineOrParagraphSeparator(r) {
+			return -1
+		}
+		return r
+	}, s)
+}
+
+func hasStandaloneDangerousScheme(decoded string) bool {
+	cleaned := asciiLower(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) || isLineOrParagraphSeparator(r) {
+			return -1
+		}
+		if unicode.IsControl(r) && r != ' ' && r != '\t' && r != '\n' && r != '\r' {
+			return -1
+		}
+		return r
+	}, normalizeLF(decoded)))
+	if containsObfuscatedScheme(cleaned, "javascript:", nil) ||
+		containsObfuscatedScheme(cleaned, "vbscript:", nil) {
+		return true
+	}
+	if containsObfuscatedScheme(cleaned, "file:", func(rest string) bool {
+		return len(rest) > 0 && (rest[0] == '/' || rest[0] == '\\')
+	}) {
+		return true
+	}
+	if containsObfuscatedScheme(cleaned, "data:", isDataURIPayload) {
+		return true
+	}
+	return containsObfuscatedScheme(cleaned, "about:", isAboutURIPayload)
+}
+
+// isSchemeIgnorable reports runes that can sit inside an obfuscated scheme
+// token: ASCII whitespace and control characters, format characters and
+// Unicode line/paragraph separators.
+func isSchemeIgnorable(r rune) bool {
+	return unicode.IsSpace(r) || unicode.IsControl(r) ||
+		unicode.Is(unicode.Cf, r) || isLineOrParagraphSeparator(r)
+}
+
+// matchSchemeAt matches the lowercase scheme (ending in ':') starting at start,
+// allowing ignorable runes between its characters and before the colon. It
+// returns the byte offset just after the colon.
+func matchSchemeAt(lower string, start int, scheme string) (int, bool) {
+	pos := start
+	for i := 0; i < len(scheme); i++ {
+		if i > 0 {
+			for pos < len(lower) {
+				r, sz := utf8.DecodeRuneInString(lower[pos:])
+				if !isSchemeIgnorable(r) {
+					break
+				}
+				pos += sz
+			}
+		}
+		if pos >= len(lower) || lower[pos] != scheme[i] {
+			return 0, false
+		}
+		pos++
+	}
+	return pos, true
+}
+
+// containsObfuscatedScheme finds scheme at a non-identifier boundary, ignoring
+// ignorable runes inserted inside the scheme token. payloadOK validates the
+// text immediately after the colon; nil accepts any payload.
+func containsObfuscatedScheme(lower, scheme string, payloadOK func(rest string) bool) bool {
+	if scheme == "" {
+		return false
+	}
+	first := scheme[0]
+	for i := 0; i < len(lower); i++ {
+		if lower[i] != first || (i > 0 && isASCIIIdentChar(lower[i-1])) {
+			continue
+		}
+		end, ok := matchSchemeAt(lower, i, scheme)
+		if !ok {
+			continue
+		}
+		if payloadOK == nil || payloadOK(lower[end:]) {
 			return true
 		}
 	}
 	return false
 }
 
+// isDataURIPayload detects RFC 2397 data: URI payloads
+// (data:[mediatype][;base64],...) without flagging prose labels like
+// "data: 100 rows".
+func isDataURIPayload(rest string) bool {
+	if rest == "" {
+		return false
+	}
+	if rest[0] == ',' || rest[0] == ';' {
+		return true
+	}
+	i := 0
+	for i < len(rest) && isMIMETokenChar(rest[i]) {
+		i++
+	}
+	if i > 0 && i < len(rest) && rest[i] == '/' {
+		j := i + 1
+		for j < len(rest) && isMIMETokenChar(rest[j]) {
+			j++
+		}
+		if j > i+1 && j < len(rest) && (rest[j] == ',' || rest[j] == ';') {
+			return true
+		}
+	}
+	return false
+}
+
+// isAboutURIPayload detects an about: URI with an immediately attached
+// non-whitespace payload such as about:blank or about:srcdoc, while ordinary
+// prose like "about: the plan" stays allowed.
+func isAboutURIPayload(rest string) bool {
+	if rest == "" {
+		return false
+	}
+	r, _ := utf8.DecodeRuneInString(rest)
+	return !isSchemeIgnorable(r)
+}
+
+func isMIMETokenChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+		c == '!' || c == '#' || c == '$' || c == '&' || c == '^' || c == '_' || c == '.' || c == '+' || c == '-'
+}
+
+func extractSourceLinkDestinations(text string) []string {
+	return extractLinkDestinations(text, false)
+}
+
+func extractCandidateLinkDestinations(text string) []string {
+	return extractLinkDestinations(text, true)
+}
+
+func extractLinkDestinations(text string, includeUnclosedInline bool) []string {
+	norm := normalizeLF(text)
+	var out []string
+	out = append(out, extractMarkdownInlineLinkDests(norm, includeUnclosedInline)...)
+	out = append(out, extractMarkdownRefLinkDests(norm)...)
+	out = append(out, extractHTMLAttrLinkDests(norm)...)
+	out = append(out, extractAngleAutolinkDests(norm)...)
+	return out
+}
+
+func extractMarkdownInlineLinkDests(norm string, includeUnclosed bool) []string {
+	if !strings.Contains(norm, "](") {
+		return nil
+	}
+	var matchParen []int
+	if strings.Count(norm, "](") >= 2 {
+		matchParen = buildBalancedParenTable(norm)
+	}
+	var out []string
+	n := len(norm)
+	scanPos := 0
+	lastOpenBracket := -1
+	lastBlank := -1
+	for offset := 0; offset < n; {
+		rel := strings.Index(norm[offset:], "](")
+		if rel < 0 {
+			break
+		}
+		closeBracket := offset + rel
+		openParen := closeBracket + 1
+		offset = openParen + 1
+		for scanPos < closeBracket {
+			if norm[scanPos] == '[' {
+				lastOpenBracket = scanPos
+			} else if norm[scanPos] == '\n' && scanPos > 0 && norm[scanPos-1] == '\n' {
+				lastBlank = scanPos
+			}
+			scanPos++
+		}
+		if lastOpenBracket <= lastBlank {
+			continue
+		}
+		var closeParen int
+		if matchParen != nil {
+			closeParen = matchParen[openParen]
+		} else {
+			closeParen = findBalancedParen(norm, openParen+1)
+		}
+		if closeParen > openParen {
+			if dest := parseMarkdownLinkDest(norm[openParen+1 : closeParen]); dest != "" {
+				out = append(out, dest)
+			}
+			continue
+		}
+		if !includeUnclosed {
+			continue
+		}
+		// Candidate-only fallback for inline links whose parentheses are not
+		// balanced (e.g. [Go](https://host/Go_(lang) or [x](<//host/a (b>)).
+		// Both branches keep scan intervals pairwise disjoint so the full pass
+		// stays strictly O(N).
+		start := openParen + 1
+		for start < n && (norm[start] == ' ' || norm[start] == '\t') {
+			start++
+		}
+		end := start
+		if start < n && norm[start] == '<' {
+			// Angle-bracketed destinations may contain spaces, '(' / ')', and
+			// "](". Scan to the closing '>' while stopping on newlines or any
+			// unescaped '<'. Because every start entering this branch is
+			// preceded by '(', ' ', or '\t' (never '\\'), another unclosed
+			// angle destination's opening '<' is always unescaped, so scan
+			// intervals are pairwise disjoint and total work stays O(N).
+			end = start + 1
+			escaped := false
+			for end < n {
+				c := norm[end]
+				if c == '\n' || c == '\r' {
+					break
+				}
+				if escaped {
+					escaped = false
+					end++
+					continue
+				}
+				if c == '\\' {
+					escaped = true
+					end++
+					continue
+				}
+				if c == '<' {
+					break
+				}
+				if c == '>' {
+					end++
+					break
+				}
+				end++
+			}
+		} else {
+			for end < n {
+				c := norm[end]
+				if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+					break
+				}
+				if c == ']' && end+1 < n && norm[end+1] == '(' {
+					break
+				}
+				end++
+			}
+		}
+		if dest := parseMarkdownLinkDest(norm[start:end]); dest != "" {
+			if dest[0] != '<' && strings.HasSuffix(dest, ")") {
+				dest = strings.TrimSuffix(dest, ")")
+			}
+			if dest != "" {
+				out = append(out, dest)
+			}
+		}
+	}
+	return out
+}
+
+func findBalancedParen(s string, from int) int {
+	depth := 1
+	for i := from; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
+func parseMarkdownLinkDest(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if s[0] == '<' {
+		if gt := strings.IndexByte(s[1:], '>'); gt >= 0 {
+			return s[:gt+2]
+		}
+		return s
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == ' ' || s[i] == '\t' || s[i] == '\n' {
+			return s[:i]
+		}
+	}
+	return s
+}
+
+func extractMarkdownRefLinkDests(norm string) []string {
+	lines := strings.Split(norm, "\n")
+	var out []string
+	for idx, rawLine := range lines {
+		line := stripMarkdownContainerPrefix(rawLine)
+		i := 0
+		for i < len(line) && i < 3 && line[i] == ' ' {
+			i++
+		}
+		if i >= len(line) || line[i] != '[' {
+			continue
+		}
+		closeBracket := findSameLineCloseBracket(line, i+1)
+		if closeBracket <= i+1 || closeBracket+1 >= len(line) || line[closeBracket+1] != ':' {
+			continue
+		}
+		if dest := parseMarkdownLinkDest(line[closeBracket+2:]); dest != "" {
+			out = append(out, dest)
+			continue
+		}
+		if idx+1 < len(lines) {
+			nextLine := stripBlockquotePrefix(lines[idx+1])
+			if dest := parseMarkdownLinkDest(nextLine); dest != "" {
+				out = append(out, dest)
+			}
+		}
+	}
+	return out
+}
+
+// stripMarkdownContainerPrefix removes leading CommonMark blockquote (`>`) and
+// unordered/ordered list item (`- `, `* `, `+ `, `1. `, `1) `) markers
+// (including nested combinations) so reference link definitions inside
+// containers are still inspected.
+func stripMarkdownContainerPrefix(line string) string {
+	s := line
+	for {
+		i := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i >= len(s) {
+			return s
+		}
+		if s[i] == '>' {
+			j := i + 1
+			if j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			s = s[j:]
+			continue
+		}
+		if (s[i] == '-' || s[i] == '*' || s[i] == '+') && i+1 < len(s) && (s[i+1] == ' ' || s[i+1] == '\t') {
+			j := i + 2
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			s = s[j:]
+			continue
+		}
+		if s[i] >= '0' && s[i] <= '9' {
+			d := i
+			for d < len(s) && d-i < 9 && s[d] >= '0' && s[d] <= '9' {
+				d++
+			}
+			if d > i && d+1 < len(s) && (s[d] == '.' || s[d] == ')') && (s[d+1] == ' ' || s[d+1] == '\t') {
+				j := d + 2
+				for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+					j++
+				}
+				s = s[j:]
+				continue
+			}
+		}
+		return s
+	}
+}
+
+// stripBlockquotePrefix removes leading CommonMark blockquote (`>`) markers
+// from a continuation line without stripping a new list item marker.
+func stripBlockquotePrefix(line string) string {
+	s := line
+	for {
+		i := 0
+		for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+			i++
+		}
+		if i < len(s) && s[i] == '>' {
+			j := i + 1
+			if j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+			s = s[j:]
+			continue
+		}
+		return s
+	}
+}
+
+func extractHTMLAttrLinkDests(norm string) []string {
+	low := asciiLower(norm)
+	if !strings.Contains(low, "href") && !strings.Contains(low, "src") {
+		return nil
+	}
+	var out []string
+	n := len(norm)
+	for i := 0; i < n; {
+		attrLen := 0
+		if n-i >= 4 && low[i:i+4] == "href" {
+			attrLen = 4
+		} else if n-i >= 3 && low[i:i+3] == "src" {
+			attrLen = 3
+		}
+		if attrLen == 0 || (i > 0 && isASCIIIdentChar(low[i-1])) {
+			i++
+			continue
+		}
+		j := i + attrLen
+		for j < n && (norm[j] == ' ' || norm[j] == '\t' || norm[j] == '\n') {
+			j++
+		}
+		if j >= n || norm[j] != '=' {
+			i += attrLen
+			continue
+		}
+		j++
+		for j < n && (norm[j] == ' ' || norm[j] == '\t' || norm[j] == '\n') {
+			j++
+		}
+		if j >= n {
+			break
+		}
+		if norm[j] == '"' || norm[j] == '\'' {
+			quote := norm[j]
+			valStart := j + 1
+			valEnd := strings.IndexByte(norm[valStart:], quote)
+			if valEnd < 0 {
+				i = valStart
+				continue
+			}
+			if val := strings.TrimSpace(norm[valStart : valStart+valEnd]); val != "" {
+				out = append(out, val)
+			}
+			i = valStart + valEnd + 1
+			continue
+		}
+		valStart := j
+		for j < n && norm[j] != ' ' && norm[j] != '\t' && norm[j] != '\n' && norm[j] != '>' && norm[j] != '"' && norm[j] != '\'' && norm[j] != '`' {
+			j++
+		}
+		if val := strings.TrimSpace(norm[valStart:j]); val != "" {
+			out = append(out, val)
+		}
+		i = j
+	}
+	return out
+}
+
+func extractAngleAutolinkDests(norm string) []string {
+	if !strings.ContainsRune(norm, '<') {
+		return nil
+	}
+	var out []string
+	n := len(norm)
+	for i := 0; i < n; {
+		if norm[i] != '<' {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < n && norm[j] != '>' && norm[j] != '<' && norm[j] != '\n' && norm[j] != ' ' && norm[j] != '\t' {
+			j++
+		}
+		if j < n && norm[j] == '>' && j > i+1 {
+			inner := norm[i+1 : j]
+			if strings.ContainsAny(inner, ":&") || strings.HasPrefix(inner, "//") {
+				out = append(out, inner)
+			}
+			i = j + 1
+			continue
+		}
+		i++
+	}
+	return out
+}
+
+// trimTrailingURLPunctuation removes trailing sentence punctuation while
+// keeping a closing parenthesis that is paired with an earlier opening one.
+func trimTrailingURLPunctuation(u string) string {
+	lastKeep := -1
+	depth := 0
+	for i := 0; i < len(u); i++ {
+		switch u[i] {
+		case '(':
+			depth++
+			lastKeep = i
+		case ')':
+			if depth > 0 {
+				depth--
+				lastKeep = i
+			}
+		case '.', ',', ';', ':', '!', '?':
+		default:
+			lastKeep = i
+		}
+	}
+	if lastKeep < 0 {
+		return ""
+	}
+	return u[:lastKeep+1]
+}
+
 func normalizeGroundedURL(u string) string {
-	trimmed := strings.TrimRight(u, ".,;:!?)")
+	trimmed := trimTrailingURLPunctuation(u)
 	parsed, err := url.Parse(trimmed)
 	if err == nil && parsed.Scheme != "" && parsed.Host != "" {
 		parsed.Scheme = strings.ToLower(parsed.Scheme)
@@ -878,7 +1537,7 @@ func extractHTTPURLs(s string) []string {
 				}
 				i += sz
 			}
-			out = append(out, strings.TrimRight(s[start:i], ".,;:!?)"))
+			out = append(out, trimTrailingURLPunctuation(s[start:i]))
 			continue
 		}
 		i++
@@ -902,25 +1561,25 @@ func hasRawNativeTag(candidate string) bool {
 func containsRawNativeTag(s string) bool {
 	low := asciiLower(normalizeLF(s))
 	if strings.Contains(low, "<atuser") || strings.Contains(low, "</atuser") ||
-		strings.Contains(low, "<mention") || strings.Contains(low, "</mention") ||
-		strings.Contains(low, "</at>") || strings.Contains(low, "</at ") ||
-		strings.Contains(low, "</at\t") || strings.Contains(low, "</at\n") {
+		strings.Contains(low, "<mention") || strings.Contains(low, "</mention") {
 		return true
 	}
-	for i := 0; i < len(low); {
-		rel := strings.Index(low[i:], "<at")
-		if rel < 0 {
-			return false
+	for _, prefix := range []string{"<at", "</at"} {
+		for i := 0; i < len(low); {
+			rel := strings.Index(low[i:], prefix)
+			if rel < 0 {
+				break
+			}
+			after := i + rel + len(prefix)
+			if after >= len(low) {
+				break
+			}
+			r, _ := utf8.DecodeRuneInString(low[after:])
+			if r == '>' || r == '/' || r == '_' || unicode.IsSpace(r) || isLineOrParagraphSeparator(r) {
+				return true
+			}
+			i = after
 		}
-		after := i + rel + 3
-		if after >= len(low) {
-			return false
-		}
-		switch low[after] {
-		case ' ', '\t', '\n', '\r', '>', '/', '_':
-			return true
-		}
-		i = after
 	}
 	return false
 }

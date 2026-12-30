@@ -37,7 +37,7 @@ type BuildDeps interface {
 	MCPConfigPath() string
 	AllowedTools(plugin string) string
 	VisitorAllowedTools() string
-	ReadonlyHooksPlugin() string
+	ReadonlyHooksPlugin(hooksDir string) string
 	MCPSuffix(spec Launch, q func(string) string) string
 
 	LocalEnvironment(name, value, command string) string
@@ -162,10 +162,10 @@ func ClaudeCommandLine(d BuildDeps, spec Launch, args string, q func(string) str
 	if spec.Hooks != "" {
 		cmd += " --plugin-dir " + q(spec.Hooks)
 		if spec.DispatchReadonly {
-			cmd += " --plugin-dir " + q(d.ReadonlyHooksPlugin())
+			cmd += " --plugin-dir " + q(d.ReadonlyHooksPlugin(spec.Hooks))
 		}
 	}
-	if spec.Display != "" {
+	if spec.Display != "" && !spec.SkipLiveReplies {
 		cmd += " --plugin-dir " + q(spec.Display)
 	}
 	if spec.Visitor {

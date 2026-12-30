@@ -188,6 +188,14 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     },
     {
       ...items(
+        "core/conversation.queue-wait",
+        "core/conversation.queue-view-output",
+      ),
+      // The button is authored in the lazy QueueBackgroundWait child rendered by the registered QueuePanel host.
+      migratedHosts: ["web/src/views/chat/QueueBackgroundWait.tsx"],
+    },
+    {
+      ...items(
         "core/conversation.task-tray",
         "core/conversation.task-tray-bar",
         "core/conversation.task-tray-needs",
@@ -864,7 +872,8 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
     {
       ...items("core/tasks.board-toolbar", "core/tasks.board-find", "core/tasks.open-detail",
         managed("module/task-workspace/board-mode", "settings-labs.task_workspace_module_title",
-          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager")),
+          { category: "integrations", integrationSub: "builtin_module:task-workspace" }, "source_manager"),
+        "module/task-workspace/panorama"),
       pendingEntries: [
         "module/task-workspace/select-workspace",
         "module/task-workspace/select-branch",
