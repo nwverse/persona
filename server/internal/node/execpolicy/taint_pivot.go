@@ -1208,19 +1208,19 @@ func (in *taintShellInspector) inspectWords(words []shellWord, parentScope, envS
 		case "cd":
 			okDirs := envScope.dirs.applyCD(wordArgs, in.home)
 			okScope := envScope.withFrames(okDirs)
-			okScope.restoreTemporaryBindings(temporary, parentScope)
+			okScope.restoreTemporaryBindings(temporary, parentScope, true)
 			return stmtFlow{okScope: okScope, failScope: parentScope}
 		case "pushd":
 			okDirs := envScope.dirs.applyPushd(wordArgs, in.home)
 			okScope := envScope.withFrames(okDirs)
-			okScope.restoreTemporaryBindings(temporary, parentScope)
+			okScope.restoreTemporaryBindings(temporary, parentScope, true)
 			return stmtFlow{okScope: okScope, failScope: parentScope}
 		case "popd":
 			okDirs, failDirs := envScope.dirs.applyPopd(wordArgs)
 			okScope := envScope.withFrames(okDirs)
 			failScope := envScope.withFrames(failDirs)
-			okScope.restoreTemporaryBindings(temporary, parentScope)
-			failScope.restoreTemporaryBindings(temporary, parentScope)
+			okScope.restoreTemporaryBindings(temporary, parentScope, true)
+			failScope.restoreTemporaryBindings(temporary, parentScope, true)
 			return stmtFlow{okScope: okScope, failScope: failScope}
 		case "unset":
 			for _, a := range args {
@@ -1261,9 +1261,9 @@ func (in *taintShellInspector) inspectWords(words []shellWord, parentScope, envS
 		if !staysInShell || len(groups) == 0 {
 			okScope, failScope = parentScope, parentScope
 		} else {
-			okScope.restoreTemporaryBindings(temporary, parentScope)
+			okScope.restoreTemporaryBindings(temporary, parentScope, false)
 			if failScope != okScope {
-				failScope.restoreTemporaryBindings(temporary, parentScope)
+				failScope.restoreTemporaryBindings(temporary, parentScope, false)
 			}
 		}
 		return stmtFlow{readsCred: readsCred, sendsNet: sendsNet, okScope: okScope, failScope: failScope}

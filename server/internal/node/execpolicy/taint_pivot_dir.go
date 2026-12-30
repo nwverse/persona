@@ -63,12 +63,13 @@ type dirSlot struct {
 }
 
 type shellDirFrame struct {
-	cwd      dirSlot
-	oldCwd   dirSlot
-	hasOld   bool
-	stack    []dirSlot // pushd stack; top of stack is stack[len(stack)-1]
-	bindings *shellBindings
-	saved    *shellDirFrame // binding snapshot for a temporary command environment
+	cwd        dirSlot
+	oldCwd     dirSlot
+	hasOld     bool
+	stack      []dirSlot // pushd stack; top of stack is stack[len(stack)-1]
+	bindings   *shellBindings
+	saved      *shellDirFrame // binding snapshot for a temporary command environment
+	dirChanged bool           // changeDirectory ran during the current temporary command
 }
 
 func (f shellDirFrame) clone() shellDirFrame {
@@ -85,6 +86,7 @@ func (f shellDirFrame) equal(o shellDirFrame) bool {
 }
 
 func (f *shellDirFrame) changeDirectory(target dirSlot) {
+	f.dirChanged = true
 	old, known := f.value("PWD")
 	if !known {
 		old = shellWordVariant{} // Bash stores an empty OLDPWD when PWD was unset.

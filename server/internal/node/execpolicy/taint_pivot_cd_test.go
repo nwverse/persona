@@ -138,6 +138,15 @@ func TestInspectTaintPivotBashDirectoryTracking(t *testing.T) {
 		// Case tilde expansion: unquoted leading tilde must not prune reachable branches.
 		{"case_tilde_selector_home_root_cd_root_rm_etc", `HOME=/; case ~ in /) cd / ;; esac; rm -rf etc`},
 		{"case_tilde_pattern_home_root_cd_root_rm_etc", `HOME=/; case / in ~) cd / ;; esac; rm -rf etc`},
+		// Prefix directory bindings must not be restored over direct directory builtin updates.
+		{"prefix_pwd_cd_root_rm_pwd", `PWD=/tmp cd /; rm -rf "$PWD"`},
+		{"prefix_pwd_cd_root_rm_pwd_etc", `PWD=/tmp cd /; rm -rf "$PWD/etc"`},
+		{"prefix_pwd_sub_cd_root_rm_pwd", `cd sub; PWD=/tmp cd /; rm -rf "$PWD"`},
+		{"prefix_pwd_pushd_root_rm_pwd_etc", `PWD=/tmp pushd /; rm -rf "$PWD/etc"`},
+		{"prefix_pwd_popd_root_rm_pwd_etc", `pushd /; pushd /workspace/project/sub; PWD=/tmp popd; rm -rf "$PWD/etc"`},
+		{"prefix_oldpwd_cd_tmp_rm_oldpwd_etc", `cd /; OLDPWD=/tmp cd /tmp; rm -rf "$OLDPWD/etc"`},
+		{"prefix_oldpwd_pushd_tmp_rm_oldpwd_etc", `pushd /; OLDPWD=/tmp pushd /tmp; rm -rf "$OLDPWD/etc"`},
+		{"prefix_oldpwd_popd_rm_oldpwd_etc", `pushd /; OLDPWD=/tmp popd; rm -rf "$OLDPWD/etc"`},
 	}
 	for _, tc := range destructiveCases {
 		t.Run("destructive_"+tc.name, func(t *testing.T) {
@@ -263,6 +272,13 @@ func TestInspectTaintPivotBashDirectoryTracking(t *testing.T) {
 		{"case_tilde_selector_ws_cleanup", cwd, `HOME=/workspace/project; case ~ in /) echo no ;; esac; rm -rf dist`},
 		// P2: a temporary OLDPWD override on a cd must not leave a dynamic OLDPWD behind.
 		{"prefix_unset_oldpwd_cd_dash_rm_dist", cwd, `OLDPWD=/tmp cd /tmp && cd - && rm -rf dist`},
+		// Prefix assignments on directory builtins keep ordinary workspace cleanup allowed.
+		{"prefix_var_cd_workspace_rm_dist", cwd, `FOO=bar cd /workspace/project; rm -rf dist`},
+		{"prefix_pwd_cd_workspace_rm_dist", cwd, `PWD=/tmp cd /workspace/project; rm -rf dist`},
+		{"prefix_pwd_cd_sub_rm_pwd_dist", cwd, `PWD=/tmp cd /workspace/project/sub; rm -rf "$PWD/dist"`},
+		{"prefix_pwd_pushd_no_cd_rm_dist", cwd, `PWD=/tmp pushd -n /tmp; rm -rf dist`},
+		{"prefix_oldpwd_popd_fail_rm_dist", cwd, `OLDPWD=/tmp popd; rm -rf dist`},
+		{"prefix_oldpwd_cd_workspace_rm_dist", cwd, `cd /; OLDPWD=/tmp cd /workspace/project; rm -rf dist`},
 	}
 	for _, tc := range allowedCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {

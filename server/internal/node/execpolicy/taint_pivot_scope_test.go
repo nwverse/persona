@@ -71,6 +71,8 @@ func TestTaintPivotScopeState(t *testing.T) {
 		{"eval keeps stack", `ITEM=inner eval 'pushd -n ./one'; popd`, `"$PWD"`, []string{scopeTestCwd, scopeTestCwd + "/one"}},
 		{"oldpwd raw text", `OLDPWD=./one/../; OLDPWD+=two`, `"$OLDPWD"`, []string{"./one/../two"}},
 		{"oldpwd relative cd", `OLDPWD=./one/../; OLDPWD+=two; cd -`, `"$PWD"`, []string{scopeTestCwd, scopeTestCwd + "/two"}},
+		{"prefix pwd cd", `PWD=/tmp cd /`, `"$PWD"`, []string{"/", scopeTestCwd}},
+		{"prefix pwd pushd", `PWD=/tmp pushd /`, `"$PWD"`, []string{"/", scopeTestCwd}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			in, scope := inspectTestScope(tc.script)

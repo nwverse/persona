@@ -186,12 +186,20 @@ func (s *shellVarScope) assignWord(name string, word shellWord, appendVal bool) 
 
 func (s *shellVarScope) saveTemporaryBindings() {
 	for i, before := range s.dirs.frames {
+		before.dirChanged = false
 		s.dirs.frames[i].saved = &before
+		s.dirs.frames[i].dirChanged = false
 	}
 }
 
-func (s *shellVarScope) restoreTemporaryBindings(names []string, parent *shellVarScope) {
-	if s == nil || len(names) == 0 {
+func (s *shellVarScope) restoreTemporaryBindings(names []string, parent *shellVarScope, keepDirectoryUpdates bool) {
+	if s == nil {
+		return
+	}
+	if len(names) == 0 {
+		for i := range s.dirs.frames {
+			s.dirs.frames[i].dirChanged = false
+		}
 		return
 	}
 	var dirs shellDirState
@@ -199,6 +207,9 @@ func (s *shellVarScope) restoreTemporaryBindings(names []string, parent *shellVa
 		if before := f.saved; before != nil {
 			f.saved = before.saved
 			for _, name := range names {
+				if keepDirectoryUpdates && isDirectoryBinding(name) && f.dirChanged {
+					continue
+				}
 				v, has := before.value(name)
 				if current, ok := f.value(name); current == v && ok == has {
 					continue
@@ -210,6 +221,7 @@ func (s *shellVarScope) restoreTemporaryBindings(names []string, parent *shellVa
 				}
 			}
 		}
+		f.dirChanged = false
 		dirs.addFrame(f)
 	}
 	s.dirs = dirs
