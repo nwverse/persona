@@ -171,12 +171,12 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		},
 		HideDispatchedAgentsKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_hide_dispatched_agents"),
-			About: "off (the default): Agents dispatched by Persona conversations appear both under their owning conversation/task " +
-				"and in the Agents list. on: conversation-dispatched Agents stay attached under their owning conversation and task " +
+			About: "on (the default): conversation-dispatched Agents stay attached under their owning conversation and task " +
 				"(directions tree, related tasks, conversation cards, and direct session links) and are hidden from the Agents list " +
-				"and its counts; standalone manually opened Agents are unaffected. Syncs across devices and applies immediately. " +
+				"and its counts; standalone manually opened Agents are unaffected. off: Agents dispatched by Persona conversations " +
+				"appear both under their owning conversation/task and in the Agents list. Syncs across devices and applies immediately. " +
 				"Every change requires the user's own approval",
-			Value: "true or false (default false)",
+			Value: "true or false (default true)",
 		},
 		"modules": {
 			Title: "Built-in modules",
@@ -938,6 +938,15 @@ var managerCatalog = sync.OnceValue(func() map[string]assistantwire.Setting {
 		SupervisionDirectionDenoiseKey: {
 			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_supervision_direction_denoise"),
 			About: "Fold duplicate routine notices across parallel tasks in one direction (default false).",
+			Value: "true or false",
+		},
+		DirectionDecisionsWaitKey: {
+			Title: i18n.T(i18n.Default, "assistant-settings_tool.title_direction_decisions_wait"),
+			About: "off (the default): a task decision that can be undone takes its recommended option when nobody answers by its deadline, " +
+				"24 hours unless the review set one. on: one about priority or acceptance (why_owner) never does. It gets no 24-hour " +
+				"deadline, and a deadline the review set only reminds the owner if it is still with them then. Applies to decisions already waiting too, in both " +
+				"directions: turned off, one whose deadline is still ahead takes its recommendation there again. Decisions of any other " +
+				"kind and ask_user questions are unaffected.",
 			Value: "true or false",
 		},
 		SpendingCapSettingToolKey: {

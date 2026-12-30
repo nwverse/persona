@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"iter"
 	"net/http"
 	"sync/atomic"
@@ -11,6 +12,7 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
@@ -416,7 +418,7 @@ func (s *Service) viewsComp() *views.Component {
 		ShowInSidebar: s.showInSidebar,
 		StartingPageScope: func(ctx context.Context, machine, session string) (outward, routine, starting bool) {
 			start, known, _ := s.startingToolCatalog(ctx, machine, session)
-			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
+			return known && (start.Outward() || s.visitor(ctx, machine, session) != ""), start.Origin() == conversationhistory.OriginTask && known, known
 		},
 		SupervisionHoldKey:             s.supervisionHoldKey,
 		TimelineHighlightsEnabled:      s.timelineHighlightsEnabled,
@@ -677,7 +679,7 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		FleetInteractionLive:    s.fleet.cards.Has,
 		PersistentOwnerProposal: persistentOwnerProposal,
 		ReservedCardError: func(ix proto.Interaction) error {
-			if reservedCard(ix) {
+			if approvaldurable.ReservedCard(ix) {
 				return errReservedCard
 			}
 			return nil

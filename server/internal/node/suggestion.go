@@ -23,8 +23,8 @@ func (n *Node) PauseClaudePromptSuggestions(paused bool) {
 	n.mu.Lock()
 	var sends []func(context.Context, map[string]any) error
 	for _, p := range n.processes.Active() {
-		if p.promptSuggestions && p.stdin != nil && p.alive() {
-			sends = append(sends, p.control)
+		if p.PromptSuggestionPauseEligible() {
+			sends = append(sends, p.Control)
 		}
 	}
 	n.mu.Unlock()
@@ -33,12 +33,13 @@ func (n *Node) PauseClaudePromptSuggestions(paused bool) {
 
 func (n *Node) LogSuggestion(format string, args ...any) { n.logf(format, args...) }
 
-func (n *Node) noteStatus(id, agent, pane, status string) string {
+// noteStatus follows the status of a Claude Code terminal and answers the suggestion to show.
+func (n *Node) noteStatus(id, pane, status string) string {
 	var poke func()
 	if n.events != nil {
 		poke = func() { n.events.Poke(false) }
 	}
-	return n.suggests.NoteTerminalStatus(id, agent, pane, status, suggestReads, func(ctx context.Context, p string) (string, error) {
+	return n.suggests.NoteTerminalStatus(id, pane, status, suggestReads, func(ctx context.Context, p string) (string, error) {
 		return n.readPaneANSI(ctx, p, "visible", 60)
 	}, poke)
 }
@@ -51,46 +52,33 @@ func (n *Node) claudePromptSuggestionsWanted(ctx context.Context, launcher, orig
 	return nodeassistant.ClaudePromptSuggestionsWanted(n.suggests.Enabled(), launcher, origin, isolated, router, spare, tui, round.anchor != "", exec.SupervisionRole, exec.Source.Routine, v)
 }
 
-func (n *Node) armClaudePromptSuggestionWait(p *assistantProc) {
-	if p == nil || !p.promptSuggestions {
+func (n *Node) armClaudePromptSuggestionWait(p *nodeassistant.Process) {
+	if p == nil || !p.PromptSuggestionsEnabled() {
 		return
 	}
-	p.mu.Lock()
-	ok := nodeassistant.ClaudePromptSuggestionEligible(p.guest, p.visitor, p.round, p.origin, p.busy, p.compacting, p.model.supervision, p.model.SupervisionRole, p.lastTurnBackground, p.turnError, p.interruptedAt)
-	p.mu.Unlock()
-	if ok {
-		n.suggests.ArmClaudeWait(p.id, 0, n)
+	if p.ClaudePromptSuggestionEligible() {
+		n.suggests.ArmClaudeWait(p.ID(), 0, n)
 	}
 }
 
-func (n *Node) recordClaudePromptSuggestion(p *assistantProc, raw string) {
+func (n *Node) recordClaudePromptSuggestion(p *nodeassistant.Process, raw string) {
 	if p == nil {
 		return
 	}
-	p.mu.Lock()
-	ok := nodeassistant.ClaudePromptSuggestionEligible(p.guest, p.visitor, p.round, p.origin, p.busy, p.compacting, p.model.supervision, p.model.SupervisionRole, p.lastTurnBackground, p.turnError, p.interruptedAt)
-	p.mu.Unlock()
-	if ok {
-		n.suggests.Set(p.id, raw, n)
+	if p.ClaudePromptSuggestionEligible() {
+		n.suggests.Set(p.ID(), raw, n)
 	}
 }
 
-func (n *Node) maybeSampleCodexAssistant(p *assistantProc, c *codexConn, threadID, turnID string, turnOK bool) {
+func (n *Node) maybeSampleCodexAssistant(p *nodeassistant.Process, c *nodeassistant.CodexConn, threadID, turnID string, turnOK bool) {
 	if p == nil || c == nil {
 		return
 	}
-	p.mu.Lock()
-	busy, compacting, sup, role, bg, terr := p.busy, p.compacting, p.model.supervision, p.model.SupervisionRole, p.lastTurnBackground, p.turnError
-	p.mu.Unlock()
-	c.mu.Lock()
-	unsupported, hasAsks := c.sampleUnsupported, len(c.asks) > 0
-	c.mu.Unlock()
-	if !nodeassistant.CodexAssistantSampleEligible(turnOK, threadID, turnID, p.guest, p.visitor, p.round, p.origin, busy, compacting, sup, role, bg, terr, unsupported, hasAsks) {
+	unsupported, hasAsks := c.SampleState()
+	if !p.CodexAssistantSampleEligible(turnOK, threadID, turnID, unsupported, hasAsks) {
 		return
 	}
-	n.suggests.StartCodexSample(p.id, c, threadID, turnID,
-		func() { c.mu.Lock(); c.sampleUnsupported = true; c.mu.Unlock() },
-		func() bool { p.mu.Lock(); defer p.mu.Unlock(); return !p.busy && !p.compacting && p.turnError == "" }, n)
+	n.suggests.StartCodexSample(p.ID(), c, threadID, turnID, c.MarkSampleUnsupported, p.CodexSampleIdle, n)
 }
 
 func (c *codexRemote) maybeSampleThread(t remoteThread, turnID string, turnOK bool) {

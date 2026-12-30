@@ -755,15 +755,189 @@ it("keeps unique clean prepend, append, and partial-context relocations working"
 
   const nonCleanPlusUnique = await startLiveDictation([]);
   await nonCleanPlusUnique.emit("a", false);
-  nonCleanPlusUnique.setExternalDoc(["banana\na"]);
+  nonCleanPlusUnique.setExternalDoc(["apple\na"]);
   await nonCleanPlusUnique.cancel();
-  expect(nonCleanPlusUnique.docNow.current).toEqual(["banana\n"]);
+  expect(nonCleanPlusUnique.docNow.current).toEqual(["apple\n"]);
+  expect(nonCleanPlusUnique.getSelection()).toEqual([6, 6]);
+
+  const internalDirtyPlusUnique = await startLiveDictation([]);
+  await internalDirtyPlusUnique.emit("a", false);
+  internalDirtyPlusUnique.setExternalDoc(["banana\na"]);
+  await internalDirtyPlusUnique.cancel();
+  expect(internalDirtyPlusUnique.docNow.current).toEqual(["banana\n"]);
 
   const uniqueSuffixFallback = await startLiveDictation(["A "]);
   await uniqueSuffixFallback.emit("hello", false);
   uniqueSuffixFallback.setExternalDoc(["B hello"]);
   await uniqueSuffixFallback.cancel();
   expect(uniqueSuffixFallback.docNow.current).toEqual(["B "]);
+});
+
+it("preserves clean whole-document relocation when the opposite anchor has a dirty word boundary", async () => {
+  // Prepending a word starting with the dictated character leaves only the trailing match cleanly bounded.
+  const dirtyPrefixContinue = await startLiveDictation([]);
+  await dirtyPrefixContinue.emit("a", false);
+  dirtyPrefixContinue.setExternalDoc(["apple\na"]);
+  await dirtyPrefixContinue.emit("a lot", false);
+  expect(dirtyPrefixContinue.docNow.current).toEqual(["apple\na lot"]);
+  await dirtyPrefixContinue.cancel();
+  expect(dirtyPrefixContinue.docNow.current).toEqual(["apple\n"]);
+
+  // Symmetric: appending a word starting with the dictated character leaves only the leading match cleanly bounded.
+  const dirtySuffixCancel = await startLiveDictation([]);
+  await dirtySuffixCancel.emit("a", false);
+  dirtySuffixCancel.setExternalDoc(["a\napple"]);
+  await dirtySuffixCancel.cancel();
+  expect(dirtySuffixCancel.docNow.current).toEqual(["\napple"]);
+  expect(dirtySuffixCancel.getSelection()).toEqual([0, 0]);
+
+  const dirtySuffixContinue = await startLiveDictation([]);
+  await dirtySuffixContinue.emit("a", false);
+  dirtySuffixContinue.setExternalDoc(["a\napple"]);
+  await dirtySuffixContinue.emit("a lot", false);
+  expect(dirtySuffixContinue.docNow.current).toEqual(["a lot\napple"]);
+  await dirtySuffixContinue.cancel();
+  expect(dirtySuffixContinue.docNow.current).toEqual(["\napple"]);
+
+  // Multi-word document with non-empty prefix context and a dirty-right leading anchor.
+  const contextDirtyPrefix = await startLiveDictation(["A "]);
+  await contextDirtyPrefix.emit("hello", false);
+  contextDirtyPrefix.setExternalDoc(["A hellox\nA hello"]);
+  await contextDirtyPrefix.emit("hello world", false);
+  expect(contextDirtyPrefix.docNow.current).toEqual(["A hellox\nA hello world"]);
+  await contextDirtyPrefix.cancel();
+  expect(contextDirtyPrefix.docNow.current).toEqual(["A hellox\nA "]);
+  expect(contextDirtyPrefix.getSelection()).toEqual([11, 11]);
+
+  // Symmetric multi-word document with non-empty suffix context and a dirty-left trailing anchor.
+  const contextDirtySuffix = await startLiveDictation([" A"], [0, 0]);
+  await contextDirtySuffix.emit("hello", false);
+  contextDirtySuffix.setExternalDoc(["hello A\nxhello A"]);
+  await contextDirtySuffix.cancel();
+  expect(contextDirtySuffix.docNow.current).toEqual([" A\nxhello A"]);
+
+  // Single-side glued edit still relocates via the relaxed whole-document match when not dual-anchored.
+  const gluedPrefixEdit = await startLiveDictation(["foo "]);
+  await gluedPrefixEdit.emit("hello", false);
+  gluedPrefixEdit.setExternalDoc(["barfoo hello"]);
+  await gluedPrefixEdit.cancel();
+  expect(gluedPrefixEdit.docNow.current).toEqual(["barfoo "]);
+
+  const gluedMidDocEdit = await startLiveDictation(["foo bar baz"], [4, 7]);
+  await gluedMidDocEdit.emit("qux", false);
+  gluedMidDocEdit.setExternalDoc(["xfoo qux baz\ntail"]);
+  await gluedMidDocEdit.cancel();
+  expect(gluedMidDocEdit.docNow.current).toEqual(["xfoo bar baz\ntail"]);
+
+  const gluedSuffixEdit = await startLiveDictation([" foo"], [0, 0]);
+  await gluedSuffixEdit.emit("hello", false);
+  gluedSuffixEdit.setExternalDoc(["hello foobar"]);
+  await gluedSuffixEdit.cancel();
+  expect(gluedSuffixEdit.docNow.current).toEqual([" foobar"]);
+
+  const gluedMidDocRightEdit = await startLiveDictation(["foo bar baz"], [4, 7]);
+  await gluedMidDocRightEdit.emit("qux", false);
+  gluedMidDocRightEdit.setExternalDoc(["head\nfoo qux bazx"]);
+  await gluedMidDocRightEdit.cancel();
+  expect(gluedMidDocRightEdit.docNow.current).toEqual(["head\nfoo bar bazx"]);
+});
+
+it("rejects mixed glued-and-clean whole-document duplicates before strict boundary matching", async () => {
+  // Glued left-context copy plus a strictly clean copy must be treated as ambiguous.
+  const gluedLeftCancel = await startLiveDictation(["A "]);
+  await gluedLeftCancel.emit("hello", false);
+  expect(gluedLeftCancel.docNow.current).toEqual(["A hello"]);
+  gluedLeftCancel.setExternalDoc(["xA hello\nA hello"]);
+  const gluedLeftWrites = gluedLeftCancel.applied.length;
+  await gluedLeftCancel.cancel();
+  expect(gluedLeftCancel.docNow.current).toEqual(["xA hello\nA hello"]);
+  expect(gluedLeftCancel.applied.length).toBe(gluedLeftWrites);
+  expect(gluedLeftCancel.getSelection()).toEqual([16, 16]);
+
+  const gluedLeftContinue = await startLiveDictation(["A "]);
+  await gluedLeftContinue.emit("hello", false);
+  gluedLeftContinue.setExternalDoc(["xA hello\nA hello"]);
+  await gluedLeftContinue.emit("hello world", false);
+  expect(gluedLeftContinue.docNow.current).toEqual(["xA hello\nA hello hello world"]);
+  await gluedLeftContinue.cancel();
+  expect(gluedLeftContinue.docNow.current).toEqual(["xA hello\nA hello"]);
+
+  // Reverse order: clean leading copy plus glued trailing copy.
+  const gluedLeftReverse = await startLiveDictation(["A "]);
+  await gluedLeftReverse.emit("hello", false);
+  gluedLeftReverse.setExternalDoc(["A hello\nxA hello"]);
+  const gluedLeftReverseWrites = gluedLeftReverse.applied.length;
+  await gluedLeftReverse.cancel();
+  expect(gluedLeftReverse.docNow.current).toEqual(["A hello\nxA hello"]);
+  expect(gluedLeftReverse.applied.length).toBe(gluedLeftReverseWrites);
+  expect(gluedLeftReverse.getSelection()).toEqual([16, 16]);
+
+  // Symmetric right-context case: clean leading copy plus glued-right trailing copy.
+  const gluedRightCancel = await startLiveDictation([" A"], [0, 0]);
+  await gluedRightCancel.emit("hello", false);
+  expect(gluedRightCancel.docNow.current).toEqual(["hello A"]);
+  gluedRightCancel.setExternalDoc(["hello A\nhello Ax"]);
+  const gluedRightWrites = gluedRightCancel.applied.length;
+  await gluedRightCancel.cancel();
+  expect(gluedRightCancel.docNow.current).toEqual(["hello A\nhello Ax"]);
+  expect(gluedRightCancel.applied.length).toBe(gluedRightWrites);
+  expect(gluedRightCancel.getSelection()).toEqual([16, 16]);
+
+  const gluedRightContinue = await startLiveDictation([" A"], [0, 0]);
+  await gluedRightContinue.emit("hello", false);
+  gluedRightContinue.setExternalDoc(["hello A\nhello Ax"]);
+  await gluedRightContinue.emit("hello world", false);
+  expect(gluedRightContinue.docNow.current).toEqual(["hello A\nhello Ax hello world"]);
+  await gluedRightContinue.cancel();
+  expect(gluedRightContinue.docNow.current).toEqual(["hello A\nhello Ax"]);
+
+  // Reverse order for right-context: glued-right leading copy plus clean trailing copy.
+  const gluedRightReverse = await startLiveDictation([" A"], [0, 0]);
+  await gluedRightReverse.emit("hello", false);
+  gluedRightReverse.setExternalDoc(["hello Ax\nhello A"]);
+  const gluedRightReverseWrites = gluedRightReverse.applied.length;
+  await gluedRightReverse.cancel();
+  expect(gluedRightReverse.docNow.current).toEqual(["hello Ax\nhello A"]);
+  expect(gluedRightReverse.applied.length).toBe(gluedRightReverseWrites);
+  expect(gluedRightReverse.getSelection()).toEqual([16, 16]);
+
+  // Mid-document context with both before and after non-empty: glued copy plus clean copy.
+  for (const externalText of [
+    "xfoo qux baz\nfoo qux baz",
+    "foo qux baz\nfoo qux bazx",
+    "xfoo qux bazx\nfoo qux baz",
+  ]) {
+    const midDoc = await startLiveDictation(["foo bar baz"], [4, 7]);
+    await midDoc.emit("qux", false);
+    expect(midDoc.docNow.current).toEqual(["foo qux baz"]);
+    midDoc.setExternalDoc([externalText]);
+    const writesBefore = midDoc.applied.length;
+    await midDoc.cancel();
+    expect(midDoc.docNow.current).toEqual([externalText]);
+    expect(midDoc.applied.length).toBe(writesBefore);
+  }
+});
+
+it("rejects clean-duplicated and dual-dirty-anchored whole documents as ambiguous", async () => {
+  // Both copies are cleanly bounded on both sides.
+  const cleanDupCancel = await startLiveDictation(["A "]);
+  await cleanDupCancel.emit("hello", false);
+  cleanDupCancel.setExternalDoc(["A hello A hello"]);
+  const cleanDupWrites = cleanDupCancel.applied.length;
+  await cleanDupCancel.cancel();
+  expect(cleanDupCancel.docNow.current).toEqual(["A hello A hello"]);
+  expect(cleanDupCancel.applied.length).toBe(cleanDupWrites);
+  expect(cleanDupCancel.getSelection()).toEqual([15, 15]);
+
+  // Single-word document whose start and end both match the dictated letter with dirty inner boundaries.
+  const dualDirtyWord = await startLiveDictation([]);
+  await dualDirtyWord.emit("a", false);
+  dualDirtyWord.setExternalDoc(["appla"]);
+  const dualDirtyWrites = dualDirtyWord.applied.length;
+  await dualDirtyWord.cancel();
+  expect(dualDirtyWord.docNow.current).toEqual(["appla"]);
+  expect(dualDirtyWord.applied.length).toBe(dualDirtyWrites);
+  expect(dualDirtyWord.getSelection()).toEqual([5, 5]);
 });
 
 it("preserves dual-anchor duplicated whole document on cancel and continue when the first copy has a dirty word boundary", async () => {
@@ -837,6 +1011,23 @@ it("rejects dual-anchor prefixToEnd and suffixFromStart fallback matches when on
   await dirtySuffixCancel.cancel();
   expect(dirtySuffixCancel.docNow.current).toEqual(["foo qux Xqux baz"]);
   expect(dirtySuffixCancel.applied.length).toBe(dirtySuffixWrites);
+
+  // Asymmetric one-sided context fallback: prefixToEnd matches with a dirty right boundary while suffixFromStart is clean.
+  const asymmetricPrefixDirty = await startLiveDictation(["A "]);
+  await asymmetricPrefixDirty.emit("hello", false);
+  asymmetricPrefixDirty.setExternalDoc(["A hellox\nhello"]);
+  const asymmetricPrefixWrites = asymmetricPrefixDirty.applied.length;
+  await asymmetricPrefixDirty.cancel();
+  expect(asymmetricPrefixDirty.docNow.current).toEqual(["A hellox\nhello"]);
+  expect(asymmetricPrefixDirty.applied.length).toBe(asymmetricPrefixWrites);
+
+  const asymmetricSuffixDirty = await startLiveDictation([" A"], [0, 0]);
+  await asymmetricSuffixDirty.emit("hello", false);
+  asymmetricSuffixDirty.setExternalDoc(["hello\nxhello A"]);
+  const asymmetricSuffixWrites = asymmetricSuffixDirty.applied.length;
+  await asymmetricSuffixDirty.cancel();
+  expect(asymmetricSuffixDirty.docNow.current).toEqual(["hello\nxhello A"]);
+  expect(asymmetricSuffixDirty.applied.length).toBe(asymmetricSuffixWrites);
 
   // Single-anchor prefixToEnd and suffixFromStart fallback relocations keep working.
   const uniquePrefixFallback = await startLiveDictation(["foo bar baz"], [4, 7]);

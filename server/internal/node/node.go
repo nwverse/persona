@@ -39,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/inputbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexask"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhistory"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/focusbox"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
@@ -66,7 +67,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/screenport"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/node/sessionexec"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/steerrest"
 	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
@@ -96,8 +96,8 @@ type Node struct {
 	readonlyReports readonlyreport.Holder
 	answerOnly      steerrest.AnswerOnlyGuards // answer-again turns must not execute/write tools (#33624 R2-Q5)
 
-	pollExists               pollExistsCache
-	pollDirNames             pollDirNamesCache
+	pollExists               nodekit.PollExistsCache
+	pollDirNames             nodekit.PollDirNamesCache
 	agyOutside               agyOutsideCache // the agy processes in terminals no engine runs (agyoutside.go)
 	agyProfileCalls          map[string]map[chan struct{}]context.CancelFunc
 	runtimeUsage             runtimeUsageReports
@@ -170,6 +170,9 @@ type Node struct {
 	// long its screen must stay the same, and how long a startup question may stay on screen, in place of
 	// shellSettleWait, shellQuietFor and shellQuestionWait (tests; shellsettle.go).
 	shellSettle, shellQuiet, shellAsk time.Duration
+	// controlWait, startupWait: when set, how long a Claude Code process has for a control request and for its start before
+	// the first one (tests; agentexec.ProcessStart).
+	controlWait, startupWait time.Duration
 	// shellSettled: the fixture's shell is already ready (tests whose herdr call traces have no settle reads).
 	// A real node always watches the new tab's shell (shellsettle.go).
 	shellSettled bool
@@ -310,13 +313,12 @@ type Node struct {
 	launches  map[string]claudeLaunch // herdr pane -> how Persona started its Claude, for herdr's restore (herdrresume.go)
 	resumes   resumeLocks             // one resume report at a time per herdr pane (herdrresume.go reportResume)
 	panes     panes.PaneBook          // which session runs in which pane and what the hosts said; it has its own lock
-	processes assistant.Processes[*assistantProc]
+	processes nodeassistant.Owner
 	// assistantState is the single handle for assistant-Chat fields that no root
 	// white-box test pins by a bare Node selector; see assistantState.
 	assistantState assistantState
 	exitErrors     map[string]assistantExitError // unexpected mid-turn assistant exits (assistant_turn_failure.go)
 	// session id -> last manager-attested categories (categories_env.go)
-	spare *assistantProc // warm process waiting for the next new conversation
 
 	lastList         string                             // serialized last sessions.changed payload
 	sessionProbeList []proto.Session                    // immutable visible rows, for stop vetoes only while incomplete
@@ -389,7 +391,7 @@ type Node struct {
 
 	assistantManagerID atomic.Pointer[string] // nil: unknown; empty: explicitly unowned
 
-	oldCache        map[string]oldCodexLookup // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
+	oldCache        map[string]codexhistory.OpaqueEntry // opaque-id hits and misses, bounded by directory stamps and a one-minute TTL
 	takeovers       codexTakeovers
 	claudeTakeovers claudeTakeovers
 	usageWin        usageWindowsState // subscription rate-limit windows (usagewindows.go, #2432)
@@ -625,10 +627,10 @@ type Node struct {
 // a bare n.<field> selector. Lock discipline is unchanged (n.mu or the field's
 // own mutex); test-pinned assistant fields stay on Node.
 type assistantState struct {
-	cacheWarm            *assistantCachePool                                 // warm launcher cache pool (assistant_cache_keepalive.go)
+	cacheWarm            *nodeassistant.WarmPool                             // warm launcher cache pool (assistant_cache_keepalive.go)
 	skillImports         assistantskills.Importer                            // native skill-directory importer
 	compactDoneSnapshots map[string]compactDoneSnapshot                      // Compaction=Done rows for conversations with no live process or transcript (#24951), guarded by mu
-	assistantCategories  map[string]sessionCategoriesState                   // session id -> last manager-attested categories
+	assistantCategories  map[string]agentexec.CategoriesState                // session id -> last manager-attested categories
 	roundForks           map[string]string                                   // forked supervision round id -> base supervisor id
 	recovery             *assistantrecovery.Registry[*assistantTurnRecovery] // bounded model-failure table, shared by generations/keeper
 	recoveryClosed       bool                                                // the ending Node halted recovery attempts
@@ -972,7 +974,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 	go n.watchEngineReports(ctx) // orcaengine.go
 	n.codices.report = func(cfg proto.CodexConfig) { _ = n.peer.Notify("codex.inventory", cfg) }
 	go n.runCodex(ctx)
-	var adopted []*assistantProc
+	var adopted []*nodeassistant.Process
 	if n.keeper() != nil { // before the state loads: a conversation taken over has lost no background task
 		n.installRunnerAdoptions() // runners an earlier node process handed over (runner_handover.go)
 		adopted = n.keeper().adopt(n)
@@ -1034,7 +1036,7 @@ func (n *Node) Serve(ctx context.Context, r io.Reader, w io.Writer, local *local
 // startState loads the session state for this connection and, on a resident node's, replays what its standby took
 // (spool_replay.go): the replay waits for the state, and local dispatch for the replay. A first try that
 // fails is tried again on this connection (reloadState).
-func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
+func (n *Node) startState(ctx context.Context, adopted []*nodeassistant.Process) {
 	n.stateReady, n.stateMissed = make(chan struct{}), make(chan struct{})
 	// Before anything lists or takes a hook: nothing is written or cached on a guess about a session not loaded yet.
 	n.state.beginLoad()
@@ -1657,7 +1659,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			At: time.Now(), Policy: p.IdleCompaction, Source: source,
 		}
 		ctx = context.WithValue(ctx, idleCompactionInputKey{}, input)
-		n.noteIdleCompactionInput(p.SessionID, input)
+		n.state.noteIdleCompactionInput(p.SessionID, input.At, input.Policy, input.Source == nil)
 	}
 	if method == proto.MethodSessionContextDetail {
 		return n.sessionContextDetail(ctx, p.SessionID)
@@ -1765,7 +1767,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	}
 	runtimeMethod := method // what a runtime below is looked up for
 	if method == "session.interrupt" {
-		if owner, session, err := n.turnOwner(ctx, p.SessionID, route, hasRoute); err != nil {
+		if owner, session, err := n.turnOwner(ctx, p.SessionID, route, hasRoute, p.HubInputAt); err != nil {
 			return nil, err
 		} else if owner != nil {
 			var asked runtimeCallParams
@@ -3104,11 +3106,8 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 	case "assistant.permissions.reset":
 		restart, err := n.resetAssistantPermissions(ctx, p.SessionID)
 		return map[string]any{"ok": err == nil, "restart_required": restart}, err
-	case "session.interrupt": // the assistant's: turnOwner found whoever has any other turn
-		if !n.isAssistantSession(p.SessionID) { // its pane closed after turnOwner left it to a branch above
-			return nil, fmt.Errorf("session %s is not running", p.SessionID)
-		}
-		return ok(n.assistantInterruptAt(p.SessionID, p.HubInputAt))
+	case "session.interrupt": // turnOwner resolved the assistant owner above; reaching here means no turn is running
+		return nil, fmt.Errorf("session %s is not running", p.SessionID)
 	case "session.screen.before":
 		var a struct {
 			SessionID string   `json:"session_id"`
@@ -3902,7 +3901,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			Enabled *bool `json:"cache_keepalive_enabled"`
 		}
 		if err := json.Unmarshal(params, &policy); err == nil && policy.Enabled != nil {
-			n.cacheWarmPool().setCacheWarmEnabled(*policy.Enabled)
+			n.cacheWarmPool().SetEnabled(*policy.Enabled)
 		}
 		n.forgetCacheWarm(p.SessionID)
 		return ok(nil)
@@ -3918,32 +3917,13 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 				return nil, refusal("agent_busy", "the Agent is no longer waiting for confirmation", nil)
 			}
 		}
-		if n.runtimeAssistant(p.SessionID) { // the runtime keeps the conversation; a running turn stops, as a process would
-			n.runtimes.revokeOriginStartsForSession(nil, p.SessionID)
-			n.runtimes.revokeGuestStartsForSession(nil, p.SessionID)
-			if h, _, _ := n.runtimes.belongs(p.SessionID); h != nil && h.id() == cursor.ECursorACPRuntimeID {
-				return ok(n.closeCursorACPAssistantSession(ctx, h, p.SessionID))
-			} else if n.isCursorACPSession(p.SessionID) {
-				if ch := n.cursorACPRuntime(); ch != nil {
-					return ok(n.closeCursorACPAssistantSession(ctx, ch, p.SessionID))
-				}
-			}
-			if s, _, listed := n.runtimes.rowOf(p.SessionID); listed && s.Status == proto.StatusWorking {
-				if err := n.assistantInterruptRuntime(ctx, p.SessionID, "session_close", "assistant_session_close"); err != nil && rpcCode(err) != proto.CodeTurnOverBackground {
-					return nil, err
-				}
-			}
-			return ok(nil)
-		}
-		if n.isAssistantSession(p.SessionID) {
-			defer n.execution().Writes().Take(p.SessionID)()
-			if err := n.stopTUIInputs(p.SessionID); err != nil {
+		if n.runtimeAssistant(p.SessionID) || n.isAssistantSession(p.SessionID) {
+			target, _, err := n.resolveAssistant(ctx, p.SessionID, n.assistantInput(time.Time{}))
+			if err != nil {
 				return nil, err
 			}
-			n.forgetCacheWarm(p.SessionID)
-			n.cancelAssistantRecovery(p.SessionID)
-			n.stopAssistantProcessAndForgetTasks(p.SessionID)
-			return ok(nil)
+			_, err = target.Close(ctx, target.Binding(), agentexec.CloseRequest{})
+			return ok(err)
 		}
 		release := n.execution().Recovery().Take(p.SessionID)
 		defer release()
@@ -3985,7 +3965,7 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 			} else if codexDesktopChat(src) {
 				var row proto.Session
 				row.SessionID = id
-				n.codexDesktopEffortRow(&row, src, quickMeta{})
+				n.codexDesktopEffortRowIn(&row, src, quickMeta{}, nil)
 				model, effort = row.Model, row.Effort
 			}
 			return nodekit.CodexUnavailableSessionInfo(id, src.thread, model, effort, n.effectiveStopCause(id)), nil
@@ -4020,7 +4000,7 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 	} else if src, ok := n.codexSource(id); ok && codexDesktopChat(src) {
 		var row proto.Session
 		row.SessionID, row.Model = id, m.Model
-		n.codexDesktopEffortRow(&row, src, n.metaOf(id))
+		n.codexDesktopEffortRowIn(&row, src, n.metaOf(id), nil)
 		model, effort = row.Model, row.Effort
 	}
 	assistant := n.isAssistantSession(id)
@@ -4042,11 +4022,11 @@ func (n *Node) sessionInfo(ctx context.Context, id string) (map[string]any, erro
 // its record or its transcript at path says it (assistantHome over the quick meta), else latest, its transcript's
 // latest directory. Not where the model's last `cd` left the shell (#2368).
 func (n *Node) assistantCwd(id, path, latest string) string {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	if p != nil && p.cwd != "" {
-		return p.cwd
+	ref, registered := n.Assistants().Current(id)
+	if registered {
+		if idn, _ := n.Assistants().Read(ref); idn.Cwd != "" {
+			return idn.Cwd
+		}
 	}
 	cwd := latest
 	if fi, err := os.Stat(path); err == nil {
@@ -4220,19 +4200,14 @@ func (n *Node) stopLossProtected(id string) bool {
 	return n.activeAskTable().Active(id) || n.hasPendingInteraction(id) || n.waitsForInput(id) || n.ccPlugins.hasActivePermission(id)
 }
 func (n *Node) interruptStopLossMatches() []string {
-	n.mu.Lock()
-	var active [][2]string
-	for _, p := range n.processes.Keys() {
-		if p != nil && p.id != "" {
-			active = append(active, [2]string{p.id, p.launcher})
-		}
-	}
-	n.mu.Unlock()
+	active, pinned := nodeassistant.StopLossGroups(n.processes.ProvisionalIdentities())
 	var rtSessions []proto.Session
 	if n.runtimes != nil {
 		rtSessions = n.runtimes.appendSessions(nil)
 	}
-	return n.stopLoss.SweepAndInterrupt(active, rtSessions, n.lookupStopLossSession, n.stopLossProtected, n.assistantInterrupt, func(id string) error {
+	return n.stopLoss.SweepAndInterrupt(active, rtSessions, n.lookupStopLossSession, n.stopLossProtected, func(id string) error {
+		return n.interruptAssistantTarget(id, pinned[id]...)
+	}, func(id string) error {
 		ictx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		return n.assistantInterruptRuntime(ictx, id, "stop_loss", "stop_loss_sweep")

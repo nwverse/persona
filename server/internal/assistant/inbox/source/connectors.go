@@ -10,17 +10,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
 	"github.com/nwverse/persona/server/internal/assistant/inboxrun"
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 )
+
+// sameTrust keeps one collection from merging an item whose host trust state differs. Rows written before the marker
+// read as untrusted; Book.Stored backfills the qualifying built-in Lark CLI rows first.
+func sameTrust(it *record.InboxItem, trusted bool) bool { return it.FromTrustedSource() == trusted }
 
 // applyConnector turns a connector's things into items: one open item per thread gathers its later
 // moves until it is done; an exact-ID recovery retains its selected moves separately. A move after done starts
 // a new item; a thing that is over closes its open item.
-func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, now time.Time) []*record.InboxItem {
+func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, now time.Time, trusted bool) []*record.InboxItem {
 	rc := b.roundEntityRecon()
 	var changed, renamed []*record.InboxItem
 	changed = append(changed, b.migrateReleaseThreads(id, things)...)
@@ -48,7 +54,7 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 	}
 	b.Each(func(it *record.InboxItem) {
-		if it.Source != id || it.Connector == nil || (!scoped && !it.Connector.Replay) {
+		if it.Source != id || it.Connector == nil || !sameTrust(it, trusted) || (!scoped && !it.Connector.Replay) {
 			return
 		}
 		thread := it.Connector.Thread
@@ -63,7 +69,7 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 	})
 	index := b.Threads(func(it *record.InboxItem) (string, bool) {
-		if it.Source != id || it.Connector == nil {
+		if it.Source != id || it.Connector == nil || !sameTrust(it, trusted) {
 			return "", false
 		}
 		if scoped {
@@ -79,12 +85,17 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 		return it.Connector.Thread, true
 	}, nil)
-	for _, t := range things {
+	// A reply can precede its request within one collection. Revisit unmatched
+	// dated replies once after the remaining moves, without changing the input.
+	initial := len(things)
+	things = slices.Clip(things)
+	for i := 0; i < len(things); i++ {
+		t := things[i]
 		// Explicit migration can re-present an already persisted move under a new thread. Keep its original member.
 		migratedDuplicate := false
 		if t.ReleaseEntity.Key() != "" {
 			b.Each(func(it *record.InboxItem) {
-				if it.Source == id && it.Connector != nil && it.HoldsLast(t.Last) && it.Connector.ReleaseEntity.Key() == t.ReleaseEntity.Key() && slices.Contains(t.ReleaseLegacyThreads, it.Connector.Thread) {
+				if it.Source == id && it.Connector != nil && sameTrust(it, trusted) && it.HoldsLast(t.Last) && it.Connector.ReleaseEntity.Key() == t.ReleaseEntity.Key() && slices.Contains(t.ReleaseLegacyThreads, it.Connector.Thread) {
 					migratedDuplicate = true
 				}
 			})
@@ -150,6 +161,15 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		}
 		filtered := command && t.Done == connector.DoneRead && open == nil
 		if t.Done != "" && !filtered {
+			if t.Done == connector.DoneReplied {
+				if open == nil && !scoped && i+1 < initial && !t.At.IsZero() && t.Last != "" {
+					things = append(things, t)
+					continue
+				}
+				if open != nil && !replyApplies(open, t) {
+					continue
+				}
+			}
 			if open != nil {
 				// The user's reply is evidence for the settle pass, not a filing (inbox_owner_response.go).
 				if deferred, moved := b.deferOwnerReply(open, t, now); deferred {
@@ -177,7 +197,10 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		if open != nil {
 			// A thing older than the item's newest move is an earlier move read again (a connector restarted, or
 			// several notifications of one thread): not a new move, and it never winds the item back.
-			if !open.HoldsLast(t.Last) && (t.At.IsZero() || !t.At.Before(open.UpdatedAt)) {
+			if !open.HoldsLast(t.Last) {
+				if !moveApplies(open, t) {
+					continue
+				}
 				prev := SeenOf(open)
 				b.RoundWrite(open)
 				open.Count += inboxview.MoveCount(t)
@@ -242,7 +265,7 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 			continue
 		}
 		// Nothing open: only a move not yet seen, unread, recent, starts an item.
-		if t.Read || now.Sub(t.At) > Window || done != nil && (done.HoldsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
+		if t.Read || (!t.At.IsZero() && now.Sub(t.At) > Window) || done != nil && (done.HoldsLast(t.Last) || !t.At.After(done.UpdatedAt)) {
 			continue
 		}
 		itemID := ItemID(id, t.Thread, t.Last)
@@ -250,6 +273,8 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 			continue // this move started an item already (one handled since): adding it again would replace that item
 		}
 		it := &record.InboxItem{ID: itemID, Source: id, Account: id, AccountName: name, StartedAt: t.At, Count: inboxview.MoveCount(t)}
+		trust := trusted
+		it.SourceTrusted = &trust
 		FillConnector(it, t)
 		it.Connector.Replay = scoped
 		if t.OwnerPromise != nil {
@@ -285,6 +310,54 @@ func (b *Pass) ApplyConnector(id, name string, things []connector.InboxThing, no
 		changed = b.EndEntitiesOf(changed, nil, now, true, rc)
 	}
 	return b.CorrelateReleases(changed, now)
+}
+
+// A positionless, undated thread status and an exact receipt describe the
+// current move. Independent replies need evidence that they came later.
+func replyApplies(open *record.InboxItem, t connector.InboxThing) bool {
+	at := t.At
+	if r := t.OwnerResponse; r != nil && !r.At.IsZero() {
+		at = r.At
+	}
+	if at.IsZero() {
+		// Some connectors report ordered inbound and response positions
+		// without timestamps. Opaque cursors cannot establish this order.
+		return t.Last == "" || t.OwnerResponse != nil &&
+			inboxcontext.PositionAfter(t.Last, open.Last) &&
+			inboxcontext.PositionAfter(t.OwnerResponse.Position, t.Last)
+	}
+	if open.UpdatedAt.IsZero() {
+		return false
+	}
+	if !at.Equal(open.UpdatedAt) {
+		return at.After(open.UpdatedAt)
+	}
+	// A coarse clock can put an inbound message and the owner's answer in
+	// the same second. Prefer the explicit target over a thread position.
+	if r := t.OwnerResponse; r != nil && r.Kind == connectorwire.OwnerResponseReply {
+		if r.On != "" {
+			return open.HoldsLast(r.On)
+		}
+		if inboxcontext.PositionAfter(r.Position, open.Last) {
+			return true
+		}
+	}
+	return t.Last != "" && (open.HoldsLast(t.Last) || inboxcontext.PositionAfter(t.Last, open.Last))
+}
+
+// Compare distinct moves only. When their order is unknown, keep a request
+// over a lower tier. An empty tier still needs triage. FillConnector advances
+// Last without replacing the existing tier until that decision arrives.
+func moveApplies(open *record.InboxItem, t connector.InboxThing) bool {
+	if !t.At.IsZero() && !open.UpdatedAt.IsZero() && !t.At.Equal(open.UpdatedAt) {
+		return t.At.After(open.UpdatedAt)
+	}
+	// Numeric message IDs can share a thread with positions. Compare only
+	// when the incoming move guarantees one order across the whole thread.
+	if t.LastIsPosition && inboxcontext.PositionAfter(open.Last, t.Last) {
+		return false
+	}
+	return open.Tier != record.TierAction || t.Tier == "" || t.Tier == connector.TierAction
 }
 
 func (b *Pass) applyConnectorTerminalEntityLocked(rc EntityStates, id string, open, done *record.InboxItem, t connector.InboxThing, now time.Time, changed []*record.InboxItem) []*record.InboxItem {

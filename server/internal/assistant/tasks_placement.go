@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -215,7 +217,7 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	if len(paths) == 0 || task.Cwd == "" {
 		return "", false
 	}
-	identity, ok := readStandingIdentity(ctx, s, from.ID, taskRunDir(task))
+	identity, ok := standing.ReadIdentity(ctx, s, from.ID, taskRunDir(task))
 	if !ok || identity.Origin == "" {
 		return "", false
 	}
@@ -631,7 +633,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
 	}
-	if facts.Guest || facts.Origin == OriginInbox {
+	if facts.Guest || facts.Origin == conversationhistory.OriginInbox {
 		if effectiveAgyMode != "" {
 			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
 		}
@@ -812,7 +814,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed = s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 	}
-	buildPrompt := func(list StandingAuthorizations) (string, error) {
+	buildPrompt := func(list standing.StandingAuthorizations) (string, error) {
 		pText, err := s.withStandingAuthorizationsFromList(ctx, list, m.ID, t.Cwd, basePrompt, repoPaths...)
 		if err != nil {
 			return "", err
@@ -921,7 +923,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if _, hasOp := params["op_id"]; !hasOp && t.TodoID != "" && t.startAttempt == nil {
 		if t.StartOpID == "" {
 			t.StartOpID = "op_" + randomHex(12)
-			if t.planID != "" {
+			if t.planID != "" && !t.ordinaryAdmissionClaim() {
 				pctx, pcancel := context.WithTimeout(context.WithoutCancel(ctx), taskFailTimeout)
 				if saveErr := s.patchPlanTask(pctx, t.planID, t.planIndex, func(pt *PlanTask) {
 					if pt.TodoID == t.TodoID && pt.StartOpID == "" {
@@ -1025,6 +1027,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		bindCtx := context.WithValue(carried.dispatch.Bind(budgetCtx), placementBindKey{}, p)
 		if req, ok := sharedelegation.ConsumeTaskDelegation(&shareDel, &s.humanSent.planGrants, t.planID, t.planIndex, t.TodoID, retry, t.reconnectReplay, s.supportsTodoCreationID(m)); ok {
 			bindCtx = devicewire.WithShareDelegation(bindCtx, req)
+		}
+		if t.ordinaryAdmissionClaim() && t.startAttempt == nil {
+			if err := s.recordAdmissionLaunch(ctx, t, m.ID); err != nil {
+				return &gatewayQueueStateError{cause: err}
+			}
 		}
 		if !t.usesPreparedWorkspace() {
 			if t.launchAttempted != nil {

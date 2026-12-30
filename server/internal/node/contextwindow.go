@@ -357,15 +357,9 @@ func (n *Node) sessionAutoCompactThreshold(id, explicitLauncher string, window i
 		threshold = smallerCapacity(threshold, l.CompactWindow)
 	}
 	if id != "" {
-		n.mu.Lock()
-		p := n.processes.Session(id)
-		n.mu.Unlock()
-		if p != nil {
-			p.mu.Lock()
-			dw := p.declaredWindow
-			p.mu.Unlock()
-			if dw > 0 && (window <= 0 || dw < window) {
-				threshold = smallerCapacity(threshold, dw)
+		if ref, ok := n.Assistants().Current(id); ok {
+			if idn, _ := n.Assistants().Read(ref); idn.DeclaredWindow > 0 && (window <= 0 || idn.DeclaredWindow < window) {
+				threshold = smallerCapacity(threshold, idn.DeclaredWindow)
 			}
 		}
 	}
@@ -459,7 +453,7 @@ func (n *Node) setRuntimeSessionContext(s *proto.Session, m quickMeta) {
 
 // applyLauncherContextWindow fills ContextWindow on a decorated non-Codex row (such as a cached offline Claude row)
 // whose transcript reported tokens without a recorded window before Launcher or the launcher catalog was available.
-func (n *Node) applyLauncherContextWindow(s *proto.Session, pass *codexListPass) {
+func (n *Node) applyLauncherContextWindow(s *proto.Session, pass *agyRound) {
 	if n == nil || s == nil || s.ContextTokens == 0 || s.Launcher == "" || s.Agent == "codex" || s.ModelFallback != nil {
 		return
 	}

@@ -990,24 +990,7 @@ func busyHealthy(d *resourceDevs) {
 // admissionHubOn is admissionHub with a real database, for the SQL-only queue-selection cases.
 func admissionHubOn(t *testing.T, st *db.DB) (*Service, *fakeHub, *resourceDevs) {
 	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{
-		{ID: "busy", Name: "Busy", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "idle", Name: "Idle", Home: "/home/me", Online: true, Reachable: true},
-	}
-	f.sessions["busy"], f.sessions["idle"] = nil, nil
-	f.launcherList = []proto.Launcher{{Name: "work"}}
-	s := newServiceOn(t, f, st)
-	d := &resourceDevs{fleetDevs: newFleetDevs(), machines: map[string]*proto.Machine{}, samples: map[string]*proto.MetricSample{}, versions: map[string]*bool{}}
-	d.add("busy", "Busy")
-	d.add("idle", "Idle")
-	s.devs = d
-	on := true
-	s.admission.cached = &AdmissionSettings{Enabled: &on}
-	s.admission.at = time.Now()
-	s.admission.machineClaims = map[string]int{}
-	s.admission.directionClaims = map[string]int{}
-	return s, f, d
+	return admissionFixture(t, st, []proto.Launcher{{Name: "work"}})
 }
 
 // timeOutQueue makes task 0's queue record overdue and past the queue bounds, then sweeps it.
@@ -2847,7 +2830,7 @@ func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, sessio
 	f.mu.Lock()
 	f.sentItems[session][0].ID = msgID
 	f.mu.Unlock()
-	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, "", "", "") // the user's own
 	s.humanSent.note(session, msgID, words)
 }
 

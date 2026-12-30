@@ -223,6 +223,8 @@ struct ChatView: View {
     @Environment(\.splitDetail) var split
     #if os(iOS)
     @Environment(\.duoExpandedSafeBottom) var duoExpandedSafeBottom
+    @Environment(\.duoSideBarEdge) var duoSideBarEdge
+    @Environment(\.duoTrailingActionRailShown) var duoTrailingActionRailShown
     #endif
     /// A task's detail goes on the stack's path, not pushed by view from here (#13156).
     @Environment(\.taskDetailByValue) var taskDetailByValue
@@ -1881,7 +1883,7 @@ struct ChatView: View {
     #if os(iOS)
     /// Minimalist top-left floating Liquid Glass capsule for compact single-screen Agent chats:
     /// 1) Back / Sidebar button,
-    /// 2) Context progress ring (taps open Context Inspector directly when usage exists, else Session Overview),
+    /// 2) Offline-only connection status icon button (when `link != .online`, taps open Connection Details),
     /// 3) Optional soft-tinted Files button when the session has workspace files,
     /// 4) `•••` More menu mounting full `moreMenuItems`.
     func agentCompactFloatingTopBar() -> some View {
@@ -1904,18 +1906,11 @@ struct ChatView: View {
                         if backShowsList { CompactFloatingWaitingDot() }
                     }
                 }
-                CompactFloatingSessionContextRing(
-                    key: key,
+                CompactFloatingOfflineStatus(
                     connection: link,
-                    id: "chat-top-context"
+                    id: "chat-top-connection"
                 ) {
-                    if link != .online {
-                        showLink = true
-                    } else if ContextUsage(session) != nil {
-                        duoExtras.showContextInspector = true
-                    } else {
-                        overviewUI.openOverview()
-                    }
+                    showLink = true
                 }
                 if hasFiles {
                     CompactFloatingTintedCircleButton(
@@ -1930,6 +1925,7 @@ struct ChatView: View {
                 moreMenu {
                     CompactFloatingTopIconLabel(symbol: Theme.Icon.more)
                 }
+                .connectionDetails($showLink)
             }
             .padding(.leading, Theme.Space.m)
             .padding(.top, AssistantTopBar.topInset)
@@ -2034,7 +2030,7 @@ struct ChatView: View {
                 case .files: self.panes.contains(.files) && self.pane != .files
                 case .rename: session.canRename
                 case .terminal: session.canTerminal
-                case .overview, .newChat, .share, .knowledge, .find, .contextDetails: false
+                case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory: false
                 }
             }
     }
@@ -2073,7 +2069,7 @@ struct ChatView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel(Text(title))
                 .accessibilityIdentifier("chat-pinned-\(action.rawValue)")
-            case .overview, .newChat, .share, .knowledge, .find, .contextDetails:
+            case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory:
                 EmptyView()
             }
         }
@@ -2108,7 +2104,7 @@ struct ChatView: View {
                     default: break
                     }
                 }
-            case .overview, .newChat, .share, .knowledge, .find, .contextDetails:
+            case .overview, .newChat, .share, .knowledge, .find, .contextDetails, .runHistory:
                 EmptyView()
             }
         }
@@ -2408,7 +2404,8 @@ struct ChatView: View {
                     surfaceColor: Theme.pageBackground,
                     solid: composerTyping ? Theme.Space.xs : nil,
                     fade: composerTyping ? Theme.Space.l : Theme.Space.xl,
-                    opaqueSolid: !composerTyping
+                    opaqueSolid: !composerTyping,
+                    extendsHorizontally: duoExpandedSideEdge != nil
                 )
                 #else
                 // The page's fog from the very top, so messages scrolling up do not show through the title.

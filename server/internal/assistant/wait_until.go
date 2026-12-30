@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkwaitguard"
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -40,13 +41,15 @@ type agentWaitState struct {
 	NextAttemptAt  time.Time `json:"next_attempt_at,omitzero"`
 	LastError      string    `json:"last_error,omitempty"`
 	Fallback       bool      `json:"fallback,omitempty"`
+	RefusalPending bool      `json:"refusal_pending,omitempty"`
 	DialogNotified bool      `json:"dialog_notified,omitempty"`
 	// NotifySupervisor copies this linked wait's terminal result to the supervisor whose park the Agent adopted.
 	NotifySupervisor bool `json:"notify_supervisor,omitempty"`
 }
 
 const (
-	defaultAgentWait              = unobservedExternalWait
+	agentWaitFallbackPrefix       = "The watched condition ended, but the waiting Agent could not be resumed: "
+	defaultAgentWait              = stages.UnobservedWait
 	agentWaitOutcomeHit           = "hit"
 	agentWaitOutcomeTimeout       = "timeout"
 	agentWaitOutcomeFailed        = "failed"
@@ -349,17 +352,13 @@ func (s *Service) admitAgentWait(ctx context.Context, t Todo, p Parked, w *agent
 	if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{WaitingKind: new(db.WaitingKindExternal), WaitingOn: new(clipOneLine(on, 500))}); err != nil {
 		s.logf("wait_until: task %s: set coarse waiting state: %v", t.ID, err)
 	}
-	if _, err := s.updateTaskRuntime(ctx, t.ID, func(_ Todo, st *todoStage) (bool, error) {
-		st.Phase = assistantwire.TaskPhaseWaiting
-		st.WaitState = &assistantwire.TaskWaitState{
+	if _, err := s.changeTaskRuntime(ctx, t.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+		return s.stages().WaitFor(ctx, t.ID, assistantwire.TaskWaitState{
 			WaitingOn: assistantwire.WaitExternal,
 			Target:    assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetURL, Ref: p.Evidence.URL, Summary: p.Evidence.Target},
 			Reason:    p.Reason,
 			Until:     p.Until,
-		}
-		st.ObservedWait = true
-		st.RuntimeAt = now
-		return true, nil
+		}, now, f)
 	}); err != nil {
 		s.logf("wait_until: task %s: set runtime waiting phase: %v", t.ID, err)
 	}
@@ -375,13 +374,8 @@ func (s *Service) restoreAgentWaitTodo(ctx context.Context, t Todo, r *TaskRevie
 	if _, err := s.editTodo(ctx, t.ID, db.TodoEdit{WaitingKind: &kind, WaitingOn: &on}); err != nil {
 		s.logf("wait_until: task %s: restore waiting state: %v", t.ID, err)
 	}
-	if _, err := s.updateTaskRuntime(ctx, t.ID, func(_ Todo, st *todoStage) (bool, error) {
-		if st.Phase != assistantwire.TaskPhaseWaiting || st.WaitState == nil || !st.WaitState.Until.Equal(r.Until) {
-			return false, nil
-		}
-		st.Phase = assistantwire.TaskPhaseWorking
-		st.WaitState, st.ObservedWait = nil, false
-		return true, nil
+	if _, err := s.changeTaskRuntime(ctx, t.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+		return s.stages().EndWait(ctx, t.ID, r.Until, f)
 	}); err != nil {
 		s.logf("wait_until: task %s: clear runtime waiting phase: %v", t.ID, err)
 	}
@@ -670,19 +664,12 @@ func agentWaitReviewAt(t Todo, at time.Time) *TaskReview {
 func (s *Service) finishAgentWait(ctx context.Context, id string, at time.Time, now time.Time, defaultOutcome string) (string, bool, error) {
 	var outcome string
 	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		idx := -1
-		for i := len(v.Reviews) - 1; i >= 0; i-- {
-			if v.Reviews[i].At.Equal(at) && v.Reviews[i].AgentWait != nil {
-				idx = i
-				break
-			}
-		}
-		if idx < 0 {
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		if p == nil {
 			return false
 		}
-		p := &v.Reviews[idx]
 		first := p.AgentWait.WakeSentAt.IsZero()
-		current := idx == len(v.Reviews)-1
+		current := p == &v.Reviews[len(v.Reviews)-1]
 		wasParked := current && (v.State == reviewParked || v.State == reviewPending)
 		if p.AgentWait.Outcome == "" && defaultOutcome != "" {
 			p.AgentWait.Outcome = defaultOutcome
@@ -709,13 +696,8 @@ var errAgentWaitTransient = errors.New("agent wake is not deliverable yet")
 
 func (s *Service) updateAgentWait(ctx context.Context, id string, at time.Time, change func(*TaskReview) bool) (Supervision, bool, error) {
 	return s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		for i := len(v.Reviews) - 1; i >= 0; i-- {
-			p := &v.Reviews[i]
-			if p.At.Equal(at) && p.AgentWait != nil {
-				return change(p)
-			}
-		}
-		return false
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		return p != nil && change(p)
 	})
 }
 
@@ -780,37 +762,35 @@ func (s *Service) notifyLinkedAgentWait(t Todo, r *TaskReview, outcome string, n
 }
 
 func (s *Service) agentWaitSupervisorFallback(ctx context.Context, id string, at time.Time, wakeErr error) {
-	_, changed, err := s.updateAgentWait(ctx, id, at, func(p *TaskReview) bool {
-		if p.AgentWait.Fallback {
+	g := superviseSignal{Todo: id}
+	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+		p := agentWaitReviewAt(Todo{Supervision: v}, at)
+		if p == nil || p.AgentWait.Fallback {
 			return false
 		}
-		p.AgentWait.Fallback = true
-		return true
-	})
-	if err != nil || !changed {
-		return
-	}
-	timeoutWake := false
-	_, _, _ = s.updateSupervision(ctx, id, func(v *Supervision) bool {
-		latest := v.parking()
-		timeoutWake = latest != nil && latest.At.Equal(at) && latest.AgentWait != nil && latest.AgentWait.Outcome == agentWaitOutcomeTimeout
-		if timeoutWake {
-			v.State = reviewParked // keep parked_due and its bounded reminders for the supervisor
+		w := p.AgentWait
+		w.Fallback, w.LastError = true, clip(wakeErr.Error(), 500)
+		// A review registered during the send owns its own state and reminders.
+		if p != &v.Reviews[len(v.Reviews)-1] || (v.State != reviewParked && v.State != reviewPending) {
 			return true
 		}
-		if v.State != reviewParked && v.State != reviewPending {
-			return false
+		g.Detail = agentWaitFallbackPrefix + w.LastError
+		if w.Outcome == agentWaitOutcomeTimeout && v.State == reviewParked {
+			if !p.DueDeliveredAt.IsZero() {
+				w.RefusalPending = true
+				g.Kind, g.Key = sigParkedDue, parkKey(p)+wakeRefusalSuffix
+			} else if p.DueAt.IsZero() { // queued reminders recheck the ledger before delivery
+				g.Kind, g.Key = sigParkedDue, parkDueKey(p)
+			}
+		} else {
+			v.State, v.PendingSince = reviewPending, nil
+			g.Kind, g.Key = sigReview, "wait-until-fallback@"+at.UTC().Format(time.RFC3339Nano)
 		}
-		v.State = reviewPending
-		v.PendingSince = nil
 		return true
 	})
-	signalKind := sigReview
-	if timeoutWake {
-		signalKind = sigParkedDue
+	if err == nil && changed && g.Kind != "" {
+		s.signal(g)
 	}
-	s.signal(superviseSignal{Todo: id, Kind: signalKind, Key: "wait-until-fallback@" + at.UTC().Format(time.RFC3339Nano),
-		Detail: "The watched condition ended, but the waiting Agent could not be resumed: " + clip(wakeErr.Error(), 500)})
 }
 
 func agentWaitConditionMet(t Todo, r *TaskReview) bool {

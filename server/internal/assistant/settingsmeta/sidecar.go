@@ -80,7 +80,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	}
 
 	add(followAccount, basic, low, "choice:default", settings.UIPlacementsKey, "web.fonts.sans", "web.fonts.mono")
-	add(account, basic, low, off, settings.HideDispatchedAgentsKey)
+	add(account, basic, low, on, settings.HideDispatchedAgentsKey)
 	add(account, basic, low, off, settings.MemoryTurnDisplayKey)
 	add(account, advanced, medium, on, settings.EmptyTurnNudgeKey)
 	add(account, advanced, medium, "int:2", settings.EmptyTurnNudgeMaxAttemptsKey)
@@ -184,7 +184,7 @@ var catalog = sync.OnceValue(func() assistantwire.SettingsMetadataCatalog {
 	add(account, advanced, high, on, settings.ApprovalInlinePreviewKey)
 	add(account, advanced, high, "int:8000", settings.ApprovalInlinePreviewMaxCharsKey)
 	add(account, advanced, high, on, settings.InboxTriageEnabledKey, settings.InboxTranslateEnabledKey)
-	add(account, advanced, medium, off, settings.SupervisionDigestEnabledKey, settings.SupervisionDirectionDenoiseKey)
+	add(account, advanced, medium, off, settings.SupervisionDigestEnabledKey, settings.SupervisionDirectionDenoiseKey, settings.DirectionDecisionsWaitKey)
 	add(account, advanced, high, "policy:disabled_spending_cap", settings.SpendingCapSettingToolKey)
 	add(account, advanced, high, "policy:shadow_workflow_budget", settings.WorkflowBudgetSettingToolKey)
 

@@ -2238,9 +2238,11 @@ When a recurring run asks the owner a question without holding the conversation,
 and still recognize the answer in a separate turn (#49753). It keeps the card occurrence and the expected answer
 delivery ID privately with the original run. A saved cursor alone may describe work before the question. To confirm
 execution, the scheduler also requires the owner's exact answer relay, paired action results, a complete final reply
-and the usual checks for that run. Reconnect uses the same bounded history read. A later input can supersede the
-session status, so only a native end tied to the earlier answer can settle it then. Missing or ambiguous evidence
-leaves the result unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
+and the usual checks for that run. A recurring task only needs to save its note when the note changes. The scheduler
+records an unchanged close of the original draft separately from a saved revision. A missing draft or a placeholder
+rebuilt after a restart cannot establish that nothing changed (#49805). Reconnect uses the same bounded history read.
+A later input can supersede the session status, so only a native end tied to the earlier answer can settle it then.
+Missing or ambiguous evidence leaves the result unconfirmed. This check never sends another message, renews a grant or confirms external delivery.
 
 A user edit takes precedence over updates from a run that started before that edit. The editor sends the note's
 revision when changing its text. If a run already saved a newer note, the hub rejects the stale edit so the user can
@@ -3755,9 +3757,17 @@ a real start and writes nothing — a draft policy in the body is only validated
   matches read-only or writable tasks, `directions` matches the task's authoritative direction ID (never an ended
   direction or a task transferred away to main), and `projects` matches the task's authoritative KB project slug
   (explicit task/to-do project, else its direction's bound project, never inferred from titles or working directories;
-  #24057). Place narrower direction/project rules ahead of broader project or global fallback rules.
+  #24057), and `task_types` matches the saved task-plan classification (`architecture`, `complex_plan`, `plan`,
+  `research`, `development`, `frontend`, `review`, `visual`, `diagnose`, or `unknown`; at most 10 distinct values,
+  unknown or repeated values are refused). Omitting `task_types`, setting it to `null`, or sending `[]` leaves this
+  dimension unrestricted. An older, blank, or unclassified task matches only rules that leave `task_types` unset, not
+  a rule naming `unknown`; real starts and previews trim the task fact before matching. Policy values are exact and
+  are not trimmed or case-folded (`" review "` and `"Review"` are refused). Classification is never guessed from free
+  text. Place narrower
+  type/direction/project rules ahead of broader project or global fallback rules.
   `POST /api/v1/assistant/start-defaults/preview` accepts optional `task.direction` and `task.project` facts using the
-  same matching rules without probing stored direction bindings.
+  same matching rules without probing stored direction bindings, and `task.task_type` (trimmed before validation) for
+  the same classification match.
 - **Applied at the task's start** (`startTaskAgent`, after the launcher fit), so retries, remedies, queued starts and
   `task_spawn` children get the same: the highest-priority candidate group with anything usable wins, within it the
   first preset whose launcher the computer has and that is not at its usage limit (weights share starts inside that

@@ -1165,7 +1165,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					mode = runtimeextras.AgyShownMode(mode, n.agyRuntimeMode(p.SessionID))
 				}
 				if h.agent() == agyAgent {
-					n.resolveAgyContextWindow(&s)
+					n.resolveAgyContextWindowIn(&s, nil)
 				}
 				row = &s
 			}
@@ -1521,7 +1521,7 @@ func unexpectedRuntimeSendErr(err error) bool { return runtimeextras.UnexpectedR
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
 	if h != nil {
-		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, redactSecrets)
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, nodekit.RedactSecrets)
 	}
 }
 

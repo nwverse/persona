@@ -78,9 +78,9 @@ func (s *Service) linkPlanAgent(ctx context.Context, t PlanTask, mid, sid string
 	} else {
 		mode.replacement = taskapp.NewReplacement(t.stopped)
 	}
-	if ls, ok := s.store().(planTaskSettlementStore); ok && t.planID != "" {
+	if ls, ok := s.store().(taskapp.PlanTaskSettlementStore); ok && t.planID != "" {
 		mode.storeLink = func(now time.Time) ([]string, error) {
-			return ls.LinkTodoAgentForPlanTask(ctx, t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
+			return ls.LinkTodoAgentForPlanTask(t.guardAdmission(ctx, !allowDone), t.TodoID, mid, sid, t.Title, t.Cwd, t.startedAgent, "", source, via, allowDone, now, t.planID, t.planIndex, t.startAttempt.KeyString(), t.run)
 		}
 	} else if t.planID != "" {
 		mode.beforeWrite = func() error {
@@ -1093,11 +1093,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	b.init()
 	var keys []string
 	for _, k := range []string{sigReview, sigIdle, sigUnjudged, sigOutageRecovery, sigNeedsYou, sigStalled, sigNoProgress, sigTimedOut, sigOrphaned, sigRecovered, sigEstimateDue, sigFailed, sigStuck, sigStuckEscalated} {
-		key := t.ID + "|" + k
-		delete(b.pending, key) // reviewed: what waited is answered
-		keys = append(keys, key)
+		keys = append(keys, t.ID+"|"+k)
 	}
-	s.forgetSupervisePending(keys...)
+	forgetPendingLocked(s, keys...)
 	b.mu.Unlock()
 	if verdict == reviewAccepted || verdict == reviewCancelled {
 		s.dismissAgentSendReplyWaitsForTodo("", t.ID, time.Now(), t.Agents...)

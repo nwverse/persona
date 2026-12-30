@@ -374,16 +374,9 @@ func (s *Service) forwardStillCurrent(ctx context.Context, f inboxlink.Forward, 
 	if !ok || !sameForwardOwner(now, t) {
 		return false
 	}
-	// A conflict describes a specific head. A newer observation of this PR
-	// cannot invalidate a review comment or a different PR's notification.
-	if live.Kind == "review_conflict" && live.Connector != nil && live.Connector.HeadOID != "" {
-		superseded := func(p TodoPRStatus) bool {
-			return normalizePRKey(p.URL) == normalizePRKey(live.Connector.URL) && p.CheckedAt.After(live.UpdatedAt) &&
-				p.HeadOID != "" && p.HeadOID != string(live.Connector.HeadOID)
-		}
-		if now.PRStatus != nil && superseded(*now.PRStatus) || slices.ContainsFunc(now.OtherPRs, superseded) {
-			return false
-		}
+	// Deployment skips settle their exact wait first and are filtered at delivery.
+	if (live.Source != inboxPostSource || live.Kind != inboxcontext.DeploymentSkipKind) && s.stalePRWake(ctx, &live) {
+		return false
 	}
 	return s.inboxLinks().Stands(f, m.wait)
 }
@@ -479,7 +472,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 			}
 		}
 	}
-	if res.status == "" { // Dispatch was abandoned before sending. Keep the item eligible.
+	if res.status == "" { // Stale, or abandoned before sending. Keep the item eligible.
 		withdraw()
 		release()
 		return
@@ -599,7 +592,7 @@ func (s *Service) inboxForwardWakeEntry(ctx context.Context, g superviseSignal, 
 		return prompts.SuperviseEntry{}, false, true
 	}
 	it, there := s.inbox.ItemCopy(g.Inbox.Item)
-	if prs := taskapp.PRKeys(s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); !there {
+	if prs := taskapp.PRKeys(s.inboxLinks().PRsNow(g.Inbox.Item, g.Inbox.URL, g.Inbox.PRs...)); !there || s.stalePRWake(ctx, &it) {
 		return prompts.SuperviseEntry{}, false, false
 	} else if foreign, err := s.inboxForeignPRChecked(ctx, t, g.Inbox.Item, prs); foreign || err != nil { // another task's PR: only one this task waits on now holds
 		excluded, xerr := s.stagePRExclusions(ctx, t.ID)
@@ -721,10 +714,14 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 		clientMsgID = pending.ClientMsgID.String()
 	}
 
-	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind && pending == nil && it.NowKey() != NowDoneMuted {
-		delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL)
-		if handled {
-			return delivery
+	if it.Source == inboxPostSource && it.Kind == inboxcontext.DeploymentSkipKind {
+		if pending == nil && it.NowKey() != NowDoneMuted {
+			if delivery, handled := s.forwardDeploymentSkipToWait(ctx, it, t, canonicalURL); handled {
+				return delivery
+			}
+		}
+		if s.stalePRWake(ctx, it) {
+			return todoForwardDelivery{}
 		}
 	}
 
@@ -768,11 +765,7 @@ func (s *Service) deliverInboxForwardToTodo(ctx context.Context, it *record.Inbo
 	if err != nil {
 		return todoForwardDelivery{status: TodoForwardFailed, reason: err.Error()}
 	}
-	params := map[string]any{
-		"session_id":    c.SessionID,
-		"text":          text,
-		"client_msg_id": clientMsgID,
-	}
+	params := inboxcontext.ForwardParams(c.SessionID, text, clientMsgID)
 	intent := inboxTodoForwardRecord{
 		InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(t.ID), Last: it.Last, CanonicalURL: canonicalURL,
 		Status: todoForwardUncertain, MachineID: wireids.MachineID(c.MachineID), SessionID: wireids.SessionID(c.SessionID), ClientMsgID: wireids.ClientMsgID(clientMsgID), ForwardedAt: time.Now().UTC(),
@@ -886,11 +879,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 		if err := s.resumeAllowed(ctx, supervisorSelf, am, matched, resumeWhy, nil, resumeReview{}); err != nil {
 			return stayUncertain(err.Error())
 		}
-		params := map[string]any{
-			"session_id":    matched.SessionID,
-			"text":          envelope,
-			"client_msg_id": clientMsgID,
-		}
+		params := inboxcontext.ForwardParams(matched.SessionID, envelope, clientMsgID)
 		if !check() || !s.forwardTargetCurrent(ctx, t, matched, check) {
 			return stayUncertain("task changed before resume")
 		}
@@ -909,11 +898,7 @@ func (s *Service) retryUncertainInboxForward(ctx context.Context, it *record.Inb
 	working := matched.Status == proto.StatusWorking || matched.State == proto.StateWorking
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 90*time.Second)
 	defer cancel()
-	params := map[string]any{
-		"session_id":    matched.SessionID,
-		"text":          envelope,
-		"client_msg_id": clientMsgID,
-	}
+	params := inboxcontext.ForwardParams(matched.SessionID, envelope, clientMsgID)
 	if !check() || !s.forwardTargetCurrent(ctx, t, matched, check) {
 		return stayUncertain("task changed before retry")
 	}

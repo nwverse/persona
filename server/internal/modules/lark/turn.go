@@ -84,7 +84,7 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		return
 	}
 	v := s.h.RunProgress(r)
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	switch {
 	case v.Waiting == "checking":
 		// This notice must also reach a chat using an agent message for progress.
@@ -281,14 +281,19 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	native := false
 	var worker *cotWorker
 	var repair *cotFallback
-	scope := s.cotScope(r)
+	scope := cotScope(s.runExts(r, readChatKey, "chat"))
 	read := readRun(r.Ext)
 	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
+	var answerImgs botcard.AnswerImageResolver
+	if !read {
+		allowLocal := r.Ext["chat"] == "" && r.Ext["thread"] == "" && r.TargetKind != targetAgent
+		answerImgs = s.answerImageResolver(r.MachineID, allowLocal)
+	}
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+		if plain := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs); len(plain) == 1 && plain[0].fallback != "" && !plain[0].card.HasImages() {
 			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
@@ -340,10 +345,10 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+	cards := answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
+		fallbackCards = answerCardsWithImages(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images, answerImgs)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -331,17 +332,17 @@ func (s *Service) layoutSetting() uiplacementshttp.Setting {
 
 func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 	getSet := []string{"get", "set"}
-	communicationSetting := ownSetting{Setting: settings.ManagerEntry(agentCommunicationKey, getSet),
+	communicationSetting := ownSetting{Setting: settings.ManagerEntry(standing.CommunicationKey, getSet),
 		get: func(ctx context.Context) (string, error) {
-			v, err := s.agentCommunicationEnabled(ctx)
+			v, err := standing.Enabled(ctx, s)
 			return fmt.Sprint(v), err
 		}, set: s.setAgentCommunication}
 	own := []ownSetting{
 		{Setting: settings.ManagerEntry(outboundPrivacyKey, getSet),
-			get: s.outboundPrivacyMode, set: s.setOutboundPrivacy,
+			get: s.OutboundPrivacyMode, set: s.setOutboundPrivacy,
 			cardTitle: func(l i18n.Lang) string { return i18n.T(l, "assistant-outbound.privacy_title") }},
-		{Setting: settings.ManagerEntry(outboundIdentityKey, getSet),
-			get: s.outboundIdentity, set: s.setOutboundIdentity},
+		{Setting: settings.ManagerEntry(standing.IdentityKey, getSet),
+			get: func(ctx context.Context) (string, error) { return standing.Identity(ctx, s) }, set: s.setOutboundIdentity},
 		{Setting: settings.ManagerEntry(outboundVoiceGateKey, getSet),
 			get: func(ctx context.Context) (string, error) { return string(outboundVoiceGateMode(s, ctx)), nil },
 			set: s.setOutboundVoiceGate},
@@ -356,8 +357,8 @@ func (s *Service) allOwnSettings(ctx context.Context) []ownSetting {
 		{Setting: settings.ManagerEntry(settings.HideDispatchedAgentsKey, getSet), get: settings.HideDispatchedAgentsGet(s.agentPrefs), set: settings.HideDispatchedAgentsSet(s.agentPrefs, adaptSettingsChange)},
 		{Setting: settings.ManagerEntry(modulesKey, getSet),
 			get: func(ctx context.Context) (string, error) { return s.moduleChanges.JSON(ctx, s.store()) }, set: s.setModuleSwitch},
-		{Setting: settings.ManagerEntry(standingAuthorizationsKey, getSet),
-			get: s.getStandingAuthorizations, set: s.setStandingAuthorizations},
+		{Setting: settings.ManagerEntry(standing.Key, getSet),
+			get: func(ctx context.Context) (string, error) { return standing.ReadJSON(ctx, s) }, set: s.setStandingAuthorizations},
 		{Setting: settings.ManagerEntry("assistant.notes", getSet),
 			get: func(ctx context.Context) (string, error) { return orNone(s.notes(ctx)), nil },
 			set: s.setNotes},
@@ -905,7 +906,7 @@ func (s *Service) labsOwnSettings() []ownSetting {
 		func(v *Settings) *timezone.Settings { return &v.Zone },
 		settings.NewOwnedField(func(v Settings) json.RawMessage { return v.Visual.Image() }, func(v *Settings, density string) { v.Visual.SetDensity(density) }),
 		func(k string, v *Settings) **bool {
-			return map[string]**bool{"auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "restart_auto_resume": &v.RestartAutoResume, "approval_inline_preview": &v.ApprovalInlinePreview, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise}[k]
+			return map[string]**bool{"auto_approve_reversible_settings": &v.AutoApproveReversibleSettings, "restart_auto_resume": &v.RestartAutoResume, "approval_inline_preview": &v.ApprovalInlinePreview, "inbox_triage_enabled": &v.InboxTriageEnabled, "inbox_translate_enabled": &v.InboxTranslateEnabled, "rule_suggestions_enabled": &v.RuleSuggestionsEnabled, "supervision_digest_enabled": &v.SupervisionDigestEnabled, "supervision_direction_denoise": &v.SupervisionDirectionDenoise, "direction_decisions_wait": &v.DirectionDecisionsWait}[k]
 		},
 		func(v *Settings) *[]string { return &v.OwnerAliases },
 		func(k string, v *Settings) **int {
