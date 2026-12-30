@@ -90,6 +90,26 @@ func TestTaintPivotScopeState(t *testing.T) {
 	}
 }
 
+func TestTaintPivotTemporaryOLDPWDLeavesNoDynamicBinding(t *testing.T) {
+	_, scope := inspectTestScope(`OLDPWD=/tmp cd /tmp`)
+	sawMoved := false
+	for _, f := range scope.dirs.frames {
+		if v, ok := f.binding("OLDPWD"); ok {
+			t.Fatalf("temporary OLDPWD left an explicit binding: %+v", v)
+		}
+		if f.cwd.path == "/tmp" {
+			sawMoved = true
+			v, ok := f.value("OLDPWD")
+			if !ok || v.text != scopeTestCwd || v.dynamic || v.unknownDir {
+				t.Fatalf("OLDPWD after cd = %+v (known=%v), want %q", v, ok, scopeTestCwd)
+			}
+		}
+	}
+	if !sawMoved {
+		t.Fatal("cd /tmp did not produce a moved frame")
+	}
+}
+
 func TestTaintPivotRepeatedInlineScriptBudget(t *testing.T) {
 	in, scope := inspectTestScope(`cd ./one; cd ./two; ` + strings.Repeat(`sh -c ':' "$PWD"; `, maxTaintShellParses/2) + `CHECK=finished`)
 	if in.budgetHit || in.parses != 2 {

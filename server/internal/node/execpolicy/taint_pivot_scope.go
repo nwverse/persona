@@ -147,6 +147,12 @@ func (f *shellDirFrame) unsetBinding(name string) {
 	f.updateBinding(name, shellWordVariant{dynamic: true}, isDirectoryBinding(name))
 }
 
+// clearBinding removes an explicit binding so implicit directory values can
+// show through again, or the variable reads as unset when none exists.
+func (f *shellDirFrame) clearBinding(name string) {
+	f.updateBinding(name, shellWordVariant{}, false)
+}
+
 func (s *shellVarScope) del(name string) {
 	for i := range s.dirs.frames {
 		s.dirs.frames[i].unsetBinding(name)
@@ -200,7 +206,7 @@ func (s *shellVarScope) restoreTemporaryBindings(names []string, parent *shellVa
 				if has {
 					f.updateBinding(name, v, true)
 				} else {
-					f.unsetBinding(name)
+					f.clearBinding(name)
 				}
 			}
 		}

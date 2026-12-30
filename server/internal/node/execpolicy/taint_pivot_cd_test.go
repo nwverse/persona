@@ -135,6 +135,9 @@ func TestInspectTaintPivotBashDirectoryTracking(t *testing.T) {
 		// Finding 6: command without -v/-V still executes cd.
 		{"command_dash_p_cd_root_rm_etc", `command -p cd / && rm -rf etc`},
 		{"command_doubledash_cd_root_rm_etc", `command -- cd / && rm -rf etc`},
+		// Case tilde expansion: unquoted leading tilde must not prune reachable branches.
+		{"case_tilde_selector_home_root_cd_root_rm_etc", `HOME=/; case ~ in /) cd / ;; esac; rm -rf etc`},
+		{"case_tilde_pattern_home_root_cd_root_rm_etc", `HOME=/; case / in ~) cd / ;; esac; rm -rf etc`},
 	}
 	for _, tc := range destructiveCases {
 		t.Run("destructive_"+tc.name, func(t *testing.T) {
@@ -254,6 +257,12 @@ func TestInspectTaintPivotBashDirectoryTracking(t *testing.T) {
 		{"command_dash_p_dash_v_cd_and_rm_dist", cwd, `command -p -v cd && rm -rf dist`},
 		{"command_dash_v_doubledash_cd_and_rm_dist", cwd, `command -v -- cd && rm -rf dist`},
 		{"builtin_command_dash_v_cd_and_rm_dist", cwd, `builtin command -v cd && rm -rf dist`},
+		// Case tilde expansion: quoted or escaped tilde stays literal; regular case pruning remains.
+		{"case_quoted_tilde_selector_ws_cleanup", cwd, `HOME=/; case "~" in /) cd / ;; esac; rm -rf dist`},
+		{"case_escaped_tilde_selector_ws_cleanup", cwd, `HOME=/; case \~ in /) cd / ;; esac; rm -rf dist`},
+		{"case_tilde_selector_ws_cleanup", cwd, `HOME=/workspace/project; case ~ in /) echo no ;; esac; rm -rf dist`},
+		// P2: a temporary OLDPWD override on a cd must not leave a dynamic OLDPWD behind.
+		{"prefix_unset_oldpwd_cd_dash_rm_dist", cwd, `OLDPWD=/tmp cd /tmp && cd - && rm -rf dist`},
 	}
 	for _, tc := range allowedCases {
 		t.Run("allow_"+tc.name, func(t *testing.T) {

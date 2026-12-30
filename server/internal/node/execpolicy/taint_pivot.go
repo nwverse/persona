@@ -648,6 +648,7 @@ func (in *taintShellInspector) inspectIfClause(cmd *syntax.IfClause, scope *shel
 func (in *taintShellInspector) inspectCaseClause(cmd *syntax.CaseClause, scope *shellVarScope, depth int) stmtFlow {
 	readsCred, sendsNet := in.inspectEmbedded(cmd.Word, scope, depth)
 	selector, _ := scope.decodeShellWord(cmd.Word)
+	selectorTilde := wordHasUnquotedLeadingTilde(cmd.Word)
 	var exit *shellVarScope
 	for _, group := range groupFrameWords(selector, scope) {
 		var forced *shellVarScope
@@ -663,7 +664,7 @@ func (in *taintShellInspector) inspectCaseClause(cmd *syntax.CaseClause, scope *
 				for _, pat := range item.Patterns {
 					rc, sn := in.inspectEmbedded(pat, pending, depth)
 					readsCred, sendsNet = readsCred || rc, sendsNet || sn
-					may, must := casePatternMatch(group.value, pat)
+					may, must := casePatternMatch(group.value, selectorTilde, pat)
 					mayMatch, mustMatch = mayMatch || may, mustMatch || must
 					if mustMatch {
 						break
@@ -699,13 +700,24 @@ func (in *taintShellInspector) inspectCaseClause(cmd *syntax.CaseClause, scope *
 	return stmtFlow{readsCred: readsCred, sendsNet: sendsNet, okScope: exit, failScope: exit}
 }
 
-// Only prune patterns we can prove. Globs, escaped patterns and expansions
-// other than a bare wildcard remain possible matches.
-func casePatternMatch(selector shellWordVariant, word *syntax.Word) (may, must bool) {
+// wordHasUnquotedLeadingTilde reports whether Bash tilde expansion applies to
+// the start of word. A leading literal tilde expands; quoted or escaped tildes
+// do not.
+func wordHasUnquotedLeadingTilde(word *syntax.Word) bool {
+	if word == nil || len(word.Parts) == 0 {
+		return false
+	}
+	lit, ok := word.Parts[0].(*syntax.Lit)
+	return ok && strings.HasPrefix(lit.Value, "~")
+}
+
+// Only prune patterns we can prove. Globs, escaped patterns, expansions and
+// unquoted leading tilde expansions remain possible matches.
+func casePatternMatch(selector shellWordVariant, selectorTilde bool, word *syntax.Word) (may, must bool) {
 	if word.Lit() == "*" {
 		return true, true
 	}
-	if selector.dynamic || selector.unknownDir {
+	if selector.dynamic || selector.unknownDir || selectorTilde || wordHasUnquotedLeadingTilde(word) {
 		return true, false
 	}
 	pattern, dynamic, _ := shellcmd.DecodeWord(word, nil)
