@@ -882,7 +882,164 @@ func TestPreCommitQueuedReconnectRejectsUnrelatedHandover(t *testing.T) {
 				t.Fatalf("begin=%d commits=%d confirms=%d, want 1/0/0", n.begin, n.commits, n.confirms)
 			}
 		})
+
+		t.Run("pre_commit_auto_update_on_no_binary_two_reconnects/"+phase, func(t *testing.T) {
+			ctx := t.Context()
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("PERSONA_NODE_BINARIES", t.TempDir())
+			isolateNodeBinaries(t)
+
+			h, m, n, _ := linkedDeployFixture(t, kindLink)
+			store := newMemStore()
+			h.opts.Store = store
+			h.cfg.AutoUpdateNodes = true
+
+			if err := m.saveDeployRecord(ctx, nodeDeployRecord{
+				Target:           h.hubVersion(),
+				State:            "queued",
+				Phase:            phase,
+				Auto:             true,
+				From:             "old-build",
+				SessionHost:      true,
+				PreviousInstance: "inst-old",
+				At:               time.Now().UTC(),
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			makeSessionHostNode(m, "inst-new", 0)
+			m.mu.Lock()
+			m.info.Version = h.hubVersion()
+			m.info.Handover = unrelatedHandover()
+			info, peer := m.info, m.peer
+			m.mu.Unlock()
+
+			// Reconnect 1: pre-commit convergence rejects tx-other; fleet update fails on missing binary (no_binary).
+			m.nodeUpdateConnected(ctx, peer, info)
+
+			var saved nodeDeployRecord
+			eventually(t, 5*time.Second, "pre-commit update transitions to failed on missing binary", func() bool {
+				found, err := store.Setting(ctx, m.deployRecordKey(), &saved)
+				return err == nil && found && saved.State != "queued" && !m.snapshot().Deploying
+			})
+			if saved.State != "failed" || saved.TransactionID != "" || saved.Phase != "" {
+				t.Fatalf("after first reconnect: saved = %+v, want failed with empty phase/tx", saved)
+			}
+			firstErr := saved.Error
+
+			// Reconnect 2: same replacement process reconnects again carrying tx-other; failed late-confirm must still reject it.
+			m.nodeUpdateConnected(ctx, peer, info)
+
+			var afterSecond nodeDeployRecord
+			found, err := store.Setting(ctx, m.deployRecordKey(), &afterSecond)
+			if err != nil || !found || afterSecond.State != "failed" || afterSecond.Error != firstErr {
+				t.Fatalf("after second reconnect: saved = %+v (found=%v err=%v), want failed with %q", afterSecond, found, err, firstErr)
+			}
+			if snap := m.snapshot(); snap.Deploying || snap.DeployError != firstErr {
+				t.Fatalf("after second reconnect: snapshot = %+v, want DeployError=%q", snap, firstErr)
+			}
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			if n.begin != 0 || n.commits != 0 || n.confirms != 0 {
+				t.Fatalf("begin=%d commits=%d confirms=%d, want 0/0/0 across both reconnects", n.begin, n.commits, n.confirms)
+			}
+		})
 	}
+
+	t.Run("post_commit_failed_timeout_preserves_tx_for_late_confirm_and_rejects_other_tx", func(t *testing.T) {
+		origTimeout, origPoll := nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll
+		nodeUpdateConfirmTimeout = 40 * time.Millisecond
+		nodeUpdateConfirmPoll = 5 * time.Millisecond
+		t.Cleanup(func() {
+			nodeUpdateConfirmTimeout, nodeUpdateConfirmPoll = origTimeout, origPoll
+		})
+
+		ctx := t.Context()
+		h, m, n, bin := linkedDeployFixture(t, kindLink)
+		store := newMemStore()
+		h.opts.Store = store
+		h.cfg.AutoUpdateNodes = false
+
+		makeSessionHostNode(m, "inst-old", 0)
+		m.mu.Lock()
+		m.info.Version = "old-build"
+		m.info.Handover = nil
+		m.mu.Unlock()
+
+		// Simulate node going offline right after commit so confirmation times out and persists a failed record.
+		n.stayOld = true
+		n.hotCommit = func() {
+			m.mu.Lock()
+			m.online = false
+			m.mu.Unlock()
+		}
+
+		record := nodeDeployRecord{
+			Target:           h.hubVersion(),
+			State:            "queued",
+			Phase:            "transferring",
+			Auto:             true,
+			From:             "old-build",
+			SessionHost:      true,
+			PreviousInstance: "inst-old",
+			At:               time.Now().UTC(),
+		}
+		m.runRPCDeployment(ctx, nodePackage{Version: record.Target, path: bin}, record)
+
+		var failedRec nodeDeployRecord
+		found, err := store.Setting(ctx, m.deployRecordKey(), &failedRec)
+		if err != nil || !found || failedRec.State != "failed" || failedRec.TransactionID != "update-one" {
+			t.Fatalf("failedRec = %+v (found=%v err=%v), want failed preserving committed TransactionID=update-one", failedRec, found, err)
+		}
+
+		// Unrelated handover (tx-other) must be rejected on late reconnect.
+		d1 := sampleHandoverDigest(1)
+		m.mu.Lock()
+		m.online = true
+		m.info.Version = h.hubVersion()
+		m.info.Instance = &proto.NodeInstance{ID: "inst-new", PID: 202, StartedAt: time.Now().UTC()}
+		m.info.Handover = &sessionhost.Report{
+			Update:       "tx-other",
+			Generation:   1,
+			Before:       0,
+			Reattached:   0,
+			DigestBefore: d1,
+			DigestAfter:  d1,
+			Outcome:      sessionhost.OutcomeCommitted,
+		}
+		info, peer := m.info, m.peer
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		n.mu.Lock()
+		confirmsAfterOther := n.confirms
+		n.mu.Unlock()
+		if confirmsAfterOther != 0 {
+			t.Fatalf("confirms after unrelated tx-other = %d, want 0", confirmsAfterOther)
+		}
+
+		// Matching committed handover (update-one) must succeed on late reconnect and clear TransactionID.
+		m.mu.Lock()
+		m.info.Handover.Update = "update-one"
+		info = m.info
+		m.mu.Unlock()
+
+		m.nodeUpdateConnected(ctx, peer, info)
+
+		var succeededRec nodeDeployRecord
+		found, err = store.Setting(ctx, m.deployRecordKey(), &succeededRec)
+		if err != nil || !found || succeededRec.State != "succeeded" || succeededRec.TransactionID != "" || succeededRec.Error != "" {
+			t.Fatalf("succeededRec = %+v (found=%v err=%v), want succeeded with empty TransactionID/Error", succeededRec, found, err)
+		}
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		if n.begin != 1 || n.commits != 1 || n.confirms != 1 {
+			t.Fatalf("begin=%d commits=%d confirms=%d, want 1/1/1", n.begin, n.commits, n.confirms)
+		}
+	})
 
 	t.Run("post_commit_switching_matching_tx_confirms", func(t *testing.T) {
 		ctx := t.Context()

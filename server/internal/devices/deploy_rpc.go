@@ -640,9 +640,13 @@ func (m *Machine) runRPCDeploymentWith(ctx context.Context, pkg nodePackage, rec
 	if ctx.Err() == nil {
 		lastPhase, lastTxID := record.Phase, record.TransactionID
 		beginSent := record.beginSent || lastTxID != ""
+		committed := record.commitSent || (resuming && isPostCommitPhase(lastPhase))
 		record.State, record.Phase, record.TransactionID, record.Error, record.At = "succeeded", "", "", "", time.Now().UTC()
 		if err != nil {
 			record.State, record.Error = "failed", err.Error()
+			if committed && lastTxID != "" {
+				record.TransactionID = lastTxID
+			}
 		} else {
 			if record.convergedNoOp {
 				record.Source = ""
@@ -1576,7 +1580,8 @@ func (m *Machine) nodeUpdateConnectedAt(ctx context.Context, peer *rpc.Peer, inf
 					if record.SessionHost {
 						allowLateConfirm = verifySessionHostHandover(info, &record) == nil
 					} else if !record.HotUpdate {
-						allowLateConfirm = hotUpdateReady(info, &record)
+						allowLateConfirm = hotUpdateReady(info, &record) &&
+							(info.Handover == nil || info.Handover.Update == "" || string(info.Handover.Update) == record.TransactionID)
 					}
 				} else {
 					// Out-of-band upgrade to the current authoritative target version:
@@ -2021,9 +2026,12 @@ func verifySessionHostHandover(info proto.NodeInfo, record *nodeDeployRecord) *h
 		return makeErr("handover_missing", false, "node.info.handover is missing")
 	}
 
-	if record != nil && record.TransactionID != "" && rep.Update != "" && string(rep.Update) != record.TransactionID {
+	if record != nil && rep.Update != "" && string(rep.Update) != record.TransactionID {
 		if record.PreviousGeneration > 0 && rep.Generation <= record.PreviousGeneration {
 			return makeErr("generation_mismatch", false, fmt.Sprintf("waiting for generation %d (still seeing previous update %q at generation %d)", expectedGen, rep.Update, rep.Generation))
+		}
+		if record.TransactionID == "" {
+			return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match uncommitted deploy record", rep.Update))
 		}
 		return makeErr("update_id_mismatch", true, fmt.Sprintf("handover update_id %q does not match transaction %q", rep.Update, record.TransactionID))
 	}
