@@ -142,6 +142,122 @@ nonisolated struct SplitOpenGesturePolicy: Equatable, Sendable {
     }
 }
 
+/// Pure window-coordinate geometry for `SplitColumnControl`'s interactive drag overlay.
+/// Anchors the sliding sidebar strip, collapsed rail crossfade, detail page, and dimming scrim at `sidebarOrigin`
+/// so any leading chrome (`0..<sidebarOrigin`, e.g. a leading vertical side bar) stays intact throughout the drag.
+nonisolated struct SplitDragOverlayGeometry: Equatable, Sendable {
+    let totalWidth: CGFloat
+    let sidebarOrigin: CGFloat
+    let sidebarWidth: CGFloat
+    let collapsedSpan: CGFloat
+    let beside: Bool
+    let opening: Bool
+    let hasLeadingRail: Bool
+
+    init(
+        totalWidth: CGFloat,
+        sidebarOrigin: CGFloat,
+        sidebarWidth: CGFloat,
+        collapsedSpan: CGFloat,
+        beside: Bool,
+        opening: Bool,
+        hasLeadingRail: Bool
+    ) {
+        let clampedTotal = max(0, totalWidth)
+        let clampedOrigin = min(max(0, sidebarOrigin), clampedTotal)
+        let maxSidebarSpan = max(0, clampedTotal - clampedOrigin)
+        let clampedSidebar = min(max(0, sidebarWidth), maxSidebarSpan)
+        let clampedCollapsed = hasLeadingRail ? min(max(0, collapsedSpan), clampedSidebar) : 0
+        self.totalWidth = clampedTotal
+        self.sidebarOrigin = clampedOrigin
+        self.sidebarWidth = clampedSidebar
+        self.collapsedSpan = clampedCollapsed
+        self.beside = beside
+        self.opening = opening
+        self.hasLeadingRail = hasLeadingRail
+    }
+
+    /// Leading chrome slice (`0...sidebarOrigin`) preserved untouched at alpha 1 when the split starts past x = 0.
+    var leadingChromeRange: ClosedRange<CGFloat>? {
+        sidebarOrigin > 0 ? 0...sidebarOrigin : nil
+    }
+
+    var collapsedEdge: CGFloat { sidebarOrigin + collapsedSpan }
+
+    var expandedEdge: CGFloat { sidebarOrigin + sidebarWidth }
+
+    /// Pre-drag collapsed rail strip strictly within `sidebarOrigin...collapsedEdge` (excluding leading chrome).
+    var railRange: ClosedRange<CGFloat>? {
+        guard opening, hasLeadingRail, collapsedSpan > 0 else { return nil }
+        return sidebarOrigin...collapsedEdge
+    }
+
+    /// Source x-range for the detail page snapshot in window coordinates.
+    var pageSourceRange: ClosedRange<CGFloat> {
+        if opening {
+            let start = (beside && hasLeadingRail) ? collapsedEdge : sidebarOrigin
+            return start...max(start, totalWidth)
+        }
+        let start = beside ? expandedEdge : sidebarOrigin
+        return start...max(start, totalWidth)
+    }
+
+    struct Frame: Equatable, Sendable {
+        let dividerX: CGFloat
+        let openFraction: CGFloat
+        let leadingChromeTarget: ClosedRange<CGFloat>?
+        let railTarget: ClosedRange<CGFloat>?
+        let railAlpha: CGFloat
+        let columnTarget: ClosedRange<CGFloat>
+        let columnAlpha: CGFloat
+        let pageTarget: ClosedRange<CGFloat>
+        let dimX: CGFloat
+        let dimWidth: CGFloat
+        let dimAlpha: CGFloat
+        let scrimX: CGFloat
+        let scrimWidth: CGFloat
+    }
+
+    /// Evaluates window-coordinate frames for split-local sidebar width `localLine` (`collapsedSpan...sidebarWidth`).
+    func frame(localLine: CGFloat) -> Frame {
+        let clampedLocal = min(max(localLine, 0), sidebarWidth)
+        let dividerX = sidebarOrigin + clampedLocal
+        let openFraction = SplitOpenGesturePolicy.openFraction(
+            line: clampedLocal,
+            collapsedEdge: collapsedSpan,
+            sidebarWidth: sidebarWidth
+        )
+        let band = SplitRailTransitionGeometry.crossfadeBand
+        let railAlpha: CGFloat
+        let columnAlpha: CGFloat
+        if railRange != nil {
+            railAlpha = openFraction >= band ? 0 : (1 - openFraction / band)
+            columnAlpha = openFraction >= band ? 1 : (openFraction / band)
+        } else {
+            railAlpha = 0
+            columnAlpha = 1
+        }
+        let pageTarget: ClosedRange<CGFloat> = beside
+            ? dividerX...max(dividerX, totalWidth)
+            : sidebarOrigin...max(sidebarOrigin, totalWidth)
+        return Frame(
+            dividerX: dividerX,
+            openFraction: openFraction,
+            leadingChromeTarget: leadingChromeRange,
+            railTarget: railRange,
+            railAlpha: railAlpha,
+            columnTarget: sidebarOrigin...dividerX,
+            columnAlpha: columnAlpha,
+            pageTarget: pageTarget,
+            dimX: sidebarOrigin,
+            dimWidth: max(totalWidth - sidebarOrigin, 0),
+            dimAlpha: beside ? 0 : Theme.Split.overDim * openFraction,
+            scrimX: sidebarOrigin,
+            scrimWidth: clampedLocal
+        )
+    }
+}
+
 /// Invisible zero-layout anchor placed on `SplitNavigation.regularSplitContent` so `SplitColumnControl` can locate
 /// the exact UIKit ancestor view enclosing both `DuoLeadingIconRail` and `UISplitViewController.view` without ever
 /// attaching gestures to `UIWindow` (which would intercept touches over presented sheets/modals).
@@ -183,7 +299,7 @@ struct SplitOpenContainerAnchor: UIViewRepresentable {
             } else if state.containerAnchor === self {
                 state.containerAnchor = nil
             }
-            state.onContainerAnchorChanged?()
+            state.notifyContainerAnchorChanged()
         }
     }
 }
@@ -228,16 +344,16 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             let opening: Bool
             /// The column settles beside the page; else over it, the page staying where it is.
             let beside: Bool
-            /// The column's width when the drag began.
-            let width: CGFloat
-            /// The leading rail width (`0` when no leading rail is shown).
-            let collapsedEdge: CGFloat
+            /// Window-coordinate geometry anchoring rail, sidebar, detail, and leading chrome at `sidebarOrigin`.
+            let geometry: SplitDragOverlayGeometry
             let resizeModel: SidebarDragResizeModel
             /// Over the window, the pictures and the blur over them.
             let overlay: UIView
+            /// Optional leading chrome strip (`0..<sidebarOrigin`, e.g. vertical side bar) kept intact at alpha 1.
+            let leadingChrome: Picture?
             let column: Picture
             let page: Picture
-            /// Pre-drag collapsed rail snapshot crossfaded out smoothly as the sidebar slides open.
+            /// Pre-drag collapsed rail snapshot (`sidebarOrigin...collapsedEdge`) crossfaded out as the sidebar opens.
             let rail: Picture?
             /// Over the page where the column lies over it: the system's dimming, as far as the column is out.
             let dim: UIView?
@@ -248,6 +364,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             let guide: UIView
             let haptic: UIImpactFeedbackGenerator
             var collapseArmed: Bool
+            /// Split-local sidebar width (`collapsedSpan...sidebarWidth`). Window divider x is `geometry.sidebarOrigin + line`.
             var line: CGFloat
         }
 
@@ -266,7 +383,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         override func didMove(toParent parent: UIViewController?) {
             super.didMove(toParent: parent)
             if parent == nil {
-                state.onContainerAnchorChanged = nil
+                state.clearContainerAnchorObserver(owner: self)
                 uninstall()
             } else {
                 apply()
@@ -281,7 +398,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
         func apply() {
             guard let split = splitViewController else { return }
             state.split = split
-            state.onContainerAnchorChanged = { [weak self] in
+            state.setContainerAnchorObserver(owner: self) { [weak self] in
                 self?.apply()
             }
             install(on: split)
@@ -492,39 +609,90 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                 ScreenshotBanner.endReveal()
                 return
             }
+            let railSnapshot = opening && hasLeadingRail ? root.snapshotView(afterScreenUpdates: false) : nil
+            let leadingSnapshot = root.snapshotView(afterScreenUpdates: false)
             let baseModel = SidebarDragResizeModel.current(
                 hasLeadingRail: hasLeadingRail,
                 railWidth: railWidth
             )
             let width = split.primaryColumnWidth > 0 ? split.primaryColumnWidth : baseModel.defaultWidth
-            let full = 0...window.bounds.width
             // Beside the page where it keeps its least width (`SplitPageMin`); elsewhere the column lies over the page.
             let beside = state.fitsBeside ?? Self.beside(split)
-            let splitOriginInWindow = max(0, split.view.convert(CGPoint.zero, to: window).x)
-            let collapsedEdge = hasLeadingRail ? min(max(splitOriginInWindow, railWidth), width) : 0
-            let resizeModel = SidebarDragResizeModel(
-                collapseThreshold: baseModel.collapseThreshold,
-                defaultWidth: baseModel.defaultWidth,
-                railWidth: collapsedEdge
-            )
+            let preDragSplitOrigin = max(0, split.view.convert(CGPoint.zero, to: window).x)
+            let anchorOrigin = state.containerAnchor.map { max(0, $0.convert(CGPoint.zero, to: window).x) }
+
             state.dragging = true
             let overlay = UIView(frame: window.bounds)
             overlay.isUserInteractionEnabled = false
             overlay.clipsToBounds = true
+            // Cover the window with the pre-drag snapshot while UIKit/SwiftUI perform their single layout transition.
+            let cover = root.snapshotView(afterScreenUpdates: false)
+            cover?.frame = overlay.bounds
+            if let cover { overlay.addSubview(cover) }
             window.addSubview(overlay)
-            // The screen as it is, first, over whatever changes under it.
-            let pageFrom = opening
-                ? SplitOpenGesturePolicy.openingPageSourceRange(
-                    totalWidth: window.bounds.width,
-                    beside: beside,
-                    hasLeadingRail: hasLeadingRail,
-                    collapsedEdge: collapsedEdge
+
+            let sidebarOrigin: CGFloat
+            let collapsedSpan: CGFloat
+            let columnSourceOrigin: CGFloat
+            var afterColumnSnapshot: UIView?
+            var afterPageSnapshot: UIView?
+
+            if opening {
+                // Out under the cover now: capture the expanded column as it is.
+                UIView.performWithoutAnimation {
+                    split.show(.primary)
+                    split.view.layoutIfNeeded()
+                }
+                settle(true)
+                window.layoutIfNeeded()
+                let postOpenSplitOrigin = max(0, split.view.convert(CGPoint.zero, to: window).x)
+                sidebarOrigin = anchorOrigin ?? (
+                    hasLeadingRail
+                        ? min(postOpenSplitOrigin, max(0, preDragSplitOrigin - railWidth))
+                        : postOpenSplitOrigin
                 )
-                : (beside ? width...full.upperBound : full)
-            var page = Self.picture(screen, from: pageFrom, in: overlay)
+                collapsedSpan = hasLeadingRail ? max(preDragSplitOrigin - sidebarOrigin, railWidth) : 0
+                columnSourceOrigin = postOpenSplitOrigin
+                afterColumnSnapshot = root.snapshotView(afterScreenUpdates: true)
+            } else {
+                sidebarOrigin = anchorOrigin ?? preDragSplitOrigin
+                collapsedSpan = hasLeadingRail ? railWidth : 0
+                columnSourceOrigin = preDragSplitOrigin
+                if !beside {
+                    // Over the page: capture the page without the column over it.
+                    UIView.performWithoutAnimation {
+                        split.hide(.primary)
+                        split.view.layoutIfNeeded()
+                    }
+                    afterPageSnapshot = root.snapshotView(afterScreenUpdates: true)
+                }
+            }
+
+            let geometry = SplitDragOverlayGeometry(
+                totalWidth: window.bounds.width,
+                sidebarOrigin: sidebarOrigin,
+                sidebarWidth: width,
+                collapsedSpan: collapsedSpan,
+                beside: beside,
+                opening: opening,
+                hasLeadingRail: hasLeadingRail
+            )
+            let resizeModel = SidebarDragResizeModel(
+                collapseThreshold: baseModel.collapseThreshold,
+                defaultWidth: geometry.sidebarWidth,
+                railWidth: geometry.collapsedSpan
+            )
+
+            cover?.removeFromSuperview()
+            let page = Self.picture(afterPageSnapshot ?? screen, from: geometry.pageSourceRange, in: overlay)
             var dim: UIView?
             if !beside {
-                let shade = UIView(frame: overlay.bounds)
+                let shade = UIView(frame: CGRect(
+                    x: geometry.sidebarOrigin,
+                    y: 0,
+                    width: max(window.bounds.width - geometry.sidebarOrigin, 0),
+                    height: window.bounds.height
+                ))
                 shade.backgroundColor = .black
                 shade.alpha = 0
                 shade.isUserInteractionEnabled = false
@@ -532,30 +700,15 @@ struct SplitColumnControl: UIViewControllerRepresentable {
                 dim = shade
             }
             var railPicture: Picture?
-            if opening, hasLeadingRail, collapsedEdge > 0,
-               let railSnapshot = root.snapshotView(afterScreenUpdates: false) {
-                railPicture = Self.picture(railSnapshot, from: 0...collapsedEdge, in: overlay)
+            if let railRange = geometry.railRange, let railSnapshot {
+                railPicture = Self.picture(railSnapshot, from: railRange, in: overlay)
             }
-            var column = Self.picture(screenAgain, from: 0...width, in: overlay)
-            if opening {
-                // Out under the pictures now: the column's picture is then of the column as it is.
-                UIView.performWithoutAnimation {
-                    split.show(.primary)
-                    split.view.layoutIfNeeded()
-                }
-                settle(true)
-                window.layoutIfNeeded()
-                let sidebarOrigin = max(0, split.view.convert(CGPoint.zero, to: window).x)
-                let sidebarSpan = min(width, max(0, window.bounds.width - sidebarOrigin))
-                column.from = sidebarOrigin...(sidebarOrigin + max(sidebarSpan, 1))
-                if let now = root.snapshotView(afterScreenUpdates: true) { Self.swap(&column, to: now) }
-            } else if !beside {
-                // Over the page: the page's picture without the column over it.
-                UIView.performWithoutAnimation {
-                    split.hide(.primary)
-                    split.view.layoutIfNeeded()
-                }
-                if let now = root.snapshotView(afterScreenUpdates: true) { Self.swap(&page, to: now) }
+            let columnSpan = min(geometry.sidebarWidth, max(0, window.bounds.width - columnSourceOrigin))
+            let columnFrom = columnSourceOrigin...(columnSourceOrigin + max(columnSpan, 1))
+            let column = Self.picture(afterColumnSnapshot ?? screenAgain, from: columnFrom, in: overlay)
+            var leadingChrome: Picture?
+            if let chromeRange = geometry.leadingChromeRange, let leadingSnapshot {
+                leadingChrome = Self.picture(leadingSnapshot, from: chromeRange, in: overlay)
             }
             // Dark scrim + centered white `×` overlaid on the sidebar strip once dragged below `collapseThreshold`.
             let collapseScrim = UIView()
@@ -578,14 +731,14 @@ struct SplitColumnControl: UIViewControllerRepresentable {
 
             let haptic = UIImpactFeedbackGenerator(style: .light)
             haptic.prepare()
-            let initialLine = opening ? collapsedEdge : width
+            let initialLine = opening ? geometry.collapsedSpan : geometry.sidebarWidth
             let d = Drag(
                 opening: opening,
                 beside: beside,
-                width: width,
-                collapsedEdge: collapsedEdge,
+                geometry: geometry,
                 resizeModel: resizeModel,
                 overlay: overlay,
+                leadingChrome: leadingChrome,
                 column: column,
                 page: page,
                 rail: railPicture,
@@ -603,7 +756,7 @@ struct SplitColumnControl: UIViewControllerRepresentable {
 
         private func follow(_ dx: CGFloat) {
             guard var d = drag else { return }
-            let sample = d.resizeModel.sample(startWidth: d.width, dx: dx, opening: d.opening)
+            let sample = d.resizeModel.sample(startWidth: d.geometry.sidebarWidth, dx: dx, opening: d.opening)
             d.line = sample.line
             if sample.collapseArmed != d.collapseArmed {
                 d.collapseArmed = sample.collapseArmed
@@ -672,33 +825,35 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             } completion: { _ in fade() }
         }
 
-        /// The pictures where the line is: the column's from the window's leading edge to the line; the page's from the
-        /// line to the trailing edge beside the column, the whole window under it.
+        /// Places every strip in window coordinates using `SplitDragOverlayGeometry`, keeping leading chrome
+        /// (`0..<sidebarOrigin`) untouched while sliding the sidebar and crossfading the collapsed rail from `sidebarOrigin`.
         private func place(_ d: Drag) {
             let width = d.overlay.bounds.width
             let height = d.overlay.bounds.height
-            Self.draw(d.page, into: d.beside ? d.line...max(d.line, width) : 0...width)
-            let openFraction = SplitOpenGesturePolicy.openFraction(
-                line: d.line,
-                collapsedEdge: d.collapsedEdge,
-                sidebarWidth: d.width
-            )
-            d.dim?.alpha = Theme.Split.overDim * openFraction
-            if d.opening, let rail = d.rail {
-                Self.draw(rail, into: 0...d.collapsedEdge)
-                Self.slide(d.column, into: 0...d.line)
-                let band = SplitRailTransitionGeometry.crossfadeBand
-                rail.strip.alpha = openFraction >= band ? 0 : (1 - openFraction / band)
-                d.column.strip.alpha = openFraction >= band ? 1 : (openFraction / band)
-            } else {
-                Self.draw(d.column, into: 0...d.line)
+            let frame = d.geometry.frame(localLine: d.line)
+            Self.draw(d.page, into: frame.pageTarget)
+            if let dim = d.dim {
+                dim.frame = CGRect(x: frame.dimX, y: 0, width: frame.dimWidth, height: height)
+                dim.alpha = frame.dimAlpha
             }
-            d.collapseScrim.frame = CGRect(x: 0, y: 0, width: max(d.line, 0), height: height)
-            d.collapseMark.center = CGPoint(x: max(d.line, 0) / 2, y: height / 2)
+            if let rail = d.rail, let railTarget = frame.railTarget {
+                Self.draw(rail, into: railTarget)
+                Self.slide(d.column, into: frame.columnTarget)
+                rail.strip.alpha = frame.railAlpha
+                d.column.strip.alpha = frame.columnAlpha
+            } else {
+                Self.draw(d.column, into: frame.columnTarget)
+                d.column.strip.alpha = frame.columnAlpha
+            }
+            if let leadingChrome = d.leadingChrome, let chromeTarget = frame.leadingChromeTarget {
+                Self.draw(leadingChrome, into: chromeTarget)
+            }
+            d.collapseScrim.frame = CGRect(x: frame.scrimX, y: 0, width: frame.scrimWidth, height: height)
+            d.collapseMark.center = CGPoint(x: frame.scrimX + frame.scrimWidth / 2, y: height / 2)
             let handleW = Theme.Split.handleWidth
             let handleH = Theme.Split.handleHeight
             d.guide.frame = CGRect(
-                x: min(max(d.line + Theme.Space.xs, 0), width - handleW),
+                x: min(max(frame.dividerX + Theme.Space.xs, 0), width - handleW),
                 y: (height - handleH) / 2,
                 width: handleW,
                 height: handleH
@@ -725,16 +880,6 @@ struct SplitColumnControl: UIViewControllerRepresentable {
             strip.addSubview(image)
             overlay.addSubview(strip)
             return Picture(strip: strip, image: image, from: from)
-        }
-
-        /// The same part of a newer picture of the screen.
-        private static func swap(_ p: inout Picture, to image: UIView) {
-            image.transform = p.image.transform
-            image.bounds = p.image.bounds
-            image.center = p.image.center
-            p.strip.addSubview(image)
-            p.image.removeFromSuperview()
-            p.image = image
         }
 
         /// Draws `p`'s part of the screen into `into` (window points), stretched or squeezed across.
@@ -829,8 +974,26 @@ final class SplitColumnState {
     /// Anchor view mounted on `SplitNavigation.regularSplitContent` so `SplitColumnControl` can locate the common
     /// ancestor enclosing both `DuoLeadingIconRail` and `split.view`.
     weak var containerAnchor: UIView?
-    /// Called when `containerAnchor` attaches to or detaches from a window so `SplitColumnControl` re-hosts `open`.
-    var onContainerAnchorChanged: (() -> Void)?
+    private var containerAnchorObserverID: ObjectIdentifier?
+    private var containerAnchorObserver: (() -> Void)?
+
+    /// Registers an owner-tagged observer fired when `containerAnchor` attaches or detaches.
+    func setContainerAnchorObserver(owner: AnyObject, _ handler: @escaping () -> Void) {
+        containerAnchorObserverID = ObjectIdentifier(owner)
+        containerAnchorObserver = handler
+    }
+
+    /// Clears the container-anchor observer only when `owner` is still the active registrant so an outgoing
+    /// `SplitColumnControl.Control` cannot wipe out a replacement controller's callback during SwiftUI rebuilds.
+    func clearContainerAnchorObserver(owner: AnyObject) {
+        guard containerAnchorObserverID == ObjectIdentifier(owner) else { return }
+        containerAnchorObserverID = nil
+        containerAnchorObserver = nil
+    }
+
+    func notifyContainerAnchorChanged() {
+        containerAnchorObserver?()
+    }
     /// Quantized, echo-guarded, and transition-latched top safe-area padding state (`SplitNavigation`, #12777).
     /// Lazy so constructing `SplitColumnState` as a `@State` initial value stays trivial (P3).
     lazy var topPad = SplitTopPadState()

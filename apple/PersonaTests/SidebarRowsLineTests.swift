@@ -921,7 +921,8 @@ struct DuoChatsHeadingTests {
                             openSidebar: {},
                             newConversation: {},
                             openKnowledge: {},
-                            openProfile: {}
+                            openProfile: {},
+                            openRunHistory: {}
                         )
                     }
                     .safeAreaPadding(.top, SplitTopPadState.minimum)
@@ -1222,6 +1223,133 @@ struct DuoChatsHeadingTests {
         detailNav.pushViewController(UIViewController(), animated: false)
         window.layoutIfNeeded()
         #expect(!control.gestureRecognizer(openPan, shouldBeRequiredToFailBy: detailScroll.panGestureRecognizer))
+    }
+
+    /// `SplitDragOverlayGeometry` keeps leading chrome (`0..<sidebarOrigin`, e.g. an 84 pt vertical side bar) intact
+    /// and anchors the rail crossfade, sliding sidebar strip, detail page, dimming scrim, and collapse scrim at
+    /// `sidebarOrigin` so `sidebarOrigin > 0` never fades out the leading bar or slides the sidebar from `x = 0`.
+    @Test func splitDragOverlayGeometryAnchorsRailSidebarAndLeadingChromeAtSidebarOrigin() {
+        let railWidth = Theme.Shell.tabBarItemWidth // 56 pt
+        let sidebarWidth: CGFloat = 276
+        let leadingBar: CGFloat = 84
+        let totalWidth: CGFloat = 1024
+
+        // 1. Opening drag in side-by-side mode with an 84 pt leading side bar (`sidebarOrigin > 0`).
+        let leadingBeside = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: true,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(leadingBeside.leadingChromeRange == 0...leadingBar)
+        #expect(leadingBeside.collapsedEdge == leadingBar + railWidth)
+        #expect(leadingBeside.expandedEdge == leadingBar + sidebarWidth)
+        #expect(leadingBeside.railRange == leadingBar...(leadingBar + railWidth))
+        #expect(leadingBeside.pageSourceRange == (leadingBar + railWidth)...totalWidth)
+
+        let start = leadingBeside.frame(localLine: railWidth)
+        #expect(start.dividerX == leadingBar + railWidth)
+        #expect(start.openFraction == 0)
+        #expect(start.leadingChromeTarget == 0...leadingBar)
+        #expect(start.railTarget == leadingBar...(leadingBar + railWidth))
+        #expect(start.railAlpha == 1)
+        #expect(start.columnTarget == leadingBar...(leadingBar + railWidth))
+        #expect(start.columnAlpha == 0)
+        #expect(start.pageTarget == (leadingBar + railWidth)...totalWidth)
+        #expect(start.scrimX == leadingBar && start.scrimWidth == railWidth)
+
+        let midLocal = (railWidth + sidebarWidth) / 2
+        let mid = leadingBeside.frame(localLine: midLocal)
+        #expect(mid.dividerX == leadingBar + midLocal)
+        #expect(mid.openFraction == 0.5)
+        #expect(mid.leadingChromeTarget == 0...leadingBar)
+        #expect(mid.railAlpha == 0)
+        #expect(mid.columnTarget == leadingBar...(leadingBar + midLocal))
+        #expect(mid.columnAlpha == 1)
+        #expect(mid.pageTarget == (leadingBar + midLocal)...totalWidth)
+
+        let end = leadingBeside.frame(localLine: sidebarWidth)
+        #expect(end.dividerX == leadingBar + sidebarWidth)
+        #expect(end.openFraction == 1)
+        #expect(end.leadingChromeTarget == 0...leadingBar)
+        #expect(end.columnTarget == leadingBar...(leadingBar + sidebarWidth))
+        #expect(end.pageTarget == (leadingBar + sidebarWidth)...totalWidth)
+
+        // 2. Opening drag in overlay mode with `sidebarOrigin > 0`: dim and page stay strictly in `sidebarOrigin...totalWidth`.
+        let leadingOverlay = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: false,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(leadingOverlay.pageSourceRange == leadingBar...totalWidth)
+        let overlayMid = leadingOverlay.frame(localLine: midLocal)
+        #expect(overlayMid.pageTarget == leadingBar...totalWidth)
+        #expect(overlayMid.dimX == leadingBar && overlayMid.dimWidth == totalWidth - leadingBar)
+        #expect(overlayMid.dimAlpha == Theme.Split.overDim * 0.5)
+        #expect(overlayMid.leadingChromeTarget == 0...leadingBar)
+
+        // 3. Closing drag with `sidebarOrigin > 0` keeps leading chrome intact and anchors scrim at `sidebarOrigin`.
+        let leadingClosing = SplitDragOverlayGeometry(
+            totalWidth: totalWidth,
+            sidebarOrigin: leadingBar,
+            sidebarWidth: sidebarWidth,
+            collapsedSpan: railWidth,
+            beside: true,
+            opening: false,
+            hasLeadingRail: true
+        )
+        #expect(leadingClosing.railRange == nil)
+        #expect(leadingClosing.pageSourceRange == (leadingBar + sidebarWidth)...totalWidth)
+        let closeMid = leadingClosing.frame(localLine: 120)
+        #expect(closeMid.columnTarget == leadingBar...(leadingBar + 120))
+        #expect(closeMid.scrimX == leadingBar && closeMid.scrimWidth == 120)
+
+        // 4. Zero-origin split (`sidebarOrigin == 0`, Duo portrait / iPad): no leading chrome strip.
+        let zeroOrigin = SplitDragOverlayGeometry(
+            totalWidth: 669,
+            sidebarOrigin: 0,
+            sidebarWidth: 320,
+            collapsedSpan: railWidth,
+            beside: false,
+            opening: true,
+            hasLeadingRail: true
+        )
+        #expect(zeroOrigin.leadingChromeRange == nil)
+        #expect(zeroOrigin.railRange == 0...railWidth)
+        #expect(zeroOrigin.frame(localLine: 320).columnTarget == 0...320)
+        #expect(zeroOrigin.frame(localLine: 320).dimX == 0 && zeroOrigin.frame(localLine: 320).dimWidth == 669)
+    }
+
+    /// An outgoing `SplitColumnControl.Control` tearing down in `didMove(toParent: nil)` must never clear a
+    /// replacement controller's container-anchor callback if SwiftUI briefly overlaps both instances.
+    @Test func splitColumnStateContainerAnchorObserverResistsStaleControlTeardown() {
+        let state = SplitColumnState()
+        let firstOwner = NSObject()
+        let secondOwner = NSObject()
+        var firstCalls = 0
+        var secondCalls = 0
+
+        state.setContainerAnchorObserver(owner: firstOwner) { firstCalls += 1 }
+        state.notifyContainerAnchorChanged()
+        #expect(firstCalls == 1 && secondCalls == 0)
+
+        // Replacement controller takes ownership before outgoing controller finishes teardown.
+        state.setContainerAnchorObserver(owner: secondOwner) { secondCalls += 1 }
+        state.clearContainerAnchorObserver(owner: firstOwner)
+        state.notifyContainerAnchorChanged()
+        #expect(firstCalls == 1 && secondCalls == 1, "stale owner teardown must preserve replacement observer")
+
+        // Clearing with the active owner releases the observer.
+        state.clearContainerAnchorObserver(owner: secondOwner)
+        state.notifyContainerAnchorChanged()
+        #expect(secondCalls == 1)
     }
 
     private func automation(_ enabled: Bool) throws {
