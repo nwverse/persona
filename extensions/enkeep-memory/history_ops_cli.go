@@ -25,6 +25,7 @@ import (
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/history"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/norm"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -97,6 +98,61 @@ func checkDryRunApplyConflict(fs *flag.FlagSet, dryRun, apply bool) error {
 	return nil
 }
 
+// rejectExplicitEmptyFlags fails closed when any of the named flags was
+// explicitly provided on the command line with an empty/whitespace value
+// (e.g. -journal "" or -before ""), preventing silent scope widening (P1-17).
+func rejectExplicitEmptyFlags(fs *flag.FlagSet, names ...string) error {
+	watch := make(map[string]bool, len(names))
+	for _, n := range names {
+		watch[n] = true
+	}
+	var bad string
+	fs.Visit(func(f *flag.Flag) {
+		if bad == "" && watch[f.Name] && strings.TrimSpace(f.Value.String()) == "" {
+			bad = f.Name
+		}
+	})
+	if bad != "" {
+		return fmt.Errorf("-%s must not be empty when explicitly specified", bad)
+	}
+	return nil
+}
+
+// canonicalStateDir normalizes relative -state paths to an absolute clean path
+// so StoreID, undo confinement, and journal path resolution behave identically
+// under relative and absolute -state invocations (P1-25).
+func canonicalStateDir(stateDir string) (string, error) {
+	trimmed := strings.TrimSpace(stateDir)
+	if trimmed == "" {
+		return "", fmt.Errorf("-state is required (the extension data directory)")
+	}
+	abs, err := filepath.Abs(filepath.Clean(trimmed))
+	if err != nil {
+		return "", fmt.Errorf("resolve -state path: %w", err)
+	}
+	return abs, nil
+}
+
+// persistStateWithColdRetierLocked persists mutations to state.json AND
+// re-tiers cold segments when relCold was acquired (so cold-tier physical
+// deletions and updates actually write a new cold generation and survive reopen).
+// Caller must hold st.Lock().
+func persistStateWithColdRetierLocked(st *store.Store, relCold func()) error {
+	if relCold != nil {
+		relCold()
+		if cerr := st.ColdErr(); cerr != nil {
+			return cerr
+		}
+		if st.ColdLoaded() {
+			// retierLocked was a no-op (e.g. below threshold or ColdOff without drop);
+			// persist the hot state directly.
+			return st.Save()
+		}
+		return nil
+	}
+	return st.Save()
+}
+
 func validateQueueReason(reason string) (string, error) {
 	r := strings.TrimSpace(reason)
 	if r == "" {
@@ -153,9 +209,75 @@ func isAuditProtectedEntry(st *store.Store, e *entry.Entry, pendingTombstones []
 	if e == nil {
 		return false
 	}
-	return history.IsProtectedHistoryEntry(e) ||
+	return entry.IsTrueUserOwned(e) ||
+		history.IsProtectedHistoryEntry(e) ||
 		store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
 		store.IsEntrySuppressedByTombstones(e, e.ID, pendingTombstones)
+}
+
+// snapshotRestoreConflict checks whether restoring snap would resurrect a
+// tombstoned, cross-ID protected, or forgotten-source entry (P0-02).
+// Caller must hold st.Lock().
+func snapshotRestoreConflict(st *store.Store, snap history.EntrySnapshot, pendingTombstones []entry.LineageTombstone) error {
+	if !snap.Existed || snap.Entry == nil {
+		return nil
+	}
+	e := snap.Entry
+	if key := norm.Q(e.Person + e.Text); key != "" {
+		if slices.ContainsFunc(st.S.Tombstones, func(t entry.Tombstone) bool {
+			return t.Facet == e.Facet && t.Key == key
+		}) {
+			return fmt.Errorf("entry %s has an active tombstone (refusing to resurrect)", e.ID)
+		}
+	}
+	if store.IsEntrySuppressedByTombstones(e, e.ID, st.S.WrongLineages) ||
+		store.IsEntrySuppressedByTombstones(e, e.ID, pendingTombstones) {
+		return fmt.Errorf("entry %s matches an active lineage tombstone (refusing to resurrect)", e.ID)
+	}
+	if len(st.S.ForgottenSources) > 0 && len(e.Evidence) > 0 {
+		if kept := store.FilterEvidenceForForgotten(e.Evidence, st.S.ForgottenSources, 0); len(kept) == 0 {
+			return fmt.Errorf("entry %s rests solely on forgotten source(s) (refusing to resurrect)", e.ID)
+		}
+	}
+	// Cross-ID conflict against currently protected hot entries.
+	for _, hot := range st.S.Entries {
+		if hot == nil || hot.ID == e.ID || hot.Facet != e.Facet {
+			continue
+		}
+		if !isAuditProtectedEntry(st, hot, pendingTombstones) {
+			continue
+		}
+		hotEv, evErr := st.S.EntryEvidenceStrict(hot)
+		if evErr != nil {
+			return fmt.Errorf("read evidence for protected entry %s: %w", hot.ID, evErr)
+		}
+		if history.MatchesHistoryConflict(e, hot, e.Evidence, hotEv) {
+			return fmt.Errorf("entry %s conflicts with currently protected entry %s", e.ID, hot.ID)
+		}
+	}
+	// Cross-ID conflict against currently protected cold entries.
+	if st.HasColdTier() && !st.ColdLoaded() {
+		var conflictErr error
+		if serr := st.S.StreamColdEntryBatches(store.DefaultColdStreamBatchSize, true, func(batch []*entry.Entry) error {
+			for _, cold := range batch {
+				if cold == nil || cold.ID == e.ID || cold.Facet != e.Facet {
+					continue
+				}
+				if !isAuditProtectedEntry(st, cold, pendingTombstones) {
+					continue
+				}
+				coldEv := st.S.EntryEvidence(cold)
+				if history.MatchesHistoryConflict(e, cold, e.Evidence, coldEv) {
+					conflictErr = fmt.Errorf("entry %s conflicts with currently protected cold entry %s", e.ID, cold.ID)
+					return conflictErr
+				}
+			}
+			return nil
+		}); serr != nil {
+			return serr
+		}
+	}
+	return nil
 }
 
 func sidecarFileDigest(dir, name string) (existed bool, digest string, err error) {
@@ -215,7 +337,10 @@ type historyUndoReport struct {
 }
 
 func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun bool) (*historyUndoReport, error) {
-	dir := strings.TrimSpace(stateDir)
+	dir, derr := canonicalStateDir(stateDir)
+	if derr != nil {
+		return nil, derr
+	}
 	var (
 		hs *history.Store
 		st *store.Store
@@ -235,6 +360,7 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		hs = history.OpenReadOnly(dir)
 	}
 
+	customJournal := strings.TrimSpace(journalRef) != ""
 	jp := strings.TrimSpace(journalRef)
 	var (
 		j   *history.UndoJournal
@@ -246,7 +372,11 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 			return nil, fmt.Errorf("find pending undo journal: %w", err)
 		}
 	} else {
-		jp, err = history.ResolveUndoJournalPath(hs, jp)
+		if dryRun {
+			jp, err = history.ResolveUndoJournalPathReadOnly(hs, jp)
+		} else {
+			jp, err = history.ResolveUndoJournalPath(hs, jp)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -261,7 +391,12 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	if j.Phase == history.UndoPhaseConsumed || strings.TrimSpace(j.UndoneAt) != "" {
 		return nil, fmt.Errorf("%w: consumed at %s", history.ErrUndoJournalConsumed, j.UndoneAt)
 	}
-	if j.Phase != history.UndoPhaseCommitted {
+	// P1-08: support normal UndoPhaseCommitted AND deterministic crash recovery
+	// for interrupted UndoPhasePrepared (apply crashed before commit) and
+	// UndoPhaseUndoing (undo crashed mid-way).
+	recoveringPrepared := j.Phase == history.UndoPhasePrepared
+	recoveringUndoing := j.Phase == history.UndoPhaseUndoing
+	if j.Phase != history.UndoPhaseCommitted && !recoveringPrepared && !recoveringUndoing {
 		return nil, fmt.Errorf("%w: current phase is %q", history.ErrUndoJournalNotCommitted, j.Phase)
 	}
 
@@ -294,7 +429,7 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		return nil, fmt.Errorf("refusing %s: undo journal store_id does not match target state store", cmdName)
 	}
 
-	// Whole-batch drift and conflict verification across hot + cold BEFORE mutating anything.
+	// Whole-batch drift, recovery, and conflict verification across hot + cold BEFORE mutating anything.
 	st.Lock()
 	var pendingTombstones []entry.LineageTombstone
 	if !dryRun {
@@ -306,57 +441,135 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	for _, pd := range j.PostDigests {
 		digestByID[pd.ID] = pd
 	}
-	if len(digestByID) != len(payload.Snapshots) {
+	if !recoveringPrepared && len(digestByID) != len(payload.Snapshots) {
 		st.Unlock()
 		return nil, fmt.Errorf("refusing %s: missing post-apply digests in undo journal", cmdName)
 	}
+
+	// Track history citations present in current post-apply entries that will be
+	// removed by replay-undo (covers BOTH deleted newly-added entries AND merged entries, P1-03).
+	removedReplayCitations := make(map[string]bool)
+	alreadyMatchesPre := make(map[string]bool, len(payload.Snapshots))
+
 	for _, snap := range payload.Snapshots {
-		pd, ok := digestByID[snap.ID]
-		if !ok {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: missing post-apply digest for %s", cmdName, snap.ID)
-		}
 		cur, curEv, exists, lerr := lookupEntryHotOrCold(st, snap.ID)
 		if lerr != nil {
 			st.Unlock()
 			return nil, fmt.Errorf("refusing %s: read entry %s failed: %w", cmdName, snap.ID, lerr)
 		}
-		if !pd.Existed {
-			if exists {
+		var curCopy *entry.Entry
+		var curDig string
+		if exists && cur != nil {
+			var derr error
+			curCopy, curDig, derr = history.ComputeEntryDigestWithEvidence(cur, curEv)
+			if derr != nil {
 				st.Unlock()
-				return nil, fmt.Errorf("refusing %s: entry %s exists now but was absent post-apply", cmdName, snap.ID)
+				return nil, fmt.Errorf("refusing %s: compute digest for %s failed: %w", cmdName, snap.ID, derr)
 			}
-			continue
 		}
-		if !exists || cur == nil {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: entry %s is missing now (state drifted since apply)", cmdName, snap.ID)
+		var preDig string
+		if snap.Existed && snap.Entry != nil {
+			var derr error
+			preDig, derr = history.ComputeEntryDigest(snap.Entry)
+			if derr != nil {
+				st.Unlock()
+				return nil, fmt.Errorf("refusing %s: compute pre-snapshot digest for %s failed: %w", cmdName, snap.ID, derr)
+			}
 		}
-		curCopy := cur.Clone()
-		curCopy.Evidence = curEv
-		curDig, derr := history.ComputeEntryDigest(curCopy)
-		if derr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: compute digest for %s failed: %w", cmdName, snap.ID, derr)
+		matchesPre := (exists == snap.Existed) && (!snap.Existed || curDig == preDig)
+		alreadyMatchesPre[snap.ID] = matchesPre
+
+		if recoveringPrepared {
+			// Interrupted apply before commit: if entry changed from pre-state,
+			// still ensure we never overwrite protected edits or resurrect tombstones.
+			if !matchesPre && exists && curCopy != nil && isAuditProtectedEntry(st, curCopy, pendingTombstones) {
+				st.Unlock()
+				return nil, fmt.Errorf("refusing %s recovery: entry %s is currently protected", cmdName, snap.ID)
+			}
+			if !matchesPre {
+				if cerr := snapshotRestoreConflict(st, snap, pendingTombstones); cerr != nil {
+					st.Unlock()
+					return nil, fmt.Errorf("refusing %s recovery: %w", cmdName, cerr)
+				}
+			}
+		} else {
+			pd, ok := digestByID[snap.ID]
+			if !ok {
+				st.Unlock()
+				return nil, fmt.Errorf("refusing %s: missing post-apply digest for %s", cmdName, snap.ID)
+			}
+			matchesPost := (exists == pd.Existed) && (!pd.Existed || curDig == pd.Digest)
+			if recoveringUndoing {
+				if !matchesPost && !matchesPre {
+					st.Unlock()
+					return nil, fmt.Errorf("refusing %s recovery: entry %s drifted to unknown state", cmdName, snap.ID)
+				}
+			} else {
+				if !matchesPost {
+					st.Unlock()
+					return nil, fmt.Errorf("refusing %s: entry %s drifted after apply (refusing to overwrite subsequent changes)", cmdName, snap.ID)
+				}
+			}
+			if !matchesPre {
+				if exists && curCopy != nil && snap.Existed && isAuditProtectedEntry(st, curCopy, pendingTombstones) {
+					st.Unlock()
+					return nil, fmt.Errorf("refusing %s: entry %s is currently protected (edited/pinned/retired/tombstoned)", cmdName, snap.ID)
+				}
+				// P0-02: check tombstones, cross-ID protection, and forgotten sources on the snapshot being restored!
+				if cerr := snapshotRestoreConflict(st, snap, pendingTombstones); cerr != nil {
+					st.Unlock()
+					return nil, fmt.Errorf("refusing %s: %w", cmdName, cerr)
+				}
+			}
 		}
-		if curDig != pd.Digest {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: entry %s drifted after apply (refusing to overwrite subsequent changes)", cmdName, snap.ID)
-		}
-		if snap.Existed && isAuditProtectedEntry(st, curCopy, pendingTombstones) {
-			st.Unlock()
-			return nil, fmt.Errorf("refusing %s: entry %s is currently protected (edited/pinned/retired/tombstoned)", cmdName, snap.ID)
+
+		// P1-03: compute removed history citations for replay-undo (both deleted and merged entries).
+		if expectedOp == history.UndoOpReplay && exists && curCopy != nil {
+			keptPre := make(map[string]bool)
+			if snap.Existed && snap.Entry != nil {
+				for _, ev := range st.S.EntryEvidence(snap.Entry) {
+					if ev.Era == entry.EraHistory {
+						keptPre[withdrawCitationKey(snap.ID, ev.Ref, ev.Day)] = true
+					}
+				}
+			}
+			for _, ev := range curEv {
+				if ev.Era == entry.EraHistory {
+					k := withdrawCitationKey(snap.ID, ev.Ref, ev.Day)
+					if !keptPre[k] {
+						removedReplayCitations[k] = true
+					}
+				}
+			}
 		}
 	}
 	st.Unlock()
 
+	// Verify sidecar digests (for committed / undoing; for prepared verify matches pre or post).
+	sidecarSnapByFile := make(map[string]history.SidecarSnapshot, len(payload.SidecarSnapshots))
+	for _, ss := range payload.SidecarSnapshots {
+		sidecarSnapByFile[ss.File] = ss
+	}
 	for _, sd := range j.SidecarDigests {
 		existed, dig, serr := sidecarFileDigest(dir, sd.File)
 		if serr != nil {
 			return nil, fmt.Errorf("refusing %s: check sidecar %s failed: %w", cmdName, sd.File, serr)
 		}
-		if existed != sd.Existed || dig != sd.Digest {
-			return nil, fmt.Errorf("refusing %s: periodic sidecar %s drifted after apply", cmdName, sd.File)
+		matchesPost := existed == sd.Existed && dig == sd.Digest
+		if recoveringUndoing || recoveringPrepared {
+			ss := sidecarSnapByFile[sd.File]
+			preDig := ""
+			if ss.Existed {
+				preDig = history.ComputeBytesDigest(ss.Content)
+			}
+			matchesPre := existed == ss.Existed && dig == preDig
+			if !matchesPost && !matchesPre {
+				return nil, fmt.Errorf("refusing %s recovery: periodic sidecar %s drifted to unknown state", cmdName, sd.File)
+			}
+		} else {
+			if !matchesPost {
+				return nil, fmt.Errorf("refusing %s: periodic sidecar %s drifted after apply", cmdName, sd.File)
+			}
 		}
 	}
 
@@ -364,11 +577,13 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		Command:     cmdName,
 		DryRun:      dryRun,
 		OpID:        j.OpID,
-		JournalID:   filepath.Base(jp),
 		Op:          j.Op,
 		Month:       j.Month,
 		RestoredIDs: []string{},
 		DeletedIDs:  []string{},
+	}
+	if !customJournal {
+		rep.JournalID = filepath.Base(jp)
 	}
 	for _, snap := range payload.Snapshots {
 		if snap.Existed {
@@ -387,8 +602,10 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		return rep, nil
 	}
 
-	if uerr := history.MarkUndoJournalUndoing(hs, jp, j); uerr != nil {
-		return nil, fmt.Errorf("mark undo journal undoing: %w", uerr)
+	if j.Phase != history.UndoPhaseUndoing {
+		if uerr := history.MarkUndoJournalUndoing(hs, jp, j); uerr != nil {
+			return nil, fmt.Errorf("mark undo journal undoing: %w", uerr)
+		}
 	}
 
 	now := time.Now().UTC()
@@ -398,49 +615,90 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	var evs []entry.Event
 
 	st.Lock()
+	var relCold func()
+	if st.HasColdTier() && !st.ColdLoaded() {
+		var cerr error
+		relCold, cerr = st.AcquireCold()
+		if cerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("acquire cold tier for undo: %w", cerr)
+		}
+	}
+
+	needSave := false
 	for _, snap := range payload.Snapshots {
+		if !snap.Existed {
+			deletedSet[snap.ID] = true
+		}
+		if alreadyMatchesPre[snap.ID] {
+			continue
+		}
+		needSave = true
 		touched = append(touched, snap.ID)
 		if snap.Existed {
 			cp := snap.Entry.Clone()
-			if snap.Entry.Evidence != nil {
-				cp.Evidence = slices.Clone(snap.Entry.Evidence)
+			if preEv := st.S.EntryEvidence(snap.Entry); preEv != nil {
+				cp.Evidence = slices.Clone(preEv)
 			}
 			st.PutNewEntry(cp)
-			evs = append(evs, entry.Event{
-				V:      entry.EventVersionV2,
-				At:     atStr,
-				Run:    cmdName,
-				Kind:   entry.EvObserve,
-				Entry:  snap.ID,
-				Detail: cmdName + " restore",
-				Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: cp.Clone()}),
-			})
 		} else {
 			delete(st.S.Entries, snap.ID)
-			deletedSet[snap.ID] = true
-			evs = append(evs, entry.Event{
-				V:      entry.EventVersionV2,
-				At:     atStr,
-				Run:    cmdName,
-				Kind:   entry.EvObserve,
-				Entry:  snap.ID,
-				Detail: cmdName + " delete",
-				Patch:  entry.MarshalPatch(&entry.EventPatch{DeleteEntry: true}),
-			})
 		}
 	}
 	if len(touched) > 0 {
 		st.MarkColdDirty(touched...)
 	}
-	if len(evs) > 0 {
-		if aerr := st.AppendEvents(evs...); aerr != nil {
+	if needSave {
+		if serr := persistStateWithColdRetierLocked(st, relCold); serr != nil {
 			st.Unlock()
-			return nil, fmt.Errorf("append undo events: %w", aerr)
+			return nil, fmt.Errorf("save state after undo: %w", serr)
 		}
-	}
-	if serr := st.Save(); serr != nil {
-		st.Unlock()
-		return nil, fmt.Errorf("save state after undo: %w", serr)
+		// Build events from actual post-save state AFTER Save succeeds (P1-08, P1-24).
+		for _, snap := range payload.Snapshots {
+			if alreadyMatchesPre[snap.ID] {
+				continue
+			}
+			if snap.Existed {
+				persisted, persistedEv, exists, lerr := lookupEntryHotOrCold(st, snap.ID)
+				if lerr != nil || !exists || persisted == nil {
+					st.Unlock()
+					return nil, fmt.Errorf("read restored entry %s after save: %v", snap.ID, lerr)
+				}
+				cp := persisted.Clone()
+				cp.Evidence = slices.Clone(persistedEv)
+				evs = append(evs, entry.Event{
+					V:      entry.EventVersionV2,
+					At:     atStr,
+					Run:    cmdName,
+					Kind:   entry.EvObserve,
+					Entry:  snap.ID,
+					Detail: cmdName + " restore",
+					Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: cp}),
+				})
+			} else {
+				evs = append(evs, entry.Event{
+					V:      entry.EventVersionV2,
+					At:     atStr,
+					Run:    cmdName,
+					Kind:   entry.EvObserve,
+					Entry:  snap.ID,
+					Detail: cmdName + " delete",
+					Patch:  entry.MarshalPatch(&entry.EventPatch{DeleteEntry: true}),
+				})
+			}
+		}
+		if len(evs) > 0 {
+			if aerr := st.AppendEvents(evs...); aerr != nil {
+				st.Unlock()
+				return nil, fmt.Errorf("append undo events: %w", aerr)
+			}
+		}
+	} else if relCold != nil {
+		relCold()
+		if cerr := st.ColdErr(); cerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("release cold tier after undo recovery: %w", cerr)
+		}
 	}
 	st.Unlock()
 
@@ -456,8 +714,14 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 		if rerr := curate.RestorePeriodicSidecars(dir, curateSnaps); rerr != nil {
 			return nil, fmt.Errorf("restore periodic sidecars: %w", rerr)
 		}
-	} else if expectedOp == history.UndoOpReplay && len(deletedSet) > 0 {
-		if _, serr := curate.ScrubPeriodicSidecarsTargeted(dir, nil, deletedSet); serr != nil {
+	} else if expectedOp == history.UndoOpReplay && (len(deletedSet) > 0 || len(removedReplayCitations) > 0) {
+		dropCit := func(c curate.PeriodicCitation) bool {
+			if deletedSet[c.EntryID] {
+				return true
+			}
+			return c.Era == entry.EraHistory && removedReplayCitations[withdrawCitationKey(c.EntryID, c.Ref, c.Day)]
+		}
+		if _, serr := curate.ScrubPeriodicSidecarsTargeted(dir, dropCit, deletedSet); serr != nil {
 			return nil, fmt.Errorf("clean periodic sidecars for undone replay entries: %w", serr)
 		}
 	}
@@ -465,7 +729,7 @@ func runHistoryUndo(cmdName, expectedOp, stateDir, journalRef string, dryRun boo
 	if cerr := history.ConsumeUndoJournal(hs, jp, j, now); cerr != nil {
 		return nil, fmt.Errorf("consume undo journal: %w", cerr)
 	}
-	rep.Note = "restored pre-change snapshots, removed sealed payload, and marked undo journal consumed; run with the extension stopped"
+	rep.Note = "restored pre-change snapshots, marked undo journal consumed, and removed sealed payload; run with the extension stopped"
 	return rep, nil
 }
 
@@ -480,6 +744,9 @@ func historyReplayUndoCmd(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
+	if err := rejectExplicitEmptyFlags(fs, "journal"); err != nil {
+		return err
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {
@@ -621,6 +888,9 @@ func historyQueueCleanCmd(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
+	if err := rejectExplicitEmptyFlags(fs, "reason", "era", "before"); err != nil {
+		return err
+	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
 		return err
 	}
@@ -660,7 +930,7 @@ type historyWatermarkResetReport struct {
 	ResetCount     int      `json:"reset_count"`
 	ResetChats     []string `json:"reset_chats,omitempty"`
 	ResetTruncated bool     `json:"reset_truncated,omitempty"`
-	MissingChats   []string `json:"missing_chats,omitempty"`
+	MissingCount   int      `json:"missing_count,omitempty"`
 	Note           string   `json:"note,omitempty"`
 }
 
@@ -745,7 +1015,7 @@ func runHistoryWatermarkReset(stateDir string, opts historyWatermarkResetOptions
 		rep.ResetChats = resetIDs
 	}
 	if len(missingIDs) > 0 {
-		rep.MissingChats = missingIDs
+		rep.MissingCount = len(missingIDs)
 	}
 
 	if !opts.Apply {
@@ -879,7 +1149,10 @@ func withdrawCitationKey(entryID, ref, day string) string {
 }
 
 func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditReport, error) {
-	dir := strings.TrimSpace(stateDir)
+	dir, derr := canonicalStateDir(stateDir)
+	if derr != nil {
+		return nil, derr
+	}
 	before := strings.TrimSpace(opts.Before)
 	if before != "" {
 		if _, err := time.Parse("2006-01-02", before); err != nil {
@@ -890,6 +1163,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	hasFilter := len(chatFilter) > 0 || before != ""
 
 	isWrite := opts.Withdraw && opts.Apply
+	customJournal := strings.TrimSpace(opts.Journal) != ""
 	var (
 		st                  *store.Store
 		hs                  *history.Store
@@ -918,7 +1192,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		if err != nil {
 			return nil, fmt.Errorf("open history sidecar: %w", err)
 		}
-		if strings.TrimSpace(opts.Journal) != "" {
+		if customJournal {
 			resolvedJournalPath, err = history.ResolveUndoJournalPath(hs, opts.Journal)
 			if err != nil {
 				return nil, err
@@ -958,6 +1232,7 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	}
 	var actions []withdrawAction
 	targetedCitations := make(map[string]bool)
+	remainingHistCitations := make(map[string]bool)
 	droppedIDs := make(map[string]bool)
 
 	st.Lock()
@@ -989,7 +1264,9 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 
 		hasDaily := entryHasDailyOwnership(e, evs)
 		isProtected := isAuditProtectedEntry(st, e, pendingTombstones)
-		isPure := nonHistCount == 0 && !hasDaily && !isProtected
+		// P0-04: physical deletion requires affirmative proof that the entry is
+		// not user-owned, not protected, and has no daily ownership.
+		isPure := nonHistCount == 0 && !hasDaily && !isProtected && !entry.IsTrueUserOwned(e)
 
 		// Filter history evidence rows FIRST (P1-20), then compute risk strictly
 		// on the post-filter matched rows.
@@ -1076,6 +1353,10 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 
 		updated := e.Clone()
 		updated.Evidence = slices.Clone(evs)
+		claimsWereReadable := false
+		if updated.Claims != nil {
+			claimsWereReadable, _ = updated.Claims.ReadableFor(evs)
+		}
 		if updated.Claims == nil {
 			// P1-13: abort on freeze error rather than trimming without frozen claims.
 			lc, lerr := entry.LegacyClaimsWithEvidence(updated, evs, entry.ClaimBirthChannel(updated))
@@ -1083,6 +1364,9 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 				return fmt.Errorf("freeze legacy claims for %s before withdrawal: %w", id, lerr)
 			}
 			updated.Claims = lc
+			if lc != nil {
+				claimsWereReadable, _ = lc.ReadableFor(evs)
+			}
 		}
 
 		keptEv := make([]entry.Evidence, 0, len(evs)-len(matchedIdx))
@@ -1095,26 +1379,40 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			}
 			if ev.Era == entry.EraHistory {
 				remainingHistCount++
+				// P1-03: record retained history citations so shared (entry, ref, day)
+				// periodic references backed by remaining evidence are NOT scrubbed.
+				remainingHistCitations[withdrawCitationKey(id, ev.Ref, ev.Day)] = true
 			}
 			keptEv = append(keptEv, ev)
 		}
 		updated.Evidence = keptEv
 		if updated.Claims != nil && updated.Claims.V >= 1 && updated.Claims.V <= entry.ClaimsVersion {
 			if remainingHistCount == 0 {
-				_, _ = updated.Claims.ForgetEra(entry.EraHistory)
+				if _, ferr := updated.Claims.ForgetEra(entry.EraHistory); ferr != nil {
+					return fmt.Errorf("forget history era claims for %s: %w", id, ferr)
+				}
 			} else {
-				// P1-13: partial withdrawal prunes only the withdrawn (ref, day) coordinates.
+				// P0-13: partial withdrawal prunes ONLY EraHistory coordinates on
+				// withdrawn (ref, day) pairs that have no remaining history evidence,
+				// preserving same-day daily claims and unmatched history coordinates!
 				pruned := make(map[string]bool)
 				for _, ev := range matchedHistEvs {
 					k := ev.Ref + "\x00" + ev.Day
 					if ev.Ref == "" || ev.Day == "" || pruned[k] {
 						continue
 					}
+					if remainingHistCitations[withdrawCitationKey(id, ev.Ref, ev.Day)] {
+						continue
+					}
 					pruned[k] = true
-					_, _ = updated.Claims.ForgetDay(ev.Ref, ev.Day)
+					if _, ferr := updated.Claims.ForgetEraDay(entry.EraHistory, ev.Ref, ev.Day); ferr != nil {
+						return fmt.Errorf("forget history day claims for %s (%s %s): %w", id, ev.Ref, ev.Day, ferr)
+					}
 				}
 			}
-			updated.Claims.SetSeen(updated.Evidence)
+			if claimsWereReadable && !updated.Claims.Rejected() {
+				updated.Claims.SetSeen(updated.Evidence)
+			}
 		}
 		actions = append(actions, withdrawAction{
 			id:         id,
@@ -1198,36 +1496,30 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 
 	now := time.Now().UTC()
 	if resolvedJournalPath == "" {
-		resolvedJournalPath = history.DefaultUndoJournalPath(hs, "audit-withdraw", "era-history", now)
+		resolvedJournalPath = history.DefaultUndoJournalName("audit-withdraw", "era-history", now)
 	}
 	appliedIDs := make([]string, 0, len(actions))
 	snaps := make([]history.EntrySnapshot, 0, len(actions))
-	postDigests := make([]history.EntryDigest, 0, len(actions))
 	for _, a := range actions {
 		appliedIDs = append(appliedIDs, a.id)
 		snaps = append(snaps, a.origSnap)
-		if a.pureDrop {
-			postDigests = append(postDigests, history.EntryDigest{ID: a.id, Existed: false})
-			continue
-		}
-		dig, derr := history.ComputeEntryDigest(a.updatedEnt)
-		if derr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("digest entry %s: %w", a.id, derr)
-		}
-		postDigests = append(postDigests, history.EntryDigest{ID: a.id, Existed: true, Digest: dig})
 	}
 
+	// P0-23 & P1-03: Phase 1 — PURE IN-MEMORY periodic sidecar plan (ZERO disk writes!).
 	dropCit := func(c curate.PeriodicCitation) bool {
 		if droppedIDs[c.EntryID] {
 			return true
 		}
-		return c.Era == entry.EraHistory && targetedCitations[withdrawCitationKey(c.EntryID, c.Ref, c.Day)]
+		if c.Era != entry.EraHistory {
+			return false
+		}
+		k := withdrawCitationKey(c.EntryID, c.Ref, c.Day)
+		return targetedCitations[k] && !remainingHistCitations[k]
 	}
-	sidecarSnaps, scErr := curate.ScrubPeriodicSidecarsTargeted(dir, dropCit, droppedIDs)
+	sidecarSnaps, scErr := curate.PlanPeriodicSidecarsTargeted(dir, dropCit, droppedIDs)
 	if scErr != nil {
 		st.Unlock()
-		return nil, fmt.Errorf("scrub periodic sidecars: %w", scErr)
+		return nil, fmt.Errorf("plan periodic sidecar scrub: %w", scErr)
 	}
 	var sealedSidecars []history.SidecarSnapshot
 	var sidecarDigests []history.SidecarDigest
@@ -1248,13 +1540,15 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 		})
 	}
 
+	// P0-23: Persist the sealed pre-write undo journal BEFORE mutating ANY state or sidecar file!
 	opID := history.NewUndoOpID("withdraw", now)
 	journal := &history.UndoJournal{
-		OpID:       opID,
-		Op:         history.UndoOpWithdraw,
-		StoreID:    history.ComputeStoreID(st.S.Installed, dir),
-		CreatedAt:  now.Format(time.RFC3339Nano),
-		AppliedIDs: appliedIDs,
+		OpID:           opID,
+		Op:             history.UndoOpWithdraw,
+		StoreID:        history.ComputeStoreID(st.S.Installed, dir),
+		CreatedAt:      now.Format(time.RFC3339Nano),
+		AppliedIDs:     appliedIDs,
+		SidecarDigests: sidecarDigests,
 	}
 	payload := &history.UndoPayload{
 		OpID:             opID,
@@ -1263,17 +1557,47 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	}
 	journalPath, jerr := history.CreatePreparedUndoJournal(hs, resolvedJournalPath, journal, payload)
 	if jerr != nil {
-		_ = curate.RestorePeriodicSidecars(dir, sidecarSnaps)
 		st.Unlock()
 		return nil, fmt.Errorf("create prepared undo journal: %w", jerr)
 	}
 
-	atStr := now.Format(time.RFC3339)
-	var evs []entry.Event
+	// P1-11: acquire cold tier before mutating/deleting so cold-segment deletions actually persist.
+	var relCold func()
+	if st.HasColdTier() && !st.ColdLoaded() {
+		var cerr error
+		relCold, cerr = st.AcquireCold()
+		if cerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("acquire cold tier for audit withdraw: %w", cerr)
+		}
+	}
+
 	for _, a := range actions {
 		if a.pureDrop {
 			delete(st.S.Entries, a.id)
-			// P1-14: emit replay-recognized deletion event.
+			continue
+		}
+		st.PutNewEntry(a.updatedEnt)
+	}
+	st.MarkColdDirty(appliedIDs...)
+	// P1-08, P1-11, P1-24: save/retier FIRST before computing post-save digests and appending events.
+	if serr := persistStateWithColdRetierLocked(st, relCold); serr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("save state after audit withdraw: %w", serr)
+	}
+
+	// P0-23: Phase 2 — apply planned periodic sidecars after journal & state are durable.
+	if aerr := curate.ApplyPeriodicSidecarPlan(dir, sidecarSnaps); aerr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("apply periodic sidecar scrub: %w", aerr)
+	}
+
+	atStr := now.Format(time.RFC3339)
+	postDigests := make([]history.EntryDigest, 0, len(actions))
+	var evs []entry.Event
+	for _, a := range actions {
+		if a.pureDrop {
+			postDigests = append(postDigests, history.EntryDigest{ID: a.id, Existed: false})
 			evs = append(evs, entry.Event{
 				V:      entry.EventVersionV2,
 				At:     atStr,
@@ -1285,10 +1609,19 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			})
 			continue
 		}
-		st.PutNewEntry(a.updatedEnt)
-		// P1-13 & P1-14: emit full final entry state (including exact Claims)
-		// so event replay matches state.json byte-for-byte even for partial
-		// withdrawals or entries lacking a prior baseline event.
+		persisted, persistedEv, exists, lerr := lookupEntryHotOrCold(st, a.id)
+		if lerr != nil || !exists || persisted == nil {
+			st.Unlock()
+			return nil, fmt.Errorf("read persisted entry %s after withdraw: %v", a.id, lerr)
+		}
+		cp := persisted.Clone()
+		cp.Evidence = slices.Clone(persistedEv)
+		dig, derr := history.ComputeEntryDigest(cp)
+		if derr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("digest persisted entry %s: %w", a.id, derr)
+		}
+		postDigests = append(postDigests, history.EntryDigest{ID: a.id, Existed: true, Digest: dig})
 		evs = append(evs, entry.Event{
 			V:      entry.EventVersionV2,
 			At:     atStr,
@@ -1296,21 +1629,14 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 			Kind:   entry.EvObserve,
 			Entry:  a.id,
 			Detail: "history audit withdraw",
-			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: a.updatedEnt.Clone()}),
+			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: cp}),
 		})
 	}
-	st.MarkColdDirty(appliedIDs...)
 	if len(evs) > 0 {
 		if aerr := st.AppendEvents(evs...); aerr != nil {
-			_ = curate.RestorePeriodicSidecars(dir, sidecarSnaps)
 			st.Unlock()
 			return nil, fmt.Errorf("append audit withdraw events: %w", aerr)
 		}
-	}
-	if serr := st.Save(); serr != nil {
-		_ = curate.RestorePeriodicSidecars(dir, sidecarSnaps)
-		st.Unlock()
-		return nil, fmt.Errorf("save state after audit withdraw: %w", serr)
 	}
 	st.Unlock()
 
@@ -1319,7 +1645,9 @@ func runHistoryAudit(stateDir string, opts historyAuditOptions) (*historyAuditRe
 	}
 
 	rep.OpID = opID
-	rep.JournalID = filepath.Base(journalPath)
+	if !customJournal {
+		rep.JournalID = filepath.Base(journalPath)
+	}
 	rep.Note = "withdrew matched era=history entries/evidence with sealed pre-write undo journal; run with the extension stopped"
 	return rep, nil
 }
@@ -1341,6 +1669,9 @@ func historyAuditCmd(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
+	if err := rejectExplicitEmptyFlags(fs, "journal", "before"); err != nil {
+		return err
 	}
 	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
 		return err
@@ -1386,6 +1717,9 @@ func historyAuditUndoCmd(args []string) error {
 	}
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
+	}
+	if err := rejectExplicitEmptyFlags(fs, "journal"); err != nil {
+		return err
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {

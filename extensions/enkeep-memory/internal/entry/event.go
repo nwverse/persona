@@ -98,6 +98,7 @@ func (p *EventPatch) IsEmpty() bool {
 		return true
 	}
 	return p.Entry == nil &&
+		!p.DeleteEntry &&
 		len(p.EvAdd) == 0 && len(p.EvSet) == 0 && !p.EvClear &&
 		len(p.ObsScenesAdd) == 0 && len(p.ObsWeeksAdd) == 0 &&
 		p.Count == nil && p.ValidFrom == nil && p.ValidTo == nil &&

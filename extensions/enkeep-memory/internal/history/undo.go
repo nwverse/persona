@@ -3,6 +3,7 @@ package history
 import (
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -58,7 +59,12 @@ var (
 	ErrUndoJournalNotCommitted = errors.New("history: undo journal is not in committed phase")
 )
 
-var undoTagSanitizeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+var (
+	undoTagSanitizeRe  = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	undoJournalNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.json$`)
+	undoSealedNameRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,120}\.sealed$`)
+	undoSHA256HexRe    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 // EntryDigest records the exact post-apply state fingerprint of one entry ID
 // so undo can verify zero subsequent drift or conflicting edits before mutating.
@@ -94,9 +100,12 @@ type SidecarSnapshot struct {
 }
 
 // UndoPayload is the AES-256-GCM sealed rollback payload stored separately from
-// content-free UndoJournal metadata. It is deleted immediately when undo finishes.
+// content-free UndoJournal metadata. It is deleted immediately after metadata
+// transitions to consumed.
 type UndoPayload struct {
 	OpID             string            `json:"op_id"`
+	Op               string            `json:"op"`
+	StoreID          string            `json:"store_id"`
 	Snapshots        []EntrySnapshot   `json:"snapshots"`
 	SidecarSnapshots []SidecarSnapshot `json:"sidecar_snapshots,omitempty"`
 }
@@ -118,6 +127,7 @@ type UndoJournal struct {
 	PostDigests    []EntryDigest   `json:"post_digests,omitempty"`
 	SidecarDigests []SidecarDigest `json:"sidecar_digests,omitempty"`
 	SealedFile     string          `json:"sealed_file,omitempty"`
+	MetadataMAC    string          `json:"metadata_mac,omitempty"`
 }
 
 // UndoDir returns <history>/undo.
@@ -125,13 +135,23 @@ func (s *Store) UndoDir() string {
 	return s.Path(UndoDirName)
 }
 
+func (s *Store) stateDir() string {
+	return filepath.Dir(s.root)
+}
+
 // ComputeEntryDigest returns the deterministic SHA-256 hex digest of an entry's
 // canonical JSON representation (caller must ensure Evidence is hydrated).
+// Empty non-nil and nil Evidence slices are normalized identically so JSON
+// round-trips never cause spurious drift.
 func ComputeEntryDigest(e *entry.Entry) (string, error) {
 	if e == nil {
 		return "", nil
 	}
-	b, err := json.Marshal(e)
+	cp := e.Clone()
+	if len(cp.Evidence) == 0 {
+		cp.Evidence = nil
+	}
+	b, err := json.Marshal(cp)
 	if err != nil {
 		return "", err
 	}
@@ -147,16 +167,43 @@ func ComputeEntryDigest(e *entry.Entry) (string, error) {
 	return hex.EncodeToString(sum[:]), nil
 }
 
+// ComputeEntryDigestWithEvidence clones e with the hydrated ev slice attached
+// and computes its deterministic SHA-256 digest without mutating e.
+func ComputeEntryDigestWithEvidence(e *entry.Entry, ev []entry.Evidence) (*entry.Entry, string, error) {
+	if e == nil {
+		return nil, "", nil
+	}
+	cp := e.Clone()
+	if len(ev) > 0 {
+		cp.Evidence = append([]entry.Evidence(nil), ev...)
+	} else {
+		cp.Evidence = nil
+	}
+	dig, err := ComputeEntryDigest(cp)
+	if err != nil {
+		return nil, "", err
+	}
+	return cp, dig, nil
+}
+
 // ComputeBytesDigest returns the SHA-256 hex digest of raw bytes.
 func ComputeBytesDigest(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
 
-// ComputeStoreID binds an undo journal to its target state directory and
-// installation timestamp so a journal cannot be replayed against another store.
+// ComputeStoreID binds an undo journal to its canonical absolute target state
+// directory and installation timestamp so a journal cannot be replayed against
+// another store or break under relative -state paths.
 func ComputeStoreID(installed, stateDir string) string {
-	clean := filepath.Clean(strings.TrimSpace(stateDir))
+	trimmed := strings.TrimSpace(stateDir)
+	clean := filepath.Clean(trimmed)
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = abs
+		if realPath, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+			clean = realPath
+		}
+	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(installed) + "\x00" + clean))
 	return hex.EncodeToString(sum[:])
 }
@@ -172,37 +219,90 @@ func NewUndoOpID(prefix string, now time.Time) string {
 	return fmt.Sprintf("%s-%s-%s", cleanPrefix, now.UTC().Format("20060102T150405Z"), hex.EncodeToString(rnd[:]))
 }
 
-// DefaultUndoJournalPath returns a deterministic, collision-resistant path under
-// <state>/history/undo/ for a new pre-write undo journal metadata file.
-func DefaultUndoJournalPath(hs *Store, prefix, tag string, now time.Time) string {
+// DefaultUndoJournalName returns a deterministic, collision-resistant basename
+// (no directory separators, no "..") for a new pre-write undo journal file.
+func DefaultUndoJournalName(prefix, tag string, now time.Time) string {
 	var rnd [3]byte
 	_, _ = rand.Read(rnd[:])
 	ts := now.UTC().Format("20060102T150405.000000000Z")
 	cleanPrefix := strings.Trim(undoTagSanitizeRe.ReplaceAllString(strings.TrimSpace(prefix), "-"), "-")
+	cleanPrefix = strings.ReplaceAll(cleanPrefix, "..", "-")
 	if cleanPrefix == "" {
 		cleanPrefix = "op"
 	}
 	cleanTag := strings.Trim(undoTagSanitizeRe.ReplaceAllString(strings.TrimSpace(tag), "-"), "-")
+	cleanTag = strings.ReplaceAll(cleanTag, "..", "-")
 	name := cleanPrefix + "-" + ts
 	if cleanTag != "" {
 		name += "-" + cleanTag
 	}
 	name += "-" + hex.EncodeToString(rnd[:])
-	return filepath.Join(hs.UndoDir(), name+".json")
+	return name + ".json"
 }
 
-// ResolveUndoJournalPath restricts journal paths strictly to regular files
-// inside <state>/history/undo/, rejecting traversal, escaping symlinks, and
-// non-.json names so callers can never overwrite state.json or other files.
-func ResolveUndoJournalPath(hs *Store, rawPath string) (string, error) {
+// DefaultUndoJournalPath returns an absolute path under <state>/history/undo/
+// for a new pre-write undo journal metadata file.
+func DefaultUndoJournalPath(hs *Store, prefix, tag string, now time.Time) string {
+	undoDir := hs.UndoDir()
+	if abs, err := filepath.Abs(undoDir); err == nil {
+		undoDir = abs
+	}
+	return filepath.Join(undoDir, DefaultUndoJournalName(prefix, tag, now))
+}
+
+func validateJournalBasename(name string) error {
+	if !undoJournalNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("%w: invalid journal filename", ErrUndoJournalPathUnsafe)
+	}
+	return nil
+}
+
+func validateSealedBasename(name string) error {
+	if !undoSealedNameRe.MatchString(name) || strings.Contains(name, "..") {
+		return fmt.Errorf("%w: invalid sealed payload filename", ErrUndoJournalPathUnsafe)
+	}
+	return nil
+}
+
+// resolveConfinedUndoDir verifies that <state>/history/undo stays strictly
+// inside the canonical stateDir root without escaping through symlinks.
+// When create is false, it NEVER calls os.MkdirAll and returns os.ErrNotExist
+// if the undo directory does not exist.
+func resolveConfinedUndoDir(hs *Store, create bool) (string, error) {
 	if hs == nil {
 		return "", ErrStoreMissing
 	}
-	undoDir := hs.UndoDir()
-	if err := os.MkdirAll(undoDir, 0o700); err != nil {
+	absState, err := filepath.Abs(hs.stateDir())
+	if err != nil {
 		return "", err
 	}
-	absUndo, err := filepath.Abs(undoDir)
+	absHist := filepath.Join(absState, DirName)
+	absUndo := filepath.Join(absHist, UndoDirName)
+
+	// Reject symlinks on history or undo directory components before creating/reading.
+	for _, p := range []string{absHist, absUndo} {
+		if fi, lerr := os.Lstat(p); lerr == nil {
+			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+				return "", fmt.Errorf("%w: undo directory component is not a real directory", ErrUndoJournalPathUnsafe)
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return "", lerr
+		}
+	}
+	if create {
+		if err := os.MkdirAll(absUndo, 0o700); err != nil {
+			return "", err
+		}
+	} else {
+		fi, serr := os.Lstat(absUndo)
+		if serr != nil {
+			return "", serr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return "", fmt.Errorf("%w: undo directory is not a real directory", ErrUndoJournalPathUnsafe)
+		}
+	}
+	realState, err := filepath.EvalSymlinks(absState)
 	if err != nil {
 		return "", err
 	}
@@ -210,46 +310,121 @@ func ResolveUndoJournalPath(hs *Store, rawPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	wantRel := filepath.Join(DirName, UndoDirName)
+	rel, err := filepath.Rel(realState, realUndo)
+	if err != nil || rel != wantRel {
+		return "", fmt.Errorf("%w: undo directory escapes state root", ErrUndoJournalPathUnsafe)
+	}
+	return realUndo, nil
+}
 
+func checkRegularNoSymlink(path string, mustExist bool) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if !mustExist && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return fmt.Errorf("%w: target must be a regular file", ErrUndoJournalPathUnsafe)
+	}
+	return nil
+}
+
+func resolveUndoJournalPathInternal(hs *Store, rawPath string, createDir bool) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" {
 		return "", ErrUndoJournalPathUnsafe
 	}
-	var candidate string
-	if filepath.IsAbs(p) {
-		candidate = filepath.Clean(p)
-	} else {
-		candidate = filepath.Clean(filepath.Join(absUndo, p))
-	}
-	rel, err := filepath.Rel(absUndo, candidate)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.Contains(rel, string(filepath.Separator)) {
-		return "", fmt.Errorf("%w: %q", ErrUndoJournalPathUnsafe, filepath.Base(p))
-	}
-	if !strings.HasSuffix(rel, ".json") {
-		return "", fmt.Errorf("%w: journal name must end with .json", ErrUndoJournalPathUnsafe)
-	}
-	// Reject symlinks at the target path itself.
-	if fi, lerr := os.Lstat(candidate); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return "", fmt.Errorf("%w: symlinks are not allowed", ErrUndoJournalPathUnsafe)
-	}
-	// Double-check resolved parent matches realUndo.
-	realParent, err := filepath.EvalSymlinks(filepath.Dir(candidate))
+	realUndo, err := resolveConfinedUndoDir(hs, createDir)
 	if err != nil {
 		return "", err
 	}
-	if realParent != realUndo {
-		return "", fmt.Errorf("%w: parent escapes undo directory", ErrUndoJournalPathUnsafe)
+	var base string
+	if filepath.IsAbs(p) {
+		clean := filepath.Clean(p)
+		parent := filepath.Dir(clean)
+		realParent, perr := filepath.EvalSymlinks(parent)
+		if perr != nil || realParent != realUndo {
+			return "", fmt.Errorf("%w: path escapes undo directory", ErrUndoJournalPathUnsafe)
+		}
+		base = filepath.Base(clean)
+	} else {
+		if strings.Contains(p, string(filepath.Separator)) || strings.Contains(p, "/") {
+			return "", fmt.Errorf("%w: journal name must be a plain filename inside history/undo/", ErrUndoJournalPathUnsafe)
+		}
+		base = p
+	}
+	if err := validateJournalBasename(base); err != nil {
+		return "", err
+	}
+	candidate := filepath.Join(realUndo, base)
+	if err := checkRegularNoSymlink(candidate, false); err != nil {
+		return "", err
 	}
 	return candidate, nil
+}
+
+// ResolveUndoJournalPath restricts journal paths strictly to regular files
+// inside <state>/history/undo/ (creating the confined undo dir if needed for
+// write operations), rejecting traversal, "..", escaping symlinks, and non-.json names.
+func ResolveUndoJournalPath(hs *Store, rawPath string) (string, error) {
+	return resolveUndoJournalPathInternal(hs, rawPath, true)
+}
+
+// ResolveUndoJournalPathReadOnly resolves a journal path strictly inside
+// <state>/history/undo/ WITHOUT creating directories on disk.
+func ResolveUndoJournalPathReadOnly(hs *Store, rawPath string) (string, error) {
+	return resolveUndoJournalPathInternal(hs, rawPath, false)
+}
+
+func journalAAD(j *UndoJournal) []byte {
+	// Bind integrity-critical metadata fields as AES-GCM AAD so tampering with
+	// journal identity/scope invalidates sealed payload decryption.
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("v=%d\x00op_id=%s\x00op=%s\x00store=%s\x00month=%s\x00ids=",
+		j.Version, j.OpID, j.Op, j.StoreID, j.Month))
+	ids := append([]string(nil), j.AppliedIDs...)
+	sort.Strings(ids)
+	b.WriteString(strings.Join(ids, ","))
+	return []byte(b.String())
+}
+
+func computeJournalMAC(key []byte, j *UndoJournal) (string, error) {
+	if j == nil {
+		return "", errors.New("history: nil journal")
+	}
+	cp := *j
+	cp.MetadataMAC = ""
+	b, err := json.Marshal(&cp)
+	if err != nil {
+		return "", err
+	}
+	var canonical any
+	if err := json.Unmarshal(b, &canonical); err != nil {
+		return "", err
+	}
+	cb, err := json.Marshal(canonical)
+	if err != nil {
+		return "", err
+	}
+	mac := hmac.New(sha256.New, key)
+	mac.Write(cb)
+	return hex.EncodeToString(mac.Sum(nil)), nil
 }
 
 // loadOrCreateUndoKey returns the 32-byte AES-256 key stored at
 // <state>/history/undo/.journal-key (0600), creating it exclusively on first use.
 func loadOrCreateUndoKey(hs *Store) ([]byte, error) {
-	if err := os.MkdirAll(hs.UndoDir(), 0o700); err != nil {
+	realUndo, err := resolveConfinedUndoDir(hs, true)
+	if err != nil {
 		return nil, err
 	}
-	keyPath := filepath.Join(hs.UndoDir(), undoKeyFileName)
+	keyPath := filepath.Join(realUndo, undoKeyFileName)
+	if err := checkRegularNoSymlink(keyPath, false); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(keyPath)
 	if err == nil {
 		if len(b) != 32 {
@@ -266,7 +441,9 @@ func loadOrCreateUndoKey(hs *Store) ([]byte, error) {
 	}
 	f, oerr := os.OpenFile(keyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if errors.Is(oerr, os.ErrExist) {
-		// Another process won the race; read its key.
+		if err := checkRegularNoSymlink(keyPath, true); err != nil {
+			return nil, err
+		}
 		b2, rerr := os.ReadFile(keyPath)
 		if rerr != nil {
 			return nil, rerr
@@ -291,13 +468,16 @@ func loadOrCreateUndoKey(hs *Store) ([]byte, error) {
 	if cerr != nil {
 		return nil, cerr
 	}
-	_ = syncDir(hs.UndoDir())
+	_ = syncDir(realUndo)
 	return key, nil
 }
 
-func sealPayload(hs *Store, sealedName string, payload *UndoPayload) error {
+func sealPayload(hs *Store, realUndo, sealedName string, j *UndoJournal, payload *UndoPayload) error {
 	if payload == nil {
 		return errors.New("history: nil undo payload")
+	}
+	if err := validateSealedBasename(sealedName); err != nil {
+		return err
 	}
 	key, err := loadOrCreateUndoKey(hs)
 	if err != nil {
@@ -319,8 +499,11 @@ func sealPayload(hs *Store, sealedName string, payload *UndoPayload) error {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return err
 	}
-	sealed := gcm.Seal(nonce, nonce, plain, []byte(payload.OpID))
-	target := filepath.Join(hs.UndoDir(), sealedName)
+	sealed := gcm.Seal(nonce, nonce, plain, journalAAD(j))
+	target := filepath.Join(realUndo, sealedName)
+	if err := checkRegularNoSymlink(target, false); err != nil {
+		return err
+	}
 	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
@@ -340,7 +523,7 @@ func sealPayload(hs *Store, sealedName string, payload *UndoPayload) error {
 		_ = os.Remove(target)
 		return cerr
 	}
-	return syncDir(hs.UndoDir())
+	return syncDir(realUndo)
 }
 
 // ReadUndoPayload decrypts and validates the sealed rollback payload referenced by j.
@@ -351,20 +534,32 @@ func ReadUndoPayload(hs *Store, j *UndoJournal) (*UndoPayload, error) {
 	if j == nil || strings.TrimSpace(j.SealedFile) == "" {
 		return nil, fmt.Errorf("%w: missing sealed payload reference", ErrUndoJournalCorrupt)
 	}
-	if strings.Contains(j.SealedFile, string(filepath.Separator)) || strings.Contains(j.SealedFile, "..") {
-		return nil, fmt.Errorf("%w: invalid sealed payload filename", ErrUndoJournalPathUnsafe)
+	if err := validateSealedBasename(j.SealedFile); err != nil {
+		return nil, err
 	}
-	target := filepath.Join(hs.UndoDir(), j.SealedFile)
-	if fi, lerr := os.Lstat(target); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%w: sealed payload symlink not allowed", ErrUndoJournalPathUnsafe)
+	realUndo, err := resolveConfinedUndoDir(hs, false)
+	if err != nil {
+		return nil, err
+	}
+	target := filepath.Join(realUndo, j.SealedFile)
+	if err := checkRegularNoSymlink(target, true); err != nil {
+		return nil, err
 	}
 	sealed, err := os.ReadFile(target)
 	if err != nil {
 		return nil, fmt.Errorf("read sealed undo payload: %w", err)
 	}
-	key, err := os.ReadFile(filepath.Join(hs.UndoDir(), undoKeyFileName))
+	keyPath := filepath.Join(realUndo, undoKeyFileName)
+	if err := checkRegularNoSymlink(keyPath, true); err != nil {
+		return nil, err
+	}
+	key, err := os.ReadFile(keyPath)
 	if err != nil || len(key) != 32 {
 		return nil, fmt.Errorf("%w: unable to read journal key", ErrUndoJournalCorrupt)
+	}
+	wantMAC, merr := computeJournalMAC(key, j)
+	if merr != nil || !undoSHA256HexRe.MatchString(j.MetadataMAC) || !hmac.Equal([]byte(j.MetadataMAC), []byte(wantMAC)) {
+		return nil, fmt.Errorf("%w: metadata integrity MAC mismatch", ErrUndoJournalCorrupt)
 	}
 	block, err := aes.NewCipher(key)
 	if err != nil {
@@ -378,7 +573,7 @@ func ReadUndoPayload(hs *Store, j *UndoJournal) (*UndoPayload, error) {
 	if len(sealed) < ns {
 		return nil, fmt.Errorf("%w: sealed payload truncated", ErrUndoJournalCorrupt)
 	}
-	plain, err := gcm.Open(nil, sealed[:ns], sealed[ns:], []byte(j.OpID))
+	plain, err := gcm.Open(nil, sealed[:ns], sealed[ns:], journalAAD(j))
 	if err != nil {
 		return nil, fmt.Errorf("%w: decrypt sealed payload: %v", ErrUndoJournalCorrupt, err)
 	}
@@ -393,7 +588,7 @@ func ReadUndoPayload(hs *Store, j *UndoJournal) (*UndoPayload, error) {
 }
 
 // ValidateUndoJournal checks schema version, phase, timestamps, duplicate IDs,
-// and AppliedIDs <-> PostDigests 1:1 consistency.
+// digest formats, and AppliedIDs <-> PostDigests 1:1 consistency.
 func ValidateUndoJournal(j *UndoJournal) error {
 	if j == nil {
 		return fmt.Errorf("%w: nil journal", ErrUndoJournalCorrupt)
@@ -407,6 +602,9 @@ func ValidateUndoJournal(j *UndoJournal) error {
 	if j.Op != UndoOpReplay && j.Op != UndoOpWithdraw {
 		return fmt.Errorf("%w: unknown op %q", ErrUndoJournalCorrupt, j.Op)
 	}
+	if strings.TrimSpace(j.StoreID) == "" || !undoSHA256HexRe.MatchString(j.StoreID) {
+		return fmt.Errorf("%w: invalid store_id", ErrUndoJournalCorrupt)
+	}
 	switch j.Phase {
 	case UndoPhasePrepared, UndoPhaseCommitted, UndoPhaseUndoing, UndoPhaseConsumed:
 	default:
@@ -419,6 +617,20 @@ func ValidateUndoJournal(j *UndoJournal) error {
 		if len(j.AppliedIDs) == 0 {
 			return fmt.Errorf("%w: empty applied_ids", ErrUndoJournalCorrupt)
 		}
+		if j.CommittedAt != "" {
+			if _, err := time.Parse(time.RFC3339Nano, j.CommittedAt); err != nil {
+				return fmt.Errorf("%w: invalid committed_at timestamp", ErrUndoJournalCorrupt)
+			}
+		}
+	}
+	if j.Phase == UndoPhaseConsumed {
+		if _, err := time.Parse(time.RFC3339Nano, j.UndoneAt); err != nil {
+			return fmt.Errorf("%w: invalid undone_at timestamp", ErrUndoJournalCorrupt)
+		}
+	} else {
+		if err := validateSealedBasename(j.SealedFile); err != nil {
+			return fmt.Errorf("%w: missing or invalid sealed_file", ErrUndoJournalCorrupt)
+		}
 	}
 	appliedSet := make(map[string]bool, len(j.AppliedIDs))
 	for _, id := range j.AppliedIDs {
@@ -430,6 +642,11 @@ func ValidateUndoJournal(j *UndoJournal) error {
 		}
 		appliedSet[id] = true
 	}
+	if j.Phase == UndoPhaseCommitted || j.Phase == UndoPhaseUndoing {
+		if len(j.PostDigests) != len(appliedSet) {
+			return fmt.Errorf("%w: post_digests count %d != applied_ids count %d", ErrUndoJournalCorrupt, len(j.PostDigests), len(appliedSet))
+		}
+	}
 	if len(j.PostDigests) > 0 {
 		if len(j.PostDigests) != len(appliedSet) {
 			return fmt.Errorf("%w: post_digests count %d != applied_ids count %d", ErrUndoJournalCorrupt, len(j.PostDigests), len(appliedSet))
@@ -439,20 +656,40 @@ func ValidateUndoJournal(j *UndoJournal) error {
 			if !appliedSet[pd.ID] || seen[pd.ID] {
 				return fmt.Errorf("%w: post_digests mismatch for id %q", ErrUndoJournalCorrupt, pd.ID)
 			}
+			if pd.Existed && !undoSHA256HexRe.MatchString(pd.Digest) {
+				return fmt.Errorf("%w: invalid post digest for id %q", ErrUndoJournalCorrupt, pd.ID)
+			}
 			seen[pd.ID] = true
 		}
+	}
+	seenSidecars := make(map[string]bool, len(j.SidecarDigests))
+	for _, sd := range j.SidecarDigests {
+		if strings.TrimSpace(sd.File) == "" || seenSidecars[sd.File] {
+			return fmt.Errorf("%w: invalid or duplicate sidecar_digest file %q", ErrUndoJournalCorrupt, sd.File)
+		}
+		if sd.Existed && !undoSHA256HexRe.MatchString(sd.Digest) {
+			return fmt.Errorf("%w: invalid sidecar digest for %q", ErrUndoJournalCorrupt, sd.File)
+		}
+		seenSidecars[sd.File] = true
 	}
 	return nil
 }
 
 // ValidateUndoPayload checks 1:1 consistency between journal AppliedIDs and
-// decrypted snapshots, inner/outer ID equality, and non-nil Entry when Existed=true.
+// decrypted snapshots, inner/outer ID equality, non-nil Entry when Existed=true,
+// and 1:1 correspondence between SidecarDigests and SidecarSnapshots when committed.
 func ValidateUndoPayload(j *UndoJournal, p *UndoPayload) error {
 	if p == nil {
 		return fmt.Errorf("%w: nil payload", ErrUndoJournalCorrupt)
 	}
 	if p.OpID != j.OpID {
 		return fmt.Errorf("%w: payload op_id mismatch", ErrUndoJournalCorrupt)
+	}
+	if p.Op != j.Op {
+		return fmt.Errorf("%w: payload op mismatch", ErrUndoJournalCorrupt)
+	}
+	if p.StoreID != j.StoreID {
+		return fmt.Errorf("%w: payload store_id mismatch", ErrUndoJournalCorrupt)
 	}
 	appliedSet := make(map[string]bool, len(j.AppliedIDs))
 	for _, id := range j.AppliedIDs {
@@ -476,6 +713,23 @@ func ValidateUndoPayload(j *UndoJournal, p *UndoPayload) error {
 			}
 		}
 	}
+	sidecarSnapFiles := make(map[string]bool, len(p.SidecarSnapshots))
+	for _, ss := range p.SidecarSnapshots {
+		if strings.TrimSpace(ss.File) == "" || sidecarSnapFiles[ss.File] {
+			return fmt.Errorf("%w: invalid or duplicate sidecar snapshot %q", ErrUndoJournalCorrupt, ss.File)
+		}
+		sidecarSnapFiles[ss.File] = true
+	}
+	if j.Phase == UndoPhaseCommitted || j.Phase == UndoPhaseUndoing {
+		if len(j.SidecarDigests) != len(sidecarSnapFiles) {
+			return fmt.Errorf("%w: sidecar_digests count %d != sidecar_snapshots count %d", ErrUndoJournalCorrupt, len(j.SidecarDigests), len(sidecarSnapFiles))
+		}
+		for _, sd := range j.SidecarDigests {
+			if !sidecarSnapFiles[sd.File] {
+				return fmt.Errorf("%w: sidecar_digest %q missing from sealed snapshots", ErrUndoJournalCorrupt, sd.File)
+			}
+		}
+	}
 	return nil
 }
 
@@ -493,12 +747,15 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 	if err != nil {
 		return "", err
 	}
+	realUndo := filepath.Dir(path)
 	j.Version = UndoJournalVersion
 	j.Phase = UndoPhasePrepared
 	if j.OpID == "" {
 		j.OpID = NewUndoOpID(j.Op, time.Now().UTC())
 	}
 	payload.OpID = j.OpID
+	payload.Op = j.Op
+	payload.StoreID = j.StoreID
 	sealedName := strings.TrimSuffix(filepath.Base(path), ".json") + ".sealed"
 	j.SealedFile = sealedName
 	if err := ValidateUndoJournal(j); err != nil {
@@ -507,18 +764,29 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 	if err := ValidateUndoPayload(j, payload); err != nil {
 		return "", err
 	}
-	if err := sealPayload(hs, sealedName, payload); err != nil {
+	if err := sealPayload(hs, realUndo, sealedName, j, payload); err != nil {
 		return "", err
 	}
+	key, kerr := loadOrCreateUndoKey(hs)
+	if kerr != nil {
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
+		return "", kerr
+	}
+	macHex, merr := computeJournalMAC(key, j)
+	if merr != nil {
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
+		return "", merr
+	}
+	j.MetadataMAC = macHex
 	b, err := json.MarshalIndent(j, "", "  ")
 	if err != nil {
-		_ = os.Remove(filepath.Join(hs.UndoDir(), sealedName))
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
 		return "", err
 	}
 	b = append(b, '\n')
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		_ = os.Remove(filepath.Join(hs.UndoDir(), sealedName))
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
 		return "", err
 	}
 	_, werr := f.Write(b)
@@ -526,7 +794,7 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 	cerr := f.Close()
 	if werr != nil || serr != nil || cerr != nil {
 		_ = os.Remove(path)
-		_ = os.Remove(filepath.Join(hs.UndoDir(), sealedName))
+		_ = os.Remove(filepath.Join(realUndo, sealedName))
 		if werr != nil {
 			return "", werr
 		}
@@ -535,7 +803,7 @@ func CreatePreparedUndoJournal(hs *Store, rawPath string, j *UndoJournal, payloa
 		}
 		return "", cerr
 	}
-	if err := syncDir(hs.UndoDir()); err != nil {
+	if err := syncDir(realUndo); err != nil {
 		return "", err
 	}
 	return path, nil
@@ -551,6 +819,15 @@ func UpdateUndoJournal(hs *Store, path string, j *UndoJournal) error {
 	if err := ValidateUndoJournal(j); err != nil {
 		return err
 	}
+	key, err := loadOrCreateUndoKey(hs)
+	if err != nil {
+		return err
+	}
+	macHex, err := computeJournalMAC(key, j)
+	if err != nil {
+		return err
+	}
+	j.MetadataMAC = macHex
 	return writeJSONAtomic(resolved, j)
 }
 
@@ -564,29 +841,46 @@ func CommitUndoJournal(hs *Store, path string, j *UndoJournal, at time.Time, pos
 	return UpdateUndoJournal(hs, path, j)
 }
 
-// MarkUndoJournalUndoing transitions a committed journal to undoing before
-// mutating state.json or periodic sidecars.
+// MarkUndoJournalUndoing transitions a committed/prepared journal to undoing
+// before mutating state.json or periodic sidecars.
 func MarkUndoJournalUndoing(hs *Store, path string, j *UndoJournal) error {
 	j.Phase = UndoPhaseUndoing
 	return UpdateUndoJournal(hs, path, j)
 }
 
-// ConsumeUndoJournal deletes the sealed rollback payload file and marks the
-// journal metadata consumed, leaving zero rollback text/quotes on disk.
+// ConsumeUndoJournal atomically marks the journal metadata consumed FIRST
+// (preventing double-undo on crash), then deletes the sealed rollback payload
+// file so zero rollback text/quotes remain on disk.
 func ConsumeUndoJournal(hs *Store, path string, j *UndoJournal, at time.Time) error {
-	if j.SealedFile != "" && !strings.Contains(j.SealedFile, string(filepath.Separator)) && !strings.Contains(j.SealedFile, "..") {
-		if err := os.Remove(filepath.Join(hs.UndoDir(), j.SealedFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-	}
+	oldSealed := j.SealedFile
 	j.SealedFile = ""
 	j.Phase = UndoPhaseConsumed
 	j.UndoneAt = at.UTC().Format(time.RFC3339Nano)
-	return UpdateUndoJournal(hs, path, j)
+	if err := UpdateUndoJournal(hs, path, j); err != nil {
+		return err
+	}
+	if oldSealed != "" && validateSealedBasename(oldSealed) == nil {
+		realUndo, err := resolveConfinedUndoDir(hs, false)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(realUndo, oldSealed)
+		if err := checkRegularNoSymlink(target, false); err != nil {
+			return err
+		}
+		if err := os.Remove(target); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		_ = syncDir(realUndo)
+	}
+	return nil
 }
 
 // ReadUndoJournal loads and validates an undo journal metadata file.
 func ReadUndoJournal(path string) (*UndoJournal, error) {
+	if err := checkRegularNoSymlink(path, true); err != nil {
+		return nil, err
+	}
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -602,14 +896,20 @@ func ReadUndoJournal(path string) (*UndoJournal, error) {
 }
 
 // LatestPendingUndoJournal returns the most recent non-consumed undo journal
-// matching op under <state>/history/undo/. It compares parsed time.Time values
-// and fails immediately on any corrupt journal file instead of silently falling
-// back to an older journal.
+// matching op under <state>/history/undo/. It validates directory confinement
+// and regular files, compares parsed time.Time values, and fails immediately on
+// any corrupt journal file instead of silently falling back to an older journal.
 func LatestPendingUndoJournal(hs *Store, op string) (string, *UndoJournal, error) {
 	if hs == nil {
 		return "", nil, ErrStoreMissing
 	}
-	dir := hs.UndoDir()
+	dir, err := resolveConfinedUndoDir(hs, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil, ErrUndoJournalNotFound
+	}
+	if err != nil {
+		return "", nil, err
+	}
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil, ErrUndoJournalNotFound
@@ -627,6 +927,9 @@ func LatestPendingUndoJournal(hs *Store, op string) (string, *UndoJournal, error
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".json") {
 			continue
+		}
+		if err := validateJournalBasename(de.Name()); err != nil {
+			return "", nil, fmt.Errorf("unsafe undo journal %s: %w", de.Name(), err)
 		}
 		p := filepath.Join(dir, de.Name())
 		j, rerr := ReadUndoJournal(p)

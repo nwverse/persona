@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -438,31 +439,32 @@ type historyReplayOptions struct {
 	ConfigPath  string
 	Apply       bool
 	UndoJournal string
+	KB          history.KBReader
 }
 
 // historyReplayReport is the history-replay JSON document. It never includes
 // absolute filesystem paths, rule bodies, chat text, quotes, or raw answers.
 type historyReplayReport struct {
-	Command                   string                     `json:"command"`
-	DryRun                    bool                       `json:"dry_run"`
-	Apply                     bool                       `json:"apply"`
-	Month                     string                     `json:"month"`
-	AsOf                      string                     `json:"as_of,omitempty"`
-	Report                    *history.ReplayMonthReport `json:"report"`
-	Added                     int                        `json:"added"`
-	Merged                    int                        `json:"merged"`
-	Skipped                   int                        `json:"skipped"`
-	SkippedUnchanged          int                        `json:"skipped_unchanged"`
-	SkippedProtected          int                        `json:"skipped_protected"`
-	SkippedPrivacy            int                        `json:"skipped_privacy"`
-	SkippedNoEvidence         int                        `json:"skipped_no_evidence"`
-	SkippedUnverifiedIdentity int                        `json:"skipped_unverified_identity"`
-	SkippedUnverifiedCitation int                        `json:"skipped_unverified_citation"`
-	EntryIDsAdded             []string                   `json:"entry_ids_added"`
-	EntryIDsMerged            []string                   `json:"entry_ids_merged"`
-	OpID                      string                     `json:"op_id,omitempty"`
-	JournalID                 string                     `json:"journal_id,omitempty"`
-	Note                      string                     `json:"note,omitempty"`
+	Command                        string                     `json:"command"`
+	DryRun                         bool                       `json:"dry_run"`
+	Apply                          bool                       `json:"apply"`
+	Month                          string                     `json:"month"`
+	AsOf                           string                     `json:"as_of,omitempty"`
+	Report                         *history.ReplayMonthReport `json:"report"`
+	Added                          int                        `json:"added"`
+	Merged                         int                        `json:"merged"`
+	Skipped                        int                        `json:"skipped"`
+	SkippedUnchanged               int                        `json:"skipped_unchanged"`
+	SkippedProtected               int                        `json:"skipped_protected"`
+	SkippedPrivacy                 int                        `json:"skipped_privacy"`
+	SkippedNoEvidence              int                        `json:"skipped_no_evidence"`
+	SkippedUnverifiedIdentityUnits int                        `json:"skipped_unverified_identity_units"`
+	SkippedUnverifiedCitation      int                        `json:"skipped_unverified_citation"`
+	EntryIDsAdded                  []string                   `json:"entry_ids_added"`
+	EntryIDsMerged                 []string                   `json:"entry_ids_merged"`
+	OpID                           string                     `json:"op_id,omitempty"`
+	JournalID                      string                     `json:"journal_id,omitempty"`
+	Note                           string                     `json:"note,omitempty"`
 }
 
 // historyReplayCmd: enkeep-memory history-replay -state <data dir> -month YYYY-MM [-config <config.json>] [-dry-run] [-apply] [-as-of YYYY-MM-DD] [-undo-journal <name>]
@@ -472,7 +474,7 @@ type historyReplayReport struct {
 // (read-only); with -apply it enforces live-delta and ClaimsReread guards, honors
 // current privacy/block/forget policies, writes a sealed pre-write undo journal
 // under <state>/history/undo/, persists changes through the shared history commit
-// planner, appends audit events, and saves state.json.
+// planner, saves state.json, appends audit events, and commits the journal.
 func historyReplayCmd(args []string) error {
 	fs := flag.NewFlagSet("history-replay", flag.ContinueOnError)
 	stateDir := fs.String("state", "", "extension data directory containing the history/ sidecar")
@@ -488,14 +490,11 @@ func historyReplayCmd(args []string) error {
 	if fs.NArg() != 0 {
 		return fmt.Errorf("unexpected positional argument(s): %v", fs.Args())
 	}
-	dryRunExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "dry-run" {
-			dryRunExplicit = true
-		}
-	})
-	if dryRunExplicit && *dryRun && *apply {
-		return fmt.Errorf("conflicting flags: -dry-run=true and -apply=true cannot both be set")
+	if err := rejectExplicitEmptyFlags(fs, "config", "as-of", "undo-journal"); err != nil {
+		return err
+	}
+	if err := checkDryRunApplyConflict(fs, *dryRun, *apply); err != nil {
+		return err
 	}
 	dir := strings.TrimSpace(*stateDir)
 	if dir == "" {
@@ -531,16 +530,59 @@ func runHistoryReplay(stateDir, month, asOf string, dryRun bool) (*historyReplay
 	})
 }
 
-func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg curate.Config, forgotten map[string]uint64) (*history.UnitProjection, int) {
+func blockChatsMatchesUnit(blockChats []string, chatID string, raw *history.RawEntry) (blocked bool, unverifiable bool) {
+	if len(blockChats) == 0 {
+		return false, false
+	}
+	if triage.BlockedChat(blockChats, chatID, "") {
+		return true, false
+	}
+	if raw != nil && len(raw.InputMeta) > 0 {
+		for _, tok := range raw.InputMeta {
+			if triage.BlockedChat(blockChats, chatID, tok) {
+				return true, false
+			}
+		}
+		return false, false
+	}
+	// Legacy archive without extraction-time chat display name metadata:
+	// fail closed whenever block_chats is configured because a display-name
+	// rule cannot be proven safe without the chat's display name.
+	return false, true
+}
+
+func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg curate.Config, hasEffectivePolicy bool, forgotten map[string]uint64) (*history.UnitProjection, int) {
 	if p == nil {
 		return nil, 0
 	}
-	if len(cfg.BlockChats) > 0 && triage.BlockedChat(cfg.BlockChats, p.Item.Chat, "") {
+	pf := history.InputPrivacy{
+		Keywords:     cfg.PrivateKeywords,
+		BlockSenders: cfg.BlockSenders,
+	}
+	activeGuard := history.PrivacyGuardID(cfg.PrivateKeywords, cfg.BlockSenders)
+	// P0-05: if the archive was produced under an active privacy guard but the
+	// caller supplied neither -config nor an on-disk config.json, fail closed.
+	if p.DoneRecord != nil && p.DoneRecord.PrivacyGuard != "" && !hasEffectivePolicy {
+		return nil, len(p.Entries)
+	}
+	// P0-05: check block_chats against both chat ID and extraction-time InputMeta
+	// (including resolved display names), failing closed when display name is missing.
+	if blocked, unverifiable := blockChatsMatchesUnit(cfg.BlockChats, p.Item.Chat, p.ArchivedRaw); blocked || unverifiable {
 		return nil, len(p.Entries)
 	}
 	if len(cfg.PrivateKeywords) > 0 && triage.PrivateLine(p.Item.Chat, cfg.PrivateKeywords) {
 		return nil, len(p.Entries)
 	}
+	// P0-05: reuse runtime extraction-time metadata privacy check and policy-drift fail-closed check.
+	if p.ArchivedRaw != nil && history.ArchivedMetadataMatchesPrivacy(*p.ArchivedRaw, pf) {
+		return nil, len(p.Entries)
+	}
+	if activeGuard != "" && p.DoneRecord != nil && p.DoneRecord.PrivacyGuard != activeGuard {
+		if p.DoneRecord.InputHasContext && (p.ArchivedRaw == nil || len(p.ArchivedRaw.InputMeta) == 0) {
+			return nil, len(p.Entries)
+		}
+	}
+
 	skipped := 0
 	keptEntries := make([]*entry.Entry, 0, len(p.Entries))
 	for _, e := range p.Entries {
@@ -591,9 +633,27 @@ func filterReplayProjectionForPrivacyAndForget(p *history.UnitProjection, cfg cu
 	return &cpProj, skipped
 }
 
+func resolveReplayPrivacyConfig(dir, explicitConfigPath string) (curate.Config, bool, error) {
+	cfgPath := strings.TrimSpace(explicitConfigPath)
+	if cfgPath != "" {
+		cfg, _, err := loadHistoryCLIFullConfig(cfgPath)
+		return cfg, err == nil, err
+	}
+	defaultCfg := filepath.Join(dir, "config.json")
+	if fi, err := os.Stat(defaultCfg); err == nil && !fi.IsDir() {
+		cfg, _, err := loadHistoryCLIFullConfig(defaultCfg)
+		return cfg, err == nil, err
+	}
+	cfg, _, err := loadHistoryCLIFullConfig("")
+	return cfg, false, err
+}
+
 func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptions) (*historyReplayReport, error) {
-	dir := strings.TrimSpace(stateDir)
-	fullCfg, _, err := loadHistoryCLIFullConfig(opts.ConfigPath)
+	dir, derr := canonicalStateDir(stateDir)
+	if derr != nil {
+		return nil, derr
+	}
+	fullCfg, hasEffectivePolicy, err := resolveReplayPrivacyConfig(dir, opts.ConfigPath)
 	if err != nil {
 		return nil, err
 	}
@@ -630,35 +690,47 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 			return nil, fmt.Errorf("open state read-only: %w", err)
 		}
 	}
-	// Validate any caller-supplied journal path upfront before reading/planning.
+	// Validate any caller-supplied journal filename upfront before reading/planning.
+	customJournal := strings.TrimSpace(opts.UndoJournal) != ""
 	var resolvedJournalPath string
-	if opts.Apply && strings.TrimSpace(opts.UndoJournal) != "" {
+	if opts.Apply && customJournal {
 		resolvedJournalPath, err = history.ResolveUndoJournalPath(hs, opts.UndoJournal)
 		if err != nil {
 			return nil, err
 		}
 	}
+	// Fail closed on corrupt extract-done.jsonl before reading archive projections.
+	if doneErr := hs.ExtractDoneLog().Stream(func(line []byte) error {
+		var rec history.ExtractDoneRecord
+		if err := json.Unmarshal(line, &rec); err != nil {
+			return errors.New("history: corrupt record in extract-done.jsonl")
+		}
+		return nil
+	}); doneErr != nil {
+		return nil, fmt.Errorf("read extract-done log: %w", doneErr)
+	}
+
+	// Preserve full zero-model settlement counts in rep.Report while enforcing
+	// identical verified-identity & verified-citation admission in BOTH dry-run
+	// and -apply below (P1-18, P1-19, P1-26).
 	rep, err := history.ReplayArchiveMonth(context.Background(), hs, month, history.ReplayOptions{
-		AsOf:                     opts.AsOf,
-		Population:               historySlotPopulation{st: st},
-		RequireVerifiedIdentity:  true,
-		RequireVerifiedCitations: opts.Apply,
+		AsOf:       opts.AsOf,
+		Population: historySlotPopulation{st: st},
+		KB:         opts.KB,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("replay month %s: %w", month, err)
 	}
 
 	out := &historyReplayReport{
-		Command:                   "history-replay",
-		DryRun:                    !opts.Apply,
-		Apply:                     opts.Apply,
-		Month:                     month,
-		AsOf:                      opts.AsOf,
-		Report:                    rep,
-		SkippedUnverifiedIdentity: rep.SkippedUnverifiedIdentity,
-		SkippedUnverifiedCitation: rep.SkippedUnverifiedCitation,
-		EntryIDsAdded:             []string{},
-		EntryIDsMerged:            []string{},
+		Command:        "history-replay",
+		DryRun:         !opts.Apply,
+		Apply:          opts.Apply,
+		Month:          month,
+		AsOf:           opts.AsOf,
+		Report:         rep,
+		EntryIDsAdded:  []string{},
+		EntryIDsMerged: []string{},
 	}
 
 	st.Lock()
@@ -674,34 +746,11 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	origMerged := make(map[string]bool)
 	finalWrites := make(map[string]*entry.Entry)
 	preSnapshots := make(map[string]history.EntrySnapshot)
-	lookupHotOrCold := func(id string) (*entry.Entry, []entry.Evidence, bool, error) {
-		if ex := st.S.Entries[id]; ex != nil {
-			fullEx, herr := st.HydrateEntryFullStrictLocked(id)
-			if herr != nil {
-				return nil, nil, false, herr
-			}
-			ev, evErr := st.S.EntryEvidenceStrict(fullEx)
-			if evErr != nil {
-				return nil, nil, false, evErr
-			}
-			return fullEx, ev, true, nil
-		}
-		if st.HasColdTier() && !st.ColdLoaded() {
-			coldEx, ok, cerr := st.LookupColdOnly(id)
-			if cerr != nil {
-				return nil, nil, false, cerr
-			}
-			if ok && coldEx != nil {
-				return coldEx, st.S.EntryEvidence(coldEx), true, nil
-			}
-		}
-		return nil, nil, false, nil
-	}
 	captureSnapshot := func(id string) error {
 		if _, ok := preSnapshots[id]; ok {
 			return nil
 		}
-		ex, ev, exists, err := lookupHotOrCold(id)
+		ex, ev, exists, err := lookupEntryHotOrCold(st, id)
 		if err != nil {
 			return fmt.Errorf("read entry %s for undo snapshot: %w", id, err)
 		}
@@ -716,7 +765,25 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 
 	for _, p := range rep.ProjectionsOut {
-		filteredProj, privSkipped := filterReplayProjectionForPrivacyAndForget(p, fullCfg, st.S.ForgottenSources)
+		if p == nil {
+			continue
+		}
+		// P1-18 & P1-26: identical verified-identity gate for dry-run and apply.
+		if !p.IdentityVerified {
+			out.SkippedUnverifiedIdentityUnits++
+			continue
+		}
+		// P1-19, P1-26, P2-22: identical verified-citation & no-evidence gate for dry-run and apply.
+		verifiedEntries, noEvCount, unverifiedCitCount := history.FilterVerifiedReplayEntries(p)
+		out.SkippedNoEvidence += noEvCount
+		out.SkippedUnverifiedCitation += unverifiedCitCount
+		if len(verifiedEntries) == 0 {
+			continue
+		}
+		pVerified := *p
+		pVerified.Entries = verifiedEntries
+
+		filteredProj, privSkipped := filterReplayProjectionForPrivacyAndForget(&pVerified, fullCfg, hasEffectivePolicy, st.S.ForgottenSources)
 		out.SkippedPrivacy += privSkipped
 		if filteredProj == nil {
 			continue
@@ -742,7 +809,7 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 					e.Evidence[i].Era = entry.EraHistory
 				}
 			}
-			_, _, existedInStore, lerr := lookupHotOrCold(e.ID)
+			_, _, existedInStore, lerr := lookupEntryHotOrCold(st, e.ID)
 			if lerr != nil {
 				st.Unlock()
 				return nil, fmt.Errorf("lookup entry %s: %w", e.ID, lerr)
@@ -773,8 +840,9 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	sort.Strings(out.EntryIDsMerged)
 	out.Added = len(out.EntryIDsAdded)
 	out.Merged = len(out.EntryIDsMerged)
+	// Entry-level skipped sum (archive-unit skips tracked separately in SkippedUnverifiedIdentityUnits).
 	out.Skipped = out.SkippedProtected + out.SkippedUnchanged + out.SkippedPrivacy +
-		out.SkippedNoEvidence + out.SkippedUnverifiedIdentity + out.SkippedUnverifiedCitation
+		out.SkippedNoEvidence + out.SkippedUnverifiedCitation
 
 	if !opts.Apply {
 		st.Unlock()
@@ -796,22 +864,11 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 
 	now := time.Now().UTC()
 	if resolvedJournalPath == "" {
-		resolvedJournalPath = history.DefaultUndoJournalPath(hs, "replay", month, now)
+		resolvedJournalPath = history.DefaultUndoJournalName("replay", month, now)
 	}
 	snaps := make([]history.EntrySnapshot, 0, len(appliedIDs))
-	postDigests := make([]history.EntryDigest, 0, len(appliedIDs))
 	for _, id := range appliedIDs {
 		snaps = append(snaps, preSnapshots[id])
-		dig, derr := history.ComputeEntryDigest(finalWrites[id])
-		if derr != nil {
-			st.Unlock()
-			return nil, fmt.Errorf("digest entry %s: %w", id, derr)
-		}
-		postDigests = append(postDigests, history.EntryDigest{
-			ID:      id,
-			Existed: true,
-			Digest:  dig,
-		})
 	}
 	opID := history.NewUndoOpID("replay", now)
 	journal := &history.UndoJournal{
@@ -832,11 +889,48 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 		return nil, fmt.Errorf("create prepared undo journal: %w", jerr)
 	}
 
+	var relCold func()
+	if st.HasColdTier() && !st.ColdLoaded() {
+		var cerr error
+		relCold, cerr = st.AcquireCold()
+		if cerr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("acquire cold tier for history replay: %w", cerr)
+		}
+	}
+
+	for _, id := range appliedIDs {
+		st.PutNewEntry(finalWrites[id])
+	}
+	st.MarkColdDirty(appliedIDs...)
+	// P1-08, P1-11, P1-24: save/retier FIRST (externalizing quotes if enabled)
+	// before computing post-save digests and appending events.
+	if serr := persistStateWithColdRetierLocked(st, relCold); serr != nil {
+		st.Unlock()
+		return nil, fmt.Errorf("save state after history replay: %w", serr)
+	}
+
 	atStr := now.Format(time.RFC3339)
+	postDigests := make([]history.EntryDigest, 0, len(appliedIDs))
 	evs := make([]entry.Event, 0, len(appliedIDs))
 	for _, id := range appliedIDs {
-		e := finalWrites[id]
-		st.PutNewEntry(e)
+		persisted, persistedEv, exists, lerr := lookupEntryHotOrCold(st, id)
+		if lerr != nil || !exists || persisted == nil {
+			st.Unlock()
+			return nil, fmt.Errorf("read persisted entry %s after save: %v", id, lerr)
+		}
+		cp := persisted.Clone()
+		cp.Evidence = slices.Clone(persistedEv)
+		dig, derr := history.ComputeEntryDigest(cp)
+		if derr != nil {
+			st.Unlock()
+			return nil, fmt.Errorf("digest persisted entry %s: %w", id, derr)
+		}
+		postDigests = append(postDigests, history.EntryDigest{
+			ID:      id,
+			Existed: true,
+			Digest:  dig,
+		})
 		kind := entry.EvObserve
 		detail := "history replay merge"
 		if origAdded[id] {
@@ -850,17 +944,12 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 			Kind:   kind,
 			Entry:  id,
 			Detail: detail,
-			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: e.Clone()}),
+			Patch:  entry.MarshalPatch(&entry.EventPatch{Entry: cp}),
 		})
 	}
-	st.MarkColdDirty(appliedIDs...)
 	if aerr := st.AppendEvents(evs...); aerr != nil {
 		st.Unlock()
 		return nil, fmt.Errorf("append history replay events: %w", aerr)
-	}
-	if serr := st.Save(); serr != nil {
-		st.Unlock()
-		return nil, fmt.Errorf("save state after history replay: %w", serr)
 	}
 	st.Unlock()
 
@@ -869,7 +958,9 @@ func runHistoryReplayWithOptions(stateDir, month string, opts historyReplayOptio
 	}
 
 	out.OpID = opID
-	out.JournalID = filepath.Base(journalPath)
+	if !customJournal {
+		out.JournalID = filepath.Base(journalPath)
+	}
 	out.Note = "applied zero-model replay with sealed pre-write undo journal; run with the extension stopped"
 	return out, nil
 }

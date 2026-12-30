@@ -22,6 +22,7 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	}
 
 	const secretBody = "SYNTH_SEALED_SECRET_BODY_43170"
+	storeID := ComputeStoreID("2026-12-01T00:00:00Z", dir)
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Minute)
 	p1 := DefaultUndoJournalPath(hs, "replay", "2025-06", t1)
@@ -29,7 +30,7 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	pOther := DefaultUndoJournalPath(hs, "audit-withdraw", "era-history", t2)
 
 	j1 := &UndoJournal{
-		OpID: "op-1", Op: UndoOpReplay, StoreID: "store-a", Month: "2025-06",
+		OpID: "op-1", Op: UndoOpReplay, StoreID: storeID, Month: "2025-06",
 		CreatedAt: t1.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-1"},
 	}
 	pl1 := &UndoPayload{
@@ -44,7 +45,7 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	}
 
 	j2 := &UndoJournal{
-		OpID: "op-2", Op: UndoOpReplay, StoreID: "store-a", Month: "2025-07",
+		OpID: "op-2", Op: UndoOpReplay, StoreID: storeID, Month: "2025-07",
 		CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-2"},
 	}
 	pl2 := &UndoPayload{
@@ -75,7 +76,7 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	}
 
 	jOther := &UndoJournal{
-		OpID: "op-other", Op: UndoOpWithdraw, StoreID: "store-a",
+		OpID: "op-other", Op: UndoOpWithdraw, StoreID: storeID,
 		CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-3"},
 	}
 	plOther := &UndoPayload{
@@ -87,7 +88,7 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	// P1-21: Existed=true with nil Entry must be rejected.
 	pBad := DefaultUndoJournalPath(hs, "replay", "bad-nil", t2)
 	if _, err := CreatePreparedUndoJournal(hs, pBad, &UndoJournal{
-		OpID: "op-bad", Op: UndoOpReplay, StoreID: "store-a", CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-nil"},
+		OpID: "op-bad", Op: UndoOpReplay, StoreID: storeID, CreatedAt: t2.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-nil"},
 	}, &UndoPayload{
 		Snapshots: []EntrySnapshot{{ID: "h3-nil", Existed: true, Entry: nil}},
 	}); !errors.Is(err, ErrUndoJournalCorrupt) {
@@ -95,7 +96,8 @@ func TestUndoJournalLifecycleSealedAndStateMachine(t *testing.T) {
 	}
 
 	// Commit j2 and verify phase progression.
-	if err := CommitUndoJournal(hs, p2, j2, t2.Add(time.Second), []EntryDigest{{ID: "h3-2", Existed: true, Digest: "abc"}}, nil); err != nil {
+	dig2 := ComputeBytesDigest([]byte("post-entry-2"))
+	if err := CommitUndoJournal(hs, p2, j2, t2.Add(time.Second), []EntryDigest{{ID: "h3-2", Existed: true, Digest: dig2}}, nil); err != nil {
 		t.Fatalf("CommitUndoJournal: %v", err)
 	}
 	gotPath, gotJ, err := LatestPendingUndoJournal(hs, UndoOpReplay)
@@ -145,18 +147,30 @@ func TestUndoJournalPathSafetyAndCorruptionFailClosed(t *testing.T) {
 		filepath.Join(dir, "state.json"),
 		"nested/journal.json",
 		"journal.txt",
+		"foo..bar.json",
 	} {
 		if _, err := ResolveUndoJournalPath(hs, bad); !errors.Is(err, ErrUndoJournalPathUnsafe) {
 			t.Fatalf("ResolveUndoJournalPath(%q) = %v, want ErrUndoJournalPathUnsafe", bad, err)
 		}
 	}
 
+	// Read-only resolution must NOT create history/undo/ when missing (P1-15).
+	emptyDir := t.TempDir()
+	hsRO := OpenReadOnly(emptyDir)
+	if _, err := ResolveUndoJournalPathReadOnly(hsRO, "nonexistent.json"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected os.ErrNotExist on missing undo dir, got %v", err)
+	}
+	if _, err := os.Stat(hsRO.UndoDir()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ResolveUndoJournalPathReadOnly created undo directory: %v", err)
+	}
+
 	// A corrupt journal in undo/ must cause LatestPendingUndoJournal to fail closed
 	// rather than silently falling back to an older journal.
+	storeID := ComputeStoreID("2026-12-01T00:00:00Z", dir)
 	t1 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 	p1 := DefaultUndoJournalPath(hs, "replay", "2025-06", t1)
 	if _, err := CreatePreparedUndoJournal(hs, p1, &UndoJournal{
-		OpID: "op-good", Op: UndoOpReplay, StoreID: "s1", CreatedAt: t1.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-1"},
+		OpID: "op-good", Op: UndoOpReplay, StoreID: storeID, CreatedAt: t1.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-1"},
 	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-1", Existed: false}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -176,18 +190,51 @@ func TestUndoJournalPathSafetyAndCorruptionFailClosed(t *testing.T) {
 	pEarly := DefaultUndoJournalPath(hs, "replay", "a", tEarly)
 	pLater := DefaultUndoJournalPath(hs, "replay", "b", tLater)
 	if _, err := CreatePreparedUndoJournal(hs, pEarly, &UndoJournal{
-		OpID: "op-real-latest", Op: UndoOpReplay, StoreID: "s1", CreatedAt: tEarly.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-e"},
+		OpID: "op-real-latest", Op: UndoOpReplay, StoreID: storeID, CreatedAt: tEarly.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-e"},
 	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-e", Existed: false}}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := CreatePreparedUndoJournal(hs, pLater, &UndoJournal{
-		OpID: "op-tz-trick", Op: UndoOpReplay, StoreID: "s1", CreatedAt: tLater.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-l"},
+		OpID: "op-tz-trick", Op: UndoOpReplay, StoreID: storeID, CreatedAt: tLater.Format(time.RFC3339Nano), AppliedIDs: []string{"h3-l"},
 	}, &UndoPayload{Snapshots: []EntrySnapshot{{ID: "h3-l", Existed: false}}}); err != nil {
 		t.Fatal(err)
 	}
 	_, latest, err := LatestPendingUndoJournal(hs, UndoOpReplay)
 	if err != nil || latest.OpID != "op-real-latest" {
 		t.Fatalf("time.Time comparison picked wrong journal: %+v err=%v", latest, err)
+	}
+
+	// P1-07: missing sidecar_digests on committed journal with SidecarSnapshots must fail closed.
+	pSC := DefaultUndoJournalPath(hs, "audit-withdraw", "sc", tEarly.Add(time.Minute))
+	jSC := &UndoJournal{
+		OpID: "op-sc", Op: UndoOpWithdraw, StoreID: storeID, CreatedAt: tEarly.Add(time.Minute).Format(time.RFC3339Nano), AppliedIDs: []string{"h3-sc"},
+	}
+	plSC := &UndoPayload{
+		Snapshots:        []EntrySnapshot{{ID: "h3-sc", Existed: false}},
+		SidecarSnapshots: []SidecarSnapshot{{File: "periodic-evidence.jsonl", Existed: true, Content: []byte("{}\n")}},
+	}
+	if _, err := CreatePreparedUndoJournal(hs, pSC, jSC, plSC); err != nil {
+		t.Fatal(err)
+	}
+	// Commit with empty sidecar_digests -> ReadUndoPayload must reject 1:1 mismatch!
+	if err := CommitUndoJournal(hs, pSC, jSC, tEarly.Add(2*time.Minute), []EntryDigest{{ID: "h3-sc", Existed: false}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadUndoPayload(hs, jSC); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt when sidecar_digests missing, got %v", err)
+	}
+	// Tampering with AppliedIDs must fail AES-GCM AAD / metadata MAC verification.
+	jTampered := *jSC
+	jTampered.AppliedIDs = []string{"h3-other"}
+	if _, err := ReadUndoPayload(hs, &jTampered); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt on metadata AAD tamper, got %v", err)
+	}
+	// Phase downgrade (committed -> prepared stripping post_digests) must fail metadata MAC!
+	jDowngrade := *jSC
+	jDowngrade.Phase = UndoPhasePrepared
+	jDowngrade.PostDigests = nil
+	if _, err := ReadUndoPayload(hs, &jDowngrade); !errors.Is(err, ErrUndoJournalCorrupt) {
+		t.Fatalf("expected ErrUndoJournalCorrupt on phase downgrade tamper, got %v", err)
 	}
 }
 

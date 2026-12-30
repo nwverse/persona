@@ -1602,6 +1602,81 @@ func (c *Claims) ForgetDay(unit, day string) (bool, error) {
 	return c.forget(strings.TrimSpace(unit), n, true)
 }
 
+// ForgetEraDay removes one day of one unit ONLY from coordinates whose Era
+// matches era, leaving same-day coordinates of other eras (e.g. live/daily
+// claims on the same chat and day) intact. A unit's change-day mark is removed
+// only if no coordinate of any era still carries that day on the unit.
+func (c *Claims) ForgetEraDay(era, unit, day string) (bool, error) {
+	if c == nil {
+		return false, nil
+	}
+	if c.V < 1 || c.V > ClaimsVersion {
+		return false, ErrClaimsVersion
+	}
+	era = strings.TrimSpace(era)
+	unit = strings.TrimSpace(unit)
+	if era == "" || unit == "" {
+		return false, nil
+	}
+	n, ok := claimDayNum(claimDay(day))
+	if !ok {
+		return false, errors.New("claims: forget day is not a calendar day")
+	}
+	changed := false
+	kept := c.G[:0]
+	for _, g := range c.G {
+		ui := sort.Search(len(g.U), func(i int) bool { return g.U[i].R >= unit })
+		if ui == len(g.U) || g.U[ui].R != unit {
+			kept = append(kept, g)
+			continue
+		}
+		u := g.U[ui]
+		touched := false
+		dayStillPresent := false
+		nx := make([]ClaimUnitCoord, 0, len(u.X))
+		for _, x := range u.X {
+			d := mustClaimDays(x.D)
+			matchesEra := x.I >= 0 && x.I < len(g.P) && g.P[x.I].Era == era
+			if matchesEra && d.has(n) {
+				touched = true
+				d = d.remove(n)
+			}
+			if len(d) > 0 {
+				if d.has(n) {
+					dayStillPresent = true
+				}
+				nx = append(nx, ClaimUnitCoord{I: x.I, D: d.encode()})
+			}
+		}
+		if !touched {
+			kept = append(kept, g)
+			continue
+		}
+		if !dayStillPresent {
+			if cd := mustClaimDays(u.C); cd.has(n) {
+				u.C = cd.remove(n).encode()
+			}
+		}
+		u.X = nx
+		if len(nx) == 0 {
+			g.U = append(g.U[:ui:ui], g.U[ui+1:]...)
+		} else {
+			g.U[ui] = u
+		}
+		changed = true
+		g = compactGroup(g)
+		if g.K.Ss == ClaimLegacy {
+			g.Dg = true
+		}
+		if len(g.U) == 0 && g.Tr == 0 {
+			continue
+		}
+		kept = append(kept, g)
+	}
+	c.G = kept
+	return changed, nil
+}
+
 func (c *Claims) forget(unit string, day int, oneDay bool) (bool, error) {
 	if c == nil {
 		return false, nil

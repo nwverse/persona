@@ -422,7 +422,9 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 		if blocked[i] {
 			continue
 		}
-		merged, mergedEv, action := history.PrepareEntryForCommit(e, existingByIdx[i], e.Evidence, existingEvByIdx[i], st.S.Tombstones)
+		preBase := existingByIdx[i]
+		preEv := existingEvByIdx[i]
+		merged, mergedEv, action := history.PrepareEntryForCommit(e, preBase, e.Evidence, preEv, st.S.Tombstones)
 		switch action {
 		case history.CommitSkip:
 			plan.SkippedProtected++
@@ -443,6 +445,8 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			if evErr != nil {
 				return nil, fmt.Errorf("read hydrated evidence for entry %s: %w", e.ID, evErr)
 			}
+			preBase = fullEx
+			preEv = fullEv
 			merged, mergedEv, action = history.PrepareEntryForCommit(e, fullEx, e.Evidence, fullEv, st.S.Tombstones)
 			switch action {
 			case history.CommitSkip:
@@ -454,10 +458,18 @@ func planHistoryUnitCommit(st *store.Store, p *history.UnitProjection, pendingTo
 			}
 		}
 		merged.Evidence = mergedEv
-		// P1-12: keep Claims.Seen aligned with merged evidence so existing
-		// readable Claims never silently fall back to legacy adaptation.
-		if merged.Claims != nil && merged.Claims.V >= 1 && merged.Claims.V <= entry.ClaimsVersion {
-			merged.Claims.SetSeen(mergedEv)
+		// P1-12: only sync Claims coordinates + Seen when pre-merge Claims were
+		// already readable against pre-merge evidence (never re-bless previously
+		// mismatched/unreadable Claims, and preserve Rejected state).
+		if preBase != nil && preBase.Claims != nil && !preBase.Claims.Rejected() {
+			if ok, _ := preBase.Claims.ReadableFor(preEv); ok {
+				if deltaClaims, derr := entry.LegacyClaimsWithEvidence(e, e.Evidence, entry.ClaimBirthChannel(e)); derr == nil && deltaClaims != nil {
+					if combined, merr := entry.MergeClaims(preBase.Claims, deltaClaims); merr == nil && combined != nil {
+						combined.SetSeen(mergedEv)
+						merged.Claims = combined
+					}
+				}
+			}
 		}
 		b, merr := json.Marshal(merged)
 		if merr != nil {
