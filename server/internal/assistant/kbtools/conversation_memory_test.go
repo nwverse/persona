@@ -1,6 +1,8 @@
 package kbtools
 
 import (
+	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantshare"
@@ -180,5 +183,43 @@ func TestConversationDirectionUsesConversationBinding(t *testing.T) {
 				t.Fatalf("%s, %s: %v %v", tc.name, project, ok, since)
 			}
 		}
+	}
+}
+
+type bindingStore struct{ err error }
+
+func (s bindingStore) Setting(context.Context, string, any) (bool, error) { return false, s.err }
+func (s bindingStore) PutSetting(context.Context, string, any) error      { return s.err }
+
+// A direction record often has no project of its own while its conversation is bound to one.
+func TestConversationBindingUsesConversationProject(t *testing.T) {
+	start := time.Unix(100, 0)
+	first, second, third := start.Add(10*time.Minute), start.Add(20*time.Minute), start.Add(30*time.Minute)
+	d := &direction.Direction{At: start}
+	var book convproject.Book
+	for _, step := range []struct {
+		bind string
+		at   time.Time
+		want map[string]time.Time
+	}{
+		{"work", first, map[string]time.Time{"work": first}},
+		{"other", second, map[string]time.Time{"other": second}},
+		{"work", third, map[string]time.Time{"work": third}}, // the period under the other project stays out
+		{"", third, nil},
+	} {
+		if _, err := book.Set(t.Context(), bindingStore{}, "local", "lead", step.bind, "user", step.at); err != nil {
+			t.Fatal(err)
+		}
+		for _, project := range []string{"work", "other"} {
+			machine, since, ok := ConversationBinding(t.Context(), &book, bindingStore{}, d, "local", "lead", project)
+			want, bound := step.want[project]
+			if ok != bound || ok && (machine != "local" || !since.Equal(want)) {
+				t.Fatalf("bound to %q, asked %q: %v %v, want %v", step.bind, project, since, ok, want)
+			}
+		}
+	}
+	d.Project = "work"
+	if _, _, ok := ConversationBinding(t.Context(), new(convproject.Book), bindingStore{errors.New("down")}, d, "local", "lead", "work"); ok {
+		t.Fatal("an unreadable book was taken for no binding")
 	}
 }

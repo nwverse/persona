@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convproject"
 	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,6 +19,16 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// ConversationBinding reads the conversation's own project for ConversationDirection.
+// An unreadable book gives no binding, whatever the direction record says.
+func ConversationBinding(ctx context.Context, book *convproject.Book, st convproject.Store, d *direction.Direction, machine, session, project string) (string, time.Time, bool) {
+	bound, at, err := book.Binding(ctx, st, session)
+	if err != nil {
+		return "", time.Time{}, false
+	}
+	return ConversationDirection(d, bound, at, machine, project)
+}
 
 // ConversationDirection takes the project from the direction record, else from
 // the conversation's own binding (bound, since boundAt). When both are set and
