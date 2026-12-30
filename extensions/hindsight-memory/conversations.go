@@ -112,7 +112,6 @@ func (c *conversations) inventory(ctx context.Context, h conversationHub) (map[s
 	for {
 		page, err := h.AssistantConversations(ctx, p)
 		if err != nil {
-			println("Conversation list failed at offset", p.Offset)
 			return nil, err
 		}
 		for _, r := range page.Items {
@@ -150,7 +149,6 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 		for {
 			page, err := h.AssistantMessages(ctx, p)
 			if err != nil {
-				println("Conversation page failed after", len(row.Messages), "messages")
 				return nil, err
 			}
 			for _, m := range page.Messages {
