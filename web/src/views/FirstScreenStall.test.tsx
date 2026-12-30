@@ -56,7 +56,7 @@ function Harness({ navigationKey }: { navigationKey: string }) {
   return (
     <div>
       <div key={firstScreen.navigationID} ref={firstScreen.contentRef}>Main content</div>
-      <ConnectionPill conn="connecting" link={NO_LINK} />
+      <ConnectionPill deps={{ conn: "connecting", link: NO_LINK }} />
     </div>
   );
 }
