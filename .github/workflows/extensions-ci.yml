@@ -186,11 +186,8 @@ jobs:
           go-version-file: pluginkit/go.mod
           cache-dependency-path: |
             pluginkit/go.mod
-            pluginkit/go.sum
             tools/go.mod
-            tools/go.sum
             sdk/go/go.mod
-            sdk/go/go.sum
       - name: Layout, isolation, manifest, hub-tools, l10n, and icon checks
         run: |
           python3 -I scripts/extensions/check-layout.py --tracked-root
@@ -218,20 +215,24 @@ jobs:
       - name: Reject extension version downgrades against the PR base
         if: github.event_name == 'pull_request'
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          parents=$(git rev-list --parents -n 1 HEAD)
-          if [[ "$parents" != "$GITHUB_SHA $BASE_SHA $HEAD_SHA" ]]; then
-            echo "Expected the event merge with its exact base and PR head." >&2
+          # The target branch can advance between the event and the merge.
+          if ! base=$(git rev-parse --verify HEAD^1) ||
+             ! head=$(git rev-parse --verify HEAD^2) ||
+             git rev-parse --verify -q HEAD^3 >/dev/null; then
+            echo "Expected a merge commit with exactly two parents." >&2
             exit 1
           fi
-          python3 -I scripts/extensions/manifest.py check-bump "$BASE_SHA"
+          if [[ "$(git rev-parse --verify HEAD)" != "$GITHUB_SHA" || "$head" != "$HEAD_SHA" ]]; then
+            echo "The checkout or second merge parent does not match the PR event." >&2
+            exit 1
+          fi
+          python3 -I scripts/extensions/manifest.py check-bump "$base"
+          echo "CI_BASE_SHA=$base" >> "$GITHUB_ENV"
       - name: Validate tools and pluginkit Go modules
-        env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           go -C tools vet ./...
           go -C tools test -race -count=1 ./...
