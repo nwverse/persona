@@ -4,6 +4,7 @@ import (
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -103,6 +104,8 @@ func TestRapidJoinTurnReportsKeepsEverySource(t *testing.T) {
 		count := rapid.IntRange(2, 6).Draw(rt, "sources")
 		var entries []prompts.SuperviseEntry
 		bestRank := make(map[string]int, count)
+		wantSaid := make(map[string]map[string]bool, count)
+		wantEv := make(map[string]map[string]bool, count)
 		for i := range count {
 			id := strconv.Itoa(i + 1)
 			stop := prompts.SuperviseEntry{
@@ -112,6 +115,8 @@ func TestRapidJoinTurnReportsKeepsEverySource(t *testing.T) {
 			entries = append(entries, stop)
 			reportCount := rapid.IntRange(1, 4).Draw(rt, "reports-"+id)
 			bestRank[id] = 99
+			wantSaid[id] = map[string]bool{}
+			wantEv[id] = map[string]bool{}
 			for r := range reportCount {
 				prefix := "r-" + id + "-" + strconv.Itoa(r)
 				rk := rapid.SampledFrom(reportKinds).Draw(rt, prefix+"-kind")
@@ -124,22 +129,38 @@ func TestRapidJoinTurnReportsKeepsEverySource(t *testing.T) {
 				report.Detail = ""
 				report.Step = rapid.IntRange(0, 3).Draw(rt, prefix+"-step")
 				report.Steps = rapid.IntRange(report.Step, 4).Draw(rt, prefix+"-steps")
-				report.Said = rapid.SampledFrom(saidChoices).Draw(rt, prefix+"-said")
+				if rawSaid := rapid.SampledFrom(saidChoices).Draw(rt, prefix+"-said"); rawSaid != "" {
+					// Scope every non-empty report text to its source id so any cross-source mixing or drop is caught.
+					report.Said = "src" + id + ":" + rawSaid
+					wantSaid[id][report.Said] = true
+				}
 				report.DriftCheck = rapid.SampledFrom(driftChoices).Draw(rt, prefix+"-drift")
-				report.Evidence = slices.Clone(rapid.SampledFrom(evidenceChoices).Draw(rt, prefix+"-ev"))
+				for _, rawEv := range rapid.SampledFrom(evidenceChoices).Draw(rt, prefix+"-ev") {
+					scopedEv := "ev" + id + ":" + rawEv
+					report.Evidence = append(report.Evidence, scopedEv)
+					wantEv[id][scopedEv] = true
+				}
 				entries = append(entries, report)
 			}
 		}
 
-		// Optionally add an unmatched report from another agent on the same task to verify it never joins a stop.
+		// Optionally add unmatched reports from other agents on the same task to verify they never join a stop.
 		extraReports := rapid.IntRange(0, 2).Draw(rt, "unmatched-reports")
+		wantUnmatched := make(map[string]prompts.SuperviseEntry, extraReports)
 		for u := range extraReports {
 			uid := "unmatched-" + strconv.Itoa(u)
-			entries = append(entries, prompts.SuperviseEntry{
+			rawSaid := rapid.SampledFrom(saidChoices).Draw(rt, uid+"-said")
+			said := ""
+			if rawSaid != "" {
+				said = uid + ":" + rawSaid
+			}
+			entry := prompts.SuperviseEntry{
 				ID: "task", Kind: "report", Report: rapid.SampledFrom(reportKinds).Draw(rt, uid+"-kind"),
 				TurnMachine: uid, Machine: uid, TurnWork: time.Unix(1, 0).UTC(),
-				Session: uid, AgentID: uid, Said: rapid.SampledFrom(saidChoices).Draw(rt, uid+"-said"),
-			})
+				Session: uid, AgentID: uid, Said: said,
+			}
+			entries = append(entries, entry)
+			wantUnmatched[uid] = entry
 		}
 
 		permA := shuffle(rt, "permA", entries)
@@ -154,16 +175,53 @@ func TestRapidJoinTurnReportsKeepsEverySource(t *testing.T) {
 				count+extraReports, count, extraReports, len(gotA), gotA)
 		}
 		seenStops := make(map[string]bool, count)
+		seenUnmatched := make(map[string]bool, extraReports)
 		for _, e := range gotA {
-			if e.Kind == "idle" {
-				if seenStops[e.TurnMachine] || e.Detail != e.TurnMachine || ReportRank(e.Reported) != bestRank[e.TurnMachine] {
-					rt.Fatalf("stop source lost, duplicated, or wrong highest-priority report: %+v (want rank %d)", e, bestRank[e.TurnMachine])
+			switch e.Kind {
+			case "idle":
+				id := e.TurnMachine
+				if seenStops[id] || e.Detail != id || ReportRank(e.Reported) != bestRank[id] {
+					rt.Fatalf("stop source lost, duplicated, or wrong highest-priority report: %+v (want rank %d)", e, bestRank[id])
 				}
-				seenStops[e.TurnMachine] = true
+				seenStops[id] = true
+
+				// Verify complete, source-scoped retention of Said (no dropped own report, no foreign text mixed in).
+				gotSaid := map[string]bool{}
+				if e.Said != "" {
+					for _, part := range strings.Split(e.Said, "\n—\n") {
+						if !wantSaid[id][part] {
+							rt.Fatalf("source %s stop received foreign or unexpected Said %q (full=%q, want=%v)", id, part, e.Said, wantSaid[id])
+						}
+						gotSaid[part] = true
+					}
+				}
+				if !reflect.DeepEqual(gotSaid, wantSaid[id]) {
+					rt.Fatalf("source %s stop dropped own Said: got=%v want=%v (full=%q)", id, gotSaid, wantSaid[id], e.Said)
+				}
+
+				// Verify complete, deduplicated, source-scoped retention of Evidence.
+				gotEv := map[string]bool{}
+				for _, ev := range e.Evidence {
+					if !wantEv[id][ev] || gotEv[ev] {
+						rt.Fatalf("source %s stop received foreign or duplicate Evidence %q (all=%v, want=%v)", id, ev, e.Evidence, wantEv[id])
+					}
+					gotEv[ev] = true
+				}
+				if !reflect.DeepEqual(gotEv, wantEv[id]) {
+					rt.Fatalf("source %s stop dropped own Evidence: got=%v want=%v", id, gotEv, wantEv[id])
+				}
+			case "report":
+				want, ok := wantUnmatched[e.TurnMachine]
+				if !ok || seenUnmatched[e.TurnMachine] || e.Said != want.Said || e.Report != want.Report {
+					rt.Fatalf("unexpected or corrupted unmatched report: got=%+v want=%+v", e, want)
+				}
+				seenUnmatched[e.TurnMachine] = true
+			default:
+				rt.Fatalf("unexpected entry kind %q: %+v", e.Kind, e)
 			}
 		}
-		if len(seenStops) != count {
-			rt.Fatalf("missing stop sources: seen=%d want=%d (%+v)", len(seenStops), count, gotA)
+		if len(seenStops) != count || len(seenUnmatched) != extraReports {
+			rt.Fatalf("missing entries: stops=%d/%d unmatched=%d/%d (%+v)", len(seenStops), count, len(seenUnmatched), extraReports, gotA)
 		}
 	})
 }
