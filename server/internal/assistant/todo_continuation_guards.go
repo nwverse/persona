@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"strings"
 	"time"
 
@@ -180,9 +181,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		if !a.Active() {
 			continue
 		}
-		s.todos.mu.RLock()
-		other := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]
-		s.todos.mu.RUnlock()
+		other := s.todos.activeSessionID(a.MachineID, a.SessionID)
 		if other != "" && other != todo.ID {
 			continue
 		}
@@ -275,4 +274,10 @@ func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pr
 		msg: fmt.Sprintf("permission_escalation: provider switch cannot raise permissions on to-do %s from %q to %q",
 			todo.ID, cmp.Or(pred.permission(), "default"), cmp.Or(strings.TrimSpace(permission), "default")),
 	}
+}
+
+func (b *todoBook) activeSessionID(machine, session string) string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.ActiveSessionID(b.activeBySession, machine, session)
 }

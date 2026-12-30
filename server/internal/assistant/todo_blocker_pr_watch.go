@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 )
@@ -19,16 +19,7 @@ const (
 	todoBlockerKindManualWait = topology.ManualWait
 )
 
-type todoBlockerPRFact struct {
-	URL       string    `json:"url"`
-	State     string    `json:"state"`
-	Merged    bool      `json:"merged,omitempty"`
-	CheckedAt time.Time `json:"checked_at,omitzero"`
-}
-
-func (f todoBlockerPRFact) merged() bool {
-	return f.Merged || strings.EqualFold(strings.TrimSpace(f.State), "merged")
-}
+type todoBlockerPRFact = todobook.BlockerPRFact
 
 const (
 	externalPRObservationTTL = time.Minute
@@ -56,9 +47,7 @@ type externalPRCacheEntry struct {
 	backoff   time.Duration
 }
 
-func externalPRObservationKey(ref string) string {
-	return strings.ToLower(gates.NormalizePRRef(ref))
-}
+func externalPRObservationKey(ref string) string { return todobook.BlockerKey(ref) }
 
 func (c *externalPRObservations) due(targets map[string]string, now time.Time) []string {
 	c.mu.Lock()
@@ -84,7 +73,7 @@ func (c *externalPRObservations) lookup(ref string, now time.Time) (todoBlockerP
 	defer c.mu.Unlock()
 	entry := c.byURL[externalPRObservationKey(ref)]
 	fact := entry.fact
-	if !fact.merged() && !now.Before(fact.CheckedAt.Add(externalPRObservationTTL)) {
+	if !fact.IsMerged() && !now.Before(fact.CheckedAt.Add(externalPRObservationTTL)) {
 		// Keep the source timestamp as a watermark against older local facts.
 		fact.State = ""
 	}
@@ -120,18 +109,11 @@ func (c *externalPRObservations) record(ref string, fact todoBlockerPRFact, ok b
 }
 
 func preferBlockerPRFact(fact, previous todoBlockerPRFact) bool {
-	if fact.merged() != previous.merged() {
-		return fact.merged()
-	}
-	if previous.URL == "" || fact.CheckedAt.After(previous.CheckedAt) {
-		return true
-	}
-	// If two sources give different states at the same instant, prefer waiting.
-	return fact.CheckedAt.Equal(previous.CheckedAt) && strings.EqualFold(previous.State, "closed") && !strings.EqualFold(fact.State, "closed")
+	return todobook.PreferBlockerPRFact(fact, previous)
 }
 
 func terminalBlockerPR(fact todoBlockerPRFact) bool {
-	return fact.merged()
+	return fact.IsMerged()
 }
 
 // queueTodoBlockerSweep leaves the supervision tick free to process other work. A slow

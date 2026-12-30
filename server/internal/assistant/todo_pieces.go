@@ -4,7 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"net/http"
 	"slices"
 	"strings"
@@ -46,7 +46,7 @@ func (p pieceEdit) set() bool {
 // pieceError is a change to part_of or after the manager refuses (checkPieces): the caller's to fix, not the store's.
 type pieceError struct{ error }
 
-var errPieceTargetUntold = errors.New("piece target verdict untold")
+var errPieceTargetUntold = todobook.ErrPieceTargetUntold
 
 // checkPieces checks edit p of to-do id (id "" for a to-do not made yet, which nothing can name yet) against the to-dos
 // as they are, and returns the change to write: trimmed, without repeats, nil fields left as they are. The error, a
@@ -63,6 +63,12 @@ func (s *Service) checkPieces(id string, p pieceEdit) (db.TodoEdit, error) {
 		return out, &pieceError{err}
 	}
 	return out, nil
+}
+
+func (b *todoBook) pieceRefs(id string, p pieceEdit) []string {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.PieceRefs(b.todos, id, p.PartOf, p.After)
 }
 
 // checkPiecesForExtension is checkPieces for an extension's PATCH /api/v1/todos/{id} (#12216 item 6): a target to-do
@@ -82,37 +88,8 @@ func (s *Service) checkPiecesForExtension(ctx context.Context, w http.ResponseWr
 			refs = append(refs, ref)
 		}
 	}
-	s.todos.mu.RLock()
-	book := s.todos.todos
-	var cur Todo
-	if id != "" {
-		if t, ok := book[id]; ok {
-			cur = *t
-		}
-	}
-	partOf := cur.PartOf
-	if p.PartOf != nil {
-		partOf = strings.TrimSpace(*p.PartOf)
-	}
-	if p.PartOf != nil && partOf != "" {
-		addRef(partOf)
-		if root, ok := book[partOf]; ok && root.PartOf != "" {
-			addRef(root.PartOf)
-		}
-		if id != "" {
-			for _, t := range book {
-				if t.PartOf == id {
-					addRef(t.ID)
-				}
-			}
-		}
-	}
-	if p.After != nil {
-		for _, a := range cleanIDs(*p.After) {
-			addRef(a)
-		}
-	}
-	s.todos.mu.RUnlock()
+	_ = addRef
+	refs = s.todos.pieceRefs(id, p)
 
 	var verdicts map[string]todoVerdict
 	var storeErr error
@@ -138,126 +115,20 @@ func (s *Service) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]
 	if err := s.todos.window.EnsureLinks(context.Background(), id, p.PartOf, p.After); err != nil {
 		return out, err
 	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	book := s.todos.todos
-	var cur Todo // its links now, as the book has them (a write may have changed them since the caller read it)
-	if id != "" {
-		t, ok := book[id]
-		if !ok {
-			return out, db.ErrTodoNotFound // deleted since the caller read it: nothing to check, nothing to write
-		}
-		cur = *t
-	}
-	partOf := cur.PartOf
-	if p.PartOf != nil {
-		partOf = strings.TrimSpace(*p.PartOf)
-	}
-	after, afterGiven := cur.After, p.After != nil
-	if afterGiven {
-		after = cleanIDs(*p.After)
-	}
-
-	extHidden := func(ref string) bool {
-		if extVerdicts == nil {
-			return false
-		}
-		v, ok := extVerdicts[ref]
-		return !ok || v != todoShown
-	}
-	extUntold := func(ref string) bool {
-		return extVerdicts != nil && extVerdicts[ref] == todoUntold
-	}
-
-	if p.PartOf != nil && partOf != "" {
-		root, ok := book[partOf]
-		if partOf != id && extUntold(partOf) {
-			return out, errPieceTargetUntold
-		}
-		if partOf != id && extHidden(partOf) {
-			ok = false
-		}
-		switch {
-		case partOf == id:
-			return out, errors.New("part_of can't name the to-do itself")
-		case !ok:
-			return out, fmt.Errorf("part_of: no to-do %q (todo_list has their ids)", partOf)
-		case root.PartOf != "":
-			if extHidden(root.PartOf) {
-				return out, fmt.Errorf("part_of: %q is itself a piece", partOf)
-			}
-			return out, fmt.Errorf("part_of: %q is itself a piece of %q; name the request's own to-do, %q", partOf, root.PartOf, root.PartOf)
-		}
-		if id != "" {
-			hasChild := false
-			for _, t := range book {
-				if t.PartOf == id {
-					if !extHidden(t.ID) {
-						return out, fmt.Errorf("part_of: this to-do is a request with pieces (%q among them), so it can't be a piece itself", t.ID)
-					}
-					hasChild = true
-				}
-			}
-			if hasChild {
-				return out, errors.New("part_of: this to-do is a request with pieces, so it can't be a piece itself")
-			}
+	var extVerdictFacts map[string]uint8
+	if extVerdicts != nil {
+		extVerdictFacts = make(map[string]uint8, len(extVerdicts))
+		for ref, verdict := range extVerdicts {
+			extVerdictFacts[ref] = uint8(verdict)
 		}
 	}
-	if afterGiven && len(after) > 0 {
-		for _, a := range after {
-			_, ok := book[a]
-			if a != id && extUntold(a) {
-				return out, errPieceTargetUntold
-			}
-			if a != id && extHidden(a) {
-				ok = false
-			}
-			switch {
-			case a == id:
-				return out, errors.New("after can't name the to-do itself")
-			case !ok:
-				return out, fmt.Errorf("after: no to-do %q (todo_list has their ids)", a)
-			case a == partOf:
-				return out, fmt.Errorf("after: %q is the request this to-do is part of, which is done only once its pieces are", a)
-			}
-		}
-		if id != "" {
-			if loop := afterCycle(book, id, after); loop != "" {
-				return out, fmt.Errorf("after: %q already waits for this to-do, so waiting for it would never end", loop)
-			}
-		}
-	}
-	if p.PartOf != nil {
-		out.PartOf = &partOf
-	}
-	if afterGiven {
-		out.After = &after
-	}
-	return out, nil
+	return s.todos.checkPiecesNow(id, p, extVerdictFacts)
 }
 
-// afterCycle is the prerequisite in after from which the after links lead back to id ("" when none does): id waiting
-// for it would close a cycle. Called with the book read-locked.
-func afterCycle(book map[string]*Todo, id string, after []string) string {
-	for _, start := range after {
-		seen := map[string]bool{}
-		next := []string{start}
-		for len(next) > 0 {
-			at := next[len(next)-1]
-			next = next[:len(next)-1]
-			if at == id {
-				return start
-			}
-			if seen[at] {
-				continue
-			}
-			seen[at] = true
-			if t, ok := book[at]; ok {
-				next = append(next, t.After...)
-			}
-		}
-	}
-	return ""
+func (b *todoBook) checkPiecesNow(id string, p pieceEdit, extVerdicts map[string]uint8) (db.TodoEdit, error) {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.CheckPiecesNow(b.todos, id, todobook.PieceEdit{PartOf: p.PartOf, After: p.After}, extVerdicts)
 }
 
 // cleanIDs is ids trimmed, without empty ones or repeats, in their order; never nil.

@@ -32,11 +32,8 @@
 (*Service).availOpenTasks: mu
 (*Service).cachedDirectorySessionSupervised: mu
 (*Service).changeDecisionDismissalLocked: mu
-(*Service).checkContinuationBlockers: mu
 (*Service).checkDreamStyleOriginBlocked: mu
 (*Service).checkLeaderRoom: mu
-(*Service).checkPiecesForExtension: mu
-(*Service).checkPiecesNow: mu
 (*Service).ciClosedTodo: mu
 (*Service).claimSourceReport: mu
 (*Service).clearDoneProgress: mu
@@ -87,7 +84,6 @@
 (*Service).loadTodosLocked: mu
 (*Service).loadedTaskOf: mu
 (*Service).loadedTodoReport: mu
-(*Service).localBlockerPRFacts: mu
 (*Service).mergedPRsSince: mu
 (*Service).modelSourceTodo: mu
 (*Service).moveSwitchedLinks: mu
@@ -149,8 +145,6 @@
 (*Service).snapshotTasksIncludingRecent: mu
 (*Service).spaceBackfillScan: mu
 (*Service).spaceKeep: mu
-(*Service).spaceLinksOf: mu
-(*Service).spaceTakeRefused: mu
 (*Service).staleRuntimeExternalWork: mu
 (*Service).supersededCutoffs: mu
 (*Service).supervisedTurn: mu
@@ -172,15 +166,12 @@
 (*Service).taskTerminalOwned: mu
 (*Service).todo: mu
 (*Service).todoDetailNeighborhood: mu
-(*Service).todoEvidenceNow: mu
 (*Service).todoFlush: mu
 (*Service).todoHierarchy: mu
 (*Service).todoOfAnchor: mu
 (*Service).todoOfThread: mu
 (*Service).todoReadyRound: mu
 (*Service).todoRoutes: mu
-(*Service).todoScopedWith: mu
-(*Service).todoSupersededFor: mu
 (*Service).todoTakeRefused: mu
 (*Service).todoViewRoutes: mu
 (*Service).todosLoaded: mu
@@ -208,6 +199,7 @@
 (*entrySourcesHost).CardTodoScope: mu
 (*todoBook).activeGroupTasks: mu
 (*todoBook).activeReuseCandidates: mu
+(*todoBook).activeSessionID: mu
 (*todoBook).activeTodoForSession: mu
 (*todoBook).afterCycleReachable: mu
 (*todoBook).backlogCandidates: mu
@@ -215,6 +207,7 @@
 (*todoBook).busyWorkItems: mu
 (*todoBook).cardCancellation: mu
 (*todoBook).cardTodos: mu
+(*todoBook).checkPiecesNow: mu
 (*todoBook).closedWakeIDs: mu
 (*todoBook).coldInventory: mu
 (*todoBook).completedAgents: mu
@@ -222,6 +215,7 @@
 (*todoBook).cwdReuseCandidates: mu
 (*todoBook).decisionCandidates: mu
 (*todoBook).dispatchCandidates: mu
+(*todoBook).evidenceNow: mu
 (*todoBook).feedSessionTodos: mu
 (*todoBook).findingDoneCovered: mu
 (*todoBook).findingTargets: mu
@@ -235,10 +229,14 @@
 (*todoBook).inboxTargets: mu
 (*todoBook).inboxTodoBacklinks: mu
 (*todoBook).inboxURLCandidates: mu
+(*todoBook).journeyNeighbors: mu
+(*todoBook).knownRow: mu
 (*todoBook).leaderProjects: mu
 (*todoBook).lineageStep: mu
+(*todoBook).localBlockerPRFacts: mu
 (*todoBook).machineDuplicates: mu
 (*todoBook).memoryReclaimTasks: mu
+(*todoBook).mergeTrainRows: mu
 (*todoBook).noteResumeCheck: mu
 (*todoBook).observeResumedSessions: mu
 (*todoBook).openDuplicates: mu
@@ -250,6 +248,7 @@
 (*todoBook).parkedSession: mu
 (*todoBook).patrolTasks: mu
 (*todoBook).pendingDecisionInputs: mu
+(*todoBook).pieceRefs: mu
 (*todoBook).pipelineScanIDs: mu
 (*todoBook).planRequestGate: mu
 (*todoBook).planTaskCleanStates: mu
@@ -270,12 +269,15 @@
 (*todoBook).sessionTodoID: mu
 (*todoBook).setDispatchIsolation: mu
 (*todoBook).spaceActivity: mu
+(*todoBook).spaceHolder: mu
+(*todoBook).spaceLinks: mu
 (*todoBook).spaceMachines: mu
 (*todoBook).spaceRoots: mu
 (*todoBook).spawnedAgentEligible: mu
 (*todoBook).stoppedHolders: mu
 (*todoBook).supersededAgents: mu
 (*todoBook).supersededLinkCurrent: mu
+(*todoBook).supersededRelatedGroups: mu
 (*todoBook).takeResumeTerminal: mu
 (*todoBook).taskFollowers: mu
 (*todoBook).terminalRows: mu
@@ -293,8 +295,6 @@
 (personalTodoPort).delegateLocked: mu
 (projectTodoHost).AddRow: mu
 (taskConversationHost).Tasks: mu
-(taskWorkspaceHost).MergeTrainTasks: mu
-(taskWorkspaceHost).todoJourneyNeighbors: mu
 (webPublishHost).AgentTodoLinks: mu
 collectSelfCheckEfficiency: mu
 projectBookRows: mu

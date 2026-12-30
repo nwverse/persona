@@ -353,7 +353,7 @@ func (s *Service) blockerObservation(ctx context.Context, edge db.TodoBlockerRow
 		if polled, ok := s.blockerReconcile.prs.lookup(edge.TargetRef, at); ok && preferBlockerPRFact(polled, f) {
 			f = polled
 		}
-		if f.merged() && !f.CheckedAt.Before(edge.CreatedAt) {
+		if f.IsMerged() && !f.CheckedAt.Before(edge.CreatedAt) {
 			return f.CheckedAt, nil, nil
 		}
 	}
@@ -564,27 +564,13 @@ func (s *Service) blockerUnblockStillHolds(ctx context.Context, g superviseSigna
 }
 
 func (s *Service) localBlockerPRFacts() map[string]todoBlockerPRFact {
-	facts := make(map[string]todoBlockerPRFact)
-	keep := func(status stages.TodoPRStatus) {
-		key := externalPRObservationKey(status.URL)
-		if key != "" {
-			fact := blockerPRFact(status.URL, status)
-			if preferBlockerPRFact(fact, facts[key]) {
-				facts[key] = fact
-			}
-		}
-	}
-	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	for _, t := range s.todos.todos {
-		if t.PRStatus != nil {
-			keep(*t.PRStatus)
-		}
-		for _, other := range t.OtherPRs {
-			keep(other)
-		}
-	}
-	return facts
+	return s.todos.localBlockerPRFacts()
+}
+
+func (b *todoBook) localBlockerPRFacts() map[string]todoBlockerPRFact {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.LocalBlockerFacts(b.todos)
 }
 
 func (s *Service) fetchBlockerPRFact(ctx context.Context, targetRef string) (todoBlockerPRFact, bool) {

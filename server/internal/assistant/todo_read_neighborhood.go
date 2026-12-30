@@ -3,6 +3,7 @@ package assistant
 import (
 	"time"
 
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 )
@@ -44,23 +45,32 @@ func todoRelatedKeys(t *Todo) []string {
 
 // todoSupersededFor maps each superseded failed start in rows to its covering to-do's [id, title].
 func (s *Service) todoSupersededFor(rows []listedTodo, now time.Time) map[string][2]string {
-	var groups [][]projection.Facts
-	s.todos.mu.RLock()
+	candidates := make([]Todo, len(rows))
 	for i := range rows {
-		if row := &rows[i]; row.StartError != "" && !row.Cancelled() {
-			facts := []projection.Facts{supersededFacts(row.Todo)}
-			s.todos.collectRelatedLocked(&row.Todo, func(rel *Todo) { facts = append(facts, supersededFacts(*rel)) })
-			groups = append(groups, facts)
-		}
+		candidates[i] = rows[i].Todo
 	}
-	s.todos.mu.RUnlock()
+	groups := s.todos.supersededRelatedGroups(candidates)
+	var factGroups [][]projection.Facts
+	for _, group := range groups {
+		facts := make([]projection.Facts, 0, len(group))
+		for _, row := range group {
+			facts = append(facts, supersededFacts(row))
+		}
+		factGroups = append(factGroups, facts)
+	}
 	out := make(map[string][2]string)
-	for _, facts := range groups {
+	for _, facts := range factGroups {
 		if target, ok := projection.SupersededTargetsWithSessionsAt(facts, now, s.nodeSession)[facts[0].ID]; ok {
 			out[facts[0].ID] = target
 		}
 	}
 	return out
+}
+
+func (b *todoBook) supersededRelatedGroups(candidates []Todo) [][]Todo {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return todobook.SupersededRelatedGroups(b.todos, b.byWorkIdentity, b.closedByRelation, candidates)
 }
 
 // todoSuperseded reports whether failed start t is already covered by a related active or completed to-do.
