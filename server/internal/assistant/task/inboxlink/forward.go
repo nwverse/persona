@@ -183,9 +183,17 @@ func ForwardPerTask[M any](l *Linker, owner string, receipts *ForwardLedger, kno
 		for _, f := range l.OncePerMention(b.items, known, func(string) string { return id }, func(item, task, last string) bool {
 			return receipts.Tried(ForwardKey(item, task), last)
 		}, func(item string) bool {
-			return allowed(byItem[item], b.byID[item])
+			if allowed(byItem[item], b.byID[item]) {
+				return true
+			}
+			// Its copy will go instead. Do not offer both if eligibility
+			// changes again before dispatch.
+			delete(b.byID, item)
+			return false
 		}) {
-			send(f, b.byID[f.snap.ID])
+			if m, ok := b.byID[f.snap.ID]; ok {
+				send(f, m)
+			}
 		}
 	}
 }
