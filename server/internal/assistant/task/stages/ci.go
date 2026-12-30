@@ -8,9 +8,15 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
+
+// CILedgerKey is the one record of what was announced of the failing checks of commit head of the PR at url.
+func CILedgerKey(url, head string, hash func(string) string) string {
+	return "inbox.ci_failed.commit." + hash(taskapp.NormalizePRURL(url)+"\n"+head)
+}
 
 // CIEventID names the failure p shows, announced at at.
 func (p TodoPRStatus) CIEventID(at time.Time) string {

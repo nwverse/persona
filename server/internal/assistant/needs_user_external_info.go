@@ -13,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -229,15 +230,15 @@ func (s *Service) tellNeedsUserCI(ctx context.Context, t Todo, p stages.TodoPRSt
 	if !ok {
 		return errors.New("missing CI receipt store")
 	}
-	failure, err := p.CIFailure("inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(normalizePRKey(p.URL)+"\n"+p.HeadOID)), previous, namedClientID)
+	failure, err := p.CIFailure("inbox.ci_told."+namedClientID(t.ID+"\ninbox.ci_recovered."+namedClientID(taskapp.NormalizePRURL(p.URL)+"\n"+p.HeadOID)), previous, namedClientID)
 	if err != nil {
 		return err
 	}
-	return box.TellActivity(ctx, failure, ciLedgerKey(p.URL, p.HeadOID), func(since time.Time) error {
+	return box.TellActivity(ctx, failure, stages.CILedgerKey(p.URL, p.HeadOID, namedClientID), func(since time.Time) error {
 		if !needsUserWakeEligible(t) {
 			return nil
 		}
-		summary, key := p.CINews(normalizePRKey(p.URL), since)
+		summary, key := p.CINews(taskapp.NormalizePRURL(p.URL), since)
 		g := superviseSignal{Key: key, Detail: clip(summary, 500), ExternalSource: clip(p.URL, 160), PRURL: p.URL}
 		if g, ok := s.needsUserExternalInfoSignal(ctx, t, g, s.needsUserRoundKey(t)); ok {
 			return wake(g)

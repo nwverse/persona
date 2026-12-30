@@ -303,7 +303,7 @@ func (s *Service) relayUnsupervisedCI(ctx context.Context, t Todo, ev prRoutedEv
 		return errors.Join(answer.cause, box.Discard(ctx, e))
 	}
 	id := namedClientID("pr_event-fallback\n" + answer.fallback.Round())
-	if ok, why := s.relayFallbackNotice(ctx, t, machine, conv, id, ev.PRURL, answer.cause.Error(), formatPREventForAgent(t, ev)); !ok {
+	if ok, why, _ := s.relayFallbackNotice(ctx, t, machine, conv, id, ev.PRURL, answer.cause.Error(), formatPREventForAgent(t, ev), func() bool { return true }); !ok {
 		return errors.New(why)
 	}
 	next, won, err := box.Dispatch(ctx, e, todoruntime.NewTransport(todoruntime.Relay(), id, machine, conv))
@@ -416,7 +416,7 @@ func (s *Service) replayPREvent(ctx context.Context, box todoruntime.Outbox, obs
 
 func (s *Service) readInboxCI(ctx context.Context, match []string) (stages.TodoPRStatus, error) {
 	forge, ok := s.forge().(prStatusForge)
-	if !ok {
+	if !ok || match == nil {
 		return stages.TodoPRStatus{}, errors.New("CI verification unavailable")
 	}
 	number, _ := strconv.Atoi(match[2])
@@ -437,7 +437,7 @@ func (s *Service) verifyInboxCI(ctx context.Context, box todoruntime.Outbox, ev 
 		return false, err
 	}
 	if latest.Checks == "success" {
-		return false, box.PassActivity(ctx, ciLedgerKey(ev.PRURL, ev.HeadSHA), at, true, true)
+		return false, box.PassActivity(ctx, stages.CILedgerKey(ev.PRURL, ev.HeadSHA, namedClientID), at, true, true)
 	}
 	id, _ := todoruntime.CutActivityTime(ev.EventID)
 	return known || latest.Checks == "failure" && latest.CIEventID(time.Time{}) == id, nil // unknown: an earlier version sent it
@@ -450,7 +450,7 @@ func (s *Service) ciStands(ctx context.Context, url, head, id string) (stands, k
 	if !ok || at.IsZero() { // without a time, an earlier version named it
 		return false, false
 	}
-	stands, known, err := box.ActivityStands(ctx, ciLedgerKey(url, head), at, todoruntime.ActivityChecks(id))
+	stands, known, err := box.ActivityStands(ctx, stages.CILedgerKey(url, head, namedClientID), at, todoruntime.ActivityChecks(id))
 	if err != nil {
 		s.logf("PR %s: CI ledger: %v", url, err)
 		return true, true // told once too often rather than not at all

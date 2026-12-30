@@ -370,7 +370,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		default:
 			if clearingSession(ctx) == nil {
 				previous, _ := n.state.get(resume)
-				prompt, err = taskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
+				prompt, err = nodekit.TaskResumeFallback(ctx, prompt, execution.TaskInstructions, resume != "", previous.TaskInstructionChannel)
 				if err != nil {
 					return nil, err
 				}
@@ -732,7 +732,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 		return nil, b.CwdMismatch()
 	}
-	n.bindPane(pane, id)
+	n.bindPaneSeen(pane, id, time.Now)
 	n.state.confirmPaneRun(id, pane, n.boot.node)
 	n.starts.recovered(id)
 	_ = launch.NameAgent(ctx, created.Pane, "j-"+id[:6])
