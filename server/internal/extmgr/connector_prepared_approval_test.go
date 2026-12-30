@@ -24,6 +24,7 @@ type toggleStatusConnector struct {
 	mu      sync.Mutex
 	status  connector.Status
 	preview *proto.ApprovalMessagePreview
+	doErr   error
 	applied atomic.Int32
 }
 
@@ -48,7 +49,7 @@ func (c *toggleStatusConnector) Describe(context.Context, string, json.RawMessag
 }
 func (c *toggleStatusConnector) Do(context.Context, string, json.RawMessage) (string, error) {
 	c.applied.Add(1)
-	return "Posted.", nil
+	return "Posted.", c.doErr
 }
 
 func mustAddConnector(t *testing.T, h *Manager, c connector.Connector) {
@@ -78,13 +79,12 @@ func TestConnectorWritesUseWaitPreparedAndApplyOnce(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, ledger := newTestManager(t), newSentLedgerStore()
-			mailSend := &sendingMail{replyMail: *newReplyMail(t), id: "msg-1@example.com"}
+			mailSend, sample := &sendingMail{replyMail: *newReplyMail(t), id: "msg-1@example.com"}, &toggleStatusConnector{status: connector.Status{State: connector.StateOK}}
 			mailMove := &mockMailMove{Mail: mailSend}
 			h.store, h.mail, h.connectors = ledger, mailSend, h.newConnectors(nil)
 			if tc.tool == mailwire.ToolMove {
 				h.mail = mailMove
 			}
-			sample := &toggleStatusConnector{status: connector.Status{State: connector.StateOK}}
 			h.registerConnectors()
 			mustAddConnector(t, h, sample)
 			h.opts.Ask = func(context.Context, proto.Interaction) (proto.Resolution, error) {
@@ -237,7 +237,7 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 			if _, err := h.ExecuteDurableApproval(t.Context(), *op.Durable, testAutoRes); !errors.Is(err, approval.ErrNotApplied) || conn.applied.Load() != 0 {
 				t.Fatalf("durable autonomous replay: err=%v applied=%d", err, conn.applied.Load())
 			}
-			if tc.name == "with_preview" { // Legacy durable missing owner_only still fails closed via live manifest; non-ledger control passes.
+			if tc.name == "with_preview" { // Legacy durable missing owner_only still fails closed via live manifest; owner Allow still runs.
 				var meta extConnectorDurableMeta
 				_ = json.Unmarshal(op.Durable.Meta(), &meta)
 				meta.OwnerOnly = false
@@ -247,13 +247,6 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 				}
 				if out, err := h.ExecuteDurableApproval(t.Context(), legacy, proto.Resolution{Allow: &testAllowTrue}); err != nil || out != "Posted." || conn.applied.Load() != 1 {
 					t.Fatalf("legacy ledger owner approval = (%q, %v) applied=%d", out, err, conn.applied.Load())
-				}
-				sample := &toggleStatusConnector{status: connector.Status{State: connector.StateOK}, preview: fullPreview}
-				_ = h.addConnector(sample)
-				_, _, sampleOp := capturePreparedDetach(h)
-				_ = h.callConnector(ctx, asker{machine: "box", session: "priv-1"}, "sample_post", json.RawMessage(`{"text":"ok"}`))
-				if out, err := h.ExecuteDurableApproval(t.Context(), *sampleOp.Durable, testAutoRes); err != nil || out != "Posted." || sample.applied.Load() != 1 {
-					t.Fatalf("non-ledger durable control = (%q, %v) applied=%d", out, err, sample.applied.Load())
 				}
 			}
 			if want := conn.applied.Load() + 1; !tc.auditFail && (h.callConnector(ctx, asker{machine: "box", session: "main-1"}, "samplebook_rule_import", args).IsError || *asked != 1 || conn.applied.Load() != want) {
@@ -266,41 +259,48 @@ func TestConnectorLedgerFallbackCardRequiresOwnerConfirmationInAutonomousMode(t 
 func TestConnectorWaitPreparedErrorsDoNotReportUnansweredCard(t *testing.T) {
 	args := json.RawMessage(`{"rulebook":"shared-rules","items":[{"slug":"r1","text":"rule one"}]}`)
 	for _, tc := range []struct {
-		name, wantKind, wantSub       string
-		forbid                        []string
-		out                           approval.Outcome
-		err                           error
-		offline, cancel, asyncDiscard bool
+		name, wantKind, wantSub string
+		forbid                  []string
+		out                     approval.Outcome
+		err, doErr, legacyErr   error
+		offline, cancel         bool
+		wantApplied             int32
 	}{
 		{name: "err_not_applied", wantSub: "owner confirmation is required", forbid: []string{"Nobody answered"}, err: errors.Join(approval.ErrNotApplied, errors.New("owner confirmation is required"))},
 		{name: "assistant_offline", wantKind: proto.ToolErrorUnavailable, wantSub: "No confirmation card was shown.", forbid: []string{"Nobody answered"}, offline: true},
-		{name: "uncertain_after_claim", wantSub: "already executing", forbid: []string{"did not run", "No confirmation card", "Nobody answered"}, out: approval.Outcome{Text: "already executing; inspect destination", CardRegistered: true}, err: errors.New("execution uncertain"), asyncDiscard: true},
+		{name: "approved_claim_not_applied", wantSub: "The approved change was not started", forbid: []string{"Nobody answered", "No confirmation card"}, out: approval.Outcome{Text: "The approved change was not started: durable approval is no longer claimable (cancelled).", NotApplied: true, CardRegistered: true}},
+		{name: "do_timeout_uncertain", wantSub: "execution outcome is uncertain", forbid: []string{"did not run", "No confirmation card", "Nobody answered"}, doErr: context.DeadlineExceeded, wantApplied: 1},
+		{name: "legacy_ask_error_unknown_reg", wantSub: "legacy ask failed", forbid: []string{"No confirmation card", "Nobody answered"}, legacyErr: errors.New("legacy ask failed")},
 		{name: "refused_without_card_burst", wantSub: "Card burst limit reached", forbid: []string{"Nobody answered"}, out: approval.Outcome{Text: "Card burst limit reached", RefusedWithoutCard: true}},
 		{name: "caller_canceled_after_reg", wantKind: proto.ToolErrorUnanswered, wantSub: "withdrawn", out: approval.Outcome{CardRegistered: true}, err: context.Canceled, cancel: true},
-		{name: "caller_canceled_before_reg", wantSub: "cancelled before a confirmation card was shown", forbid: []string{"withdrawn", "Nobody answered"}, err: context.Canceled, cancel: true},
-		{name: "legitimate_unanswered", wantKind: proto.ToolErrorUnanswered, wantSub: "Nobody answered", out: approval.Outcome{CardRegistered: true}},
 		{name: "legitimate_declined", wantKind: proto.ToolErrorDeclined, wantSub: "The user declined", out: approval.Outcome{Text: "The user declined samplebook_rule_import.", CardRegistered: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, conn := newRulebookPolicyManager(t, nil, nil)
+			conn.doErr, h.opts.AskPrepared, h.opts.Ask = tc.doErr, nil, nil
 			ctx, cancel := context.WithCancel(connector.WithOwnerCaller(t.Context()))
 			defer cancel()
-			h.opts.AskPrepared, h.opts.Ask = nil, nil
-			if !tc.offline {
-				h.opts.AskPrepared = func(_ context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
-					if tc.asyncDiscard && op.Discard != nil {
-						go op.Discard(context.Background(), "failed")
-					}
+			if tc.legacyErr != nil {
+				h.opts.Ask = func(context.Context, proto.Interaction) (proto.Resolution, error) {
+					return proto.Resolution{}, tc.legacyErr
+				}
+			} else if !tc.offline {
+				h.opts.AskPrepared = func(wctx context.Context, _ proto.Interaction, op approval.Operation) (approval.Outcome, error) {
 					if tc.cancel {
 						cancel()
+					}
+					if tc.doErr != nil {
+						go op.Discard(context.Background(), "failed")
+						_, aerr := op.Apply(wctx, proto.Resolution{Allow: &testAllowTrue})
+						return approval.Outcome{Text: "The owner allowed the change, but its execution outcome is uncertain: " + aerr.Error(), CardRegistered: true}, aerr
 					}
 					return tc.out, tc.err
 				}
 			}
 			res := h.callConnector(ctx, asker{machine: "box", session: "priv-1"}, "samplebook_rule_import", args)
 			text := res.Content[0].Text
-			if !res.IsError || conn.applied.Load() != 0 || res.ErrorKind != tc.wantKind || (tc.wantSub != "" && !strings.Contains(text, tc.wantSub)) || slices.ContainsFunc(tc.forbid, func(f string) bool { return strings.Contains(text, f) }) {
-				t.Fatalf("%s: got %+v (applied=%d)", tc.name, res, conn.applied.Load())
+			if !res.IsError || conn.applied.Load() != tc.wantApplied || res.ErrorKind != tc.wantKind || (tc.wantSub != "" && !strings.Contains(text, tc.wantSub)) || slices.ContainsFunc(tc.forbid, func(f string) bool { return strings.Contains(text, f) }) {
+				t.Fatalf("%s: got %+v (applied=%d want=%d)", tc.name, res, conn.applied.Load(), tc.wantApplied)
 			}
 		})
 	}

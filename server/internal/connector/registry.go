@@ -670,6 +670,22 @@ func (r *Registry) IsLedgerAction(name string) bool {
 	return ok && wp.Ledger != ""
 }
 
+type rejectLedgerOnApplyKey struct{}
+
+// RejectLedgerIf marks ctx so ApplyApproved / ApplyApprovedVerified rejects actions whose
+// current connector snapshot declares a hub-guarded ledger write policy.
+func RejectLedgerIf(ctx context.Context, reject bool) context.Context {
+	if !reject {
+		return ctx
+	}
+	return context.WithValue(ctx, rejectLedgerOnApplyKey{}, true)
+}
+
+func rejectLedgerOnApply(ctx context.Context) bool {
+	v, _ := ctx.Value(rejectLedgerOnApplyKey{}).(bool)
+	return v
+}
+
 // Detach releases any concurrent calls waiting on an open batch card while keeping the card
 // eligible to grant the batch once the owner later approves it.
 func (p *PreparedAction) Detach() {
@@ -806,6 +822,12 @@ func (r *Registry) applyApproved(ctx context.Context, connectorID, action string
 	if c == nil || c.ID() != connectorID || !r.Enabled(c.ID()) || !permittedWriter(ctx, c, action) {
 		res := proto.ErrorResult(proto.ToolErrorUnavailable, fmt.Sprintf("%s is not available", action), 0)
 		return res, fmt.Errorf("%w: connector %s is unavailable or disabled", ErrPrecheckFailed, connectorID)
+	}
+	if rejectLedgerOnApply(ctx) {
+		if wp, ok := c.Manifest().WritePolicyFor(action); ok && wp.Ledger != "" {
+			res := proto.TextResult(action+" requires owner confirmation", true)
+			return res, fmt.Errorf("%w: owner confirmation is required for ledger action %s", ErrPrecheckFailed, action)
+		}
 	}
 	if st := StatusOf(ctx, c); st.State != StateOK {
 		why := st.Error

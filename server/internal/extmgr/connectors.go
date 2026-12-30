@@ -337,14 +337,14 @@ func (h *Manager) callConnector(ctx context.Context, by asker, name string, args
 	applyMu.Lock()
 	res := applyResult
 	applyMu.Unlock()
-	if res != nil {
+	notApplied := errors.Is(err, approval.ErrNotApplied) || errors.Is(err, approval.ErrStale)
+	if res != nil && (err == nil || notApplied) {
 		return *res
 	}
 	if err != nil {
-		h.logf("connector %s did not run: %v", name, err)
+		h.logf("connector %s %s: %v", name, outwardwrite.WaitErrorVerb(notApplied, errors.Is(err, errAssistantOffline)), err)
 	}
-	notApplied := errors.Is(err, approval.ErrNotApplied) || errors.Is(err, approval.ErrStale)
-	waitRes, release := outwardwrite.ConnectorWaitResult(name, outcome.Text, op.Denied, op.Unanswered, err, ctx.Err(), outcome.RefusedWithoutCard, outcome.CardRegistered, errors.Is(err, errAssistantOffline), notApplied)
+	waitRes, release := outwardwrite.ConnectorWaitResult(outwardwrite.ConnectorWaitInput{Name: name, OutcomeText: outcome.Text, Denied: op.Denied, Unanswered: op.Unanswered, Err: err, CallerErr: ctx.Err(), RefusedWithoutCard: outcome.RefusedWithoutCard, OutcomeNotApplied: outcome.NotApplied, CardRegistered: outcome.CardRegistered, CardRegistrationUnknown: outcome.CardRegistrationUnknown, Offline: errors.Is(err, errAssistantOffline), NotApplied: notApplied, UncertainResult: res})
 	if release {
 		prep.Release()
 	} else {

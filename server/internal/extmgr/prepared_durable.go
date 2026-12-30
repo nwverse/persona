@@ -178,8 +178,8 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 		Private:        d.Private() || meta.PrivacyReview || meta.ConfirmEach || inPrivacySpace,
 		MessagePreview: meta.Preview,
 	}
-	ledgerOwnerOnly := h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())
-	if !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !(!meta.OwnerOnly && !ledgerOwnerOnly && !meta.PrivacyReview && !meta.ConfirmEach && !d.Private() && !inPrivacySpace && proto.AutonomousAllowed(ix, r, time.Now())) {
+	autonomousReplay := !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now())
+	if autonomousReplay && (meta.OwnerOnly || (h.connectors != nil && h.connectors.IsLedgerAction(d.ToolName())) || meta.PrivacyReview || meta.ConfirmEach || d.Private() || inPrivacySpace || !proto.AutonomousAllowed(ix, r, time.Now())) {
 		return "", fmt.Errorf("%w: owner confirmation is required", approval.ErrNotApplied)
 	}
 	if (meta.PrivacyReview || d.Private()) && r.Remembered {
@@ -188,10 +188,9 @@ func (h *Manager) executeDurableConnector(ctx context.Context, d approval.Durabl
 	if h.connectors == nil {
 		return "", fmt.Errorf("%w: connector registry is unavailable", approval.ErrNotApplied)
 	}
-	applyCtx := i18n.With(ctx, h.userLang())
 	// Run as the original call (its CallContext and owner mark), not as the replaying request. A descriptor from
 	// before these fields decodes to no CallContext and no owner mark: nothing is invented.
-	applyCtx = meta.origin().restore(applyCtx)
+	applyCtx := connector.RejectLedgerIf(meta.origin().restore(i18n.With(ctx, h.userLang())), autonomousReplay)
 	if meta.ConfirmEach || inSpace(h.askerCwd(by)) {
 		applyCtx = connector.ConfirmEach(applyCtx)
 	}

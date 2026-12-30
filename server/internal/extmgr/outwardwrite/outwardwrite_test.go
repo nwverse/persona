@@ -203,120 +203,138 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 		denied     = "The user declined samplebook_rule_import."
 		unanswered = "Nobody answered the confirmation card on the phone (it was closed without a choice): samplebook_rule_import did not run."
 	)
+	timeoutRes := proto.TextResult("context deadline exceeded", true)
+	rateLimitedRes := proto.ErrorResult(proto.ToolErrorRateLimited, "slow down", 12)
 	for _, tc := range []struct {
-		name               string
-		outcomeText        string
-		err                error
-		callerErr          error
-		refusedWithoutCard bool
-		cardRegistered     bool
-		offline            bool
-		notApplied         bool
-		wantKind           string
-		wantRelease        bool
-		wantSubstr         string
-		forbidSubs         []string
+		name           string
+		in             outwardwrite.ConnectorWaitInput
+		wantKind       string
+		wantRetryAfter int
+		wantRelease    bool
+		wantSubstrs    []string
+		forbidSubs     []string
 	}{
 		{
 			name:        "pre_card_error_never_reports_unanswered",
-			err:         errors.New("the operation was not applied: owner confirmation is required"),
-			notApplied:  true,
-			wantKind:    "",
+			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("the operation was not applied: owner confirmation is required"), NotApplied: true},
 			wantRelease: true,
-			wantSubstr:  "No confirmation card was shown.",
+			wantSubstrs: []string{"No confirmation card was shown."},
 			forbidSubs:  []string{"Nobody answered the confirmation card"},
 		},
 		{
 			name:        "assistant_offline_reports_unavailable",
-			err:         errors.New("assistant offline"),
-			offline:     true,
-			notApplied:  true,
+			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("assistant offline"), Offline: true, NotApplied: true},
 			wantKind:    proto.ToolErrorUnavailable,
 			wantRelease: true,
-			wantSubstr:  "No confirmation card was shown.",
+			wantSubstrs: []string{"No confirmation card was shown."},
 			forbidSubs:  []string{"Nobody answered the confirmation card"},
 		},
 		{
-			name:           "post_approval_not_applied_after_card_does_not_claim_no_card_or_release",
-			err:            errors.New("the operation was not applied: payload changed"),
-			cardRegistered: true,
-			notApplied:     true,
-			wantKind:       "",
-			wantRelease:    false,
-			wantSubstr:     "did not run: the operation was not applied: payload changed.",
-			forbidSubs:     []string{"No confirmation card was shown.", "Nobody answered"},
+			name:        "approved_claim_not_applied_never_reports_unanswered_or_releases",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "The approved change was not started: durable approval is no longer claimable (cancelled). Nothing was applied.", OutcomeNotApplied: true, CardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"The approved change was not started"},
+			forbidSubs:  []string{"Nobody answered", "No confirmation card was shown."},
 		},
 		{
-			name:           "post_approval_uncertain_preserves_outcome_text_and_never_releases",
-			outcomeText:    "Approval execution status is uncertain (executing); check destination before retrying.",
-			err:            errors.New("execution uncertain: durable approval state is executing"),
-			cardRegistered: true,
-			wantKind:       "",
+			name:        "post_approval_not_applied_after_card_does_not_claim_no_card_or_release",
+			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("the operation was not applied: payload changed"), CardRegistered: true, NotApplied: true},
+			wantRelease: false,
+			wantSubstrs: []string{"did not run: the operation was not applied: payload changed."},
+			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "apply_timeout_uncertain_preserves_diagnostic_and_never_releases",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "The owner allowed the change, but its execution outcome is uncertain: context deadline exceeded. Check the current state before retrying; do not assume it applied or that nothing changed.", Err: context.DeadlineExceeded, CardRegistered: true, UncertainResult: &timeoutRes},
+			wantRelease: false,
+			wantSubstrs: []string{"execution outcome is uncertain", "context deadline exceeded"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:           "apply_uncertain_preserves_structured_error_kind_and_retry_after",
+			in:             outwardwrite.ConnectorWaitInput{OutcomeText: "The owner allowed the change, but its execution outcome is uncertain.", Err: errors.New("rpc rate limit"), CardRegistered: true, UncertainResult: &rateLimitedRes},
+			wantKind:       proto.ToolErrorRateLimited,
+			wantRetryAfter: 12,
 			wantRelease:    false,
-			wantSubstr:     "Approval execution status is uncertain",
+			wantSubstrs:    []string{"execution outcome is uncertain", "slow down"},
 			forbidSubs:     []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
-			name:           "unwrapped_error_without_outcome_text_reports_uncertain_and_never_releases",
-			err:            errors.New("execution uncertain: durable approval state is failed"),
-			cardRegistered: true,
-			wantKind:       "",
-			wantRelease:    false,
-			wantSubstr:     "execution outcome is uncertain",
-			forbidSubs:     []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
+			name:        "post_approval_uncertain_preserves_outcome_text_and_never_releases",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "Approval execution status is uncertain (executing); check destination before retrying.", Err: errors.New("execution uncertain: durable approval state is executing"), CardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"Approval execution status is uncertain"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
-			name:               "refused_without_card_burst_never_reports_unanswered",
-			outcomeText:        "Card burst limit reached: confirmation request was refused.",
-			refusedWithoutCard: true,
-			wantKind:           "",
-			wantRelease:        true,
-			wantSubstr:         "Card burst limit reached",
-			forbidSubs:         []string{"Nobody answered"},
+			name:        "unwrapped_error_without_outcome_text_reports_uncertain_and_never_releases",
+			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("execution uncertain: durable approval state is failed"), CardRegistered: true},
+			wantRelease: false,
+			wantSubstrs: []string{"execution outcome is uncertain"},
+			forbidSubs:  []string{"did not run", "No confirmation card was shown.", "Nobody answered"},
 		},
 		{
-			name:           "caller_canceled_after_registration_reports_withdrawn_unanswered",
-			err:            context.Canceled,
-			callerErr:      context.Canceled,
-			cardRegistered: true,
-			wantKind:       proto.ToolErrorUnanswered,
-			wantRelease:    false,
-			wantSubstr:     "withdrawn before anyone answered it",
+			name:        "refused_without_card_burst_never_reports_unanswered",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: "Card burst limit reached: confirmation request was refused.", RefusedWithoutCard: true},
+			wantRelease: true,
+			wantSubstrs: []string{"Card burst limit reached"},
+			forbidSubs:  []string{"Nobody answered"},
+		},
+		{
+			name:        "caller_canceled_after_registration_reports_withdrawn_unanswered",
+			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled, CardRegistered: true},
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstrs: []string{"withdrawn before anyone answered it"},
 		},
 		{
 			name:        "caller_canceled_before_registration_reports_cancelled_without_card",
-			err:         context.Canceled,
-			callerErr:   context.Canceled,
-			wantKind:    "",
+			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled},
 			wantRelease: true,
-			wantSubstr:  "cancelled before a confirmation card was shown",
+			wantSubstrs: []string{"cancelled before a confirmation card was shown"},
 			forbidSubs:  []string{"withdrawn", "Nobody answered"},
 		},
 		{
-			name:           "owner_declined_preserved",
-			outcomeText:    denied + " Owner note: not now.",
-			cardRegistered: true,
-			wantKind:       proto.ToolErrorDeclined,
-			wantRelease:    false,
-			wantSubstr:     denied,
+			name:        "legacy_ask_unknown_registration_cancel_never_claims_no_card_or_releases",
+			in:          outwardwrite.ConnectorWaitInput{Err: context.Canceled, CallerErr: context.Canceled, CardRegistrationUnknown: true},
+			wantRelease: false,
+			wantSubstrs: []string{"cancelled while waiting for confirmation"},
+			forbidSubs:  []string{"No confirmation card was shown.", "withdrawn", "Nobody answered"},
 		},
 		{
-			name:           "legitimate_unanswered_preserved",
-			outcomeText:    unanswered,
-			cardRegistered: true,
-			wantKind:       proto.ToolErrorUnanswered,
-			wantRelease:    false,
-			wantSubstr:     "Nobody answered the confirmation card",
+			name:        "legacy_ask_unknown_registration_error_never_claims_no_card_or_releases",
+			in:          outwardwrite.ConnectorWaitInput{Err: errors.New("legacy ask failed"), NotApplied: true, CardRegistrationUnknown: true},
+			wantRelease: false,
+			wantSubstrs: []string{"did not run: legacy ask failed."},
+			forbidSubs:  []string{"No confirmation card was shown.", "Nobody answered"},
+		},
+		{
+			name:        "owner_declined_preserved",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: denied + " Owner note: not now.", CardRegistered: true},
+			wantKind:    proto.ToolErrorDeclined,
+			wantRelease: false,
+			wantSubstrs: []string{denied},
+		},
+		{
+			name:        "legitimate_unanswered_preserved",
+			in:          outwardwrite.ConnectorWaitInput{OutcomeText: unanswered, CardRegistered: true},
+			wantKind:    proto.ToolErrorUnanswered,
+			wantRelease: false,
+			wantSubstrs: []string{"Nobody answered the confirmation card"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res, release := outwardwrite.ConnectorWaitResult(tool, tc.outcomeText, denied, unanswered, tc.err, tc.callerErr, tc.refusedWithoutCard, tc.cardRegistered, tc.offline, tc.notApplied)
-			if !res.IsError || res.ErrorKind != tc.wantKind || release != tc.wantRelease {
-				t.Fatalf("got (IsError=%v, Kind=%q, release=%v), want (true, %q, %v)", res.IsError, res.ErrorKind, release, tc.wantKind, tc.wantRelease)
+			in := tc.in
+			in.Name, in.Denied, in.Unanswered = tool, denied, unanswered
+			res, release := outwardwrite.ConnectorWaitResult(in)
+			if !res.IsError || res.ErrorKind != tc.wantKind || res.RetryAfter != tc.wantRetryAfter || release != tc.wantRelease {
+				t.Fatalf("got (IsError=%v, Kind=%q, RetryAfter=%d, release=%v), want (true, %q, %d, %v)", res.IsError, res.ErrorKind, res.RetryAfter, release, tc.wantKind, tc.wantRetryAfter, tc.wantRelease)
 			}
 			text := res.Content[0].Text
-			if tc.wantSubstr != "" && !strings.Contains(text, tc.wantSubstr) {
-				t.Fatalf("text = %q, want substring %q", text, tc.wantSubstr)
+			for _, want := range tc.wantSubstrs {
+				if !strings.Contains(text, want) {
+					t.Fatalf("text = %q, want substring %q", text, want)
+				}
 			}
 			for _, forbid := range tc.forbidSubs {
 				if strings.Contains(text, forbid) {
@@ -324,5 +342,11 @@ func TestConnectorWaitResultDistinguishesErrorsFromUnansweredCard(t *testing.T) 
 				}
 			}
 		})
+	}
+	if got := outwardwrite.WaitErrorVerb(true, false); got != "did not run" {
+		t.Fatalf("WaitErrorVerb(true,false) = %q", got)
+	}
+	if got := outwardwrite.WaitErrorVerb(false, false); !strings.Contains(got, "uncertain") {
+		t.Fatalf("WaitErrorVerb(false,false) = %q, want uncertain", got)
 	}
 }

@@ -444,7 +444,8 @@ func (b *Book) Decided(d Decision, status, report, text string, r proto.Resoluti
 	if err == nil && r.UserAllowed() {
 		report = cmp.Or(a.reportStatus, report)
 	}
-	a.outcome, a.err, a.result = approvalops.Outcome{Text: text}, err, r
+	notApplied := err == nil && r.Dismiss && (r.Reason == "not_applied" || r.Reason == "stale")
+	a.outcome, a.err, a.result = approvalops.Outcome{Text: text, NotApplied: notApplied}, err, r
 	a.finalStatus, a.reportStatus, a.terminalErr = status, report, notice
 	c.resolution = &r
 	c.answeredBy, c.answeredReason, c.expired = r.AnsweredBy, r.Reason, false

@@ -594,8 +594,7 @@ func prepareGate(ctx context.Context, rules []Rule, autoConfirm []AutoConfirmPol
 								return gatePlan{result: &res}
 							}
 						case <-ctx.Done():
-							res := proto.ErrorResult(proto.ToolErrorUnanswered, prompts.RenderOutboundUnanswered(prompts.OutboundUnanswered{
-								Outcome: proto.OutcomeUnanswered, Nothing: name + " did not run"}), 0)
+							res := proto.TextResult(fmt.Sprintf("%s did not run: stopped waiting for an earlier confirmation (%v).", name, ctx.Err()), true)
 							return gatePlan{result: &res}
 						}
 					default:
