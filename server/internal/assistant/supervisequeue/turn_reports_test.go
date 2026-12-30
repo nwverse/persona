@@ -2,6 +2,7 @@ package supervisequeue
 
 import (
 	"reflect"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -85,30 +86,215 @@ func TestJoinTurnReportsLeavesUnprovenMatchesSeparate(t *testing.T) {
 }
 
 func TestRapidJoinTurnReportsKeepsEverySource(t *testing.T) {
+	reportKinds := []string{"question", "blocked", "done", "progress"}
+	saidChoices := []string{"", "alpha", "beta", "gamma"}
+	driftChoices := []string{"", "drift-a", "drift-b"}
+	evidenceChoices := [][]string{nil, {"ev-1"}, {"ev-2"}, {"ev-1", "ev-2"}}
+	shuffle := func(rt *rapid.T, label string, src []prompts.SuperviseEntry) []prompts.SuperviseEntry {
+		out := slices.Clone(src)
+		for i := len(out) - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, label+"-"+strconv.Itoa(i))
+			out[i], out[j] = out[j], out[i]
+		}
+		return out
+	}
+
 	rapid.Check(t, func(rt *rapid.T) {
-		count := rapid.IntRange(2, 8).Draw(rt, "sources")
+		count := rapid.IntRange(2, 6).Draw(rt, "sources")
 		var entries []prompts.SuperviseEntry
+		bestRank := make(map[string]int, count)
 		for i := range count {
 			id := strconv.Itoa(i + 1)
-			stop := prompts.SuperviseEntry{ID: "task", Kind: "idle", TurnMachine: id, TurnWork: time.Unix(1, 0), Session: "shared", AgentID: "shared", Detail: id}
-			report := stop
-			report.Kind, report.Report, report.Said = "report", "question", id
-			entries = append(entries, stop, report)
-		}
-		for i := len(entries) - 1; i > 0; i-- {
-			j := rapid.IntRange(0, i).Draw(rt, "position-"+strconv.Itoa(i))
-			entries[i], entries[j] = entries[j], entries[i]
-		}
-		got := JoinTurnReports(entries)
-		if len(got) != count {
-			rt.Fatalf("want %d joined entries, got %+v", count, got)
-		}
-		seen := make(map[string]bool, count)
-		for _, e := range got {
-			if e.Kind != "idle" || e.Reported != "question" || e.Said != e.Detail || e.Detail != e.TurnMachine || seen[e.TurnMachine] {
-				rt.Fatalf("source lost, duplicated, or mixed: %+v", got)
+			stop := prompts.SuperviseEntry{
+				ID: "task", Kind: "idle", TurnMachine: id, Machine: id,
+				TurnWork: time.Unix(1, 0).UTC(), Session: "shared", AgentID: "shared", Detail: id,
 			}
-			seen[e.TurnMachine] = true
+			entries = append(entries, stop)
+			reportCount := rapid.IntRange(1, 4).Draw(rt, "reports-"+id)
+			bestRank[id] = 99
+			for r := range reportCount {
+				prefix := "r-" + id + "-" + strconv.Itoa(r)
+				rk := rapid.SampledFrom(reportKinds).Draw(rt, prefix+"-kind")
+				if rank := ReportRank(rk); rank < bestRank[id] {
+					bestRank[id] = rank
+				}
+				report := stop
+				report.Kind = "report"
+				report.Report = rk
+				report.Detail = ""
+				report.Step = rapid.IntRange(0, 3).Draw(rt, prefix+"-step")
+				report.Steps = rapid.IntRange(report.Step, 4).Draw(rt, prefix+"-steps")
+				report.Said = rapid.SampledFrom(saidChoices).Draw(rt, prefix+"-said")
+				report.DriftCheck = rapid.SampledFrom(driftChoices).Draw(rt, prefix+"-drift")
+				report.Evidence = slices.Clone(rapid.SampledFrom(evidenceChoices).Draw(rt, prefix+"-ev"))
+				entries = append(entries, report)
+			}
+		}
+
+		// Optionally add an unmatched report from another agent on the same task to verify it never joins a stop.
+		extraReports := rapid.IntRange(0, 2).Draw(rt, "unmatched-reports")
+		for u := range extraReports {
+			uid := "unmatched-" + strconv.Itoa(u)
+			entries = append(entries, prompts.SuperviseEntry{
+				ID: "task", Kind: "report", Report: rapid.SampledFrom(reportKinds).Draw(rt, uid+"-kind"),
+				TurnMachine: uid, Machine: uid, TurnWork: time.Unix(1, 0).UTC(),
+				Session: uid, AgentID: uid, Said: rapid.SampledFrom(saidChoices).Draw(rt, uid+"-said"),
+			})
+		}
+
+		permA := shuffle(rt, "permA", entries)
+		permB := shuffle(rt, "permB", entries)
+		gotA := SortEntries(JoinTurnReports(permA))
+		gotB := SortEntries(JoinTurnReports(permB))
+		if !reflect.DeepEqual(gotA, gotB) {
+			rt.Fatalf("joined+sorted output depended on arrival order:\npermA=%+v\npermB=%+v", gotA, gotB)
+		}
+		if len(gotA) != count+extraReports {
+			rt.Fatalf("want %d entries (%d joined stops + %d unmatched reports), got %d: %+v",
+				count+extraReports, count, extraReports, len(gotA), gotA)
+		}
+		seenStops := make(map[string]bool, count)
+		for _, e := range gotA {
+			if e.Kind == "idle" {
+				if seenStops[e.TurnMachine] || e.Detail != e.TurnMachine || ReportRank(e.Reported) != bestRank[e.TurnMachine] {
+					rt.Fatalf("stop source lost, duplicated, or wrong highest-priority report: %+v (want rank %d)", e, bestRank[e.TurnMachine])
+				}
+				seenStops[e.TurnMachine] = true
+			}
+		}
+		if len(seenStops) != count {
+			rt.Fatalf("missing stop sources: seen=%d want=%d (%+v)", len(seenStops), count, gotA)
+		}
+	})
+}
+
+func TestRapidSortEntriesCanonicalAndPreservesCrossTaskOrder(t *testing.T) {
+	kinds := []string{"report", "idle", "review", "unjudged", "interrupted"}
+	reportKinds := []string{"question", "blocked", "done", "progress"}
+	agents := []string{"worker", "helper", "peer"}
+	machines := []string{"m1", "m2"}
+	texts := []string{"", "msg-a", "msg-b"}
+
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(2, 10).Draw(rt, "entries")
+		base := make([]prompts.SuperviseEntry, n)
+		for i := range n {
+			p := "e-" + strconv.Itoa(i)
+			kind := rapid.SampledFrom(kinds).Draw(rt, p+"-kind")
+			e := prompts.SuperviseEntry{
+				ID:          "task-1",
+				Kind:        kind,
+				TurnMachine: rapid.SampledFrom(machines).Draw(rt, p+"-tm"),
+				Machine:     rapid.SampledFrom(machines).Draw(rt, p+"-m"),
+				AgentID:     rapid.SampledFrom(agents).Draw(rt, p+"-a"),
+				Session:     rapid.SampledFrom(agents).Draw(rt, p+"-s"),
+				Detail:      rapid.SampledFrom(texts).Draw(rt, p+"-d"),
+				Said:        rapid.SampledFrom(texts).Draw(rt, p+"-said"),
+			}
+			if kind == "report" {
+				e.Report = rapid.SampledFrom(reportKinds).Draw(rt, p+"-rep")
+			}
+			base[i] = e
+		}
+		permA := slices.Clone(base)
+		permB := slices.Clone(base)
+		for i := len(permA) - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "pa-"+strconv.Itoa(i))
+			permA[i], permA[j] = permA[j], permA[i]
+		}
+		for i := len(permB) - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "pb-"+strconv.Itoa(i))
+			permB[i], permB[j] = permB[j], permB[i]
+		}
+		gotA := SortEntries(permA)
+		gotB := SortEntries(permB)
+		if !reflect.DeepEqual(gotA, gotB) {
+			rt.Fatalf("SortEntries depended on arrival order:\nA=%+v\nB=%+v", gotA, gotB)
+		}
+
+		// Interleave a second task's same-tier reports at fixed slots and verify cross-task
+		// slot positions stay intact while task-1's entries still sort canonically.
+		t1Count := rapid.IntRange(2, 5).Draw(rt, "cross-t1")
+		t2Count := rapid.IntRange(1, 3).Draw(rt, "cross-t2")
+		total := t1Count + t2Count
+		var t1Entries []prompts.SuperviseEntry
+		for i := range t1Count {
+			p := "ct1-" + strconv.Itoa(i)
+			t1Entries = append(t1Entries, prompts.SuperviseEntry{
+				ID: "task-1", Kind: "report", Report: rapid.SampledFrom(reportKinds[:2]).Draw(rt, p+"-rep"),
+				Machine: rapid.SampledFrom(machines).Draw(rt, p+"-m"), AgentID: rapid.SampledFrom(agents).Draw(rt, p+"-a"),
+				Session: rapid.SampledFrom(agents).Draw(rt, p+"-s"), Said: rapid.SampledFrom(texts).Draw(rt, p+"-said"),
+			})
+		}
+		isT2 := make([]bool, total)
+		for i := range t2Count {
+			isT2[i] = true
+		}
+		for i := total - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "slot-"+strconv.Itoa(i))
+			isT2[i], isT2[j] = isT2[j], isT2[i]
+		}
+		t1PermA := slices.Clone(t1Entries)
+		t1PermB := slices.Clone(t1Entries)
+		for i := len(t1PermA) - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "cpa-"+strconv.Itoa(i))
+			t1PermA[i], t1PermA[j] = t1PermA[j], t1PermA[i]
+		}
+		for i := len(t1PermB) - 1; i > 0; i-- {
+			j := rapid.IntRange(0, i).Draw(rt, "cpb-"+strconv.Itoa(i))
+			t1PermB[i], t1PermB[j] = t1PermB[j], t1PermB[i]
+		}
+		buildMixed := func(t1 []prompts.SuperviseEntry) []prompts.SuperviseEntry {
+			out := make([]prompts.SuperviseEntry, total)
+			k1, k2 := 0, 0
+			for i := range total {
+				if isT2[i] {
+					out[i] = prompts.SuperviseEntry{ID: "task-2", Kind: "report", Report: "blocked", AgentID: "other-" + strconv.Itoa(k2)}
+					k2++
+				} else {
+					out[i] = t1[k1]
+					k1++
+				}
+			}
+			return out
+		}
+		mixedA := SortEntries(buildMixed(t1PermA))
+		mixedB := SortEntries(buildMixed(t1PermB))
+		if !reflect.DeepEqual(mixedA, mixedB) {
+			rt.Fatalf("mixed cross-task SortEntries depended on task-1 arrival order:\nA=%+v\nB=%+v", mixedA, mixedB)
+		}
+		for i := range total {
+			if isT2[i] && mixedA[i].ID != "task-2" {
+				rt.Fatalf("cross-task slot %d moved: got %+v", i, mixedA[i])
+			}
+		}
+	})
+}
+
+func TestRapidPendingExtractionDeterministicOrder(t *testing.T) {
+	type item struct {
+		id string
+	}
+	rapid.Check(t, func(rt *rapid.T) {
+		keys := rapid.SliceOfNDistinct(rapid.StringMatching(`[a-z0-9]{1,8}`), 1, 12, func(s string) string { return s }).Draw(rt, "keys")
+		pending := make(map[string]item, len(keys))
+		for _, k := range keys {
+			pending[k] = item{id: k}
+		}
+		want := slices.Clone(keys)
+		slices.Sort(want)
+
+		var saving map[string]bool
+		gathered := Gather(pending, &saving, time.Unix(10, 0), func(item) time.Time { return time.Time{} }, func(item) {}, func(g item) (item, bool) { return g, false })
+		taken, held := TakeDue(pending, nil, func(g item) (item, bool) { return g, false }, func(item) bool { return false }, func(g item) item { return g })
+		released := ReleaseBatch(nil, pending, time.Unix(10, 0), true, func(g item) string { return g.id }, func(item) (bool, time.Time) { return true, time.Time{} }, func(_, b []item) []item { return b })
+		if len(held) != 0 || len(gathered) != len(want) || len(taken) != len(want) || len(released) != len(want) {
+			rt.Fatalf("unexpected extraction counts: want=%d gathered=%d taken=%d released=%d held=%d", len(want), len(gathered), len(taken), len(released), len(held))
+		}
+		for i, id := range want {
+			if gathered[i].id != id || taken[i].id != id || released[i].id != id {
+				rt.Fatalf("index %d: want %q, got gathered=%q taken=%q released=%q", i, id, gathered[i].id, taken[i].id, released[i].id)
+			}
 		}
 	})
 }

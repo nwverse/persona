@@ -92,9 +92,12 @@ func JoinTurnReports(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 		slices.SortStableFunc(reports, func(a, b prompts.SuperviseEntry) int {
 			return cmp.Or(
 				cmp.Compare(ReportRank(a.Report), ReportRank(b.Report)),
+				cmp.Compare(a.Report, b.Report),
 				cmp.Compare(a.Step, b.Step),
+				cmp.Compare(a.Steps, b.Steps),
 				cmp.Compare(a.Said, b.Said),
 				cmp.Compare(a.DriftCheck, b.DriftCheck),
+				slices.Compare(a.Evidence, b.Evidence),
 			)
 		})
 		stop := list[j]
@@ -223,13 +226,22 @@ func SortEntries(list []prompts.SuperviseEntry) []prompts.SuperviseEntry {
 		slices.SortStableFunc(group, func(a, b prompts.SuperviseEntry) int {
 			return cmp.Or(
 				cmp.Compare(ReportRank(a.Report), ReportRank(b.Report)),
+				cmp.Compare(a.Report, b.Report),
 				cmp.Compare(a.Kind, b.Kind),
 				cmp.Compare(a.TurnMachine, b.TurnMachine),
 				cmp.Compare(a.Machine, b.Machine),
 				cmp.Compare(a.AgentID, b.AgentID),
 				cmp.Compare(a.Session, b.Session),
+				cmp.Compare(a.Round, b.Round),
+				cmp.Compare(a.TurnWork.UTC().UnixNano(), b.TurnWork.UTC().UnixNano()),
+				cmp.Compare(ReportRank(a.Reported), ReportRank(b.Reported)),
+				cmp.Compare(a.Reported, b.Reported),
+				cmp.Compare(a.Step, b.Step),
+				cmp.Compare(a.Steps, b.Steps),
 				cmp.Compare(a.Detail, b.Detail),
 				cmp.Compare(a.Said, b.Said),
+				cmp.Compare(a.DriftCheck, b.DriftCheck),
+				slices.Compare(a.Evidence, b.Evidence),
 			)
 		})
 		for k, pos := range idxs {
