@@ -7,9 +7,10 @@ import type { TodoJourney, TodoJourneyEvent, TodoServedStory, TodoStoryBlocker, 
 import type { TaskGlance } from "./task-glance";
 import { waitSummary } from "./state-label-more";
 import { checklist } from "./supervision-more";
-import { reviewState, type ChecklistEntry, type CheckMark } from "./supervision";
+import { reviewState, type ChecklistEntry, type CheckMark, type TaskReview } from "./supervision";
 import { taskWait } from "./task-wait-info";
 import { safeWebURL } from "./format";
+import { isMeaningfulTime } from "./times";
 import { openAsk, PR_STATUS_FRESH_MS, type PRFacts, type Todo, type TodoAsk } from "./todos";
 
 export type StoryConfidence = "verified" | "reported" | "unknown";
@@ -428,6 +429,35 @@ function latestVerifiedJourneyChange(events: readonly TodoJourneyEvent[], delive
   return selected;
 }
 
+const RECORDED_REVIEW_CODES: Partial<Record<TaskReview["verdict"], TodoStoryChange["code"]>> = {
+  rework: "review_rework", parked: "parked", needs_user: "needs_user", cancelled: "cancelled",
+};
+
+/** The newest review of this round that records a step without verifying work, for a row that has no Journey. Same
+ *  classes as the hub's Story (journey/events.go reviewEvent, journey/story.go storyEventVerification): only an accepted
+ *  review verifies, every other verdict is recorded. A verified change at least as new supersedes it, as the hub's
+ *  latest_change does; a newer agent report does not, because it is a separate, weaker claim. */
+function latestRecorded(todo: Todo, verified: StoryClaim | undefined, now: number): StoryClaim | undefined {
+  let newest: { review: TaskReview; index: number } | undefined;
+  for (const [index, review] of (todo.supervision?.reviews ?? []).entries()) {
+    if (review.verdict === "accepted" || !isMeaningfulTime(review.at, now) || instant(review.at) <= instant(todo.reopened_at)) continue;
+    if (!newest || instant(review.at) >= instant(newest.review.at)) newest = { review, index };
+  }
+  if (!newest || verified && instant(verified.at) >= instant(newest.review.at)) return undefined;
+  const { review, index } = newest;
+  const code = RECORDED_REVIEW_CODES[review.verdict] ?? "review";
+  const said = review.reason?.trim() || review.note?.trim() || undefined;
+  return servedChangeClaim({
+    event_id: `supervision:review:${index}:${code}`,
+    code,
+    at: review.at,
+    // A review carries no question, and its waiting_on is a wire enum: its own words fill those places in the sentence.
+    params: { verdict: review.verdict, reason: said, question: said, waiting_on: said ?? review.waiting_on },
+    verification: "recorded",
+    evidence: [review.link, ...(review.links ?? []).map((link) => link.url)].map((url) => ({ kind: "journey_event", ref: `review:${index}`, url })),
+  }, todo.delivery?.state ?? "");
+}
+
 function servedPriorDecisions(story: TodoServedStory): TodoJourneyEvent[] {
   return (Array.isArray(story.prior_decisions) ? story.prior_decisions : []).map((decision) => ({
     id: decision.id,
@@ -504,6 +534,7 @@ export function taskStory({ todo, glance, journey, now, asOf, merges }: TaskStor
   const decision = ask?.outcome === "decide" || reviewState(todo) === "needs_user" ? ask : undefined;
   const criteria = storyCriteria(todo);
   const claimed = claimedResult(todo);
+  const verified = latestChange(todo, criteria, journey, now);
   const events = journey?.events ?? [];
   return {
     asOf,
@@ -522,7 +553,8 @@ export function taskStory({ todo, glance, journey, now, asOf, merges }: TaskStor
     claimedResult: claimed,
     whatToCheck: criteria.find((criterion) => criterion.entry.mark !== "met" && criterion.entry.mark !== "dropped")?.entry.criterion ??
       (criteria.length > 0 ? t("task-story.check_all", { count: criteria.filter((criterion) => criterion.entry.mark !== "dropped").length }) : undefined),
-    latestChange: latestChange(todo, criteria, journey, now),
+    latestChange: verified,
+    latestRecorded: latestRecorded(todo, verified, now),
     latestReported: latestReported(todo, claimed, journey),
     resume: taskStoryResume(todo, now, merges),
     criteria,

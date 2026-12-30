@@ -58,7 +58,7 @@ import { ROW_END_HIDDEN, TaskRowFrame } from "./TaskRowFrame";
 import { DisclosureBody } from "../../ui/DisclosureSection";
 import { DisclosureChevron } from "../../ui/Disclosure";
 import { taskStory } from "../../lib/task-story";
-import { TaskStoryLatestChange } from "./TaskStory";
+import { hasTaskStoryLine, TaskStoryLatestChange } from "./TaskStory";
 import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const TaskDeliverables = lazyPage(() => import("./TaskDeliverables").then((m) => m.default));
@@ -360,7 +360,7 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
     />
   );
   const story = todo && !rowIsFinished && state !== "cancelled" ? taskStory({ todo, now: clock }) : undefined;
-  const storyLine = story && todo ? (
+  const storyLine = story && todo && hasTaskStoryLine(story) ? (
     <div className="pr-3 pb-2.5 pl-10" data-task-story-row={todo.id}>
       <TaskStoryLatestChange story={story} todo={todo} now={clock} />
     </div>
@@ -381,7 +381,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       </Suspense>
     </div>
   );
-  if (!waitInfo && !opens) return pipelineRail || storyLine ? (
+  // an unfinished row keeps its wrapper before it has a story line, so the first one never remounts (and unfocuses) the row
+  if (!waitInfo && !opens) return pipelineRail || story ? (
     <div ref={opened} className="scroll-m-2">
       {row}
       {pipelineRail}

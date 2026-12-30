@@ -318,6 +318,73 @@ describe("read-only Task Story projection", () => {
     }
   });
 
+  describe("recorded review steps in a row without a Journey", () => {
+    type Review = NonNullable<NonNullable<Todo["supervision"]>["reviews"]>[number];
+    const reviewed = (reviews: Review[], over: Partial<Todo> = {}) =>
+      taskStory({ todo: todo({ supervision: { supervisor: "main", reviews }, ...over }), now: NOW });
+
+    it.each([
+      ["rework", { note: "Cover the empty state" }, "Changes requested — Cover the empty state"],
+      ["parked", { reason: "The vendor replies on Monday", waiting_on: "external_event" }, "Parked: The vendor replies on Monday"],
+      ["parked", { waiting_on: "date" }, "Parked: date"],
+      ["needs_user", { reason: "Two rollouts are possible" }, "Decision requested: Two rollouts are possible"],
+      ["cancelled", { note: "No longer needed" }, "Task cancelled — No longer needed"],
+    ] as const)("projects a %s review as recorded, never verified: %o", (verdict, words, text) => {
+      const story = reviewed([{ at: at(3), verdict, link: "https://example.com/pull/17", ...words }]);
+      expect(story.latestRecorded).toMatchObject({ text, confidence: "unknown", verification: "recorded", at: at(3), url: "https://example.com/pull/17" });
+      expect(story.latestChange).toBeUndefined();
+      expect(story.latestReported).toBeUndefined();
+    });
+
+    it("says the same as the hub's served Story does for the same rework", () => {
+      const row = reviewed([{ at: at(3), verdict: "rework", round: 1, note: "Cover the empty state" }]).latestRecorded;
+      const served = taskStory({ todo: todo(), now: NOW, journey: journey([], { story: servedStory({ latest_change: {
+        event_id: "supervision:review:0:review_rework", code: "review_rework", at: at(3), verification: "recorded", evidence: [],
+        params: { verdict: "rework", round: 1, note: "Cover the empty state" },
+      } }) }) }).latestRecorded;
+      expect(row).toEqual(served);
+    });
+
+    it("takes the newest step by time, not by position", () => {
+      expect(reviewed([
+        { at: at(3), verdict: "parked", reason: "Newest" }, { at: at(9), verdict: "rework", note: "Older" },
+      ]).latestRecorded?.text).toBe("Parked: Newest");
+    });
+
+    it.each([["", "no time"], ["0001-01-01T00:00:00Z", "the zero time"], ["not a time", "an invalid time"]])("skips a review with %o (%s)", (time) => {
+      expect(reviewed([{ at: time, verdict: "rework" }]).latestRecorded).toBeUndefined();
+    });
+
+    it("keeps only steps after the task was reopened", () => {
+      const reviews: Review[] = [{ at: at(10), verdict: "rework", note: "Earlier round" }];
+      expect(reviewed(reviews, { reopened_at: at(10) }).latestRecorded).toBeUndefined();
+      expect(reviewed(reviews, { reopened_at: at(11) }).latestRecorded?.text).toContain("Earlier round");
+    });
+
+    it("lets a later acceptance supersede the step, and keeps a step newer than the acceptance beside it", () => {
+      const accepted: Review = { at: at(5), verdict: "accepted" };
+      const superseded = reviewed([{ at: at(8), verdict: "rework" }, accepted]);
+      expect(superseded.latestChange?.text).toBe("Work accepted");
+      expect(superseded.latestRecorded).toBeUndefined();
+      const both = reviewed([accepted, { at: at(2), verdict: "rework" }]);
+      expect(both.latestChange?.confidence).toBe("verified");
+      expect(both.latestRecorded).toMatchObject({ text: "Changes requested", verification: "recorded" });
+    });
+
+    it("keeps a newer agent report beside the recorded step, each under its own confidence", () => {
+      const row = todo({ supervision: { supervisor: "main", reviews: [{ at: at(8), verdict: "rework" }], progress: { kind: "progress", text: "Fixing it", at: at(1) } } });
+      const story = taskStory({ todo: row, now: NOW });
+      expect(story.latestChange).toBeUndefined();
+      expect(story.latestRecorded).toMatchObject({ confidence: "unknown", verification: "recorded" });
+      expect(story.latestReported).toMatchObject({ text: "Fixing it", confidence: "reported" });
+    });
+
+    it("has nothing to record for a task that has not started", () => {
+      const story = taskStory({ todo: todo(), now: NOW });
+      expect([story.latestChange, story.latestRecorded, story.latestReported, story.workers]).toEqual([undefined, undefined, undefined, 0]);
+    });
+  });
+
   it("uses canonical safeWebURL validation", () => {
     expect(storyEvidenceURL("https:/example.com")).toBeUndefined();
     expect(storyEvidenceURL("https://@example.com")).toBeUndefined();
