@@ -226,9 +226,28 @@ internal fun ChatPageReaderContent(
         }
     }.value
     val loadingInitialHistory = snapshot.loading && !snapshot.anchored && !showsItemsErrorBanner && lines.isNotEmpty()
+    val settling = snapshot.loading || projectedFrom == null || (snapshot.items.isNotEmpty() && projectedFrom !== snapshot.items)
+    val canShowBeforeClear = snapshot.clearFloorSeq != null &&
+        snapshot.clearFloorSeq > 0 &&
+        !snapshot.hasOlder &&
+        !snapshot.showingBeforeClear &&
+        !snapshot.loading &&
+        !snapshot.loadingOlder &&
+        !loadingInitialHistory &&
+        branchView?.viewingHistory != true
+    val showEmptyState = !settling &&
+        lines.isEmpty() &&
+        messages.isEmpty() &&
+        heldRows.isEmpty() &&
+        undeliveredRows.isEmpty() &&
+        detachedEdit == null &&
+        snapshot.error == null &&
+        !showsItemsErrorBanner &&
+        earlierEngines == null
     val oldestKey = when {
         snapshot.loadingOlder || loadingInitialHistory -> "loading-older"
         snapshot.hasOlder -> "older"
+        canShowBeforeClear -> "before-clear-history"
         earlierEngines?.next != null -> "history-more"
         earlierEngines?.missing == true -> "history-missing"
         else -> earlierEngines?.lines?.lastOrNull()?.key ?: keyOrder.lastOrNull()
@@ -516,14 +535,36 @@ internal fun ChatPageReaderContent(
                 if (snapshot.loadingOlder || loadingInitialHistory) item(key = "loading-older", contentType = "loading") {
                     JLoading(Modifier.testTag("chat.loading-older"))
                 }
-                if (snapshot.hasOlder && !snapshot.loadingOlder && !loadingInitialHistory) item(key = "older", contentType = "older") {
-                    JTextButton(stringResource(R.string.chat_screen_load_older), {
-                        val resources = res
-                        scope.launch { try { repository.loadOlder(key) } catch (e: CancellationException) { throw e } catch (e: Exception) { if (feedback?.failure(e) != true) onNotice(operationFeedback(e).text.resolve(resources)) } }
-                    })
+                val showLoadOlder = snapshot.hasOlder && !snapshot.loadingOlder && !loadingInitialHistory
+                if (showLoadOlder || canShowBeforeClear) {
+                    val beforeClear = !showLoadOlder
+                    item(
+                        key = if (beforeClear) "before-clear-history" else "older",
+                        contentType = if (beforeClear) "before-clear" else "older",
+                    ) {
+                        JTextButton(
+                            stringResource(
+                                if (beforeClear) R.string.chat_direction_show_earlier_history
+                                else R.string.chat_screen_load_older,
+                            ),
+                            {
+                                val resources = res
+                                scope.launch {
+                                    try {
+                                        if (beforeClear) repository.loadBeforeClearHistory(key)
+                                        else repository.loadOlder(key)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (e: Exception) {
+                                        if (feedback?.failure(e) != true) onNotice(operationFeedback(e).text.resolve(resources))
+                                    }
+                                }
+                            },
+                            modifier = if (beforeClear) Modifier.testTag("chat.direction.earlier-history") else Modifier,
+                        )
+                    }
                 }
             }
-            val settling = snapshot.loading || projectedFrom == null || (snapshot.items.isNotEmpty() && projectedFrom !== snapshot.items)
             val readerPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = listBottomInset)
             if (settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null) {
                 // An Agent's chat on Glass: iOS's skeleton rows where its newest lines will be; Brief and Board keep the spinner.
@@ -531,10 +572,12 @@ internal fun ChatPageReaderContent(
                     bottom = listBottomInset + Tokens.Space.m))
                 else JLoading(Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))
             }
-            else if (!settling && lines.isEmpty() && messages.isEmpty() && heldRows.isEmpty() && undeliveredRows.isEmpty() && detachedEdit == null && snapshot.error == null && !showsItemsErrorBanner && earlierEngines == null)
-                JEmptyState(stringResource(R.string.chat_screen_empty_title),
+            else if (showEmptyState)
+                JEmptyState(
+                    stringResource(R.string.chat_screen_empty_title),
                     emptyChatHint(res, session, machineName, readOnly),
-                    Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding))
+                    Modifier.align(Alignment.Center).padding(readerPadding).padding(horizontal = horizontalPadding),
+                )
         }
     }
 }
