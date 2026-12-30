@@ -802,6 +802,7 @@ go server/internal/db/dbtest core
 go server/internal/db/lockhealth core
 go server/internal/db/settingmap core
 go server/internal/db/todohistory core
+go server/internal/db/workspace core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
@@ -861,6 +862,7 @@ go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
+go server/internal/extmgr/programerr core
 go server/internal/extmgr/reviewowner core
 go server/internal/extmgr/sandboxmedia core
 go server/internal/extmgr/settingspatch core
@@ -870,6 +872,7 @@ go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/syncsucc core
 go server/internal/extmgr/twinmigrate core
+go server/internal/extmgr/workspacetarget core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -962,6 +965,7 @@ go server/internal/kb/kblexicon core
 go server/internal/kb/kbrel core
 go server/internal/kbcli core
 go server/internal/kbwire core
+go server/internal/keyqueue core
 go server/internal/knowledgeuihost core
 go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkcommentwire core
@@ -1171,7 +1175,6 @@ go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/workspace core
-go server/internal/node/workspace/deliveryrepo core
 go server/internal/node/workspace/gitops core
 go server/internal/nodeclient core
 go server/internal/nodecmd core

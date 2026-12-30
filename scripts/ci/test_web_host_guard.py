@@ -2377,9 +2377,25 @@ export function TypeSelect({ types, value, onChange }) {
                                         any(value.startswith(name + ":") for _, value in filters), name)
                     elif name in catalog.message_hosts.get(path, ()):
                         self.assertIn(name, mounts)
-                    elif path in (chat_path("message-action-model.ts"), chat_path("message-display-mode.ts"), "web/src/lib/turns.ts"):
+                    elif path in (
+                        chat_path("message-action-model.ts"),
+                        chat_path("message-display-mode.ts"),
+                        "web/src/lib/turns.ts",
+                    ):
                         # A projection can own an authorization check without rendering a control.
                         self.assertTrue(any(value.startswith(name + ":") for _, value in filters), name)
+                    elif path in (
+                        "web/src/lib/extension-conversation-placement.ts",
+                        "web/src/lib/labs-extension-conversation.ts",
+                    ):
+                        # Placement/Labs configuration sources export typed hooks/sources used by host views
+                        # without rendering JSX directly.
+                        self.assertRegex(source, rf"\bexport\s+(?:const|function)\s+{re.escape(name)}\b")
+                    elif path == "web/src/views/extensions/ExtensionSlots.tsx" and name in (
+                        "conversationBindingReady",
+                        "discussionPlacement",
+                    ):
+                        self.assertTrue(binding_anchor_is_live(source, name), name)
                     else:
                         location = catalog.location(path, name)
                         if (location not in surfaces
