@@ -46,7 +46,7 @@ import persona.spacepro.ui.LocalSpatialReduceMotion
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [35], qualifiers = "en-w960dp-h720dp-xhdpi", application = android.app.Application::class)
+@Config(sdk = [35], qualifiers = "en-w960dp-h1200dp-xhdpi", application = android.app.Application::class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SpaceProRewindOptimisticBubblesUiTest {
     init {
