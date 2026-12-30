@@ -247,7 +247,7 @@ func TestAssistantCodexLiveChecklist(t *testing.T) {
 	}
 	row := func() proto.Session {
 		t.Helper()
-		for _, session := range n.assistantSessions() {
+		for _, session := range n.assistantSessionsIn(nil) {
 			if session.SessionID == testThread {
 				return session
 			}
@@ -314,7 +314,7 @@ func TestCodexAssistantInterruptClearsPersistedTasks(t *testing.T) {
 					t.Fatal("direct cleanup without a thread changed persisted tasks")
 				}
 			}
-			if err := n.assistantInterrupt(p.ID()); err != nil {
+			if err := interruptAssistantEntry(n, p.ID()); err != nil {
 				t.Fatal(err)
 			}
 			tasks, observed := nowOf(p).Tasks, nowOf(p).TasksObserved
@@ -348,7 +348,7 @@ func TestCodexAssistantInterruptForgetsTasksWhenProcessExitsDuringCleanup(t *tes
 	p, conn, _, hub := installCodexTaskFixture(t, n)
 	requests := captureCodexTaskRequests(p)
 	done := make(chan error, 1)
-	go func() { done <- n.assistantInterrupt(p.ID()) }()
+	go func() { done <- interruptAssistantEntry(n, p.ID()) }()
 	clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 	n.takeAssistant(p.ID())
 	conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
@@ -1189,7 +1189,7 @@ func TestAssistantCodexTurnError(t *testing.T) {
 		})
 	}
 	session := func() proto.Session {
-		list := n.assistantSessions()
+		list := n.assistantSessionsIn(nil)
 		for _, s := range list {
 			if s.SessionID == testThread {
 				return s
@@ -1398,7 +1398,7 @@ func TestAssistantCodexResumeUnarchivesArchivedThreadOnce(t *testing.T) {
 	})
 
 	t.Run("unarchives mapped c0de session using raw Codex threadId", func(t *testing.T) {
-		customHome := sessionScopePath(t.TempDir())
+		customHome := sessionScopePathIn(t.TempDir(), nil)
 		n := codexTestNode(t)
 		cwd := t.TempDir()
 		p, c, f := newFakeCodexOn(t, n, cwd, agentexec.CodexLink{ResumeHome: customHome, ResumeThread: testThread})
@@ -1524,4 +1524,12 @@ func TestCodexPrimaryMemoryStart(t *testing.T) {
 		}
 		return f.sent("thread/start")[0]
 	})
+}
+
+// interruptAssistantEntry runs the management session.interrupt entry, so white-box cases exercise the same owner path
+// as the integration tests. It takes no testing.T because callers run it from goroutines.
+func interruptAssistantEntry(n *Node, id string) error {
+	raw, _ := json.Marshal(map[string]any{"session_id": id})
+	_, err := n.handle(context.Background(), "session.interrupt", raw)
+	return err
 }

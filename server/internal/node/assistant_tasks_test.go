@@ -256,7 +256,7 @@ func TestAssistantTaskStateKeepsCodexVisibleAfterRestart(t *testing.T) {
 	if err := os.WriteFile(rollout, []byte(`{"type":"session_meta","payload":{"originator":"codex_sdk_ts"}}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	rows := next.codexAssistantsAtRest(nil)
+	rows := next.codexAssistantsAtRestIn(nil, nil)
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].Cwd != cwd || rows[0].Status != proto.StatusOffline ||
 		!next.isAssistantSession(id) {
 		t.Fatalf("restarted node did not recognize the resting assistant: %+v", rows)
@@ -366,7 +366,7 @@ func TestCodexStopCannotReviveForgottenTasks(t *testing.T) {
 	syncDone := requestTaskSync(conn.Process())
 	list := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/list")
 	stopped := make(chan error, 1)
-	go func() { stopped <- n.assistantInterrupt(p.ID()) }()
+	go func() { stopped <- interruptAssistantEntry(n, p.ID()) }()
 	clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 	conn.Receive(agentexec.CodexMessage{ID: clean.ID, Result: agentexec.CodexPayload(json.RawMessage(`{}`))})
 	if err := <-stopped; err != nil {
@@ -561,7 +561,7 @@ func TestCodexFailedStopFollowsExactKeeperProcess(t *testing.T) {
 			tasksHub(t, next, nextHub)
 			requests := captureCodexTaskRequests(p)
 			done := make(chan error, 1)
-			go func() { done <- old.assistantInterrupt(p.ID()) }()
+			go func() { done <- interruptAssistantEntry(old, p.ID()) }()
 			clean := nextCodexTaskRequest(t, requests, "thread/backgroundTerminals/clean")
 			old.handOverAssistants()
 			var replacement *nodeassistant.Process

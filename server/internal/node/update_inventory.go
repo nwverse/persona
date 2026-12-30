@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexhome"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
@@ -70,7 +71,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		return out, errors.New("Codex source registry unavailable")
 	}
 	r.mu.Lock()
-	config := cloneCodexConfig(r.config)
+	config := codexhome.CloneConfig(r.config)
 	remotes := map[string]*codexRemote{}
 	for id, c := range r.remotes {
 		remotes[id] = c
@@ -163,7 +164,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	unchanged := n.machineID == machine && n.panes.View().Epoch() == epoch
 	n.mu.Unlock()
 	r.mu.Lock()
-	finalConfig := cloneCodexConfig(r.config)
+	finalConfig := codexhome.CloneConfig(r.config)
 	sameRemotes := len(remotes) == len(r.remotes)
 	for id, c := range remotes {
 		sameRemotes = sameRemotes && r.remotes[id] == c
@@ -190,7 +191,7 @@ func (n *Node) updateSourceCoverage(ctx context.Context, processes []nodeassista
 		if !ok || idn.PID == 0 || !idn.Alive {
 			return errors.New("assistant process identity is incomplete")
 		}
-		if idn.ForeignOwner {
+		if ownerOf(ref.Process(), n) != n {
 			return errors.New("resident assistant owner is changing")
 		}
 	}

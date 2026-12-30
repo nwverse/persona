@@ -807,7 +807,7 @@ func (ps *Sources) readMemorySource(ctx context.Context, b MemoryReadBounds, sce
 			r.Err = ErrReadNotGranted
 			return out
 		}
-		b.ReadTimeout = min(b.ReadTimeout, max(b.EngineTimeout, time.Duration(binding.TimeoutMS)*time.Millisecond))
+		b.ReadTimeout = engineReadTimeout(b, *binding)
 	}
 	callCtx, cancel := context.WithTimeout(ctx, b.ReadTimeout)
 	defer cancel()
