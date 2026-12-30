@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/telemetry"
@@ -131,7 +132,7 @@ func (n *Node) a2aInterruptBusy(ctx context.Context, id, kind string) error {
 		return n.interruptCodex(ctx, id)
 	}
 	if n.isAssistantSession(id) {
-		return n.assistantInterrupt(id)
+		return n.interruptAssistantTarget(id, nodeassistant.Ref{})
 	}
 	if (kind == "claude" || kind == "") && !n.canSteerClaude(id) {
 		return a2aBusy()
@@ -248,7 +249,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 	}
 	if route, ok := sessionRouteFrom(ctx); !ok || route.Kind != proto.SessionRouteTerminal {
 		if n.externalCodex(id) {
-			if n.codexResumable(ctx, id) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
+			if n.codexResumableIn(ctx, id, nil) { // nothing runs it: a stopped agent takes no messages (stopped.go, #4754)
 				return n.stoppedRefusal(id)
 			}
 			return n.sendToCodexApp(ctx, id, msg, opts.Steer)
@@ -357,19 +358,11 @@ type paneOwner interface {
 	escStops(ctx context.Context, pane string, a host.Agent, live bool) bool
 }
 
-// paneOwner is the one place that asks whose pane it is: from here the owner acts. a is the live row of m's session. A
-// pane with none, or whose row names no agent, is a Claude Code's. An interrupt has no message: m is only the session.
+// paneOwner is who acts in the pane of m's session from here. a is the live row of the session: a pane with none, or
+// whose row names no agent, is a Claude Code's. An interrupt has no message: m is only the session.
 func (n *Node) paneOwner(m paneSend, a host.Agent) paneOwner {
 	m.kind = cmp.Or(a.Agent, "claude")
-	switch m.kind {
-	case "claude":
-		return claudeSend{m}
-	case "codex":
-		return codexSend{paneSend: m, waitsForPaste: n.codexPaste.Waits}
-	case traexAgent:
-		return traexSend{codexSend{paneSend: m}}
-	}
-	return m
+	return n.cli(m.kind).owner(m)
 }
 
 // sendToCodexApp hands the message to the app-server that runs the thread: a turn, or a steer of the running one.
