@@ -6014,7 +6014,9 @@ func ledgerPoolItemsWithUnified(st *store.State, items []entry.ResidentLedgerIte
 					probe.Who = &settle.WireWho{Mode: settle.WireModeLimited, Executors: r.Executors}
 				}
 				narrowed, _ := applyRuleExecutorAllowlist(probe)
-				e.ruleExecutors = narrowed.Who.Executors
+				if narrowed.Who != nil {
+					e.ruleExecutors = narrowed.Who.Executors
+				}
 			} else if standingCand.who != nil {
 				e.ruleExecutors = slices.Clone(standingCand.who)
 			}
@@ -7619,7 +7621,6 @@ type standing struct {
 	// Delivery must not reapply recall-tier disqualification to this entry;
 	// tombstone, privacy, scope and visibility gates still apply.
 	prequalified bool
-	// who is the selected row's effective actor allowlist.
 	who []string
 }
 

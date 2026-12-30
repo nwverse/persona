@@ -897,9 +897,8 @@ type Candidate struct {
 	FallbackShort *Candidate
 	// Domain ("general" | "work" | "life" | "health") carries structured
 	// Contract 2 domain metadata for StandingProfileNucleus4K. Unused by legacy/core15.
-	Domain string
-	Pending bool
-	// ruleExecutors is the ledger allowlist, narrowed for catalog rows.
+	Domain        string
+	Pending       bool
 	ruleExecutors []string
 }
 
