@@ -391,14 +391,14 @@ func chatRegionDecls() []regionDecl {
 					"core/message.share-image", "core/message.translate", "core/message.turn-usage",
 					MessageEdit, "core/message.rewind-conversation", "core/message.rewind-code",
 					MessageFork, "core/message.star", "core/message.delete", "core/message.select-messages",
-					"core/message.react",
+					"core/message.react", "core/message.add-to-outline",
 				},
 				"ios:regular": {
 					MessageCopy, "core/message.select-text", MessageQuote, "core/message.forward",
 					"core/message.share-image", "core/message.translate", "core/message.turn-usage",
 					MessageEdit, "core/message.rewind-conversation", "core/message.rewind-code",
 					MessageFork, "core/message.star", "core/message.delete", "core/message.select-messages",
-					"core/message.react",
+					"core/message.react", "core/message.add-to-outline",
 				},
 			},
 			entries: []entryDecl{
@@ -419,7 +419,7 @@ func chatRegionDecls() []regionDecl {
 				hostedEntry("core/message.rewind-conversation", more, "web", "android", "harmony", "ios"),
 				hostedEntry("core/message.rewind-code", more, "web", "android", "harmony", "ios"),
 				webEntry("core/message.rewind-fork", hidden),
-				webEntry("core/message.add-to-outline", hidden),
+				hostedEntry("core/message.add-to-outline", hidden, "web", "ios"),
 				hostedEntry("core/message.react", hidden, "web", "android", "ios").
 					recAt("harmony:compact", hidden, "harmony").
 					recAt("harmony:regular", hidden, "harmony").

@@ -66,7 +66,6 @@ const terminalLocalOutput = terminalLocalOutputLabsSource();
 const graphNarrow = graphNarrowLabsSource();
 const workflowBars = workflowPhaseBarsLabsSource();
 const selectionAutofocus = selectionAutofocusLabsSource();
-const directionOutline = directionOutlineLabsSource();
 const meetingAutoJoin = meetingAutoJoinLabsSource();
 const onlineMeetings = onlineMeetingsLabsSource();
 
@@ -450,7 +449,7 @@ function LabCards({
     workflow_phase_bars: anchored("workflow-phase-bars-lab", <WorkflowBarsLab labCard={labCard} />),
     selection_menu: anchored("selection-menu-lab", form(selectionMenuLabsSource(manager), { fieldBadge: badge("selection_menu", "enabled") })),
     selection_autofocus: anchored("selection-autofocus-lab", form(selectionAutofocus)),
-    direction_outline: anchored("direction-outline-lab", form(directionOutline)),
+    direction_outline: anchored("direction-outline-lab", form(directionOutlineLabsSource(manager))),
   };
 
   if (!labCard) {

@@ -34,6 +34,7 @@ var uiLabFields = []*uiLabField{
 	{"side_workspace", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SideWorkspace }},
 	{"session_insights", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SessionInsights }},
 	{"selection_menu", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.SelectionMenu }},
+	{"direction_outline", func(v *assistantwire.UILabs) *assistantwire.LabChoice { return &v.DirectionOutline }},
 }
 
 // UILabIDs returns the shared UI preferences advertised by the assistant profile.

@@ -372,6 +372,9 @@ nonisolated extension APIClient {
         var visualAnswersDensity: String?
         /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
         var intelligentUIV1: Bool?
+        /// The question outline Lab shared by this assistant's devices (`ui_labs.direction_outline`, #45454): missing from
+        /// an older manager, null until a device saves a choice (off).
+        @UILabField var directionOutline: UILabChoice = .unsupported
         /// Hand off conversations following the defaults when defaults move to another kind of agent (`model-switch-all`).
         /// nil from an older hub that does not expose the setting.
         var followDefaultsAcrossAgents: Bool?
@@ -448,6 +451,7 @@ nonisolated extension APIClient {
             case interjectBackground = "interject_background"
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
+            case directionOutline = "direction_outline"
             case followDefaultsAcrossAgents = "follow_defaults_across_agents"
             case pinnedConversations = "pinned_conversations"
             case conversationPinsSupported = "conversation_pins_supported"
@@ -768,6 +772,10 @@ nonisolated extension APIClient {
         /// Phase 1 borderless HTML container + semantic theme token injection Lab switch.
         var intelligentUIV1: Bool?
         var expectedIntelligentUIV1: Bool?
+        /// The shared question outline Lab (`ui_labs.direction_outline`) and its compare-and-swap value: the stored
+        /// choice last read, `nil` (sent as null) while it is unset. Sent only together.
+        var directionOutline: Bool?
+        var expectedUILabs: [String: Bool?]?
         /// The channel to move to, against the one last read; a choice per feature (nil returns it to its default),
         /// against the stored choice (nil being none). Sent only to a hub that names `feature_channels`.
         var featureChannel: String?
@@ -819,6 +827,7 @@ nonisolated extension APIClient {
             case visualAnswersDensity = "visual_answers_density"
             case intelligentUIV1 = "intelligent_ui_v1"
             case expectedIntelligentUIV1 = "expected_intelligent_ui_v1"
+            case directionOutline = "direction_outline", expectedUILabs = "expected_ui_labs"
             case featureChannel = "feature_channel", expectedFeatureChannel = "expected_feature_channel"
             case featureOverrides = "feature_overrides", expectedFeatureOverrides = "expected_feature_overrides"
             case followDefaultsAcrossAgents = "follow_defaults_across_agents"
@@ -1004,5 +1013,57 @@ nonisolated extension KeyedDecodingContainer {
 nonisolated extension KeyedEncodingContainer {
     mutating func encode<Value>(_ value: OddIsNil<Value>, forKey key: Key) throws {
         try encodeIfPresent(value.wrappedValue, forKey: key)
+    }
+}
+
+/// One shared `ui_labs` choice of the assistant profile (`assistantwire.UILabs`, written with `expected_ui_labs`): missing
+/// from an older manager, null until a device of this assistant saves one (which reads as off), or the saved choice.
+nonisolated enum UILabChoice: Equatable, Sendable {
+    case unsupported
+    case unset
+    case chosen(Bool)
+
+    var isOn: Bool { self == .chosen(true) }
+    /// What a Labs switch shows: nil while the manager does not offer the choice.
+    var shown: Bool? { self == .unsupported ? nil : isOn }
+    /// The stored value an `expected_ui_labs` entry compares against: nil (null) while unset.
+    var stored: Bool? { if case .chosen(let value) = self { value } else { nil } }
+}
+
+/// Keeps a missing `ui_labs` key apart from an explicit null (`KeyedDecodingContainer.decode(_:forKey:)` below); a
+/// snapshot writes an unsupported choice by leaving the key out.
+@propertyWrapper
+nonisolated struct UILabField: Codable, Equatable, Sendable {
+    var wrappedValue: UILabChoice
+
+    init(wrappedValue: UILabChoice = .unsupported) { self.wrappedValue = wrappedValue }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        // An odd value never drops the rest of the profile: it reads as no choice yet.
+        wrappedValue = c.decodeNil() ? .unset : (try? c.decode(Bool.self)).map(UILabChoice.chosen) ?? .unset
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        if let stored = wrappedValue.stored { try c.encode(stored) } else { try c.encodeNil() }
+    }
+}
+
+nonisolated extension KeyedDecodingContainer {
+    func decode(_ type: UILabField.Type, forKey key: Key) throws -> UILabField {
+        guard contains(key) else { return UILabField() }
+        if (try? decodeNil(forKey: key)) == true { return UILabField(wrappedValue: .unset) }
+        return UILabField(wrappedValue: (try? decode(Bool.self, forKey: key)).map(UILabChoice.chosen) ?? .unset)
+    }
+}
+
+nonisolated extension KeyedEncodingContainer {
+    mutating func encode(_ value: UILabField, forKey key: Key) throws {
+        switch value.wrappedValue {
+        case .unsupported: return
+        case .unset: try encodeNil(forKey: key)
+        case .chosen(let on): try encode(on, forKey: key)
+        }
     }
 }

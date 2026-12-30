@@ -35,6 +35,8 @@ type UILabs struct {
 	SideWorkspace     LabChoice `json:"side_workspace"`
 	SessionInsights   LabChoice `json:"session_insights"`
 	SelectionMenu     LabChoice `json:"selection_menu"`
+	// DirectionOutline shows the question outline on Overview, direction pages and above chats on every device (#45454).
+	DirectionOutline LabChoice `json:"direction_outline"`
 	// HideLeaderViewBar hides the pinned Focused/Full log switch bar in direction (leader) conversations while
 	// keeping the default Focused view and the inline fold summary rows (#33228).
 	HideLeaderViewBar LabChoice `json:"hide_leader_view_bar"`

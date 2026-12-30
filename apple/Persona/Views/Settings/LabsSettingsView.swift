@@ -20,6 +20,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     case worktreeBuildCache
     case collaborationRoles
     case intelligentUIV1
+    /// The question outline (#45454): one switch with the web's, shared by this assistant's devices (`ui_labs`).
+    case directionOutline
 
     enum Area: String, CaseIterable, Identifiable, Hashable {
         case agents
@@ -40,7 +42,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     var area: Area {
         switch self {
         case .agentsHighlights, .worktreeBuildCache: .agents
-        case .collaborationRoles, .intelligentUIV1: .assistant
+        case .collaborationRoles, .intelligentUIV1, .directionOutline: .assistant
         }
     }
 
@@ -50,6 +52,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: String(localized: "Warm worktree build cache [Settings Labs]")
         case .collaborationRoles: String(localized: "Collaboration roles and handoffs [Settings Labs]")
         case .intelligentUIV1: String(localized: "Borderless reply cards [Settings Labs]")
+        case .directionOutline: String(localized: "Question outline [Settings Labs]")
         }
     }
 
@@ -63,6 +66,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
             String(localized: "Pass on task context when switching roles or engines. [Settings Labs]")
         case .intelligentUIV1:
             String(localized: "On, cards match the chat colors and show controls for viewing in the chat, side panel, or fullscreen. Off, cards use their usual frame and controls. [Settings Labs]")
+        case .directionOutline:
+            String(localized: "Off by default. Collects the questions of your main chat and directions in one outline: a slim bar above those chats, Add to Question Outline in a message's menu, and a summary on Overview. [Settings Labs]")
         }
     }
 
@@ -72,6 +77,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: "externaldrive.badge.checkmark"
         case .collaborationRoles: Theme.Icon.mention
         case .intelligentUIV1: Theme.Icon.cardView
+        case .directionOutline: Theme.Icon.outline
         }
     }
 
@@ -89,6 +95,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
             String(localized: "After turning this on, edit roles in Settings › Models and use @ to find them in chat. [Settings Labs]")
         case .intelligentUIV1:
             String(localized: "Cards in replies change at once, on every device of this assistant. [Settings Labs]")
+        case .directionOutline:
+            String(localized: "Applies at once on this assistant's devices, and in Persona on the web. [Settings Labs]")
         }
     }
 
@@ -102,6 +110,8 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
             String(localized: "Turn this off anytime to hide roles. Your saved roles and conversation history are kept. [Settings Labs]")
         case .intelligentUIV1:
             String(localized: "Turn this off to bring back the usual card frame. [Settings Labs]")
+        case .directionOutline:
+            String(localized: "Turn this off to hide the outline everywhere. Its rows are kept. [Settings Labs]")
         }
     }
 
@@ -115,6 +125,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: "settings.labs.worktreeBuildCache"
         case .collaborationRoles: "settings.labs.collaborationRoles"
         case .intelligentUIV1: "settings.labs.intelligentUIV1"
+        case .directionOutline: "settings.labs.directionOutline"
         }
     }
 
@@ -125,6 +136,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: state.worktreeBuildCache
         case .collaborationRoles: state.collaborationRoles
         case .intelligentUIV1: state.intelligentUIV1
+        case .directionOutline: state.directionOutline.shown
         }
     }
 
@@ -144,8 +156,30 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .intelligentUIV1:
             body.intelligentUIV1 = value
             body.expectedIntelligentUIV1 = expected
+        case .directionOutline:
+            body.directionOutline = value
+            body.expectedUILabs = [featureID: expected]
         }
         return body
+    }
+
+    /// The write for a switch shown from `before`: a shared `ui_labs` choice compares against what is stored, null while
+    /// no device saved one (an unset switch shows off, but `false` would not match it).
+    func writeBody(value: Bool, before: APIClient.AssistantState) -> APIClient.AssistantConfigBody {
+        guard self == .directionOutline else { return writeBody(value: value, expected: read(from: before) == true) }
+        var body = APIClient.AssistantConfigBody()
+        body.directionOutline = value
+        body.expectedUILabs = [featureID: before.directionOutline.stored]
+        return body
+    }
+
+    /// Puts back what `before` held after a failed write (an unset shared choice stays unset).
+    func restore(from before: APIClient.AssistantState, to state: inout APIClient.AssistantState) {
+        if self == .directionOutline {
+            state.directionOutline = before.directionOutline
+        } else if let value = read(from: before) {
+            apply(value, to: &state)
+        }
     }
 
     func apply(_ value: Bool, to state: inout APIClient.AssistantState) {
@@ -154,6 +188,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: state.worktreeBuildCache = value
         case .collaborationRoles: state.collaborationRoles = value
         case .intelligentUIV1: state.intelligentUIV1 = value
+        case .directionOutline: state.directionOutline = .chosen(value)
         }
     }
 
@@ -168,6 +203,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
         case .worktreeBuildCache: "worktree_build_cache"
         case .collaborationRoles: "collaboration_roles"
         case .intelligentUIV1: "intelligent_ui_v1"
+        case .directionOutline: "direction_outline"
         }
     }
 
@@ -176,7 +212,7 @@ enum LabExperiment: String, CaseIterable, Identifiable, Hashable {
     var advancedSettingsTarget: AdvancedSettingsTarget? {
         switch self {
         case .agentsHighlights: .agentsHighlights
-        case .worktreeBuildCache, .collaborationRoles, .intelligentUIV1: nil
+        case .worktreeBuildCache, .collaborationRoles, .intelligentUIV1, .directionOutline: nil
         }
     }
 
@@ -356,7 +392,7 @@ extension APIClient.AssistantState {
         defer { saving.remove(experiment) }
 
         do {
-            let answer = try await api.setAssistant(experiment.writeBody(value: value, expected: expected))
+            let answer = try await api.setAssistant(experiment.writeBody(value: value, before: before))
             let ownerMatches = (before.manager ?? "").isEmpty || answer.manager == before.manager
             guard ownerMatches, experiment.read(from: answer) == value else {
                 throw APIError(status: 0, message: String(localized: "The assistant did not confirm this setting. Reload before trying again. [Settings Labs]"))
@@ -367,7 +403,7 @@ extension APIClient.AssistantState {
             deps.saved(answer)
         } catch {
             if var now = state {
-                experiment.apply(expected, to: &now)
+                experiment.restore(from: before, to: &now)
                 state = now
             }
             if Self.isConflict(error) {

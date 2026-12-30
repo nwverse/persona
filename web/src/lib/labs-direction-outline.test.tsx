@@ -6,6 +6,7 @@ import { t } from "../i18n";
 import { type ConfigurationDocument } from "./configuration/contract";
 import { DIRECTION_OUTLINE_LAB_KEY, directionOutlineLab, useDirectionOutlineLab } from "./labs";
 import { directionOutlineLabsSource } from "./labs-direction-outline";
+import { uiLabStorageKey } from "./labs-catalog";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -70,4 +71,8 @@ it("redraws a subscriber when the switch changes in this or another tab", async 
   });
   expect(host.textContent).toBe("off");
   act(() => root.unmount());
+});
+
+it("spells the browser key as the shared Labs catalog does", () => {
+  expect(DIRECTION_OUTLINE_LAB_KEY).toBe(uiLabStorageKey("direction_outline"));
 });

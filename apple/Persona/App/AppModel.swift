@@ -773,6 +773,12 @@ final class AppModel {
         get { assistantDomain.intelligentUIV1Enabled }
         set { assistantDomain.intelligentUIV1Enabled = newValue }
     }
+    /// Narrow question outline Lab flag (`ui_labs.direction_outline`, #45454, P5): off, nothing of the outline is drawn
+    /// or read from the hub.
+    var directionOutlineEnabled: Bool { assistantDomain.directionOutlineEnabled }
+    /// While that Lab is on: the conversations that show the outline (the main one, the directions'), each with its
+    /// outline's direction ("" the main conversation's). Narrow, so a chat never observes the whole assistant profile.
+    var questionOutlineChats: [String: String] { assistantDomain.questionOutlineChats }
     /// Narrow effective leader conversation IDs (excluding main) synced from `assistantConfig` and `conversationPinsPending` (P5).
     var assistantLeaderIDs: Set<String> {
         get { assistantDomain.assistantLeaderIDs }

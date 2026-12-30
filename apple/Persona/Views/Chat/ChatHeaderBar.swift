@@ -144,6 +144,24 @@ extension ChatView {
         return style == .dev && !sideBars ? .header : .room(headerRoom)
     }
 
+    /// The question outline of the main conversation and of a direction's (#45454), while its Labs switch is on; nil
+    /// everywhere else, so no bar, mark or menu row is drawn and nothing about the outline is read.
+    var questionOutlineContext: QuestionOutlineChatContext? {
+        guard model.directionOutlineEnabled, style == .assistant, viewing == nil, !backgroundActivity,
+              !editBranches.viewingHistory, shownKey.group == model.hub?.group,
+              let direction = model.questionOutlineChats[shownKey.sessionID] else { return nil }
+        return QuestionOutlineChatContext(conversation: shownKey.sessionID, direction: direction)
+    }
+
+    /// The outline's slim bar, floating under the header over the newest messages' far end. It steps aside while the
+    /// composer is typing and while the compact floating chrome is tucked away for reading.
+    @ViewBuilder var questionOutlineBar: some View {
+        if let context = questionOutlineContext {
+            QuestionOutlineChatBar(context: context, typing: composerTyping || compactFloatingCollapsed)
+                .padding(.top, headerRoom)
+        }
+    }
+
     /// The custom header's full height (Agents; the assistant's floating bar): the other panes sit below it, the chat
     /// list scrolls under it.
     var headerRoom: CGFloat {

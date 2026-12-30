@@ -32,6 +32,7 @@ func managerFields() []managerField {
 		{name: "side_workspace", feature: featurechannel.FeatureSideWorkspace()},
 		{name: "selection_menu", feature: featurechannel.FeatureSelectionMenu()},
 		{name: "session_insights", feature: featurechannel.FeatureSessionInsights()},
+		{name: "direction_outline", feature: featurechannel.FeatureDirectionOutline()},
 	}
 }
 

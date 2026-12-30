@@ -19,6 +19,7 @@
 
 | Item | Priority | Kind | Server | Web | iOS | Android | Harmony |
 | --- | --- | --- | --- | --- | --- | --- | --- |
+| [question-outline](#question-outline) | `P2` | `feature` | `shipped` | `experiment` | `experiment` | `gap` | `gap` |
 | [mobile-chats-first](#mobile-chats-first) | `P2` | `feature` | `n/a` | `n/a` | `experiment` | `experiment` | `experiment` |
 | [inbox-twin-computer-and-retry](#inbox-twin-computer-and-retry) | `P2` | `feature` | `shipped` | `shipped` | `shipped` | `gap` | `shipped` |
 | [workspace-project-groups](#workspace-project-groups) | `P2` | `feature` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
@@ -103,6 +104,27 @@
 | [passed-up-conversation-cards](#passed-up-conversation-cards) | `P1` | `sync-fix` | `shipped` | `shipped` | `gap` | `shipped` | `gap` |
 
 ## Item profiles
+
+### question-outline
+
+**Title:** Show the question outline behind one shared Labs switch · **Priority:** `P2` · **Kind:** `feature`
+
+1. **Client changes** (`feature`):
+   - Read and write the shared `direction_outline` UI Lab with `expected_ui_labs`; an older manager keeps the local choice.
+   - While it is on, show the outline above the main and direction chats, in a message's menu and on Overview.
+   - While it is off, draw nothing of the outline and send no outline request.
+2. **Impact**: People can follow the questions of their main chat and directions from the web and the iPhone with one choice.
+3. **Rollout**: The switch starts unset (off) and stays at the dev stage. Add to Question Outline stays a hidden placement until placed.
+4. **Client status**:
+   - **Server** (`shipped`): The manager serves the outline and stores the shared switch with its compare-and-swap.
+   - **Web** (`experiment`): Overview, direction pages, the chat bar and the message menu read the shared switch, falling back to the browser.
+   - **iOS** (`experiment`): The chat bar, the outline sheet, Add to Question Outline and the Overview summary follow the same switch.
+   - **Android** (`gap`): No question outline yet.
+   - **Harmony** (`gap`): No question outline yet.
+5. **Exit bar**: Every client follows the shared switch and offers the outline, its row actions and message adding.
+6. **Evidence**:
+   - Issues: [#38708](https://github.com/nwverse/persona/issues/38708), [#41228](https://github.com/nwverse/persona/issues/41228), [#45454](https://github.com/nwverse/persona/issues/45454)
+   - Paths: `server/internal/assistantwire/overview_outline.go`, `server/internal/assistantwire/ui_labs.go`, `web/src/lib/labs-direction-outline.ts`, `apple/Persona/Features/QuestionOutline/QuestionOutlineViews.swift`
 
 ### mobile-chats-first
 

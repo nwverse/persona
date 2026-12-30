@@ -4,6 +4,7 @@ import { kbTopicTreeLabsSource } from "./labs-kb-topic-tree";
 import { workspaceLabsSource } from "./labs-workspace";
 import { sessionInsightsLabsSource } from "./labs-session-insights";
 import { selectionMenuLabsSource } from "./labs-selection-menu";
+import { directionOutlineLabsSource } from "./labs-direction-outline";
 import { codeProjectsLabsSource } from "./labs-code-projects";
 import { reviewReportLabsSource } from "./labs-review-report";
 import { sidebarKeepPlaceLabsSource } from "./labs-sidebar-keep-place";
@@ -14,7 +15,7 @@ import { parseDocument } from "./configuration/contract";
 import { MANAGER_HEADER } from "./manager-choice";
 import { getState } from "./store";
 import { kbTopicTree } from "./labs-kb-topic-tree-store";
-import { workspaceLab } from "./labs";
+import { directionOutlineLab, workspaceLab } from "./labs";
 import { sessionInsightsLab } from "./session-insights-lab";
 import { uiLabSource } from "./ui-lab-source";
 
@@ -35,12 +36,14 @@ const labs = [
   ["side_workspace", "enabled", workspaceLabsSource],
   ["session_insights", "session_insights", sessionInsightsLabsSource],
   ["selection_menu", "enabled", selectionMenuLabsSource],
+  ["direction_outline", "direction_outline", directionOutlineLabsSource],
 ] as const;
 
 it.each([
   ["kb_topic_tree", kbTopicTree],
   ["side_workspace", workspaceLab],
   ["session_insights", sessionInsightsLab],
+  ["direction_outline", directionOutlineLab],
 ] as const)("reads %s from the current assistant before browser storage", (id, read) => {
   const state = getState();
   const previous = state.assistant;

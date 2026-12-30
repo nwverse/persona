@@ -894,7 +894,8 @@ private struct LiftedMessage: View {
             includesFooter: placement?.deviceVisibility(of: MessageFooterPlacement.translate.id) == .more)
         let actions = MessageActionBar.actions(for: lift.bar, menu: menu, placement: placement,
                                                memoScope: lift.environment?.rowMemoScope ?? "", translate: translate,
-                                               usage: lift.environment?.replyUsage[lift.bar.id])
+                                               usage: lift.environment?.replyUsage[lift.bar.id],
+                                               outline: lift.environment?.questionOutlineChat?.addAction(for: lift.bar))
         let selects = MessageActionBar.selects(id: lift.bar.id, menu: menu, pending: lift.bar.pending, placement: placement)
         let customized = placement?.entries.contains { $0.deviceVisibility != nil } == true
         let columns = if customized {

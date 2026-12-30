@@ -435,7 +435,7 @@ struct FeishuDocReader: View {
     @ToolbarContentBuilder private var toolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .topBarTrailing) {
             if !outline.isEmpty {
-                Button { showOutline = true } label: { Label("Folder [Task Views 52daa7]", systemImage: "list.bullet.indent") }
+                Button { showOutline = true } label: { Label("Folder [Task Views 52daa7]", systemImage: Theme.Icon.outline) }
             }
             if showsCommentsButton {
                 Button { showComments = true } label: {

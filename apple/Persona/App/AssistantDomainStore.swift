@@ -70,6 +70,10 @@ final class AssistantDomainStore {
             if visualAnswersDensity != nextDensity { visualAnswersDensity = nextDensity }
             let nextIntelligentUI = assistantConfig?.intelligentUIV1 == true
             if intelligentUIV1Enabled != nextIntelligentUI { intelligentUIV1Enabled = nextIntelligentUI }
+            let nextOutline = assistantConfig?.directionOutline.isOn == true
+            if directionOutlineEnabled != nextOutline { directionOutlineEnabled = nextOutline }
+            let nextOutlineChats = nextOutline ? QuestionOutlineChatContext.directions(assistantConfig) : [:]
+            if questionOutlineChats != nextOutlineChats { questionOutlineChats = nextOutlineChats }
             syncNarrowAssistantConfigProperties(scope: currentScopeProvider())
             DeviceFeatureChannel.record(assistantConfig?.featureDecisions)
             onAssistantConfigDidChange?(oldValue, assistantConfig)
@@ -82,6 +86,12 @@ final class AssistantDomainStore {
     var visualAnswersDensity: VisualAnswersDensity = .auto
     /// Narrow Phase 1 seamless HTML container Lab flag (`intelligent_ui_v1`, P5).
     var intelligentUIV1Enabled = false
+    /// Narrow question outline Lab flag (`ui_labs.direction_outline`, #45454, P5): off, nothing of the outline is drawn
+    /// or read from the hub.
+    private(set) var directionOutlineEnabled = false
+    /// While that Lab is on: the conversations that show the outline (the main one, the directions'), each with its
+    /// outline's direction ("" the main conversation's).
+    private(set) var questionOutlineChats: [String: String] = [:]
     /// Narrow effective leader conversation IDs (excluding main) synced from `assistantConfig` and `conversationPinsPending` (P5).
     var assistantLeaderIDs: Set<String> = []
     /// Narrow flag synced from `assistantConfig?.foldRoutineRelayReplies` so chat/speech views avoid coarse observation (P5).

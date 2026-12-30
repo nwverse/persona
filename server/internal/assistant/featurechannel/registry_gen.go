@@ -169,6 +169,11 @@ func FeatureSessionInsights() Feature {
 	return Feature{feature: "session_insights"}
 }
 
+// FeatureDirectionOutline is direction_outline: A question outline on Overview, direction pages and above chats.
+func FeatureDirectionOutline() Feature {
+	return Feature{feature: "direction_outline"}
+}
+
 // FeatureStagedNewAgent is staged_new_agent: Full-page staged New Agent composer at /agents/new.
 func FeatureStagedNewAgent() Feature {
 	return Feature{feature: "staged_new_agent"}
@@ -279,6 +284,7 @@ func RegistryAll() Registry {
 		NewEntry(FeatureSideWorkspace(), StageBeta()),
 		NewEntry(FeatureSelectionMenu(), StageBeta()),
 		NewEntry(FeatureSessionInsights(), StageBeta()),
+		NewEntry(FeatureDirectionOutline(), StageDev()),
 		NewEntry(FeatureStagedNewAgent(), StageRemoved(ToggleOn())),
 		NewEntry(FeatureHealthWorkspace(), StageRemoved(ToggleOff())),
 		NewEntry(FeatureHealthDashboard(), StageRemoved(ToggleOff())),

@@ -1373,6 +1373,7 @@ extension ChatView {
                 .overlay(alignment: .bottomTrailing) {
                     if !floatingCollapsed { arrowLayer.padding(.bottom, under) }
                 }
+                .overlay(alignment: .top) { questionOutlineBar }
                 #if DEBUG
                 .overlay(alignment: .topLeading) { if Self.scrollProbe || streamScrollFixture != nil { scrollState } }
                 .screenProbe("chat", page: style == .assistant ? "assistant" : "agents",

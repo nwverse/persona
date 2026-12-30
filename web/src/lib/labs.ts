@@ -149,31 +149,18 @@ export function useWorkspaceLab(): boolean {
   return useSyncExternalStore(workspacePreference.subscribe, workspaceLab, () => false);
 }
 
-// Settings › Labs › Direction question outline (#38708). Local to this browser and off by default: off, Overview keeps
-// its follow-up list and digest, and no conversation, direction page or message bar draws the outline or asks the hub
-// for it. lib/labs-direction-outline.ts draws the switch.
+// Settings › Labs › Direction question outline (#38708). Off by default: off, Overview keeps its follow-up list and
+// digest, and no conversation, direction page or message bar draws the outline or asks the hub for it. The choice is
+// shared with the manager's other devices, including the iPhone app (#45454). A manager that predates the shared field
+// omits it, and so does an unset one until someone chooses: this browser's earlier persona.labs.direction_outline still
+// applies then. lib/labs-direction-outline.ts draws the switch.
+// A literal (uiLabStorageKey("direction_outline")), so the first screen keeps no call to build it.
 export const DIRECTION_OUTLINE_LAB_KEY = "persona.labs.direction_outline";
-const directionOutlineListeners = new Set<() => void>();
-
-/** Whether the direction outline lab is on in this browser; unset, unknown or unreadable values read as off. */
-export function directionOutlineLab(): boolean {
-  try {
-    return localStorage.getItem(DIRECTION_OUTLINE_LAB_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function writeDirectionOutlineLab(on: boolean): boolean {
-  return storePreference(DIRECTION_OUTLINE_LAB_KEY, on ? "1" : null, directionOutlineListeners);
-}
-
-export function subscribeDirectionOutlineLab(listener: () => void): () => void {
-  return subscribePreference(DIRECTION_OUTLINE_LAB_KEY, directionOutlineListeners, () => listener());
-}
-
+const directionOutlinePreference = uiLabPreference("direction_outline");
+/** Whether the outline is on: the manager's choice, else this browser's, else off. Unreadable storage reads as unset. */
+export const directionOutlineLab = directionOutlinePreference.read;
 export function useDirectionOutlineLab(): boolean {
-  return useSyncExternalStore(subscribeDirectionOutlineLab, directionOutlineLab, () => false);
+  return useSyncExternalStore(directionOutlinePreference.subscribe, directionOutlineLab, () => false);
 }
 
 // Settings › Labs: workflow runs drawn with one progress bar per phase and one for the whole run (#30401).

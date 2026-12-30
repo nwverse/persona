@@ -164,6 +164,7 @@ func TestSettingsApply(t *testing.T) {
 		{"enable labs.kb_topic_tree", `"kb_topic_tree":null`, `{"expected_ui_labs":{"kb_topic_tree":null},"kb_topic_tree":true}`, `{"kb_topic_tree":true}`, ""},
 		{"disable labs.side_workspace", `"side_workspace":true`, `{"expected_ui_labs":{"side_workspace":true},"side_workspace":false}`, `{"side_workspace":false}`, ""},
 		{"enable labs.session_insights", `"session_insights":null`, `{"expected_ui_labs":{"session_insights":null},"session_insights":true}`, `{"session_insights":true}`, ""},
+		{"enable labs.direction_outline", `"direction_outline":null`, `{"direction_outline":true,"expected_ui_labs":{"direction_outline":null}}`, `{"direction_outline":true}`, ""},
 		{"disable labs.selection_menu", `"selection_menu":true`, `{"expected_ui_labs":{"selection_menu":true},"selection_menu":false}`, `{"selection_menu":false}`, ""},
 		{"enable labs.focused_directions", `"focused_directions":null`, `{"expected_ui_labs":{"focused_directions":null},"focused_directions":true}`, `{"focused_directions":true}`, ""},
 		{"unset focused_directions", `"focused_directions":true`, `{"expected_ui_labs":{"focused_directions":true},"focused_directions":null}`, `{"focused_directions":null}`, ""},

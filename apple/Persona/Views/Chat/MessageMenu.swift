@@ -657,6 +657,9 @@ private struct MessageActionBarHost: ViewModifier {
                     if showsStar { StarredChatMark(item: bar.starItem).offset(x: direction == .rightToLeft ? -Theme.Space.l : Theme.Space.l) }
                 }
                 #endif
+                // A message in its direction's question outline (#45454), in the other gutter; nothing while the Labs
+                // switch is off (no `questionOutlineChat`).
+                .overlay(alignment: .topLeading) { QuestionOutlineMessageMark(anchor: bar.pending ? "" : bar.id) }
                 .environment(\.messageBar, bar)
                 .coordinateSpace(.named(MessageMenu.row))
                 .zIndex(menu.selected == bar.id ? 1 : 0)
@@ -739,6 +742,15 @@ struct StarredMenuAction {
     let title: String
     let symbol: String
     let perform: () -> Void
+}
+
+extension QuestionOutlineChatContext {
+    /// The lifted message's Add to Question Outline action (#45454); nil for a message still on its way or without words.
+    func addAction(for bar: MessageBarInfo) -> StarredMenuAction? {
+        guard !bar.pending, !bar.id.isEmpty, !bar.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return StarredMenuAction(title: String(localized: "Add to Question Outline [Question Outline]"),
+                                 symbol: Theme.Icon.outline) { add(anchor: bar.id, text: bar.text) }
+    }
 }
 
 struct MessageActionBar: View {
@@ -858,7 +870,7 @@ struct MessageActionBar: View {
 
     static func actions(for bar: MessageBarInfo, menu: MessageMenu, placement: UIPlacementProjection?,
                         memoScope: String = "", pinned: Bool = false, translate: (() -> Void)? = nil,
-                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil,
+                        usage: ReplyUsageView? = nil, star: StarredMenuAction? = nil, outline: StarredMenuAction? = nil,
                         pasteboard: UIPasteboard = .general) -> [Action] {
         func choice(_ action: MessageFooterPlacement) -> UIPlacementVisibility? { placement?.deviceVisibility(of: action.id) }
         func shows(_ action: MessageFooterPlacement) -> Bool {
@@ -958,6 +970,11 @@ struct MessageActionBar: View {
         }
         if pinned, shows(.star), let star {
             all.append(Action(placement: .star, title: star.title, symbol: star.symbol, perform: star.perform))
+        }
+        // Add to Question Outline (#45454): only while its Labs switch is on in a chat that has an outline, and only once
+        // the person places it in Conversation Layout (hidden by default).
+        if shows(.addToOutline), let outline {
+            all.append(Action(placement: .addToOutline, title: outline.title, symbol: outline.symbol, perform: outline.perform))
         }
         if shows(.delete), let delete = bar.delete {
             all.append(Action(placement: .delete, title: delete.title, symbol: Theme.Icon.delete, tint: Theme.danger, perform: delete.run))
