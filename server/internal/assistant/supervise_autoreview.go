@@ -914,7 +914,7 @@ func (s *Service) sendReviewRework(ctx context.Context, turn *acceptance.Turn, t
 	ctx, stop := s.accept.StartRework(ctx, t.ID, codereview.ResumeWait+compactSendWait+time.Minute) // the longest resume, then its receipt
 	defer stop()
 	if retry != "" {
-		ctx = reworkescalation.WithQualityReworkCount(ctx, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), reworkReviewReader(v)))
+		ctx = reworkescalation.WithQualityReworkCount(ctx, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), v.ReworkReviews()))
 		var err error
 		note, checks, err = records.ReworkInstructions(ctx, s.store(), t.ID, r.At, r.Round, r.Note, r.Checks)
 		if err != nil {

@@ -1633,7 +1633,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	s.clearBacklogHintForTask(self, t.ID)
 	if pipelineSync.Rerouted || pipelineSync.ReadOnlyBlocked {
 		reason := "routed to the collaboration pipeline's writable producing stage"
-		return reworkescalation.Reply(v.Round, reworkCap, todobook.MaxTotalReworkRounds, reason, a.ReworkKind, v.StalledReworkRoundsOf(), modelLed, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), reworkReviewReader(v))), nil
+		return reworkescalation.Reply(v.Round, reworkCap, todobook.MaxTotalReworkRounds, reason, a.ReworkKind, v.StalledReworkRoundsOf(), modelLed, dc.QualityReworkCount(t.ReopenedAt, len(v.Reviews), v.ReworkReviews())), nil
 	}
 	// The task's origin still owns delivery. Attribute an owner-only refusal to the supervisor who tried this rework.
 	deliveryCtx := context.WithValue(ctx, reworkReviewerKey{}, beginResumeReview(self))
@@ -1645,13 +1645,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 // the root package keeps only the thin review projection and delegation.
 func (s *Service) reworkEscalate(ctx context.Context, t Todo, v Supervision, kind, text string) (string, bool, context.Context) {
 	_, publishSamples := ctx.Value(reworkReviewerKey{}).(resumeReview)
-	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(v.Reviews), reworkReviewReader(v), kind, text, publishSamples, s.logf)
-}
-
-func reworkReviewReader(v Supervision) func(int) dc.ReworkReview {
-	return func(i int) dc.ReworkReview {
-		return dc.NewReworkReview(v.Reviews[i].Verdict, v.Reviews[i].ReworkKind, v.Reviews[i].QualityDefect, v.Reviews[i].Round, v.Reviews[i].At, v.Reviews[i].Checks)
-	}
+	return dc.ReworkEscalate(ctx, s.store(), s, t.ID, t.Project, t.ReopenedAt, len(v.Reviews), v.ReworkReviews(), kind, text, publishSamples, s.logf)
 }
 
 func (s *Service) ReworkRouting(ctx context.Context, id string) (*db.ModelRoutingRow, error) {
