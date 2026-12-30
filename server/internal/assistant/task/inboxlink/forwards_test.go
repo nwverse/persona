@@ -323,6 +323,87 @@ func TestMentionCopiesPerRecipient(t *testing.T) {
 	}
 }
 
+var mentionTitleAuthors = []string{"model", record.TitleByAssistant, record.TitleByMerged, "rules", record.TitleByUser}
+
+func TestMentionTitleChanges(t *testing.T) {
+	for _, by := range append(slices.Clone(mentionTitleAuthors), "both") {
+		for _, phase := range []string{"before", "after"} {
+			t.Run(by+"/"+phase, func(t *testing.T) {
+				cli, other := forwardMentionPair()
+				scan := mentionDeliveryCounts(t, cli, other)
+				if phase == "after" {
+					// The companion delivered first. Retitle the unsent copy.
+					if got := scan(); got != [2]int{1, 1} {
+						t.Fatalf("initial deliveries %v", got)
+					}
+				}
+				cli.Title, cli.TitleBy = "Review the report", by
+				if by == "both" {
+					cli.TitleBy = "model"
+					other.Title, other.TitleBy = "Release review", record.TitleByAssistant
+				}
+				got := scan()
+				t.Logf("cumulative deliveries %v", got)
+				if got != [2]int{1, 1} {
+					t.Fatalf("want one delivery per task, got %v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestMentionDistinctEvidence(t *testing.T) {
+	for _, change := range []string{"chat", "sender", "body"} {
+		t.Run(change, func(t *testing.T) {
+			cli, other := forwardMentionPair()
+			cli.Title, other.Title = "Release review", "Release review"
+			cli.TitleBy, other.TitleBy = "model", record.TitleByAssistant
+			switch change {
+			case "chat":
+				other.Connector.Tags[0].Name = "Another group"
+			case "sender":
+				other.Sender, other.Connector.Tags[1].Name = "Another sender", "Another sender"
+			case "body":
+				other.Preview += " A different report."
+				other.Context = other.Preview
+			}
+			scan := mentionDeliveryCounts(t, cli, other)
+			if got := scan(); got != [2]int{2, 2} {
+				t.Fatalf("distinct mentions should both reach each task, got %v", got)
+			}
+		})
+	}
+}
+
+// Count accepted sends for two independent tasks across successive scans.
+func mentionDeliveryCounts(t *testing.T, rows ...*record.InboxItem) func() [2]int {
+	book := ledger.New(reachCore{}, nil, nil, nil, nil, nil, nil)
+	for _, it := range rows {
+		book.Publish(it.ID, it)
+	}
+	var receipts ForwardLedger
+	var counts [2]int
+	tasks := []string{"a", "b"}
+	return func() [2]int {
+		ForwardPerTask(NewLinker(book), "", &receipts, true, func(Subject) []int { return []int{0, 1} },
+			func(i int) string { return tasks[i] }, func(Forward, int) bool { return true }, func(f Forward, i int) {
+				it, task := f.Item(), tasks[i]
+				ok, _, err := receipts.Claim(t.Context(), nil, it.ID, task, it.Last, tasks...)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if ok {
+					counts[i]++
+					r := ForwardRecord{InboxItemID: wireids.InboxItemID(it.ID), TodoID: wireids.TodoID(task), Last: it.Last, Status: "forwarded"}
+					if err := receipts.Finish(t.Context(), nil, r, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+			})
+		return counts
+	}
+}
+
 // The model counts logical deliveries, without selecting a connector or
 // consulting receipts. Only the simulated receiver knows if a lost reply
 // followed acceptance. All transient faults clear before the last scans.
@@ -363,6 +444,13 @@ func TestMentionDeliveryProperty(t *testing.T) {
 			accepted := map[wireids.ClientMsgID]bool{}
 			visible := 0
 			scan := func(unread, restart bool) {
+				// Titles may change independently before delivery or on a later scan.
+				for _, it := range rows {
+					if rapid.Bool().Draw(t, "rewrite title") {
+						it.TitleBy = rapid.SampledFrom(mentionTitleAuthors).Draw(t, "title author")
+						it.Title = "Summary from " + it.ID + " by " + it.TitleBy
+					}
+				}
 				if restart || unread {
 					receipts = ForwardLedger{}
 				}

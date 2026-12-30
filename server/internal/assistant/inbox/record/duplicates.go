@@ -55,9 +55,9 @@ func ApplyDuplicateLink(it *InboxItem, idx DuplicateIndex) {
 	it.Related = append(it.Related, InboxRelated{ID: ref.ID(), Title: ref.Title(), Source: ref.Source()})
 }
 
-// MentionCopies pairs the rows that hold the same latest Lark mention, each with the other, by the evidence the list
-// pairs them with. What only decides whether the list shows both rows (a folder, a name the user gave, separate work, the
-// reply route) does not make them two messages.
+// MentionCopies pairs the same latest Lark mention for forwarding. Use the chat
+// tag's name because either row's display title can change after delivery.
+// Filing, separate work and reply routes affect only list visibility.
 func MentionCopies(items map[string]*InboxItem) map[string]string {
 	found := inboxview.FindLarkDuplicates(items, true, func(it *InboxItem) (inboxview.LarkDuplicateCandidate, bool) {
 		if it.Kind != KindMention || it.Connector == nil {
@@ -65,8 +65,8 @@ func MentionCopies(items map[string]*InboxItem) map[string]string {
 		}
 		title := it.Title
 		for _, tag := range it.Connector.Tags {
-			if it.TitleBy == TitleByUser && tag.Key == connector.TagChat {
-				title = tag.Name // the chat's own name
+			if tag.Key == connector.TagChat {
+				title = tag.Name
 			}
 		}
 		return inboxview.NewLarkDuplicateCandidate(it.ID, it.Source, it.Kind, title, it.Sender, it.Last, it.Preview, it.Context,
