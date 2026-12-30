@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -997,13 +998,13 @@ func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxIt
 // forwardInboxFailure runs synchronously under the durable observation claim.
 // A single Inbox receipt selects the task. The PR outbox continues to own the
 // transport, including receipts from before Inbox forwarding was enabled.
-func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskReview, p TodoPRStatus, previous *TodoPRStatus, forward bool) error {
+func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskReview, p stages.TodoPRStatus, previous *stages.TodoPRStatus, forward bool) error {
 	identity, link, err := repository.ParseTaskLink(p.URL)
 	if err != nil || link.Kind != "pull_request" {
 		return err
 	}
-	f := p.failingCheck
-	key := p.activityKey(link.CanonicalURL)
+	f := p.FailingCheck
+	key := ciActivityKey(p, link.CanonicalURL)
 	s.prEventLocks.acquire(key)
 	defer s.prEventLocks.release(key)
 	box, ok := s.todoOutbox()
@@ -1027,7 +1028,7 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	if eligible {
 		owner = t.ID
 	}
-	ev := p.failureEvent(t.ID, parked, held)
+	ev := prFailureEvent(p, t.ID, parked, held)
 	ev.Inbox, ev.ActivityKey = forward, key
 	confirm := func() (bool, error) { return s.verifyInboxCI(ctx, box, ev, p.FailureEpisodeAt) }
 	return box.RouteActivity(ctx, key, p.CheckedAt, recovered, owner, forward, confirm, file, func() error {
@@ -1038,7 +1039,7 @@ func (s *Service) forwardInboxFailure(ctx context.Context, t Todo, held *TaskRev
 	})
 }
 
-func (s *Service) settleInboxFailure(ctx context.Context, p TodoPRStatus) error {
+func (s *Service) settleInboxFailure(ctx context.Context, p stages.TodoPRStatus) error {
 	return s.inbox.SettleActivity(ctx, "ci_failed", p.URL, "pr-ci:", p.CheckedAt)
 }
 
@@ -1079,8 +1080,8 @@ func (s *Service) observeInboxCI(ctx context.Context, snap record.InboxItem, m t
 	return true
 }
 
-func (p TodoPRStatus) activityKey(url string) string {
-	f := p.failingCheck
+func ciActivityKey(p stages.TodoPRStatus, url string) string {
+	f := p.FailingCheck
 	return "inbox.ci_failed." + namedClientID(url+"\n"+p.HeadOID+"\n"+prfacts.CIFailureEventID(f.Digest, f.ID, f.Name, time.Time{}))
 }
 
@@ -1096,7 +1097,7 @@ func (s *Service) matchesCIActivity(ctx context.Context, url, last string) bool 
 	if err != nil || !p.Own || p.State != "open" || p.Checks != "failure" {
 		return false
 	}
-	key := p.activityKey(url)
+	key := ciActivityKey(p, url)
 	owner, at := box.HandedActivity(ctx, key)
 	if owner == "" || last != "pr-ci:"+namedClientID(key+at.UTC().Format(time.RFC3339Nano)) {
 		return false
