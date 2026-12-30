@@ -41,6 +41,7 @@ import { isLegacyCodexRouteNotice } from "../../lib/compatibility";
 import { sameManager, useShownManager } from "../../lib/manager-choice";
 import { AnsweredSummary, InteractionCard } from "../chat/Interactions";
 import { safeWebURL, sessionTitle } from "../../lib/format";
+import { botCardName } from "../../lib/interaction-title";
 import { answeredLookup, answeredSessions } from "./answered-lookup";
 import { lazyPage } from "../../lib/lazy-page";
 import { byTime } from "../../lib/times";
@@ -212,9 +213,11 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   // a report says the step its Agent is on; without one, the count is its Agent's checklist, which counts the items done
   // (docs/integrations/agent-goal.md "Plan"): each is worded for what it counts
   const checklistMeter = !!ownMeter && !taskMeter(todo);
-  const meter: TaskMeter | undefined = childSteps?.length
+  const hubSubtaskMeter = todo && steps ? taskSubtaskMeter(todo, []) : undefined;
+  const localSubtaskMeter: TaskMeter | undefined = childSteps?.length
     ? { source: "children", value: childSteps.filter((step) => step.state === "done").length, total: childSteps.length }
-    : ownMeter ?? (todo && steps ? taskSubtaskMeter(todo, []) : undefined);
+    : undefined;
+  const meter: TaskMeter | undefined = hubSubtaskMeter ?? localSubtaskMeter ?? ownMeter;
   const activeSubtask = sanitizeOneLine(childSteps?.find((step) => step.state === "working")?.title ??
     (meter?.source === "children" && todo?.view?.phase === "working" ? todo.view.line?.args?.step : undefined));
   const subtaskLine = activeSubtask && !ownMeter ? t("assistant-tasks.overview_active_step", { title: activeSubtask }) : undefined;
@@ -399,7 +402,13 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
       {waitInfo}
       {opens && todo && (
         <DisclosureBody open={open} lazy id={stepsId}>
-          <RowStepsBody todoId={todo.id} steps={steps} original={original} hasSession={taskChatAgents(todo).length > 0} />
+          <RowStepsBody
+            todoId={todo.id}
+            steps={steps}
+            original={original}
+            hasSession={taskChatAgents(todo).length > 0}
+            subtaskCount={hubSubtaskMeter ? { done: hubSubtaskMeter.value, total: hubSubtaskMeter.total } : undefined}
+          />
         </DisclosureBody>
       )}
     </div>
@@ -534,9 +543,11 @@ export function VerifyPassRow({ todo, rowKey, countsOpenAttr, verifyDrawerConten
 /** The whole card of a Needs you row, or the one line it is. `nested`: inside its opened row, which carries the row's key.
  *  `calmVerify`: rendered from the calm To verify tray (#15680), so a verification with no Pass round yet offers the
  *  one-click Pass fallback instead of the urgent Needs-you tray's open-task line (#16002). */
-/** A waiting session's title: the background supervisor's own name for the assistant's session (#17066), else its title. */
-export function waitingSessionTitle(session: Session): string {
-  return session.assistant ? backgroundSupervisorTitle(session) : sessionTitle(session);
+/** A waiting session's title: the background supervisor's own name for the assistant's session (#17066), else its title.
+ *  Over `card`, a bot's, the name that comes with the card (#50607). */
+export function waitingSessionTitle(session: Session, card?: Interaction): string {
+  const own = card && botCardName(card, session);
+  return own ? own : session.assistant ? backgroundSupervisorTitle(session) : sessionTitle(session);
 }
 
 /** Opens a waiting session: the assistant's (the background supervisor) as its conversation page, an Agent's chat. */
@@ -575,7 +586,7 @@ export function NeedsYouBody({ item: row, nested = false, step = false, calmVeri
   let agentCards: ReactNode = null;
   if (item.asks.length) {
     const title = item.kind === "agent"
-      ? waitingSessionTitle(item.session)
+      ? waitingSessionTitle(item.session, item.asks[0])
       : item.kind === "task"
         ? item.todo.title
         : "";

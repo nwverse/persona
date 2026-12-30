@@ -17,12 +17,14 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdiscovery"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexstart"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codextakeover"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexwrapper"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orca"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
-	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -392,9 +394,7 @@ func (n *Node) verifyRetireActivityGuardLocked(ctx context.Context, id string, g
 		} else if guard.ExpectedRev > 0 {
 			return false, refusal(notRetirable, "session activity version could not be verified", nil)
 		} else {
-			n.mu.Lock()
-			lastRev := n.lastRevs[id]
-			n.mu.Unlock()
+			lastRev := n.inventory.Rev(id)
 			if lastRev != guard.ExpectedRev {
 				return false, refusal(notRetirable, "session activity version changed", nil)
 			}
@@ -598,12 +598,6 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if err := admissionFrom(ctx).Check(); err != nil {
 		return false, err
 	}
-	if cause == proto.StopUser {
-		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
-			return false, err
-		}
-		defer n.state.stopped(id, cause)
-	}
 	unlock, a, ok, err := n.stoppable(ctx, id, retire)
 	if err != nil {
 		return false, err
@@ -621,6 +615,17 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
+	if cause == proto.StopUser {
+		if err := n.saveStopCause(ctx, id, proto.StopUser); err != nil {
+			return false, err
+		}
+		defer n.state.stopped(id, cause)
+		if n.peer != nil {
+			if ok, rerr := sessionexec.RecheckStopPane(ctx, id, a.PaneID, n.refreshPaneStrict, func(s string) (string, bool) { cur, ok := n.agent(s); return cur.PaneID, ok }, func(p string) (bool, string) { v := n.panes.View(); return v.AgentIn(p), v.Session(p) }, func() error { return n.agyStopAbsentVerdict(origID, id) }, orca.TerminalChangedRefusal); rerr != nil || !ok {
+				return false, rerr
+			}
+		}
+	}
 	if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
 		// The routed unique pane could gain a twin or move while saveStopCause/stoppable ran; never
 		// Ctrl+C one pane while raw attribution now shows more than one.
@@ -636,16 +641,12 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 		before = func() error { return n.checkAutomaticStop(ctx, id) }
 	}
 	stopped, err = n.quitAgentChecked(ctx, id, a.PaneID, before)
-	exited := false
 	if herdr.IsPaneNotFound(err) {
 		if err := n.confirmHerdrPaneGone(ctx, id, a.PaneID); err != nil {
 			return false, err
 		}
-		exited = true
 	} else if err != nil || !stopped {
 		return stopped, err
-	} else {
-		exited = true
 	}
 	if conversation, isCompanion := agyConversationID(origID); isCompanion && id != origID {
 		// A twin pane can have appeared during the quit verification; quitAgent only proves the
@@ -657,33 +658,31 @@ func (n *Node) stopWithGuard(ctx context.Context, id string, retire bool, cause 
 	if stopped {
 		n.state.stopped(id, cause)
 	}
-	if exited {
-		n.readonlyReports.Make().RevokeSession(id)
-	}
+	n.readonlyReports.Make().RevokeSession(id)
 	return stopped, nil
 }
 
-// confirmHerdrPaneGone reconciles a pane_not_found reply with current discovery. The session may have
-// moved to another pane, or the old pane may already be back in use.
-func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error {
+func (n *Node) refreshPaneStrict(ctx context.Context, pane string) error {
 	h, _, err := n.paneHost(pane)
 	if err != nil {
 		return err
 	}
-	if err := n.refreshHostForPaneStrict(ctx, h, pane); err != nil {
-		return err
-	}
-	v := n.panes.View()
-	if _, running := v.AgentOK(id); running {
-		return orca.TerminalChangedRefusal()
-	}
-	l, _ := v.LayoutOf(h.Kind())
-	for p := range l.Panes() {
-		if p.PaneID == pane {
-			return orca.TerminalChangedRefusal()
-		}
-	}
-	return nil
+	return n.refreshHostForPaneStrict(ctx, h, pane)
+}
+
+// confirmHerdrPaneGone reconciles pane_not_found against current discovery for moved or reused panes.
+func (n *Node) confirmHerdrPaneGone(ctx context.Context, id, pane string) error {
+	return sessionexec.ConfirmPaneGone(ctx, id, pane, n.refreshPaneStrict,
+		func(s string) bool { _, running := n.panes.View().AgentOK(s); return running },
+		func(p string) bool {
+			l, _ := n.panes.View().LayoutOf(host.ParsePane(p).Kind)
+			for row := range l.Panes() {
+				if row.PaneID == p {
+					return true
+				}
+			}
+			return false
+		}, orca.TerminalChangedRefusal)
 }
 
 // stoppable checks that session id's agent may be stopped now (retire: only a still one) and holds its typing lock
@@ -919,7 +918,7 @@ func (n *Node) transcriptMeta(p string) (start, cwd, title string, ok bool) {
 }
 
 func (n *Node) claudePinsOtherProfile(launcher, profile string) bool {
-	m, hasManaged := n.managedLauncher(launcher)
+	m, hasManaged := n.managed.Launcher(launcher)
 	managedDir, hasDir := "", false
 	if hasManaged {
 		managedDir, hasDir = providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]
@@ -1044,12 +1043,12 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 	}
 	// An ordinary session Persona started through a script it could not verify goes back through the same script, to the home it was made in.
 	doubt, _ := n.codexWrapperDoubt(st.Launcher, argv, false)
-	if doubt != nodekit.CodexWrapperUnverified || !n.state.ownsLaunch(id) || st.Visitor || st.DispatchReadonly || codexModeIsReadOnly(st.AppMode) || launchhook.Configured(os.Environ()) {
+	if doubt != codexwrapper.CodexWrapperUnverified || !n.state.ownsLaunch(id) || st.Visitor || st.DispatchReadonly || codexModeIsReadOnly(st.AppMode) || launchhook.Configured(os.Environ()) {
 		if argv, err = n.codexResumeSafeArgv(argv); err != nil {
 			return err
 		}
 		if doubt, script := n.codexWrapperDoubt(st.Launcher, argv, false); doubt != "" {
-			return nodekit.CodexWrapperError(codexResumeRefused, nodekit.CodexWrapperResume, script, "")
+			return codexwrapper.CodexWrapperError(codexResumeRefused, codexwrapper.CodexWrapperResume, script, "")
 		}
 	}
 	if st.Visitor {
@@ -1067,7 +1066,7 @@ func (n *Node) resumeOtherWith(ctx context.Context, id string, st sessionState, 
 	}
 	argv = codexTaskArgs(codexExecutionArgs(argv, n.codexOwnEffort(ctx, argv, codexPaneEnv(launch), st.Cwd, modelExecution{Model: st.Model, Effort: st.ModelEffort})), codexKeptTaskInstructions(st))
 	if src, ok := n.codexSource(id); ok {
-		argv = codexHomeArgv(argv, src.home, canonicalCodexHome(n.codexHome(), n.home))
+		argv = codextakeover.HomeArgv(argv, src.home, canonicalCodexHome(n.codexHome(), n.home))
 	}
 	if err := n.restoreArchivedCodex(ctx, id); err != nil {
 		return err
@@ -1165,7 +1164,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 	}
 	defer typed.done()
 	n.bindPaneSeen(pane, id, func() time.Time { return time.Time{} }) // the pane runs this thread (kept in its state): no guessing another rollout for it
-	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id)
+	n.panes.BindGrant(n.paneGrants(), reportToken, pane, id, 0)
 	if src, ok := n.codexSource(id); ok && src.home != "" && n.codices != nil {
 		n.codices.mu.Lock()
 		if n.codices.byPane == nil {
@@ -1200,7 +1199,7 @@ func (n *Node) resumeCodex(ctx context.Context, launch host.Launcher, id string,
 		}
 		if text, err := n.readPane(wait, pane, "visible", screen.DialogLines); err == nil {
 			if codexstart.SignInScreen(text) {
-				return codexNotLoggedIn()
+				return codexstart.NotSignedIn()
 			}
 			if reason := startupErrorLine(text, "Error: Failed to resume session", "Failed to resume session"); reason != "" {
 				return refusal(codexResumeRefused, reason, nil)

@@ -72,7 +72,7 @@ func (n *Node) startOnce(ctx context.Context, cwd, launcher, prompt, resume, wor
 		execution.startEcho = nil
 		defer func() {
 			if startErr == nil && started != nil {
-				record.recordStart(n, started.SessionID, prompt)
+				recordEchoStart(n, record, started.SessionID, prompt)
 			}
 		}()
 	}
@@ -479,7 +479,7 @@ func (o *claudeStart) checkResume(ctx context.Context, resume string, execution 
 	}
 	if execution.ConfigDir == "" {
 		o.n.healClaudeRefusalTranscript(resume)
-	} else if profile := claudeTranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !sameScopePath(profile, execution.ConfigDir) {
+	} else if profile := claude.TranscriptProfile(o.n.claudeTranscript(resume, true)); profile == "" || !sameScopePath(profile, execution.ConfigDir) {
 		return claudeTakeoverRefusal("changed")
 	}
 	return nil
@@ -587,7 +587,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		return nil, err
 	}
 	modelArg := n.claudeModelArg(launcher, execution.Model)
-	managed, managedHere := n.managedLauncher(launcher)
+	managed, managedHere := n.managed.Launcher(launcher)
 	// A local launcher's program maps model aliases itself.
 	if resume == "" && !visitor && !managed.Local && (execution.ModelAliases != nil || managedHere && !anthropicEndpoint(managedBaseURL(managed))) {
 		var aliases proto.ModelAliases
@@ -638,7 +638,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	if resumeWithTranscript {
 		args = "--resume " + id
 	}
-	prev, hasPrev := n.state.get(id)
+	prev, storedPick, hasPrev := n.state.resumeRead(id)
 	visitor = visitor || (hasPrev && prev.Visitor)
 	enforceReadonly := execution.EnforceReadonly || (resume != "" && hasPrev && prev.DispatchReadonly)
 	skipLive := secgate.SkipLiveRepliesForStart(execution.SkipLiveReplies, resume != "", hasPrev && prev.SkipLiveReplies)
@@ -646,7 +646,7 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 	// Capture the pick before the tab opens: a new pick queued while the tab opens must not be failed by this resume.
 	var resumePick *resumePick
 	if resume != "" {
-		resumePick = n.resumeSelection(id, prev.PendingModel)
+		resumePick = n.resumeSelection(id, storedPick)
 	}
 	effectiveMode, storedMode, planThen, resumeMode, explicitMode, acceptBypass := secgate.ResolveClaudeStart(mode, execution.PlanThen, enforceReadonly, resume == "", func() string {
 		return n.claudeGatewayDefaultMode(ctx, launcher, cwd, execution.ConfigDir, managed, managedHere)
@@ -665,11 +665,11 @@ func (o *claudeStart) Start(req *claudeStartRequest) (*proto.Session, error) {
 		}
 	}
 	lineSpec.Mode, lineSpec.DispatchReadonly, lineSpec.Visitor, lineSpec.Display, lineSpec.SkipLiveReplies = effectiveMode, enforceReadonly, visitor, spec.Display, skipLive
-	line := termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
+	line := n.claudeCommandLine(lineSpec, args+modelpool.ModeFlags(effectiveMode, effort)+secgate.PlanThenFlags(effectiveMode, planThen, proto.PermissionModes), localShellQuote)
 	if execution.SecretTicket != "" {
 		line = n.withSecretTicket(line, launcher, execution.SecretTicket, localShellQuote)
 	}
-	line = termherdr.WithVisitorEnv(resumeBuildDeps{n: n}, termherdr.WithDispatchReadonlyEnv(resumeBuildDeps{n: n}, line, enforceReadonly), visitor)
+	line = termherdr.WithVisitorEnv(termherdr.WithDispatchReadonlyEnv(line, enforceReadonly), visitor)
 	ctx, err = n.prepareHerdrCoreProgram(ctx, launch, line, id)
 	if err != nil {
 		return nil, err

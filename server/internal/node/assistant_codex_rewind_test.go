@@ -32,8 +32,8 @@ func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, source codexSour
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	p := testProc(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "codex", Launcher: "codex", Cwd: cwd, Stdin: inW, Born: time.Now(), LastActive: time.Now()})
-	n.bindOwner(p)
-	c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-rewind", Thread: id, ResumeHome: source.home, ResumeThread: source.thread, ResumePath: source.path}, nil, nil, nil)
+	n.seat().Connects(p)
+	c := nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-rewind", Thread: id, ResumeHome: source.home, ResumeThread: source.thread, ResumePath: source.path}, nil)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -60,7 +60,7 @@ func newDynamicFakeCodex(t *testing.T, n *Node, id, cwd string, source codexSour
 			_, _ = outW.Write(append(b, '\n'))
 		}
 	}()
-	go n.readCodex(c, outR)
+	go n.readAssistant(p, outR)
 	t.Cleanup(func() {
 		_ = inW.Close()
 		_ = outW.Close()
@@ -210,7 +210,7 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 				t.Fatal(err)
 			}
 			n.mu.Lock()
-			if p.ID() != sid || n.paths[sid] != rollout || n.paths[rawID] != "" {
+			if p.ID() != sid || n.localTranscripts.Paths().Path(sid) != rollout || n.localTranscripts.Paths().Path(rawID) != "" {
 				n.mu.Unlock()
 				t.Fatal("resuming an alternate home lost the public session ID")
 			}
@@ -252,7 +252,7 @@ func TestCodexAssistantRewindRevertAndRollbackFallback(t *testing.T) {
 			}
 			n.mu.Lock()
 			ctxStillSent := len(n.ctxSent[sid]) > 0
-			publicPath, rawPath := n.paths[sid], n.paths[rawID]
+			publicPath, rawPath := n.localTranscripts.Paths().Path(sid), n.localTranscripts.Paths().Path(rawID)
 			n.mu.Unlock()
 			if ctxStillSent {
 				t.Fatal("expected n.ctxSent cleared after codex assistant rewind")

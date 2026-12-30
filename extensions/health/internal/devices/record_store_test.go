@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona-extensions/extensions/health/internal/recordio"
 	"github.com/nwverse/persona/sdk/go/ext"
 	"github.com/nwverse/persona/sdk/go/exttest"
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -510,5 +511,57 @@ func TestNilRecordStoreFailsClosed(t *testing.T) {
 	}
 	if _, _, err := store.GetWorkoutReceipt(ctx, "key"); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("GetWorkoutReceipt = %v", err)
+	}
+}
+
+func TestReceiptWindowContinuesAfterShortHostPage(t *testing.T) {
+	store := newDevicesRecordStore(t)
+	reader := &Workouts{store: store}
+	for i := range 3 {
+		id := fmt.Sprintf("workout-%d", i)
+		if _, _, err := store.SaveWorkoutReceipt(t.Context(), WorkoutReceipt{Key: id, WorkoutID: id}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first, err := reader.ReceiptWindow(t.Context(), "")
+	if err != nil || !first.HasMore || len(first.Items) != 2 || first.Items[0].WorkoutID != "workout-0" {
+		t.Fatalf("%+v %v", first, err)
+	}
+	second, err := reader.ReceiptWindow(t.Context(), first.NextCursor)
+	if err != nil || second.HasMore || len(second.Items) != 1 || second.Items[0].WorkoutID != "workout-2" {
+		t.Fatalf("%+v %v", second, err)
+	}
+}
+
+func TestWorkoutIntervalsResumeAndReadSplitReports(t *testing.T) {
+	store := newDevicesRecordStore(t)
+	reader := &Workouts{store: store}
+	start := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	for i := range 129 {
+		id := fmt.Sprintf("session-%03d", i)
+		at := start.Add(-time.Duration(i) * time.Hour)
+		if i == 128 {
+			at = start.Add(time.Hour)
+		}
+		report := WorkoutReport{ID: id, Start: at, End: at.Add(time.Minute), Activity: "Strength training"}
+		if i == 128 {
+			report.Title = strings.Repeat("x", workoutRawChunkBytes)
+		}
+		raw, err := json.Marshal(report)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := store.SaveWorkoutReceipt(t.Context(), WorkoutReceipt{Key: IdempotencyKey(id), WorkoutID: id, CompatRaw: raw}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	until := start.AddDate(0, 0, 1)
+	rows, err := reader.Intervals(t.Context(), start, until)
+	if !errors.Is(err, recordio.ErrHistoryPending) || len(rows) != 0 || store.history.High != 128 {
+		t.Fatal(rows, err, store.history.High)
+	}
+	rows, err = reader.Intervals(t.Context(), start, until)
+	if err != nil || len(rows) != 2 || !rows[0].Strength || !rows[0].Start.Equal(start.Add(time.Hour)) || !rows[1].Start.Equal(start) {
+		t.Fatal(rows, err)
 	}
 }

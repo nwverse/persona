@@ -14,14 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/orcahost"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
-	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/workspace/gitops"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -87,7 +85,7 @@ func (n *Node) sessionListIncompleteWithWriters(pass *listRound, recordLog, writ
 	}
 	incomplete := unavailableHomes > 0 || unlistedRuntime || writersIncomplete
 	if recordLog {
-		if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
+		if prev := n.inventory.SetIncomplete(incomplete); prev != incomplete {
 			if incomplete {
 				n.logf("session list incomplete (unavailable_codex_homes=%d unlisted_runtime=%q writer_scan_incomplete=%t): keeping hub state marks and sending whole lists until complete",
 					unavailableHomes, unlistedName, writersIncomplete)
@@ -120,7 +118,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 
 	// One slice for the whole list, sized from the last one, filtered where it is (#2826): grown from nil and copied again
 	// into the rows kept, with the runtimes' rows in a third, a list of 300 rows (1,520 bytes each) took about 4.8 MB.
-	size := int(n.listRows.Load())
+	size := int(n.inventory.Rows())
 	out := make([]proto.Session, 0, size+4) // room for a few new sessions; more regrow it once
 	seen := make(map[string]bool, size)
 	dialogs := map[string]bool{} // panes whose screens are read for a dialog
@@ -183,7 +181,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	var rowIDs map[string]bool // the runtimes' rows, where the line of a fork stops (aliasesOf)
 	for i := from; i < len(out); i++ {
 		s := &out[i]
-		if sess := n.paneHerdrSession(n.ownPane(s.PaneID)); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.keptSessions()[s.SessionID] {
+		if sess := n.paneHerdrSession(n.ownPane(s.PaneID)); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.listPolicy.KeepHas(s.SessionID) {
 			n.noteHerdrSessionID(s.SessionID, sess)
 			continue
 		}
@@ -315,7 +313,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 		out = append(out, s)
 		seen[s.SessionID] = true
 	}
-	n.listRows.Store(int32(max(peak, len(out))))
+	n.inventory.SetRows(int32(max(peak, len(out))))
 	// Terminal-owned Codex parents were already seen before history was added: over the whole list, before any row goes.
 	n.linkCodexSidesIn(out, pass.rolloutFacts())
 	reparentClaimedAgy(out, agyClaims, agyRuntimeIDs)
@@ -339,7 +337,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 		if earlier[s.SessionID] || !n.sessionSourceVisible(s, own) {
 			continue
 		}
-		if sess := n.paneHerdrSession(s.PaneID); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.keptSessions()[s.SessionID] {
+		if sess := n.paneHerdrSession(s.PaneID); n.herdrSessionBlocked(sess) && !n.isAssistantSessionIn(s.SessionID, pass) && !n.listPolicy.KeepHas(s.SessionID) {
 			n.noteHerdrSessionID(s.SessionID, sess)
 			continue
 		}
@@ -384,11 +382,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	out = out[:j]
 	n.finishAgyRows(out, agyConversations, agyRuntimeIDs, now, pass)
 	// The desktop app's sessions once each: a transcript one went on from folds into its current row (#14394).
-	if folds := n.offlineFolds(); len(folds.earlier) > 0 {
-		if out = desktop.FoldEarlier(out, folds.earlier, folds.before, n.alwaysListed()); len(out) == 0 {
-			n.foregroundStall.Observe(nil, now, nil)
-			return nil // as above
-		}
+	listing := n.offlineDesktop()
+	if out = listing.Fold(out, n.alwaysListed); len(out) == 0 {
+		n.foregroundStall.Observe(nil, now, nil)
+		return nil // as above
 	}
 	for i := range out {
 		s := &out[i]
@@ -403,14 +400,13 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 			runtimeextras.SettleDownstreamArchived(s)
 		}
 	}
-	parents, origins := n.offlineDesktop()
-	desktop.LinkSideSessions(out, parents)             // the desktop app's side sessions under the sessions that started them (#5935)
+	listing.LinkSides(out)                             // the desktop app's side sessions under the sessions that started them (#5935)
 	nodekit.LinkPersonaSides(out, n.state.sideLinks()) // and the side chats opened here under theirs (fork_side.go, #19005)
 	// Orca's workers as their coordinator's children (orcaworkers.go, #25242).
 	linkOrcaWorkers(out, orcaWorkerSigns{agents: agents, chats: n.orcaChatSessions(), dispatched: func(s *proto.Session) (string, bool) { return n.orcaDispatchedRow(s, agyRuntimeIDs) }})
 	linkHostChildren(out, agents)               // herdr's sub-agent terminals under the pane that started them
 	orcahost.LinkBotRuns(out, n.orcaBotHomes()) // an Orca bot's own runs under its Home Chat (orcabots.go, #16891)
-	placeClaudeDesktop(out, origins, n.home)    // and in their projects (#8521)
+	listing.Place(out, n.home, physicalRoot)    // and in their projects (#8521)
 	n.joinFolderSpaces(out, agents)             // one folder, one space, whichever app placed a session there (folderspace.go)
 	if n.peer != nil {
 		n.noteCheckpointEnds(out)
@@ -451,7 +447,7 @@ func (n *Node) livePaneRow(ctx context.Context, r *listedPane) {
 		return
 	}
 	n.placeIn(s, *a)
-	s.Ports = n.portsOf(a.PaneID)
+	s.Ports = n.ports.PanePorts(a.PaneID)
 	if !r.steps.placed() {
 		return
 	}
@@ -596,7 +592,7 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	}
 	pc, _ := n.ccPlugins.compaction(s.SessionID)
 	n.hooks.ApplyIdleCompaction(s, pc.Started, pc.Pid, pc.ProcStart, ccPluginCompactionTTL, func() { n.ccPlugins.endCompaction(s.SessionID, pc.Pid) }, func() bool { return n.claudeTranscriptOpen(s.SessionID, "", pass) }, processAlive, time.Now())
-	n.decorateModelRecovery(s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
+	n.processes.ShowMark(markRecords{n}, s) // node-owned recovery marker, and the shipped fallback-card projection (#7824)
 	n.decorateAssistantExitError(s)
 	if hasState && st.TaskExecution {
 		classifyTaskTurnFailure(s)
@@ -732,14 +728,6 @@ func snippet(s string) string {
 	return snippetLimit(s, 200)
 }
 
-// approvalContextText is the assistant's explanation attached to a permission card as its background. It keeps
-// more of the message than the one-line preview (the card folds the rest), but stays bounded for the wire and store.
-func approvalContextText(last string) string {
-	return snippetLimit(last, approvalContextMaxRunes)
-}
-
-const approvalContextMaxRunes = 1200
-
 func snippetLimit(s string, most int) string { return hooks.Snippet(s, most) }
 
 // pollAgents refreshes the hosts' state every second (only those due) and pushes sessions.changed on visible changes. Each
@@ -789,7 +777,7 @@ func (n *Node) pollAgents(ctx context.Context) {
 			decision = n.writerSnapshotDecision(pass.codexFacts())
 		}
 		if revs := n.publishGen(list, gen, n.sessionListIncompleteWithWriters(pass, true, decision.incomplete)); len(revs) > 0 {
-			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
+			n.ports.Kick() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
 	}
@@ -812,39 +800,22 @@ func (n *Node) publishChecked(list []proto.Session, incomplete, checkGen bool, g
 		return nil
 	}
 	list = n.visibleSessions(list)
-	n.mu.Lock()
-	size := len(n.lastList)
-	n.mu.Unlock()
-	key := nodekit.ListKeyWithCompleteness(list, size, incomplete)
-	n.mu.Lock()
 	if checkGen && n.outsideListGen.Load() != gen {
-		n.mu.Unlock()
 		return nil
 	}
-	n.rememberSessionProbeListLocked(list, incomplete)
-	changed := key != n.lastList
-	n.lastList = key
-	revs := n.revsChanged(list)
-	n.mu.Unlock()
+	revs, changed, accepted := n.inventory.Record(list, incomplete, time.Now(), checkGen, &n.outsideListGen, gen)
+	if !accepted {
+		return nil
+	}
 	if n.peer == nil {
 		return revs
 	}
 	if changed {
-		n.sendSessions(list, incomplete, checkGen, gen)
+		n.sent.Send(n.peer, list, incomplete, n.managerListPatch.Load(), checkGen, &n.outsideListGen, gen)
 	} else if len(revs) > 0 {
-		n.sendRevs(revs)
+		n.sent.SendRevs(n.peer, revs)
 	}
 	return revs
-}
-
-func (n *Node) rememberSessionProbeListLocked(list []proto.Session, incomplete bool) {
-	n.sessionProbeList, n.sessionProbeAt = sessionexec.ProbePublication(n.sessionProbeList, list, incomplete, time.Now())
-}
-
-func (n *Node) rememberSessionProbeList(list []proto.Session, incomplete bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.rememberSessionProbeListLocked(list, incomplete)
 }
 
 var (
@@ -956,28 +927,11 @@ func (n *Node) startedByPersona(row *proto.Session) bool {
 	return transcript != "" && n.state.ownsLaunch(transcript)
 }
 
-// revsChanged records the list's revs and returns those that differ from the last pushed. Callers hold n.mu.
-func (n *Node) revsChanged(list []proto.Session) map[string]int64 {
-	var out map[string]int64
-	next := make(map[string]int64, len(list))
-	for _, s := range list {
-		next[s.SessionID] = s.Rev
-		if s.Rev != 0 && n.lastRevs[s.SessionID] != s.Rev {
-			if out == nil {
-				out = map[string]int64{}
-			}
-			out[s.SessionID] = s.Rev
-		}
-	}
-	n.lastRevs = next
-	return out
-}
-
 func (n *Node) listBlockedIn(sid, cwd string, pass *listRound) bool {
 	if n.herdrSessionIDBlocked(sid) {
 		return true
 	}
-	return cwd != "" && n.claudeDirsOwner().CwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.keptSessions()[sid]
+	return cwd != "" && n.claudeDirsOwner().CwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.listPolicy.KeepHas(sid)
 }
 
 // Keep the start response and later inventory snapshots in step with the owning daemon.
@@ -994,13 +948,11 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	// Send now reconciles through a ready app-server route (steer + queue removal, #21867).
 	// Rows without one leave the pointer nil so the Web agent fallback still offers the action
 	// and the node answers send_now_unsupported honestly.
-	if ownerErr == nil && owner != nil && owner.wire != nil && ownerThread.id != "" && s.Capabilities != nil {
+	if ownerErr == nil && owner != nil && owner.wire != nil && ownerThread.id != "" && !ownerThread.archived && s.Capabilities != nil {
 		s.Capabilities.QueueSendNow = proto.Bool(true)
 		// Project the app-server persistent queue (warmed by queue/add and thread/queue/changed)
 		// so Web renders queued rows and Send now on the default terminal route too (#21867).
-		if q := n.codexQueuedTexts(id); len(q) > 0 {
-			s.Queued = q
-		}
+		owner.projectQueue(s, ownerThread)
 	}
 	if withdrawn := n.withdrawnQueuedIDs(id); len(withdrawn) > 0 {
 		s.SetWithdrawnQueuedIDs(withdrawn)

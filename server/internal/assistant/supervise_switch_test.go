@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -63,7 +64,7 @@ func setSupervisionModeQuietly(t *testing.T, s *Service, mode string) {
 func queuedSupervise(s *Service, to string) (n int, withdrawn int) {
 	s.relays.mu.Lock()
 	defer s.relays.mu.Unlock()
-	for _, m := range s.relays.st.Queue[to] {
+	for _, m := range queueIn(s.relays.st.Queue, to) {
 		if m.Tool == superviseTool {
 			n++
 			if m.Withdrawn {
@@ -277,13 +278,13 @@ func TestAutoSupervisionOffRaceBeforeQueueingIsSuppressed(t *testing.T) {
 	s, f, tasks := queuedDigestFixture(t, "Queue race")
 	var before relayMsg
 	s.relays.mu.Lock()
-	before = s.relays.st.Queue["conv1"][0]
+	before = queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.mu.Unlock()
 	setAutoSupervisionQuietly(t, s, false)
 	g := superviseSignal{Todo: tasks[0].ID, Kind: sigStalled, Key: "late", Minutes: 50}
 	failSupervisionIf(t, s.deliverDigest(ctx, s.settings(ctx), "conv1", []superviseSignal{g}, "", time.Now(), time.Time{}), "a suppressed digest reported as queued")
 	s.relays.mu.Lock()
-	queue := append([]relayMsg(nil), s.relays.st.Queue["conv1"]...)
+	queue := append([]relayMsg(nil), queueIn(s.relays.st.Queue, "conv1")...)
 	s.relays.mu.Unlock()
 	failSupervisionIf(t, len(queue) != 1 || queue[0].Text != before.Text || queue[0].Signals != before.Signals, "the queue changed while off: %d message(s)", len(queue))
 	_, sendErr := s.queueRelayDurable("conv1", relayMsg{From: superviseTool, Tool: superviseTool, Text: "x", At: time.Now().UTC()})
@@ -321,7 +322,7 @@ func TestAutoSupervisionOffMarksTheInFlightHeadWithdrawn(t *testing.T) {
 	n, withdrawn := queuedSupervise(s, "conv1")
 	failSupervisionIf(t, n != 1 || withdrawn != 1, "the in-flight head: %d queued, %d withdrawn", n, withdrawn)
 	s.relays.mu.Lock()
-	head := s.relays.st.Queue["conv1"][0]
+	head := queueIn(s.relays.st.Queue, "conv1")[0]
 	s.relays.sending.Release("conv1")
 	s.relays.mu.Unlock()
 	got, structured := decodeDigestSignals(head.Signals)
@@ -356,7 +357,7 @@ func TestAutoSupervisionOffRestartDoesNotResend(t *testing.T) {
 	hub.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusWorking})
 	again.relays.mu.Lock()
 	loaded := again.relayLocked(ctx)
-	queuedOnDisk := len(again.relays.st.Queue["conv1"])
+	queuedOnDisk := len(queueIn(again.relays.st.Queue, "conv1"))
 	again.relays.mu.Unlock()
 	failSupervisionIf(t, !loaded || queuedOnDisk != 1, "fixture: the saved queue holds %d message(s) (loaded=%v)", queuedOnDisk, loaded)
 	drainQueuedDigest(t, again, hub)
@@ -364,7 +365,7 @@ func TestAutoSupervisionOffRestartDoesNotResend(t *testing.T) {
 	var saved relayState
 	_, err = st.Setting(ctx, relayKey, &saved)
 	requireSupervisionOK(t, err)
-	failSupervisionIf(t, len(saved.Queue["conv1"]) != 0 || len(saved.SupervisePending) != 0, "the saved queue still holds %d message(s), %d gathered signal(s)", len(saved.Queue["conv1"]), len(saved.SupervisePending))
+	failSupervisionIf(t, len(queueIn(saved.Queue, "conv1")) != 0 || len(saved.SupervisePending) != 0, "the saved queue still holds %d message(s), %d gathered signal(s)", len(queueIn(saved.Queue, "conv1")), len(saved.SupervisePending))
 
 	// The watch's tick applies a switch that was left off, with a queue the drain has not reached.
 	third, hub3 := newQuietServiceOn(t, &memStore{})
@@ -457,7 +458,7 @@ func TestAutoSupervisionOffKeepsLedgerReviewAndApprovals(t *testing.T) {
 	agentTurn(s, f, proto.StatusDone, "做完了，PR https://github.com/o/r/pull/901 已合并", 0)
 	waitFor(t, "the ledger moving to review", func() bool {
 		v := todoNow(s, todo.ID).Supervision
-		return v != nil && v.State == reviewPending
+		return v != nil && v.State == todobook.ReviewPending
 	})
 	time.Sleep(3 * shortSuperviseTimings.every) // sleep-ok: a negative check over several digest ticks; no event to wait for
 	n := f.notices()
@@ -696,10 +697,10 @@ func queueRoutineOnly(t *testing.T, s *Service, to string, g superviseSignal) {
 	defer s.relays.mu.Unlock()
 	failSupervisionIf(t, !s.relayLocked(context.Background()), "the relay queue cannot be read")
 	if s.relays.st.Queue == nil {
-		s.relays.st.Queue = map[string][]relayMsg{}
+		s.relays.st.Queue = queuesIn(map[string][]relayMsg{})
 	}
-	s.relays.st.Queue[to] = append(s.relays.st.Queue[to], relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool,
-		Text: "routine only", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now().UTC()})
+	setQueueIn(&s.relays.st.Queue, to, append(queueIn(s.relays.st.Queue, to), relayMsg{From: superviseTool, FromTitle: "督办", Tool: superviseTool,
+		Text: "routine only", Signals: encodeDigestSignals([]superviseSignal{g}), At: time.Now().UTC()}))
 	requireSupervisionOK(t, s.saveRelayLocked())
 }
 
@@ -734,7 +735,7 @@ func TestAutoSupervisionAllToOutcomesWithdrawsOnlyRoutine(t *testing.T) {
 	failSupervisionIf(t, stalled || !review, "memory after outcomes: stalled=%v review=%v", stalled, review)
 	s.relays.mu.Lock()
 	durable := maps.Clone(s.relays.st.SupervisePending)
-	conv2 := len(s.relays.st.Queue["conv2"])
+	conv2 := len(queueIn(s.relays.st.Queue, "conv2"))
 	s.relays.mu.Unlock()
 	for id, g := range durable {
 		checkSupervisionIf(t, !supervisionSignalAllowed(supervisionModeOutcomes, g), "the durable outbox kept the routine %s", id)
@@ -769,17 +770,17 @@ func TestAutoSupervisionOutcomesKeepsMixedAndMarksInFlightRoutine(t *testing.T) 
 	s, _, tasks := queuedDigestFixture(t, "Mixed example")
 	todo := tasks[0]
 	s.relays.mu.Lock()
-	head := s.relays.st.Queue["conv1"][0]
+	head := queueIn(s.relays.st.Queue, "conv1")[0]
 	signals, _ := decodeDigestSignals(head.Signals)
 	head.Signals = encodeDigestSignals(append(signals, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "m-stalled"}))
-	s.relays.st.Queue["conv1"][0] = head
+	queueIn(s.relays.st.Queue, "conv1")[0] = head
 	markSending(&s.relays, "conv3")
 	s.relays.mu.Unlock()
 	queueRoutineOnly(t, s, "conv3", superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "m-inflight"})
 	putSupervisionMode(t, s, "outcomes")
 	s.relays.mu.Lock()
-	mixed := s.relays.st.Queue["conv1"]
-	inflight := s.relays.st.Queue["conv3"]
+	mixed := queueIn(s.relays.st.Queue, "conv1")
+	inflight := queueIn(s.relays.st.Queue, "conv3")
 	s.relays.sending.Release("conv3")
 	s.relays.mu.Unlock()
 	failSupervisionIf(t, len(mixed) != 1 || mixed[0].Withdrawn || mixed[0].Signals != head.Signals, "the mixed message changed: %+v", mixed)

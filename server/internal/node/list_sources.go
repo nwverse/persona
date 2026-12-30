@@ -39,6 +39,12 @@ type cliSource interface {
 	contextSources(s *proto.Session, detail bool) (profile, transcriptPath string, tools, deferred []string)
 	// fillWindow completes a row's context window from what this CLI's managed launcher or usage source knows.
 	fillWindow(s *proto.Session, pass *agyRound)
+	// paneReady checks pane is ready for this CLI's typed input before a send; the CLI owns its box and dialog rules.
+	paneReady(ctx context.Context, pane string, opts sendOpts) error
+	// steerGate reports whether a steer may press Escape into this CLI's pane now.
+	steerGate(id string) bool
+	// steerBeforeEscape runs this CLI's check immediately before the steer Escape; nil when it has none.
+	steerBeforeEscape(ctx context.Context, id, pane string, opts sendOpts) error
 }
 
 // rolloutReader is a CLI whose conversation file is a rollout rather than a <id>.jsonl Claude transcript. Only
@@ -110,7 +116,7 @@ func (c plainCLI) fillWindow(s *proto.Session, _ *agyRound) {
 	if s.ContextWindow != 0 && s.ContextWindow != claudeWindow {
 		return
 	}
-	l, ok := c.n.managedLauncher(s.Launcher)
+	l, ok := c.n.managed.Launcher(s.Launcher)
 	if !ok {
 		return
 	}

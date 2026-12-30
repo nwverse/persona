@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject } from "react";
 import { credentialOwner, getToken, subscribeCredentialOwner } from "../../lib/api";
 import { clearInstanceHighlights, clearSelectionOver, setInstanceHighlights, supportsCustomHighlight } from "../../lib/comment-highlights";
-import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds } from "../../lib/comment-marks";
+import { anchorOf, jumpToComment, onJumpToComment, rangeFor, readElementBounds, sameBounds, scopeRange } from "../../lib/comment-marks";
 import { type TextAnchor } from "../../lib/comments";
 import { textQuote } from "../../lib/comments-code";
 import { addQuote, getQuotes, removeQuote, useQuotes, type CommentImage, type CommentImagePicker } from "../../lib/drafts";
@@ -65,6 +65,12 @@ function contextPress(e: PointerEvent): boolean {
 
 function pointIn(range: Range, x: number, y: number): boolean {
   return [...range.getClientRects()].some((r) => x >= r.left - 2 && x <= r.right + 2 && y >= r.top - 2 && y <= r.bottom + 2);
+}
+
+function linkTarget(target: EventTarget | null, host: HTMLElement): HTMLAnchorElement | null {
+  const el = target instanceof Element ? target : target instanceof Node ? target.parentElement : null;
+  const link = el?.closest<HTMLAnchorElement>("a[href]");
+  return link && host.contains(link) ? link : null;
 }
 
 /** The tall table whose header holds the words: that header stays at the top of the chat as the table scrolls
@@ -145,8 +151,8 @@ function resolveDraftRange(el: HTMLElement, cur: SelectionDraft, useSelection: b
   if (useSelection) {
     const sel = document.getSelection();
     if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
-      const range = sel.getRangeAt(0);
-      if (el.contains(range.commonAncestorContainer)) return range;
+      const range = scopeRange(sel.getRangeAt(0), el);
+      if (range) return range;
     }
   }
   const byAnchor = cur.anchor ? rangeFor(el, cur.anchor) : null;
@@ -184,6 +190,8 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
   const menuOpen = useRef(false);
   menuOpen.current = Boolean(menuAt);
   const pressed = useRef<{ words: Range | null; at: number } | null>(null);
+  // macOS Chromium selects the word under an unselected hyperlink on right-click; suppress opening the floating bar for it.
+  const suppressedLinkSelection = useRef<{ link: HTMLAnchorElement; at: number } | null>(null);
 
   const linkManager = useLinkManager();
   const shownManager = useShownManager();
@@ -298,7 +306,7 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       if (event.defaultPrevented || event.repeat || composing(event) || event.altKey || event.shiftKey || focusKind(event.target) !== "page") return;
       const selection = document.getSelection();
       const host = scrollEl ?? scroller.current;
-      if (!selection || selection.isCollapsed || !selection.rangeCount || !host?.contains(selection.getRangeAt(0).commonAncestorContainer)) return;
+      if (!selection || selection.isCollapsed || !selection.rangeCount || !host || !scopeRange(selection.getRangeAt(0), host)) return;
       const modifier = navigator.platform.includes("Mac") ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
       if (!modifier || !["l", "e"].includes(event.key.toLowerCase())) return;
       if (!window.personaDesktop) {
@@ -361,9 +369,19 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       }
       return hide();
     }
-    const range = sel.getRangeAt(0);
+    const range = scopeRange(sel.getRangeAt(0), el);
     const text = sel.toString();
-    if (!text.trim() || !el.contains(range.commonAncestorContainer)) return hide();
+    if (!text.trim() || !range) return hide();
+    const suppressed = suppressedLinkSelection.current;
+    if (suppressed) {
+      const fresh = Date.now() - suppressed.at < 2000;
+      const inLink = fresh && suppressed.link.isConnected && (
+        suppressed.link.contains(range.commonAncestorContainer) ||
+        (typeof range.intersectsNode === "function" && range.intersectsNode(suppressed.link))
+      );
+      if (!focused && inLink) return hide();
+      if (!fresh || !inLink) suppressedLinkSelection.current = null;
+    }
     const bounds = el.getBoundingClientRect();
     if (bounds.width <= 0 || bounds.height <= 0) return hide();
     const rect = rectInBounds(range, bounds);
@@ -415,10 +433,15 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       if (e.target instanceof Node && host?.contains(e.target) && contextPress(e)) {
         // not the start of a drag, and not a click away from the bar: it may ask for the menu over these words
         const selection = document.getSelection();
-        const live = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : null;
-        pressed.current = { words: live && host.contains(live.commonAncestorContainer) ? live.cloneRange() : null, at: Date.now() };
+        const live = selection && !selection.isCollapsed && selection.rangeCount ? scopeRange(selection.getRangeAt(0), host) : null;
+        pressed.current = { words: live ? live.cloneRange() : null, at: Date.now() };
+        const link = linkTarget(e.target, host);
+        suppressedLinkSelection.current = link && (!live || !pointIn(live, e.clientX, e.clientY))
+          ? { link, at: Date.now() }
+          : null;
         return;
       }
+      suppressedLinkSelection.current = null;
       if (e.target instanceof Node && host?.contains(e.target) && !onScrollerScrollbar(e, host)) {
         dragging.current = true;
         mouseDrag = e.button === 0 && e.pointerType === "mouse" ? e.pointerId : undefined;
@@ -448,10 +471,14 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
     const soonIfOpen = () => {
       if (draftRef.current || editingPinRef.current || menuOpen.current) soonReposition();
     };
+    const clearSuppressedOnKey = (e: KeyboardEvent) => {
+      if (e.key !== "Control" && e.key !== "Escape") suppressedLinkSelection.current = null;
+    };
     document.addEventListener("selectionchange", soon);
     document.addEventListener("pointerdown", down, true);
     document.addEventListener("pointerup", up, true);
     document.addEventListener("pointercancel", up, true);
+    document.addEventListener("keydown", clearSuppressedOnKey, true);
     el?.addEventListener("scroll", soonIfOpen, { passive: true });
     window.addEventListener("resize", soonIfOpen);
     return () => {
@@ -461,6 +488,7 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
       document.removeEventListener("pointerdown", down, true);
       document.removeEventListener("pointerup", up, true);
       document.removeEventListener("pointercancel", up, true);
+      document.removeEventListener("keydown", clearSuppressedOnKey, true);
       el?.removeEventListener("scroll", soonIfOpen);
       window.removeEventListener("resize", soonIfOpen);
     };
@@ -495,8 +523,7 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
     };
     const liveWords = () => {
       const selection = document.getSelection();
-      const live = selection && !selection.isCollapsed && selection.rangeCount ? selection.getRangeAt(0) : null;
-      return live && el.contains(live.commonAncestorContainer) ? live : null;
+      return selection && !selection.isCollapsed && selection.rangeCount ? scopeRange(selection.getRangeAt(0), el) : null;
     };
     const open = (at: { x: number; y: number }) => {
       if (!draftRef.current) return false;
@@ -684,8 +711,9 @@ export function CommentMarks({ scroller, scrollEl, jump, visitMessage, onAddImag
     const out: Box[] = [];
     const nextRanges = new Map<string | null, Range>();
     for (const m of marks) {
-      const range = m.target instanceof Range ? m.target : rangeFor(el, m.target);
-      if (!range || range.collapsed || !el.contains(range.commonAncestorContainer)) continue;
+      const raw = m.target instanceof Range ? m.target : rangeFor(el, m.target);
+      const range = raw ? scopeRange(raw, el) : null;
+      if (!range || range.collapsed) continue;
       nextRanges.set(m.id, range);
       if (m.id === null && nativeHighlight) continue;
       const moved = headMoved(range);

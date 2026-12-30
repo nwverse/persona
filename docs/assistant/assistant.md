@@ -1174,7 +1174,7 @@ the same as normal Codex startup. Enabled entries with real regular instruction 
 mark the inventory incomplete. At send time the resolved file becomes a typed `skill` input in `turn/start` or
 `turn/steer`, alongside the unchanged reference text.
 
-Claude resolves the same effective profile as `assistantSend`, then reads only immediate skill directories under
+Claude resolves the same effective profile as `admitAssistant`, then reads only immediate skill directories under
 that profile's `skills` and the working directory's ancestor `.claude/skills` roots (at most 64 ancestors, 512 entries,
 16 KiB frontmatter per file). Names/descriptions are data, not executed YAML or shell substitutions; bodies are not
 read for the menu. `user-invocable: false` and local `skillOverrides: off` are respected.
@@ -1309,7 +1309,7 @@ then the whole chat. Any earlier byte change prevents reading the later history 
 - What really breaks post-restart cache reads is **changed tool definitions**: copy a real 275k-token assistant chat (new session id, temporary directory, same exported Persona definitions),
   then restart; results below. Schema key order doesn't matter; removing one MCP tool rewrites everything. Persona definitions come from prompt files (deployment changes them)
   and phone-reported `phone_*` (the last connected device and its permissions), so node now compares tool lists at each start, logging
-  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `readAssistant`).
+  "tools changed since its last start" on changes and cache read / rewrite counts for the first request after startup (`assistant_context.go`, `AssistantLine`).
 - Idle over an hour (cache lifetime) always rewrites; only smaller context helps then, see "Compaction" below.
 
 | Main-chat copy (275k tokens) | First token | cache_read | cache_creation |

@@ -224,14 +224,12 @@ func (it *InboxItem) FromTrustedSource() bool {
 	return it.SourceTrusted != nil && *it.SourceTrusted
 }
 
-// JoinTrust downgrades the survivor's marker when a member whose body is merged came from the same source name and
-// carried an explicit false marker. Other source names (GitHub and similar connectors) and pre-marker nil rows do not
-// downgrade; the marker is never upgraded.
+// JoinTrust downgrades a trusted survivor's marker when a member whose body is merged came from the same source name
+// and is itself untrusted. Legacy rows reach the merge only after Stored backfills the built-in Lark connector; a nil
+// marker that survived that backfill means the row is genuinely unrecognized (for example a plugin-only grouping), so
+// FromTrustedSource reads it as untrusted. Other source names never downgrade, and the marker is never upgraded.
 func (it *InboxItem) JoinTrust(member *InboxItem) {
-	if it.Source != member.Source {
-		return
-	}
-	if member.SourceTrusted == nil || *member.SourceTrusted {
+	if it.Source != member.Source || !it.FromTrustedSource() || member.FromTrustedSource() {
 		return
 	}
 	v := false
@@ -320,9 +318,17 @@ func (it *InboxItem) Shown() InboxItem {
 }
 
 // SourceCopy is a read-only deep copy of it for a reply or sender check to read while collection mutates the live item.
-// Under b.mu.
+// Under b.mu. The process-local fields the reflection copy cannot rewrite are detached too: captured moves, the
+// attempts' frozen transport mentions and the live timing stages.
 func (it *InboxItem) SourceCopy() InboxItem {
-	return inboxread.Clone(*it)
+	c := inboxread.Clone(*it)
+	c.externalMoves = inboxread.Clone(it.externalMoves)
+	for i, a := range c.SuggestionAttempts {
+		if a != nil {
+			c.SuggestionAttempts[i] = a.Detached()
+		}
+	}
+	return c
 }
 
 // ExtensionSlotCopy keeps the full inbox.item record except for the draft

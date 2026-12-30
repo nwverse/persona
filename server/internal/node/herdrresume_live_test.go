@@ -91,7 +91,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	type agent struct {
 		name, pane, id, profile string
 		spec                    claudeLaunch
-		start                   liveClaude // its first claude, as started
+		start                   herdrLiveClaudeProc // its first claude, as started
 	}
 	var agents []*agent
 	if len(launchers) > 0 {
@@ -118,7 +118,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	n.panes = boundPanes(nil)
 	for _, a := range agents {
 		a.id = newUUID()
-		line := n.agentCommand(withHerdrAgent("claude", termherdr.ClaudeCommandLine(resumeBuildDeps{n: n}, a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
+		line := n.agentCommand(withHerdrAgent("claude", n.claudeCommandLine(a.spec, "--session-id "+a.id, shellQuote)), shellQuote, herdrPaneShell())
 		t.Logf("LIVE start %s in %s: %s", a.name, a.pane, line)
 		if err := c.PaneRun(ctx, a.pane, line); err != nil {
 			t.Fatal(err)
@@ -141,9 +141,7 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 		st.Launcher = a.spec.Launcher
 		n.state.put(a.id, st)
 		n.holdResume(ctx, h, a.pane, a.id, a.spec) // as control.go does after a start
-		n.mu.Lock()
-		got := n.launches[a.pane]
-		n.mu.Unlock()
+		got, _ := n.launches.Of(a.pane)
 		if got.Server == "" || got.Server != c.ServerID() {
 			t.Fatalf("%s: resume command not recorded against this server (%q, server %q)", a.name, got.Server, c.ServerID())
 		}
@@ -236,27 +234,29 @@ func TestLiveHerdrResumesThroughTheLauncher(t *testing.T) {
 	}
 }
 
-// liveClaude is a running claude as /proc shows it, with the flags a launcher sets.
-type liveClaude struct {
+// herdrLiveClaudeProc is a running claude as /proc shows it, with the flags a launcher sets.
+type herdrLiveClaudeProc struct {
 	pid             int
 	argv            []string
 	settings, model []string // each --settings / --model value, in order
 	configDir       string   // CLAUDE_CONFIG_DIR
 }
 
-func (r liveClaude) mcp(path string) bool { return mcpConfigsHold(claude.MCPConfigs(r.argv), path) }
+func (r herdrLiveClaudeProc) mcp(path string) bool {
+	return mcpConfigsHold(claude.MCPConfigs(r.argv), path)
+}
 
 // liveClaudeRunning is the one live claude whose command line names session id (zero when none or several do).
-func liveClaudeRunning(id string) liveClaude {
-	var out liveClaude
+func liveClaudeRunning(id string) herdrLiveClaudeProc {
+	var out herdrLiveClaudeProc
 	for pid, argv := range hostproc.ReadProcArgv("/proc", uint32(os.Getuid())) {
 		if !claude.IsClaudeCmd(argv) || !slices.Contains(argv, id) {
 			continue
 		}
 		if out.pid != 0 {
-			return liveClaude{}
+			return herdrLiveClaudeProc{}
 		}
-		out = liveClaude{pid: pid, argv: argv}
+		out = herdrLiveClaudeProc{pid: pid, argv: argv}
 	}
 	for i := 0; i+1 < len(out.argv); i++ {
 		switch out.argv[i] {

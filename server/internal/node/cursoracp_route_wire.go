@@ -20,34 +20,18 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func (n *Node) setCursorACP(on bool) {
-	cursor.SwitchACP(&n.cursorACPOff, on, n.runtimePeer())
-}
-
 func (n *Node) setCursorDefaultPermissionMode(mode string) {
-	mode = cursor.NormalizeDefaultMode(mode)
-	v := mode
-	n.cursorDefaultMode.Store(&v)
-	if n.runtimeHost != nil {
+	mode = n.cursorStarts.SetDefaultMode(mode)
+	if n.runtimeHost != nil { // outlives this connection: its bridge starts with the mode while no hub is connected
 		n.runtimeHost.setCursorACPDefaultMode(mode)
 	}
 }
 
-func (n *Node) cursorDefaultPermissionMode() string {
-	if p := n.cursorDefaultMode.Load(); p != nil && cursor.ACPPermissionModes.Has(*p) {
-		return *p
-	}
-	return proto.ModeBypass
-}
+// cursorDefaultPermissionMode is what a bridge that starts during this connection takes (runtimeEndpoint).
+func (n *Node) cursorDefaultPermissionMode() string { return n.cursorStarts.DefaultMode() }
 
 func (n *Node) cursorACPEnabled() bool {
-	if n == nil {
-		return false
-	}
-	if n.cursorACPOff.Load() {
-		return false
-	}
-	return cursor.ACPEnabled(n.dir)
+	return n != nil && n.cursorStarts.ACP() && cursor.ACPEnabled(n.dir)
 }
 
 func (n *Node) isCursorACPSession(id string) bool {
@@ -218,7 +202,7 @@ func (n *Node) cursorAssistantLauncher(launcher string) bool {
 	if launcher == cursorAgent {
 		return true
 	}
-	l, managed := n.managedLauncher(launcher)
+	l, managed := n.managed.Launcher(launcher)
 	return managed && l.AgentType() == cursorAgent
 }
 
@@ -314,7 +298,7 @@ func (h nodeCursorBridgeHost) IsAuthoritativeCursorAssistantSession(sessionID st
 		strings.TrimSpace(st.Pane) == "" && st.Origin != originInbox && len(st.Guest) == 0 && st.GuestKind == "" && st.GuestRoomID == ""
 }
 
-func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode, effort string, execution modelExecution, isMain, callerModeExplicit bool, origin string, originKnown bool, selected []assistantskills.Entry) (string, error) {
+func (n *Node) sendCursorInput(ctx context.Context, t nodeassistant.Target, h *runtimeConn, id, cwd, launcher, text string, images []proto.Image, mode, effort string, execution modelExecution, isMain, callerModeExplicit bool, origin string, originKnown bool, selected []assistantskills.Entry) (string, error) {
 	if err := cursor.ValidateAssistantSend(ctx, n.cursorACPEnabled(), h != nil, origin == originInbox, execution.Strict, execution.ConfigDir != "", !execution.Orchestrator.Empty(), func(code, msg string, retryable bool, reason string) error {
 		data := map[string]any{"retryable": retryable}
 		if reason != "" {
@@ -351,7 +335,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 	if strings.EqualFold(model, "default") {
 		model = ""
 	}
-	mode = cursor.NormalizeAssistantMode(mode, id == "", n.cursorDefaultPermissionMode)
+	mode = cursor.NormalizeAssistantMode(mode, id == "", n.cursorStarts.DefaultMode)
 	resolvedModel := model
 	if resolvedModel != "" {
 		if concrete, err := n.cursorPaneStartModel(ctx, cmp.Or(launcher, cursorAgent), resolvedModel, eff); err == nil && concrete != "" {
@@ -381,6 +365,7 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 			return "", errors.New("cursor-acp returned empty session id")
 		}
 		startedNew = true
+		t.Opened(id)
 		defer n.execution().Writes().Take(id)()
 		if n.state != nil {
 			n.state.startCursor(id, cmp.Or(launcher, cursorAgent), cwd, model, eff, mode, callerModeExplicit, isMain, sendOrigin{origin: origin, known: originKnown}, execution, nextOpening)
@@ -410,8 +395,11 @@ func (n *Node) assistantSendCursorACP(ctx context.Context, h *runtimeConn, id, c
 		live = strings.TrimSpace(live + "\n" + selectedSkillInstructions(selected))
 	}
 	cctx, cancel := context.WithTimeout(ctx, runtimeSendCallTimeout(h))
-	wireText := n.attachOriginalImageNotes(text, images)
-	res, err := h.sender().Send(cctx, agentexec.SessionBinding(id), cursor.AssistantSend(ctx, id, wireText, live, images, callerModeExplicit, mode, resolvedModel, eff))
+	wireText, deliveryImages := n.ensureOriginalImageNotes(text, true, images)
+	t.ThroughCursor(h.sender(), callerModeExplicit)
+	res, err := t.Send(cctx, t.Binding(), agentexec.SendRequest{
+		Delivery: agentexec.Delivery{Text: wireText, Images: deliveryImages}, Context: live, Mode: mode, Model: resolvedModel, Effort: eff,
+	})
 	cancel()
 	if err != nil {
 		return "", cursor.AssistantError(ctx, err)

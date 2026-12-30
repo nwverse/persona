@@ -58,7 +58,7 @@ func (n *Node) turnContext(id string, c contextAnswer) (block string, commit fun
 	}
 	return block, func() {
 		if c.clientMsgID != "" {
-			n.echoes.memories.Record(scope, c.clientMsgID, c.MemoryInjections, time.Now())
+			n.echoes.RecordMemory(scope, c.clientMsgID, c.MemoryInjections, time.Now())
 		}
 		n.state.contextDelivered(id, c.Recovery, c.RecoveryID)
 		if len(c.Receipts) > 0 {
@@ -107,8 +107,8 @@ func (n *Node) contextCompacted(id string) {
 	if p != nil {
 		p.SupervisionForgotten()
 	}
-	n.forgetFallback(id)     // the refused turns are summarized away: its own model again (#3788)
-	n.clearModelRecovery(id) // the temporary switch ended with the refused turns (#7824)
+	n.processes.ForgetHold(id)                // the refused turns are summarized away: its own model again (#3788)
+	n.processes.ClearMark(markRecords{n}, id) // the temporary switch ended with the refused turns (#7824)
 }
 
 // toolsAtStart notes the tools a conversation's process started with (claude's init) and says so when they differ

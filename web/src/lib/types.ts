@@ -225,6 +225,8 @@ export interface SessionCapabilities {
   /** A queue edit is refused (queue_changed) when the queue is not its expected_queue, with nothing changed. */
   queue_expected?: boolean;
   queue_revision?: string;
+  /** A failed queue read cannot confirm dequeue. */
+  queue_unverified?: boolean;
   /** This session can receive replies to its native async questions. */
   answer_questions?: boolean;
   /** Native async question capability hint; absent falls back to descriptor/legacy Codex predicate. */
@@ -695,6 +697,9 @@ export interface SessionBot {
   id: string;
   name?: string;
   home?: boolean;
+  /** Nobody has named this chat (#50238): the title is only the word its app shows for one, "Home" or "Grok Chat". Never
+   *  told by the words themselves, which can be a name somebody gave. Absent from an older hub. */
+  untitled?: boolean;
 }
 
 /** Lightweight Conversation Topics rollup attached to an assistant conversation row when a durable board exists
@@ -1404,6 +1409,7 @@ export interface GatedCommandSummary {
 }
 
 export interface Interaction {
+  bot?: SessionBot;
   native_question_indices?: number[];
   question_source_unavailable?: boolean;
   /** A card to read: only the place that asked takes its answer. */

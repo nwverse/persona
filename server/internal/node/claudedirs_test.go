@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 func TestSessionEnvFromSessionsFile(t *testing.T) {
@@ -176,9 +175,9 @@ func TestInferLauncherPrefersManagedMatchOverCachedConfigDir(t *testing.T) {
 
 	testSeedBySession(n, map[string]claude.ProcEnv{id: {BaseURL: gateway, Model: model, ConfigDir: profile}})
 
-	n.managed.byID = map[string]proto.ManagedLauncher{
+	setManagedEntries(n, map[string]proto.ManagedLauncher{
 		"managed": {Name: "managed", BaseURL: gateway, Model: model},
-	}
+	})
 
 	shellLaunchersOf(t,
 		proto.Launcher{Name: "shell-profile", BaseURL: gateway, Model: "shell-model", ConfigDir: profile},
@@ -218,7 +217,7 @@ func TestKnownDirsWithoutRunningClaude(t *testing.T) {
 	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") != "" {
 		t.Fatal("an unknown profile cannot be found")
 	}
-	n.paths = map[string]string{}
+	n.localTranscripts.Paths().Replace(map[string]string{}, nil)
 	testSetKnown(n, []string{"~/" + mustRel(t, n.home, profile)})
 	if n.transcriptPath("bbbbbbbb-0000-0000-0000-000000000002") == "" {
 		t.Fatal("a directory from the hub (config or remembered) is searched")
@@ -269,7 +268,7 @@ func TestSettingsWrittenToEveryDir(t *testing.T) {
 // "updated" time from before the move (2026-10-31, 45 sessions on one machine) — and listed an offline one twice.
 func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	n, profile := claudeHome(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	const id = "cccccccc-0000-0000-0000-000000000003"
 	line := func(text string) string {
 		return `{"type":"user","uuid":"u1","timestamp":"2026-10-30T10:00:00Z","cwd":"/src/app","message":{"role":"user","content":"` + text + `"}}` + "\n" +
@@ -298,7 +297,7 @@ func TestTheNewestCopyOfATranscriptWins(t *testing.T) {
 	// The profile's copy goes quiet and the other is written again: looked for again, it is found.
 	_ = os.Chtimes(cur, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
 	_ = os.Chtimes(old, time.Now(), time.Now())
-	n.pathsAt[id] = time.Now().Add(-time.Minute)
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
 	if p := n.transcriptPath(id); p != old {
 		t.Fatalf("after the move back: %s", p)
 	}
@@ -387,7 +386,8 @@ func TestCwdBlocked(t *testing.T) {
 // open, so the session page and agent_read kept showing the old conversation while Claude wrote the new one.
 func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	n, _ := claudeHome(t)
-	n.files, n.pathsAt = map[string]*transcript.File{}, map[string]time.Time{}
+	n.localTranscripts.Files().Clear()
+	n.localTranscripts.Paths().Clear()
 	const id = "eeeeeeee-0000-0000-0000-000000000005"
 	lines := func(uuid, text string) string {
 		return `{"type":"user","uuid":"` + uuid + `u","timestamp":"2026-10-30T10:00:00Z","cwd":"/src/app","message":{"role":"user","content":"` + text + `"}}` + "\n" +
@@ -410,7 +410,7 @@ func TestAResumedCopyInAnotherProjectIsFollowed(t *testing.T) {
 	// Copied to the other project, resumed there and answered; the old copy stays on disk, untouched.
 	_ = os.WriteFile(cur, []byte(lines("1", "before")+lines("2", "after")), 0o600)
 	_ = os.Chtimes(old, time.Now().Add(-time.Hour), time.Now().Add(-time.Hour))
-	n.pathsAt[id] = time.Now().Add(-time.Minute)
+	n.localTranscripts.Paths().SetTimestamp(id, time.Now().Add(-time.Minute))
 
 	g, err := n.file(id)
 	if err != nil {

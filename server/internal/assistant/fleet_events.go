@@ -99,7 +99,7 @@ func (s *Service) nodeEvent(machine, event string, params json.RawMessage) bool 
 		}
 		return false // the hub gets the list as the apps do (fleet.sessions)
 	case nodeproto.EventSessionTurn: // which message a turn runs: its third-party mark is that turn's (autonomy/taint)
-		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params)
+		s.autonomyEngine().NoteNodeTurnJSON(s.canonical(machine), params, s.healthTell())
 		return false
 	case "sessions.revs":
 		s.syncPlanInteractions(machine)
@@ -157,7 +157,7 @@ func handleCompactDeliveryEvent(s *Service, machine string, params json.RawMessa
 	for _, origin := range matchingParkedHandoffs(s, ctx, machine, sid, msgID) {
 		s.tasks.reviews.acquire(origin.ID)
 		cur, exists := s.todoNow(origin.ID)
-		p := cur.Supervision.parking()
+		p := cur.Supervision.Parking()
 		if exists && p != nil && p.Handoff != nil {
 			changed, _ := s.finishTaskHandoff(ctx, origin.ID, p.Handoff.ID, "failed", detail, now, true)
 			matched = matched || changed
@@ -355,7 +355,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		if err := s.ensureTodosLoaded(ctx); err != nil {
 			return nil, true, err
 		}
-		t, ok := s.openTodoOfAgent(machine, q.SessionID.String())
+		t, ok := s.todos.activeTodo([2]string{machine, q.SessionID.String()})
 		waiting, _ := s.sessionGoalWait(t, s.canonical(machine), q.SessionID.String())
 		return assistantwire.GoalWaitReply{Waiting: ok && waiting}, true, nil
 	case "direction.create":

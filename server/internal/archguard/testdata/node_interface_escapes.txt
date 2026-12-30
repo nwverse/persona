@@ -16,15 +16,9 @@ agentexec/modelpool.UpdatePorts.GuestPolicy any-result
 agentexec/modelpool.UpdatePorts.InboxRuntimePolicy any-result
 agentexec/modelpool.UpdatePorts.OwnerOf any-result
 agentexec/modelpool.UpdatePorts.SessionProc any-result
-agentexec/termhost/herdr.ResumeDeps.LockNode lock-method
-agentexec/termhost/herdr.ResumeDeps.ResumeLock lock-method
-agentexec/termhost/herdr.ResumeDeps.UnlockNode lock-method
-agentexec/termhost/herdr.StartDeps.LockDir lock-method
 assistant.GateDeps.EditableCall any-result
 assistant.GateDeps.LockSkills lock-method
 assistant.GateDeps.UnlockSkills lock-method
-assistant.HoldDeps.Lock lock-method
-assistant.HoldDeps.Unlock lock-method
 assistant.MemoryDeps.LockMemory lock-method
 assistant.MemoryDeps.UnlockMemory lock-method
 assistant.ProfileDeps.NodeLock lock-method
@@ -34,8 +28,6 @@ assistant.W122CompactSnapshotDeps.Unlock lock-method
 assistant.W122GuestVisitorAccountDeps.RuntimeVisitorRow any-result
 assistant.w122ModelReadDeps.W122Lock lock-method
 assistant.w122ModelReadDeps.W122Unlock lock-method
-assistant.w122PersistDeps.W122PersistLock lock-method
-assistant.w122PersistDeps.W122PersistUnlock lock-method
 assistant.w122ProbeDeps.W122Lock lock-method
 assistant.w122ProbeDeps.W122Unlock lock-method
 assistant.w122RecoveryRunDeps.W122Lock lock-method

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -22,7 +23,7 @@ import (
 // launcher there (TestAssistantShellLauncherCompaction): exactly true (#7317).
 func TestAssistantToolSearchOn(t *testing.T) {
 	f := cliTest(t)
-	id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,21 +79,21 @@ func TestClaudeEndpointLayers(t *testing.T) {
 	shell := map[string]string{"ANTHROPIC_BASE_URL": "https://shell.example.com"}
 	for _, tc := range []struct {
 		name    string
-		p       Probe
+		p       mprobe.Probe
 		own     string
 		profile string
 		local   bool
 		want    string
 		ownTS   bool
 	}{
-		{"the launcher's --settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, filepath.Join(home, "own.json"), profile, true, "https://own.example.com", true},
-		{"the project's local settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, true, "https://local.example.com", true},
-		{"the user's settings", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, false, "https://user.example.com", true},
-		{"what the launcher exports", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", t.TempDir(), false, "https://env.example.com", false},
-		{"an empty value is Anthropic's API", Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": ""}, Shell: shell}, "", t.TempDir(), false, "", false},
-		{"the shell's", Probe{Env: map[string]string{}, Shell: shell}, "", t.TempDir(), false, "https://shell.example.com", false},
-		{"the shell's, unset by the launcher", Probe{Env: map[string]string{}, Shell: shell, Unset: []string{"ANTHROPIC_BASE_URL"}}, "", t.TempDir(), false, "", false},
-		{"the launcher exports ENABLE_TOOL_SEARCH", Probe{Env: map[string]string{"ENABLE_TOOL_SEARCH": "true"}, Shell: map[string]string{}}, "", t.TempDir(), false, "", true},
+		{"the launcher's --settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, filepath.Join(home, "own.json"), profile, true, "https://own.example.com", true},
+		{"the project's local settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, true, "https://local.example.com", true},
+		{"the user's settings", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", profile, false, "https://user.example.com", true},
+		{"what the launcher exports", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: shell}, "", t.TempDir(), false, "https://env.example.com", false},
+		{"an empty value is Anthropic's API", mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": ""}, Shell: shell}, "", t.TempDir(), false, "", false},
+		{"the shell's", mprobe.Probe{Env: map[string]string{}, Shell: shell}, "", t.TempDir(), false, "https://shell.example.com", false},
+		{"the shell's, unset by the launcher", mprobe.Probe{Env: map[string]string{}, Shell: shell, Unset: []string{"ANTHROPIC_BASE_URL"}}, "", t.TempDir(), false, "", false},
+		{"the launcher exports ENABLE_TOOL_SEARCH", mprobe.Probe{Env: map[string]string{"ENABLE_TOOL_SEARCH": "true"}, Shell: map[string]string{}}, "", t.TempDir(), false, "", true},
 	} {
 		dir := cwd
 		if !tc.local {
@@ -118,7 +119,7 @@ func TestClaudeEndpointManagedPolicy(t *testing.T) {
 	writeFile(t, policy, `{"env":{"ANTHROPIC_BASE_URL":"https://policy.example.com"}}`)
 	own := filepath.Join(dir, "own.json")
 	writeFile(t, own, `{"env":{"ANTHROPIC_BASE_URL":"https://own.example.com"}}`)
-	p := Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: map[string]string{}}
+	p := mprobe.Probe{Env: map[string]string{"ANTHROPIC_BASE_URL": "https://env.example.com"}, Shell: map[string]string{}}
 	endpoint := func() (string, bool) { return claudeEndpoint(p, own, t.TempDir(), t.TempDir(), dir) }
 	if got, ownTS := endpoint(); got != "https://policy.example.com" || ownTS {
 		t.Fatalf("managed-settings.json: %q own %v", got, ownTS)
@@ -311,7 +312,7 @@ func TestToolSearchRefusalRetriesOnceWithoutToolSearch(t *testing.T) {
 				flags = append(flags, "503-first")
 			}
 			f := toolSearchCLITest(t, flags...)
-			id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "plan the ferry trip", nil, "", "", cliExec())
+			id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "plan the ferry trip"}, cliExec())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -346,7 +347,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 	testkit.CheckToolSearchRefusalOnSupervisionTurn(t, testkit.ToolSearchSupervisionHarness{
 		StartOwner: func() error {
 			var err error
-			id, err = f.n.assistantSend(context.Background(), "", cwd, "claude", "owner message", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			id, err = f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "claude", text: "owner message"}, modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			if err == nil {
 				f.idle(t, id)
 			}
@@ -369,7 +370,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 		},
 		SendSupervision: func() error {
 			// The manager convergence (PR #41500) delivers the conversation's own execution for existing sessions.
-			_, err := f.n.assistantSend(sessionassistant.WithSupervision(context.Background()), id, cwd, "claude", "supervision check", nil, "", "", modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
+			_, err := f.n.admitAssistant(sessionassistant.WithSupervision(context.Background()), assistantMessage{id: id, cwd: cwd, launcher: "claude", text: "supervision check"}, modelExecution{Model: "claude-owner", Fingerprint: "owner-fp", FollowsSetting: true})
 			return err
 		},
 		WaitForResendIdle: func() {
@@ -391,7 +392,7 @@ func TestToolSearchRefusalOnSupervisionTurnPreservesSupervisionIsolation(t *test
 func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 	t.Run("refused again", func(t *testing.T) {
 		f := toolSearchCLITest(t, "always-refuse")
-		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "original request", nil, "", "", cliExec())
+		id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"}, cliExec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -409,7 +410,7 @@ func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 	})
 	t.Run("background tasks", func(t *testing.T) {
 		f := toolSearchCLITest(t, "tasks")
-		id, err := f.n.assistantSend(context.Background(), "", t.TempDir(), "claude", "original request", nil, "", "", cliExec())
+		id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "original request"}, cliExec())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -428,13 +429,13 @@ func TestToolSearchRefusalIsRetriedOnlyOnce(t *testing.T) {
 func TestIdleConversationRestartsWhenItsLauncherRefusedToolSearch(t *testing.T) {
 	f := cliTest(t)
 	ctx := context.Background()
-	id, err := f.n.assistantSend(ctx, "", t.TempDir(), "claude", "hello", nil, "", "", cliExec())
+	id, err := f.n.admitAssistant(ctx, assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}, cliExec())
 	if err != nil {
 		t.Fatal(err)
 	}
 	f.idle(t, id)
 	first := f.proc(id)
-	if _, err := f.n.assistantSend(ctx, id, "", "claude", "again", nil, "", "", cliExec()); err != nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, launcher: "claude", text: "again"}, cliExec()); err != nil {
 		t.Fatal(err)
 	}
 	if f.proc(id) != first {
@@ -442,7 +443,7 @@ func TestIdleConversationRestartsWhenItsLauncherRefusedToolSearch(t *testing.T) 
 	}
 	f.idle(t, id)
 	f.n.noteToolSearchRefused("claude", nowOf(first).Model.Model, first.StartedWith().Endpoint) // another conversation's turn was refused
-	if _, err := f.n.assistantSend(ctx, id, "", "claude", "and again", nil, "", "", cliExec()); err != nil {
+	if _, err := f.n.admitAssistant(ctx, assistantMessage{id: id, launcher: "claude", text: "and again"}, cliExec()); err != nil {
 		t.Fatal(err)
 	}
 	p := f.proc(id)

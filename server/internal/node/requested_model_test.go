@@ -120,7 +120,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 		ProcFingerprint: "proc-gw",
 		Origin:          "lark_agent",
 	}
-	id, err := f.n.assistantSend(context.Background(), "", cwd, "gw", "turn 1", nil, proto.ModeBypass, "", execLarge)
+	id, err := f.n.admitAssistant(context.Background(), assistantMessage{cwd: cwd, launcher: "gw", text: "turn 1", mode: proto.ModeBypass}, execLarge)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +144,7 @@ func TestAssistantStartReportsRequestedModelAndKeepsProcessOnFollowUp(t *testing
 	firstProc := f.proc(id)
 
 	// Follow-up message carrying the persisted model/fingerprint stays in the running process with zero restarts.
-	if _, err := f.n.assistantSend(context.Background(), id, cwd, "gw", "turn 2", nil, "", "", modelExecution{
+	if _, err := f.n.admitAssistant(context.Background(), assistantMessage{id: id, cwd: cwd, launcher: "gw", text: "turn 2"}, modelExecution{
 		Model:           "large-1m",
 		Effort:          "high",
 		UseEffort:       true,
@@ -171,7 +171,7 @@ func TestRequestedModelFollowsAConfirmedTerminalSwitch(t *testing.T) {
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "project"))
 	path := writeTranscript(t, home, cwd, sidA, time.Now(), `{"type":"assistant","timestamp":"2026-01-01T00:00:00Z","message":{"model":"launch-model","content":[{"type":"text","text":"Done"}]}}`)
-	n.paths[sidA] = path
+	n.localTranscripts.Paths().SetNow(sidA, path)
 	n.state.put(sidA, sessionState{Launcher: "claude", Model: "launch-model", ModelFingerprint: "fp-config", Cwd: cwd})
 	n.hooks = newHookTurns()
 	n.hooks.Agent(sidA, os.Getpid(), procStartMark(os.Getpid()), time.Now()) // this test process is the running claude

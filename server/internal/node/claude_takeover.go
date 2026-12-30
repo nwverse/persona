@@ -58,13 +58,6 @@ func (n *Node) claudeTakeoverRow(s *proto.Session) {
 	s.Capabilities = &caps
 }
 
-func claudeTranscriptProfile(path string) string { return claude.TranscriptProfile(path) }
-
-// Claude looks up --resume in the project directory of the original working directory. A later shell cd is not enough.
-func claudeTranscriptCwd(path string, dirs ...string) string {
-	return claude.TranscriptCwd(path, dirs, nodeassistant.W122GuestClaudeProjectName)
-}
-
 func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if !validID(id) || n.codexBlocked(id) || n.isAssistantSession(id) || n.freshFork(id) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
@@ -80,13 +73,13 @@ func (n *Node) claudeTakeoverSource(id string) (claudeTakeoverSource, error) {
 	if st.IsSubagent || path == "" || !n.forkableIn(proto.Session{SessionID: id, Agent: "claude"}, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
-	profile := claudeTranscriptProfile(path)
+	profile := claude.TranscriptProfile(path)
 	file, err := os.Lstat(path)
 	if err != nil || !file.Mode().IsRegular() || file.Size() == 0 || profile == "" {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
 	m := n.meta(path, file)
-	cwd := claudeTranscriptCwd(path, st.Cwd, m.start, m.cwd)
+	cwd := claude.TranscriptCwd(path, []string{st.Cwd, m.start, m.cwd}, nodeassistant.W122GuestClaudeProjectName)
 	if cwd == "" || identity.IsAssistantDir(cwd) || !n.sessionScopeAllows(cwd) || n.listBlockedIn(id, cwd, nil) {
 		return claudeTakeoverSource{}, claudeTakeoverRefusal("unsupported")
 	}
@@ -255,7 +248,7 @@ func (n *Node) canLoadClaudeTakeoverHooks(ctx context.Context) (string, bool) {
 
 // A wrapper that pins another profile would otherwise override the launch's environment assignment.
 func (n *Node) checkPinnedClaudeProfile(ctx context.Context, launcher, profile string) error {
-	if m, managed := n.managedLauncher(launcher); managed {
+	if m, managed := n.managed.Launcher(launcher); managed {
 		if d, set := providerEnv(m, "", "", false)["CLAUDE_CONFIG_DIR"]; set && !sameScopePath(proto.ExpandHome(d, n.home), profile) {
 			return claudeTakeoverRefusal("fork_only")
 		}

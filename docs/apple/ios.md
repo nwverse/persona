@@ -139,14 +139,15 @@ knowledge-base project (`GET`/`PUT /api/v1/assistant/conversations/{id}/project`
 (deduplicated), without requiring a pinned chat to be promoted to a legacy direction first.
 
 One tree from the hub drives the sidebar, the To-dos page and the Agents page: `GET /api/v1/assistant/directions/tree`
-(`DirectionTree` in `apple/Shared/DirectionTree.swift`, `APIClient.directionsTree`, 404 → nil; with `?conversation_homes=1`
-while **Expand tasks & agents in sidebar** is on). It is the app's only copy:
+(`DirectionTree` in `apple/Shared/DirectionTree.swift`, `APIClient.directionsTree`, 404 → nil; iOS always requests the
+classic tree without `conversation_homes=1`, while `APIClient.directionsTree(conversationHomes:)` remains compatible
+for standalone macOS). It is the app's only copy:
 the sidebar's lead rows (#4331: their "N need you" and, #6626, their spinner from `running`), the directions' names and order come from it too. Each current leader
 conversation, or outside reporting direction with no Persona conversation (#8236), is a direction with the open to-dos it supervises, each with its one
 state (`needs_you` / `review` / `stuck` / `working`), its Agents and their sub-Agents; the secretary group (书记官, the main
-conversation's id) last; with `?conversation_homes=1`, `conversations` carries open to-dos and Agents owned by ordinary (non-direction) chats.
-**Expand tasks & agents in sidebar** (`SidebarConversationTreePrefs`, key `sidebar.conversationTree` on iOS)
-is **on by default** and can be turned off anytime in Settings › Appearance › Icons & Navigation (persisted locally on this device only, restoring the compact classic sidebar immediately). The app neither groups to-dos by supervisor nor works out their state: it draws the tree.
+conversation's id) last. On iOS (#50728), Main Chat and unpinned conversations stay compact single-row chat entries
+without inline task/Agent expansion (only pinned directions expand inline), and legacy `sidebar.conversationTree` values
+in `UserDefaults` are ignored. The app neither groups to-dos by supervisor nor works out their state: it draws the tree.
 
 - **Reading it**: `AppModel.refreshDirectionTree` into `AppModel.directionTree`, read on every hello of the hub and on the `{"type":"directions"}` event (`ServerEvent.directions`; those two through `directionTreeChanged`: asks within a second of the last such read go as one read at the end of it, #41159); an answer older than the last
   one taken is dropped (a newer read that fails does not count, so it never throws away a good answer); a 404 leaves it
@@ -655,7 +656,7 @@ Chat page:
   - /loop (#2601, web #1600): Claude Agents only, not Codex, internal Codex fork or assistant (`LoopCommand.offered`), in / and + Shortcuts;
     prefixes existing input with `/loop ` (existing text becomes task, cursor after command to enter interval), never sends directly (other + shortcuts still send on tap). A `/loop` draft shows shared `LoopDraftNote`
     explaining "Repeat every 10 minutes: Check CI" / "Repeat at Claude's chosen pace: …", gray usage when task absent;
-    PersonaKit `LoopCommand` matches `web/src/lib/loop-command.ts`. Screenshot `-showLoopDraft "/loop 10m Check CI"`.
+    PersonaKit `LoopCommand` matches `web/src/lib/loop-command.ts` and `loop-hint.ts`. Screenshot `-showLoopDraft "/loop 10m Check CI"`.
   - Model: the session's launcher list, the rows New Agent offers for it (Default, the agent's models with their versions, the IDs typed before; `RunningModelLists`, #3754), an alias named by the version it stands for (Opus → Opus 5.5) so it reads apart from the versions beside it; the fixed `/model` aliases (Default / Opus / Sonnet / Haiku) only until the list is read or when it can't be. Selection sends `/model <id>`; absent for Codex, internal Codex fork and headless assistant.
     Assistant home uses launcher list (former model label moved here).
   - Dictation: `Dictation` (`SFSpeechRecognizer` in the language the owner speaks, "Dictation language" below, + `AVAudioEngine`), live recognized text appended to draft; tap again or send stops, and held it dictates while held (#9619). The shell composer's tapped mic opens the dictation bar instead ("Input motion" in the shell section). **Dictate to Persona** opens a new assistant conversation whose visible starter takes a one-shot request into this same mic path; failure keeps the new conversation, focuses the field and shows the usual message, and stopping or a root-layout replacement keeps the words as an unsent draft.

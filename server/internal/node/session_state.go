@@ -25,7 +25,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
+	"github.com/nwverse/persona/server/internal/node/resident"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
@@ -40,7 +40,7 @@ import (
 type stateFile struct {
 	// persistMu orders each snapshot and Sessions mutation with its persist callback. Acquire it before mu and release
 	// it only after persist returns; neither n.mu nor mu is held across persist. Node recovery/ultracode writers take
-	// their recoveryPersistMu / ultracodeState.persistMu before this lock (releasing n.mu after their own snapshots),
+	// their own lock (nodeassistant.Owner.RecordMark, ultracodeState.persistMu) before this one (releasing n.mu after their own snapshots),
 	// and switchShare.drain releases switchShare.mu before adoptSwitch takes it.
 	persistMu             sync.Mutex
 	mu                    sync.Mutex
@@ -286,7 +286,21 @@ type sessionState struct {
 	contentTaintCleared bool                       `json:"-"`
 }
 
+// recordIdentity names the stored pointer instances a clear/retry snapshot must compare by identity.
+type recordIdentity struct {
+	pendingSwitch *proto.PendingSwitch
+	pendingModel  *recordwire.QueuedModel
+	ultracode     *ultracodeRecord
+}
+
 func newState() *stateFile { return &stateFile{Sessions: map[string]sessionState{}} }
+
+// cloneState deep-copies exported reference members; paneRun stays shallow as an immutable per-launch identity pointer.
+func cloneState(v sessionState) sessionState {
+	cp := v
+	record.DeepCopyExported(&cp)
+	return cp
+}
 
 // merge adds sessions loaded from the hub without overwriting ones touched since the node started.
 // Callers holding persistMu (such as fetchState) invoke merge directly; persist callbacks run after releasing s.mu.
@@ -326,7 +340,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 		}
 		if cur, ok := s.Sessions[id]; !ok {
 			if len(v.SegmentInputs) > 0 {
-				v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+				v.SegmentInputs = record.MergeSegmentInputs(nil, v.SegmentInputs)
 			}
 			if v.Guest != nil && len(v.Guest) == 0 {
 				revRoomID := cmp.Or(strings.TrimSpace(v.RevokedGuestRoomID), strings.TrimSpace(v.GuestRoomID))
@@ -365,7 +379,7 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			}
 			cur.SegmentOperation = cmp.Or(cur.SegmentOperation, v.SegmentOperation)
 			if len(v.SegmentInputs) > 0 {
-				cur.SegmentInputs = assistant.Merge(v.SegmentInputs, cur.SegmentInputs)
+				cur.SegmentInputs = record.MergeSegmentInputs(v.SegmentInputs, cur.SegmentInputs)
 			}
 			cur.LaunchTranscript = cmp.Or(cur.LaunchTranscript, v.LaunchTranscript)
 			cur.TodoCreationID = cmp.Or(cur.TodoCreationID, v.TodoCreationID)
@@ -417,6 +431,42 @@ func (s *stateFile) merge(m map[string]sessionState) {
 			persist(ov.id, ov.v)
 		}
 	}
+}
+
+func recordsMatchRemote(a, b sessionState) bool {
+	aj, errA := json.Marshal(a)
+	bj, errB := json.Marshal(b)
+	return errA == nil && errB == nil && resident.StateMatchesRemote(aj, bj)
+}
+
+func (s *stateFile) inspectForLoad(id string) (sessionState, bool, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	row, ok := s.Sessions[id]
+	_, revoked := s.revokedGuests[id]
+	return cloneState(row), ok, revoked
+}
+
+// reconcileRemote merges the manager copy with unacknowledged writes under persistMu and resends missing records.
+func (s *stateFile) reconcileRemote(remote map[string]sessionState, dirty *resident.StateDirty,
+	resend func(id string, v sessionState, version, epoch uint64)) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	if dirty == nil {
+		s.merge(remote)
+		return
+	}
+	encoded := make(map[string][]byte, len(remote))
+	for id, value := range remote {
+		if raw, err := json.Marshal(value); err == nil {
+			encoded[id] = raw
+		}
+	}
+	record.ReconcileRemote(remote, record.NewRemoteReconcileDeps[sessionState](
+		dirty.ReconcileRemote(encoded), dirty.ConnEpoch(), s.merge, s.inspectForLoad,
+		func(v sessionState) bool { return v.Guest != nil && len(v.Guest) == 0 },
+		recordsMatchRemote, dirty.ClearClean, resend,
+	))
 }
 
 func (v *sessionState) keepLaunchMetadata(previous sessionState) {
@@ -615,6 +665,72 @@ type startPlace struct {
 	owner            *orcaTerminalOwner
 	backend, adopted bool                // adopted: the user's pane, not a tab the start opened
 	cleared          *sessionClearLaunch // the conversation Clear Context replaces, nil for none
+	retry            *retryStart         // same-id clear/restart credential, nil for ordinary starts
+}
+
+// retryStart is the one-shot credential of a same-id clear start and its rollback. It never enters the record or a
+// stored field; the address is shared with the start path so it can report the failed model instance it wrote.
+type retryStart struct {
+	id       string
+	previous sessionState
+	identity *recordIdentity
+	failed   *recordwire.QueuedModel
+}
+
+type retryStartKey struct{}
+
+func withRetryStart(ctx context.Context, start *retryStart) context.Context {
+	return context.WithValue(ctx, retryStartKey{}, start)
+}
+
+func retryStartFrom(ctx context.Context) *retryStart {
+	r, _ := ctx.Value(retryStartKey{}).(*retryStart)
+	return r
+}
+
+// retryGroupOf projects the record groups the retry rule owns into the
+// record package's value type.
+func retryGroupOf(v sessionState, identity *recordIdentity) record.RetryGroup {
+	pendingSwitch, pendingModel := v.PendingSwitch, v.PendingModel
+	if identity != nil {
+		pendingSwitch, pendingModel = identity.pendingSwitch, identity.pendingModel
+	}
+	return record.NewRetryGroup(v.Tasks, v.TaskID, v.WorkspaceID, v.WorkspaceHost, v.WorkspaceLabel,
+		pendingSwitch, pendingModel)
+}
+
+// keepUltracode preserves an ultracode observation written during the retry
+// window; the record package cannot name the root-only ultracode type.
+func keepUltracode(v *sessionState, cur, before sessionState, identity *recordIdentity) {
+	beforeUltracode := before.Ultracode
+	if identity != nil {
+		beforeUltracode = identity.ultracode
+	}
+	if cur.Ultracode != beforeUltracode {
+		v.Ultracode = cur.Ultracode
+	}
+}
+
+// keepDuringRetry merges the record-owned groups through the record rule and
+// keeps the root-only ultracode observation. Callers hold persistMu and mu.
+func (v *sessionState) keepDuringRetry(cur, before sessionState, identity *recordIdentity) {
+	record.NewRetryFieldSet(&v.Tasks, &v.TaskID, &v.WorkspaceID, &v.WorkspaceHost, &v.WorkspaceLabel,
+		&v.PendingSwitch, &v.PendingModel).Keep(retryGroupOf(cur, nil), retryGroupOf(before, identity))
+	keepUltracode(v, cur, before, identity)
+}
+
+// clearSnapshot returns a query copy together with the stored pointer instances under one record lock.
+func (s *stateFile) clearSnapshot(id string) (sessionState, *recordIdentity, bool) {
+	if s == nil {
+		return sessionState{}, nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		return sessionState{}, nil, false
+	}
+	return cloneState(v), &recordIdentity{v.PendingSwitch, v.PendingModel, v.Ultracode}, true
 }
 
 // startTerminal records v, a start that has its pane, under the id its session has now (current), which it returns. The
@@ -626,7 +742,7 @@ func (s *stateFile) startTerminal(ctx context.Context, id string, current func(s
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
 	id = current(id)
-	previous, had := s.get(id)
+	previous, had := s.readRow(id)
 	var failed *recordwire.QueuedModel
 	if resume != nil {
 		// Inherit the current row's values at write time, not the snapshot read before the tab opened.
@@ -656,11 +772,19 @@ func (s *stateFile) startTerminal(ctx context.Context, id string, current func(s
 		v.PersonaTab = !at.adopted || previous.PersonaTab && previous.Pane == v.Pane
 	}
 	v.inheritCleared(at.cleared)
+	if at.retry != nil && at.retry.id == id && had {
+		// A same-id clear start must not overwrite tasks, placement, the model pick or ultracode edits written
+		// between planning the clear and this write.
+		v.keepDuringRetry(previous, at.retry.previous, at.retry.identity)
+	}
 	s.putPersistLocked(id, v)
 
 	clear := false
 	if failed != nil {
-		if cur, ok := s.get(id); ok && cur.PendingModel == failed {
+		if at.retry != nil {
+			at.retry.failed = failed
+		}
+		if cur, ok := s.readRow(id); ok && cur.PendingModel == failed {
 			clear = true
 		}
 	}
@@ -723,6 +847,11 @@ func (s *stateFile) startCodexWait(id string, at startPlace, launcher, cwd, mode
 	v := codexStarted(launcher, cwd, mode, e, began)
 	v.Pane, v.OrcaBackendWorkspace = at.pane, at.backend
 	v.inheritCleared(at.cleared)
+	if at.retry != nil && at.retry.id == id {
+		if cur, had := s.readRow(id); had {
+			v.keepDuringRetry(cur, at.retry.previous, at.retry.identity)
+		}
+	}
 	s.put(id, v)
 }
 
@@ -846,6 +975,14 @@ func (s *stateFile) endLoad() {
 	s.mu.Unlock()
 }
 
+// connect installs the callbacks that persist or delete a row for one hub connection.
+func (s *stateFile) connect(persist func(id string, v sessionState), onDelete func(id string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.persist = persist
+	s.onDelete = onDelete
+}
+
 func (s *stateFile) isLoading() bool {
 	if s == nil {
 		return false
@@ -882,7 +1019,7 @@ func (s *stateFile) ultracode(id string) (ultracodeRecord, bool) {
 	if !ok || v.Ultracode == nil {
 		return ultracodeRecord{}, false
 	}
-	return *v.Ultracode, true
+	return *record.CloneDeep(v.Ultracode), true
 }
 
 // setUltracode changes the ultracode observation of a session Persona started and nothing else of its record, under
@@ -956,8 +1093,8 @@ func (s *stateFile) recordRuntimeModelEffort(id, agent, reqModel, reqEffort, res
 }
 
 // recordDesktopStart records a new Claude Desktop chat's startup facts.
-func (s *stateFile) recordDesktopStart(id string, st desktop.DesktopNewState) {
-	s.put(id, sessionState{Launcher: st.Launcher(), Cwd: st.Cwd(), StartedAt: st.StartedAt(), DesktopImportPlan: st.ImportPlan(), PlanThen: st.PlanThen()})
+func (s *stateFile) recordDesktopStart(id, cwd string, at time.Time, importPlan bool, planThen string) {
+	s.put(id, sessionState{Launcher: claudeDesktopLauncher, Cwd: cwd, StartedAt: at, DesktopImportPlan: importPlan, PlanThen: planThen})
 }
 
 // confirmDesktopPlan applies a resume import-plan confirmation under the lock.
@@ -1075,7 +1212,7 @@ func (s *stateFile) adoptSwitch(id string, handoff switchHandoff) {
 			&v.MCPPolicy, &v.RemoteAgent, &v.Visitor, &v.ContentTaint, &v.contentTaintCleared)
 		record.MergeSwitchFields(curFields, inFields)
 		if len(v.SegmentInputs) > 0 {
-			cur.SegmentInputs = assistant.Merge(cur.SegmentInputs, v.SegmentInputs)
+			cur.SegmentInputs = record.MergeSegmentInputs(cur.SegmentInputs, v.SegmentInputs)
 		}
 		v = cur
 	}
@@ -1125,12 +1262,14 @@ func (s *stateFile) forgetToldTasks(id string, told []string) {
 // commitAssistantTasks is the only way a process's list reaches its record: commit applies once, on the connection p is on
 // (n while none is bound). persistMu comes before every lock the commit takes and is the only one held as the record is
 // written, so lists reach the hub in the order they were committed.
-func (n *Node) commitAssistantTasks(p *nodeassistant.Process, commit taskCommit) {
+func (n *Node) commitAssistantTasks(p *nodeassistant.Process, change nodeassistant.TaskChange) {
 	for here := false; !here; {
 		o := ownerOf(p, n)
 		o.state.persistMu.Lock()
 		_, recorded := o.state.get(p.ID())
-		tasks, save, applied := o.applyTaskCommit(p, n, commit, recorded)
+		o.mu.Lock()
+		tasks, save, applied := o.seat().ChangeTasks(p, change, recorded, o.assistantState.recoveryClosed)
+		o.mu.Unlock()
 		if here = applied; save {
 			o.state.setAssistantTasksPersistLocked(launchOf(p, p.ID()), tasks)
 		}
@@ -1200,16 +1339,42 @@ func (s *stateFile) updateRecordLocked(id string, initial *sessionState, change 
 }
 
 // undoEngineSwitch rolls back an engine-switch or Clear Context failure. With a record before the start (had), the
-// original row copy is put back through the startup-replacement path; without one, history and pending switch are
-// cleared. The put-back window can cover a task, queued model or ultracode write made meanwhile; pre-existing behavior.
-func (s *stateFile) undoEngineSwitch(id string, restore switchHandoff, had bool) {
-	if had {
-		s.put(id, restore.record)
+// original row copy is put back through the startup-replacement path, keeping tasks, placement, model pick and
+// ultracode edits written meanwhile; without one, history and pending switch are cleared. The retry credential names
+// the same-id Clear Context attempt whose own failed model marker is undone with the launch.
+func (s *stateFile) undoEngineSwitch(id string, restore switchHandoff, had bool, retry *retryStart) {
+	if !had {
+		s.update(id, func(v *sessionState) bool {
+			return record.ClearEngineSwitchHistory(&v.EngineHistory, &v.PendingSwitch)
+		})
 		return
 	}
-	s.update(id, func(v *sessionState) bool {
-		return record.ClearEngineSwitchHistory(&v.EngineHistory, &v.PendingSwitch)
-	})
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	s.mu.Lock()
+	_, exists := s.Sessions[id]
+	merged := restore.record
+	merged, ok := s.preserveLocked(id, merged)
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	if exists && retry != nil && retry.id == id {
+		cur := s.Sessions[id]
+		beforeSwitch, beforeModel := retry.previous.PendingSwitch, retry.previous.PendingModel
+		if retry.identity != nil {
+			beforeSwitch = retry.identity.pendingSwitch
+			beforeModel = retry.identity.pendingModel
+		}
+		// The failed marker this same start wrote is part of the launch rollback; a newer pick is a later edit and
+		// stays. Normalize the current row only for that exact marker so keepDuringRetry sees the snapshot pair.
+		if retry.failed != nil && cur.PendingModel == retry.failed && cur.PendingSwitch == beforeSwitch {
+			cur.PendingModel = beforeModel
+		}
+		merged.keepDuringRetry(cur, retry.previous, retry.identity)
+	}
+	s.indexStartAlias(id, merged.LaunchTranscript)
+	s.storeAndUnlock(id, merged)
 }
 
 // transferEngineHistory records the stretches a switch hands to a session starting under it (nil withdraws them
@@ -1306,7 +1471,7 @@ func (s *stateFile) engineHistories() map[string][]proto.EngineLeg {
 		if out == nil {
 			out = map[string][]proto.EngineLeg{}
 		}
-		out[id] = v.EngineHistory
+		out[id] = record.CloneSlice(v.EngineHistory)
 	}
 	return out
 }
@@ -1315,6 +1480,9 @@ func (s *stateFile) engineHistories() map[string][]proto.EngineLeg {
 // without it. A new reader adds one here (archguard's TestSessionRecordAccess). n.mu may be held.
 
 func (s *stateFile) sessionIDs() []string {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Collect(maps.Keys(s.Sessions))
@@ -1327,6 +1495,9 @@ func (s *stateFile) queuedModelIDs() []string {
 }
 
 func (s *stateFile) compactingIDs() []string {
+	if s == nil {
+		return nil
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Collect(maps.Keys(nodekit.Select(s.Sessions, func(v sessionState) bool { return v.Compaction.Running() })))
@@ -1352,7 +1523,7 @@ func (s *stateFile) orcaTaskSpace(task, workspace string) (members map[string]bo
 		}
 		members[v.Pane] = true
 		if o := v.OrcaTerminal; o != nil && o.TaskID == task && o.Workspace == workspace && o.Pane == v.Pane {
-			targets[id] = sessionState{Pane: v.Pane, Cwd: v.Cwd, TaskID: task, WorkspaceID: workspace, OrcaTerminal: new(*o)}
+			targets[id] = sessionState{Pane: v.Pane, Cwd: v.Cwd, TaskID: task, WorkspaceID: workspace, OrcaTerminal: record.CloneDeep(o)}
 		}
 	}
 	return members, targets
@@ -1420,19 +1591,33 @@ func (s *stateFile) modelSessions() map[string]nodeassistant.W122ModelSession {
 	defer s.mu.Unlock()
 	out := make(map[string]nodeassistant.W122ModelSession, len(s.Sessions))
 	for id, v := range s.Sessions {
-		if v.ModelRecovery != nil {
-			v.ModelRecovery = new(*v.ModelRecovery)
-		}
-		out[id] = nodeassistant.W122NewModelSession(true, v.Launcher, v.ModelFromRecovery, v.ModelRecovery)
+		recovery := record.CloneDeep(v.ModelRecovery)
+		out[id] = nodeassistant.W122NewModelSession(true, v.IsMain, v.FollowsSetting, v.Launcher, v.ModelFromRecovery, recovery)
 	}
 	return out
 }
 
-// retained is every record whole, for an update's check, and whether the hub's copy has yet to come.
-func (s *stateFile) retained() (records map[string]sessionState, loading bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return maps.Clone(s.Sessions), s.loading != nil
+// retained returns each record's frozen JSON encoding for update-inventory digesting, and whether the hub's copy is
+// loading. The bytes are an independent copy and cannot alias stored reference members.
+func (s *stateFile) retained() (map[string]json.RawMessage, bool, error) {
+	rows, loading := func() (map[string]sessionState, bool) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		rows := make(map[string]sessionState, len(s.Sessions))
+		for id, v := range s.Sessions {
+			rows[id] = cloneState(v)
+		}
+		return rows, s.loading != nil
+	}()
+	records := make(map[string]json.RawMessage, len(rows))
+	for id, row := range rows {
+		raw, err := json.Marshal(row)
+		if err != nil {
+			return nil, loading, err
+		}
+		records[id] = raw
+	}
+	return records, loading, nil
 }
 
 func (s *stateFile) get(id string) (sessionState, bool) {
@@ -1442,7 +1627,32 @@ func (s *stateFile) get(id string) (sessionState, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, ok := s.Sessions[id]
+	return cloneState(v), ok
+}
+
+// readRow returns the stored value without copying reference members. It is only for store-internal identity checks.
+func (s *stateFile) readRow(id string) (sessionState, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
 	return v, ok
+}
+
+// modelPickCredential names the stored pick instance a resume snapshot observed. It is consumed only by the
+// resume/start path and never written back as a general query result.
+type modelPickCredential struct {
+	pick *recordwire.QueuedModel
+}
+
+// resumeRead returns the query copy of a row together with the stored pick identity used by resume settlement.
+func (s *stateFile) resumeRead(id string) (sessionState, modelPickCredential, bool) {
+	if s == nil {
+		return sessionState{}, modelPickCredential{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	return cloneState(v), modelPickCredential{pick: v.PendingModel}, ok
 }
 
 func (s *stateFile) personaStart(id string) (sessionState, bool) {
@@ -1529,7 +1739,160 @@ func lowestRecord(records map[string]sessionState) (string, sessionState, bool) 
 		return "", sessionState{}, false
 	}
 	id := slices.Min(slices.Collect(maps.Keys(records)))
-	return id, records[id], true
+	return id, cloneState(records[id]), true
+}
+
+// saveOpeningTools records the first tool list offered against the opening revision the process read. The revision is
+// checked against the row current under the store lock: an offer sampled before a compaction refresh cannot replace the
+// new record's list.
+func (s *stateFile) saveOpeningTools(id string, revision int64, list, digest string) {
+	s.update(id, func(v *sessionState) (changed bool) {
+		v.Opening, changed = v.Opening.RecordTools(revision, list, digest)
+		return changed
+	})
+}
+
+// prepareSegment records operation as the generation that prepared id's segment. It writes even when the same
+// operation is already stored, and reports whether the row exists: a missing or revoked row writes nothing and the
+// caller reports a missing generation instead of creating a row.
+func (s *stateFile) prepareSegment(id, operation string) bool {
+	return s.update(id, func(v *sessionState) bool {
+		v.SegmentOperation = operation
+		return true
+	})
+}
+
+// rememberSegmentInput appends one accepted client message id to the segment's input list. An empty or duplicate id
+// writes nothing; a new id writes once and the list keeps its newest capped entries.
+func (s *stateFile) rememberSegmentInput(id, client string) {
+	s.update(id, func(v *sessionState) bool {
+		next, changed := record.AppendSegmentInput(v.SegmentInputs, client)
+		if !changed {
+			return false
+		}
+		v.SegmentInputs = next
+		return true
+	})
+}
+
+// mergeSegmentInputs unions receipts snapshotted outside the write lock with the list current under it. Merging the
+// snapshot into the current value keeps receipts accepted meanwhile instead of overwriting them with a stale snapshot.
+func (s *stateFile) mergeSegmentInputs(id string, accepted []string) {
+	s.update(id, func(v *sessionState) bool {
+		merged := record.MergeSegmentInputs(v.SegmentInputs, accepted)
+		if slices.Equal(v.SegmentInputs, merged) {
+			return false
+		}
+		v.SegmentInputs = merged
+		return true
+	})
+}
+
+// SegmentState reads the segment retired flag and epoch fence in one record lock. A missing row returns the zero
+// value, whose Found is false.
+func (s *stateFile) SegmentState(id string) record.SegmentState {
+	if s == nil || id == "" {
+		return record.SegmentState{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.Sessions[id]
+	if !ok {
+		return record.SegmentState{}
+	}
+	return record.NewSegmentState(true, v.SegmentRetired, v.MinSegmentEpoch, v.RetiredAtEpoch)
+}
+
+// SealSegment retires a segment after an activation and raises its minimum epoch. The high-water mark only rises and
+// RetiredAtEpoch is untouched; writing the same values still persists once. A missing row is a no-op.
+func (s *stateFile) SealSegment(id string, superseded int64) {
+	s.update(id, func(v *sessionState) bool {
+		v.SegmentRetired = true
+		v.MinSegmentEpoch = max(v.MinSegmentEpoch, superseded)
+		return true
+	})
+}
+
+// RetireSegment performs the retirement commit once the caller has verified the idle process under the process
+// owner's locks and holds P. whileIdle runs synchronously and calls commit only after that verification; a false
+// result means the process was busy or replaced and nothing is written. The fence is rechecked against the row current
+// under R inside commit, so a seal that landed first makes it stale. The returned persist callback runs after the
+// process and N locks are released but still under P, and the real stored row is notified once.
+func (s *stateFile) RetireSegment(id string, epoch int64, whileIdle func(commit func()) bool) (busy, stale bool) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	var (
+		v       sessionState
+		persist func(string, sessionState)
+	)
+	commit := func() {
+		v, persist, _ = s.updateRecordLocked(id, nil, func(st *sessionState) bool {
+			retiredAt, isStale := record.RetireEpoch(epoch, st.MinSegmentEpoch, st.RetiredAtEpoch)
+			if isStale {
+				stale = true
+				return false
+			}
+			st.SegmentRetired = true
+			st.RetiredAtEpoch = retiredAt
+			return true
+		})
+	}
+	if !whileIdle(commit) {
+		return true, false
+	}
+	if persist != nil {
+		persist(id, v)
+	}
+	return false, stale
+}
+
+// RestoreSegment clears the retired flag when epoch passes the fence current under the write lock. It returns stale
+// when the epoch is below the fence and writes nothing then; a missing row or one that is not retired is success with
+// no write. Neither epoch mark falls and no notification is emitted.
+func (s *stateFile) RestoreSegment(id string, epoch int64) (stale bool) {
+	s.update(id, func(v *sessionState) bool {
+		state := record.NewSegmentState(true, v.SegmentRetired, v.MinSegmentEpoch, v.RetiredAtEpoch)
+		if state.Stale(epoch, true) {
+			stale = true
+			return false
+		}
+		if !v.SegmentRetired {
+			return false
+		}
+		v.SegmentRetired = false
+		return true
+	})
+	return stale
+}
+
+// saveModelRecovery stores the live recovery marker (nil included) on the record once per call, even when the pointer
+// is unchanged. It changes only ModelRecovery; a missing row writes nothing.
+func (s *stateFile) saveModelRecovery(id string, marker *proto.ModelRecovery) {
+	s.update(id, func(v *sessionState) bool {
+		v.ModelRecovery = marker
+		return true
+	})
+}
+
+// ClearStaleModel clears the persisted model only when the current row still names badModel on the same launcher
+// (an empty launcher on either side matches). It returns the actual cleared bit, never the row-existence bit.
+func (s *stateFile) ClearStaleModel(id, launcher, badModel string) bool {
+	if s == nil || id == "" || badModel == "" {
+		return false
+	}
+	cleared := false
+	s.update(id, func(v *sessionState) bool {
+		if !record.ClearStaleModel(v.Model, launcher, v.Launcher, badModel) {
+			return false
+		}
+		v.Model = ""
+		v.ModelEffort = ""
+		v.ModelFingerprint = record.StaleModelFingerprint
+		v.ModelFromRecovery = false
+		cleared = true
+		return true
+	})
+	return cleared
 }
 
 // hasGuestRoomID reports whether any session (including one with empty Guest tools or a provisional in-flight
@@ -1551,7 +1914,7 @@ func (s *stateFile) hasGuestRoomID(roomID string) (sessionState, bool) {
 		s.guestRooms = rooms
 	}
 	if id, ok := s.guestRooms[roomID]; ok {
-		return s.Sessions[id], true
+		return cloneState(s.Sessions[id]), true
 	}
 	if _, ok := s.provisionalGuestRooms.FindRoom(roomID); ok {
 		return sessionState{GuestKind: guestMeeting, GuestRoomID: roomID}, true
@@ -1686,7 +2049,7 @@ type paneReclaim struct {
 
 // finishedRun samples the reclaimable run of id from its row: none for a missing row, an empty pane or an Orca receipt.
 func (s *stateFile) finishedRun(id string) (paneReclaim, bool) {
-	v, ok := s.get(id)
+	v, ok := s.readRow(id)
 	if !ok || v.Pane == "" || v.OrcaTerminal != nil {
 		return paneReclaim{}, false
 	}
@@ -1969,7 +2332,7 @@ func (s *stateFile) preserveLocked(id string, v sessionState) (sessionState, boo
 	if old, ok := s.Sessions[id]; ok {
 		v.mergeExisting(old)
 	} else if len(v.SegmentInputs) > 0 {
-		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+		v.SegmentInputs = record.MergeSegmentInputs(nil, v.SegmentInputs)
 	}
 	return v, true
 }
@@ -1985,7 +2348,7 @@ func (v *sessionState) mergeExisting(old sessionState) {
 	if len(old.SegmentInputs) > 0 {
 		v.SegmentInputs = old.SegmentInputs
 	} else if len(v.SegmentInputs) > 0 {
-		v.SegmentInputs = assistant.Merge(nil, v.SegmentInputs)
+		v.SegmentInputs = record.MergeSegmentInputs(nil, v.SegmentInputs)
 	}
 	// Owned by state.update: older process snapshots cannot replace the
 	// idle clock, the latest compaction result, or the compaction latches.
@@ -3297,11 +3660,14 @@ func (s *stateFile) NextHeld(id string) (m assistantwire.RewindHeld, ok bool) {
 		m, ok = record.NextHeld(v.RewindHeld)
 		return named
 	})
+	if ok {
+		m.Images = record.CloneSlice(m.Images)
+	}
 	return m, ok
 }
 
 func (s *stateFile) HeldMessages(id string) (held []assistantwire.RewindHeld) {
-	s.update(id, func(v *sessionState) bool { held = v.RewindHeld; return false })
+	s.update(id, func(v *sessionState) bool { held = record.CloneHeldMessages(v.RewindHeld); return false })
 	return held
 }
 
@@ -3446,12 +3812,23 @@ func (s *stateFile) replayRestart(id string, startedMicros, previous, at int64) 
 	return applied
 }
 
-// clearContext clears the compaction marks of a same-id Clear Context success in one write. An all-empty row still
-// writes once; a missing row writes nothing.
-func (s *stateFile) clearContext(id string) {
+// clearContext clears the compaction marks of a same-id Clear Context success in one write. The start row kept the
+// tasks, model pick and ultracode groups of the current row; groups still equal to the clear snapshot are the ones a
+// new conversation would reset, so they are cleared here. Groups changed during the window (including a cancellation)
+// stay. An all-empty row still writes once; a missing row writes nothing.
+func (s *stateFile) clearContext(id string, before sessionState, identity *recordIdentity) {
 	s.update(id, func(v *sessionState) bool {
 		v.AutomaticCompacts, v.Compaction, v.IdleCompaction = nil, nil, nil
 		v.AgyIdleUncompactable, v.AgyIdleCompacted = nil, nil
+		record.NewRetryFieldSet(&v.Tasks, &v.TaskID, &v.WorkspaceID, &v.WorkspaceHost, &v.WorkspaceLabel,
+			&v.PendingSwitch, &v.PendingModel).ResetUnchanged(retryGroupOf(*v, nil), retryGroupOf(before, identity))
+		beforeUltracode := before.Ultracode
+		if identity != nil {
+			beforeUltracode = identity.ultracode
+		}
+		if v.Ultracode == beforeUltracode {
+			v.Ultracode = nil
+		}
 		return true
 	})
 }

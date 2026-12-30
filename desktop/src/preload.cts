@@ -1,5 +1,5 @@
 import { contextBridge, ipcRenderer } from "electron";
-import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry } from "../../spec/desktop-bridge";
+import type { DesktopBridge, DesktopDictationEvent, DesktopHtmlSandbox, DesktopHtmlSandboxEvent, DesktopHtmlSandboxOpenOptions, DesktopHtmlSandboxStatus, DesktopHtmlSandboxUpdateOptions, DesktopIslandState, DesktopLive, DesktopLiveAction, DesktopMeetingTranscriptionEvent, DesktopNotification, DesktopRing, DesktopRingAction, DesktopPresence, DesktopSurfaceStyle, DesktopThemeSource, DesktopWindowChrome, DesktopHubRosterReport, DesktopHubRosterEntry, DesktopKnownHubEntry, DesktopOpenExternalResult } from "../../spec/desktop-bridge";
 import type { DesktopTerminalLocal } from "../../spec/desktop-bridge";
 
 // Fixed, self-contained CommonJS capabilities; no arbitrary IPC, tokens, socket messages or Node access.
@@ -147,9 +147,23 @@ function applyHubsHandoff(raw: unknown): void {
   }
 }
 
+let closeRequestHandler: (() => boolean) | undefined;
+
 if (process.isMainFrame && typeof ipcRenderer.on === "function") {
   ipcRenderer.on("desktop:hubs-handoff", (_event: Electron.IpcRendererEvent, entries: unknown) => {
     applyHubsHandoff(entries);
+  });
+  ipcRenderer.on("desktop:close-request", (_event: Electron.IpcRendererEvent, requestId: unknown) => {
+    if (typeof requestId !== "number" || !Number.isSafeInteger(requestId) || requestId <= 0) return;
+    let handled = false;
+    if (closeRequestHandler) {
+      try {
+        handled = closeRequestHandler() === true;
+      } catch {
+        handled = false;
+      }
+    }
+    ipcRenderer.send("desktop:close-request-reply", requestId, handled);
   });
 }
 
@@ -274,6 +288,13 @@ const api = Object.freeze({
     ipcRenderer.on("desktop:locate-in-sidebar", listener);
     return () => { ipcRenderer.removeListener("desktop:locate-in-sidebar", listener); };
   },
+  onCloseRequest(callback: () => boolean): () => void {
+    if (!process.isMainFrame) return () => {};
+    closeRequestHandler = callback;
+    return () => {
+      if (closeRequestHandler === callback) closeRequestHandler = undefined;
+    };
+  },
   onPresenceChange(callback: (presence: DesktopPresence) => void): () => void {
     const listener = (_event: Electron.IpcRendererEvent, presence: DesktopPresence) => callback(presence);
     ipcRenderer.on("desktop:presence-changed", listener);
@@ -282,6 +303,9 @@ const api = Object.freeze({
   setLaunchAtLogin(enabled: boolean) { return ipcRenderer.invoke("desktop:login-set", enabled); },
   getLaunchAtLogin() { return ipcRenderer.invoke("desktop:login-get"); },
   openLocalSettings() { ipcRenderer.send("desktop:open-local-settings"); },
+  openExternalURL(url: string) {
+    return ipcRenderer.invoke("desktop:open-external-url", url) as Promise<DesktopOpenExternalResult>;
+  },
   getIsland() { return ipcRenderer.invoke("desktop:island-get"); },
   setIslandEnabled(enabled: boolean) { return ipcRenderer.invoke("desktop:island-set", enabled); },
   setIslandState(state: DesktopIslandState) { ipcRenderer.send("desktop:island-state", state); },

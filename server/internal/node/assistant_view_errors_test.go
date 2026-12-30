@@ -14,6 +14,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/node/agentexec"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
+	mprobe "github.com/nwverse/persona/server/internal/node/machineops/probe"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -45,7 +46,7 @@ func TestViewErrorsGoWithAClaudeMessageAndAreAckedAfterIt(t *testing.T) {
 
 	// A message that does not go out acks nothing: the errors wait for the next one.
 	p := viewErrorsClaude(t, n, failingStdin{})
-	if _, err := n.assistantSend(context.Background(), testThread, p.StartedWith().Cwd, "claude", "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "hello"}); err == nil {
 		t.Fatal("a failed write answered ok")
 	}
 	if fh.ackCount() != 0 {
@@ -54,7 +55,7 @@ func TestViewErrorsGoWithAClaudeMessageAndAreAckedAfterIt(t *testing.T) {
 
 	in := &stdinBuf{}
 	p = viewErrorsClaude(t, n, in)
-	if _, err := n.assistantSend(context.Background(), testThread, p.StartedWith().Cwd, "claude", "hello", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: p.StartedWith().Cwd, launcher: "claude", text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	var msg struct {
@@ -88,14 +89,8 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 	fh.context = viewErrorsAnswer
 	fh.mu.Unlock()
 	const launcher = "cx_viewerrors"
-	probeCache.Lock()
-	probeCache.at[launcher], probeCache.got[launcher] = time.Now(), proto.LauncherDetail{Agent: "codex"}
-	probeCache.Unlock()
-	t.Cleanup(func() {
-		probeCache.Lock()
-		delete(probeCache.at, launcher)
-		probeCache.Unlock()
-	})
+	mprobe.DefaultLauncherCache.ForTestSet(launcher, time.Now(), &proto.LauncherDetail{Agent: "codex"})
+	t.Cleanup(func() { mprobe.DefaultLauncherCache.ForTestSet(launcher, time.Time{}, nil) })
 	cwd := t.TempDir()
 	p, c, f := newFakeCodex(t, n, cwd, func(v *procNow) {
 		v.Launcher = launcher
@@ -113,7 +108,7 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 	f.mu.Lock()
 	f.errors = map[string]string{"turn/start": "overloaded"}
 	f.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), testThread, cwd, launcher, "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, launcher: launcher, text: "hello"}); err == nil {
 		t.Fatal("a refused turn answered ok")
 	}
 	if fh.ackCount() != 0 {
@@ -124,7 +119,7 @@ func TestViewErrorsGoWithACodexTurnAndAreAckedAfterIt(t *testing.T) {
 	f.errors = nil
 	f.results["turn/start"] = map[string]any{"turn": map[string]any{"id": "turn-1", "status": "inProgress"}}
 	f.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), testThread, cwd, launcher, "hello", nil, "", ""); err != nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{id: testThread, cwd: cwd, launcher: launcher, text: "hello"}); err != nil {
 		t.Fatal(err)
 	}
 	ts := f.sent("turn/start")
@@ -234,7 +229,7 @@ func TestViewErrorsNotAckedWhenClaudeDoesNotStart(t *testing.T) {
 	fh.mu.Lock()
 	fh.context = viewErrorsAnswer
 	fh.mu.Unlock()
-	if _, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "hello", nil, "", ""); err == nil {
+	if _, err := n.admitAssistant(context.Background(), assistantMessage{cwd: t.TempDir(), launcher: "claude", text: "hello"}); err == nil {
 		t.Fatal("a launcher that did not start answered ok")
 	}
 	time.Sleep(50 * time.Millisecond)

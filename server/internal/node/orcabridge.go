@@ -1,6 +1,7 @@
 package node
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"net"
@@ -70,12 +71,8 @@ func (b *orcaBridgeState) setTabsPoll(d time.Duration) {
 
 func (b *orcaBridgeState) tabsPollInterval() time.Duration {
 	b.mu.Lock()
-	d := b.tabsPoll
-	b.mu.Unlock()
-	if d > 0 {
-		return d
-	}
-	return defaultOrcaTabsPoll
+	defer b.mu.Unlock()
+	return cmp.Or(max(b.tabsPoll, 0), defaultOrcaTabsPoll)
 }
 
 // orcaBridgeInstance is the hello instance of the built-in Orca bridge's current connection, "" when none runs.
@@ -187,12 +184,15 @@ func (local orcaBridgeLocal) ChatAgent(orcaID string) string {
 	return "claude"
 }
 
-func (local orcaBridgeLocal) Flush()                                  { local.Book.Flush(time.Now(), true) }
-func (local orcaBridgeLocal) ForgetChat(orcaID string)                { local.Book.Forget(orcaID) }
-func (local orcaBridgeLocal) PublishChats(chats map[string]string)    { local.runtime.setOrcaChats(chats) }
-func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes)    { local.runtime.setOrcaBotHomes(h) }
-func (local orcaBridgeLocal) BotsChanged()                            { local.runtime.tellOrcaBots() }
-func (local orcaBridgeLocal) Watched(id string) bool                  { return local.runtime.reg.isWatched(id) }
+func (local orcaBridgeLocal) Flush()                               { local.Book.Flush(time.Now(), true) }
+func (local orcaBridgeLocal) ForgetChat(orcaID string)             { local.Book.Forget(orcaID) }
+func (local orcaBridgeLocal) PublishChats(chats map[string]string) { local.runtime.setOrcaChats(chats) }
+func (local orcaBridgeLocal) PublishBotHomes(h *orcahost.BotHomes) { local.runtime.setOrcaBotHomes(h) }
+func (local orcaBridgeLocal) BotsChanged()                         { local.runtime.tellOrcaBots() }
+func (local orcaBridgeLocal) Watched(id string) bool {
+	_, ok := local.runtime.reg.watches.Load().Watched(id)
+	return ok
+}
 func (orcaBridgeLocal) Preview(text string) string                    { return runtimeextras.BridgePreview(text) }
 func (orcaBridgeLocal) Images(images []proto.Image) ([]string, error) { return orca.Images(images) }
 func (orcaBridgeLocal) Pictures(paths []string) []proto.Image         { return orca.Pictures(paths) }
@@ -211,10 +211,12 @@ func (orcaBridgeLocal) StartID(requested string) string {
 }
 
 func (n *Node) handleAgentBot(ctx context.Context, method string, raw json.RawMessage) (any, error) {
-	if rh := n.runtimeHost; rh != nil {
-		return rh.orca().bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.probeList, n.notifySessionsSoon)
+	bots := new(orcahost.NodeBots)
+	if n.runtimeHost != nil {
+		bots = &n.runtimeHost.orca().bots
 	}
-	return orcahost.HandleAgentBot(ctx, method, raw, orcaClient)
+	return bots.Handle(ctx, method, raw, orcaClient, n.orcaChatSessions(), orca.KeptBotQuestions(orcaBookPath()), n.inventory.Probe, n.notifySessionsSoon,
+		orcahost.BlocksChats(n.sessionBlocked, n.sessionCwd, n.claudeDirsOwner().BlocksAgents))
 }
 
 // tellOrcaBots has the manager read this computer's bots again (agentbot.roster): what it answers changed.

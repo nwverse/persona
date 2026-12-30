@@ -3305,6 +3305,77 @@ internal fun collectEchoedClientIds(item: Item, target: MutableSet<String>) {
     }
 }
 
+/**
+ * Ends the display lifecycle of confirmed-echoed optimistic placeholders for [sessionKey] while
+ * keeping unrelated optimistic entries intact. Returns [optimisticMessages] unchanged by reference
+ * when nothing is removed.
+ */
+internal fun retireEchoedOptimisticMessages(
+    optimisticMessages: Map<SessionKey, List<OptimisticMessage>>,
+    sessionKey: SessionKey,
+    echoedClientIds: Set<String>,
+): Map<SessionKey, List<OptimisticMessage>> {
+    if (echoedClientIds.isEmpty()) return optimisticMessages
+    val existing = optimisticMessages[sessionKey] ?: return optimisticMessages
+    if (existing.isEmpty()) return optimisticMessages
+    val remaining = existing.filterNot { it.clientMessageId in echoedClientIds }
+    if (remaining.size == existing.size) return optimisticMessages
+    return if (remaining.isEmpty()) {
+        optimisticMessages - sessionKey
+    } else {
+        optimisticMessages + (sessionKey to remaining)
+    }
+}
+
+/**
+ * Returns canonical echoed client-message IDs that were present in [previousItems] and removed in
+ * [nextItems] across a history-epoch replacement or demo transcript rewrite.
+ */
+internal fun collectRemovedEchoedClientIds(
+    previousItems: List<Item>,
+    nextItems: List<Item>,
+): Set<String> {
+    if (previousItems.isEmpty()) return emptySet()
+    val previousIds = HashSet<String>(previousItems.size * 2)
+    for (item in previousItems) {
+        collectEchoedClientIds(item, previousIds)
+    }
+    if (previousIds.isEmpty()) return emptySet()
+    if (nextItems.isEmpty()) return previousIds
+    val nextIds = HashSet<String>(nextItems.size * 2)
+    for (item in nextItems) {
+        collectEchoedClientIds(item, nextIds)
+    }
+    previousIds.removeAll(nextIds)
+    return previousIds
+}
+
+/**
+ * Prunes [OptimisticStatus.Delivered] entries for [sessionKey] whose `clientMessageId` is in
+ * [removedEchoedClientIds] (proven removed by an authoritative history-epoch replacement or demo
+ * rewind/edit), while preserving un-echoed [OptimisticStatus.Delivered] sends and all unconfirmed
+ * optimistic entries ([OptimisticStatus.Sending], [OptimisticStatus.Processing],
+ * [OptimisticStatus.Held], [OptimisticStatus.Kept], [OptimisticStatus.Failed]).
+ */
+internal fun pruneDeliveredOptimisticMessages(
+    optimisticMessages: Map<SessionKey, List<OptimisticMessage>>,
+    sessionKey: SessionKey,
+    removedEchoedClientIds: Set<String>,
+): Map<SessionKey, List<OptimisticMessage>> {
+    if (removedEchoedClientIds.isEmpty()) return optimisticMessages
+    val existing = optimisticMessages[sessionKey] ?: return optimisticMessages
+    if (existing.isEmpty()) return optimisticMessages
+    val remaining = existing.filterNot {
+        it.status == OptimisticStatus.Delivered && it.clientMessageId in removedEchoedClientIds
+    }
+    if (remaining.size == existing.size) return optimisticMessages
+    return if (remaining.isEmpty()) {
+        optimisticMessages - sessionKey
+    } else {
+        optimisticMessages + (sessionKey to remaining)
+    }
+}
+
 data class SpatialApprovalReceipt(
     val sessionKey: SessionKey,
     val interactionId: String,

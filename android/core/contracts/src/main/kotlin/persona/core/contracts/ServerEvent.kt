@@ -126,6 +126,8 @@ data class ItemsEvent(
     val fallback: Boolean = false,
     /** Stable persisted watermark when a live synthetic projection inflated [toSeq] past durable history. */
     @SerialName("committed_to_seq") val committedToSeq: Int? = null,
+    /** Exclusive transcript lower bound after a direction clear; null when no clear floor is active. */
+    @SerialName("clear_floor_seq") val clearFloorSeq: Int? = null,
 ) : ServerEvent
 
 @KeepGeneratedSerializer
@@ -624,7 +626,8 @@ object ServerEventSerializer : KSerializer<ServerEvent> {
                 require(it.conversation.isNotBlank()) { "A conversation_topics event names its conversation" }
             }
             "directions" -> DirectionsEvent
-            "agents" -> AgentsChangedEvent
+            // A pin orders the bots, so its change is read as the list's.
+            "agents", "agents.prefs" -> AgentsChangedEvent
             "assistant_pages" -> AssistantPagesEvent
             "assistant_settings" -> decodeAssistantSettingsEvent(obj)
             "assistant_watches" -> AssistantWatchesEvent(

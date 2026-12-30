@@ -18,12 +18,12 @@ const ultraProcessTestID = "abcdef01-0000-4000-8000-000000000001"
 func ultracodeProcessNode(t *testing.T) (*Node, string) {
 	t.Helper()
 	n, home := testNode(t)
-	n.metas, n.bgScans = map[string]quickMeta{}, map[string]*bgScan{}
+	n.transcriptMetaCache.ClearMetaAndScans()
 	path := filepath.Join(home, "session.jsonl")
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	n.paths[ultraProcessTestID] = path
+	n.localTranscripts.Paths().SetNow(ultraProcessTestID, path)
 	seedLiveAgent(n, ultraProcessTestID, host.Agent{Agent: "claude", PaneID: "test-pane"})
 	return n, path
 }

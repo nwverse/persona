@@ -9,6 +9,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
 	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"os"
 	"slices"
 	"sort"
@@ -260,6 +261,9 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
+		if call.Name == "interaction_answer" && supervisepure.IsSilentFinishReceipt(res) {
+			s.background.Progress(ref, "supervision_finish", "")
+		}
 	}
 	return res, err
 }
@@ -365,12 +369,12 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				UserCheck bool   `json:"user_check"`
 			}
 			if json.Unmarshal(args, &a) == nil {
-				if a.Verdict == reviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
+				if a.Verdict == todobook.ReviewAccepted && s.quietInternalAcceptedReview(ctx, a.TodoID, a.UserCheck) {
 					message := res + ` This internal accepted conclusion stays in Background activity. Finish this supervision wake-up with supervision_finish visibility="silent".`
 					body, marshalErr := json.Marshal(map[string]any{"background": true, "message": message})
 					return string(body), marshalErr
 				}
-				if a.Verdict == reviewAccepted || a.Verdict == reviewNeedsUser {
+				if a.Verdict == todobook.ReviewAccepted || a.Verdict == todobook.ReviewNeedsUser {
 					err = s.promoteSupervision(self)
 				}
 			}
@@ -425,7 +429,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		})
 		return s.toolKB(ctx, name, args)
 	case "interaction_answer":
-		return s.toolInteractionAnswer(ctx, self, args)
+		return supervisepure.RunWithSilentFinish(args, func() (string, error) { return s.toolInteractionAnswer(ctx, self, args) }, func(f json.RawMessage) (string, error) { return s.toolSupervisionFinish(ctx, self, f) })
 	case "ask_escalate":
 		return s.toolAskEscalate(ctx, self, args) // ask_route.go
 	case "secret_run":
@@ -769,7 +773,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var inboxTodo Todo
 		if source.InboxItem != "" {
 			var onTask bool
-			inboxTodo, onTask = s.openTodoOfAgent(am.ID, c.SessionID)
+			inboxTodo, onTask = s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			mayLink := a.Task != nil || onTask && othersTask(c, inboxTodo, self) == nil
 			if needsReopen {
 				inboxTodo, mayLink = pendingReopenTodo, true
@@ -824,7 +828,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		var desktop *proto.Session
 		var recipient *outboundonce.Recipient
 		if a.Task != nil {
-			current, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			current, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			recipient, err = outboundonce.Bind(ctx, am, c, current.ID, resume != "", outboundonce.NewSessionLookup(s.session, s.fleetOn(), s.decoratedSession, s.sessions))
 			if err != nil {
 				return "", err
@@ -961,7 +965,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if err := recipient.Check(ctx, am, c); err != nil || recipient == nil {
 				return rpc.NotSent(err)
 			}
-			now, _ := s.openTodoOfAgent(am.ID, c.SessionID)
+			now, _ := s.todos.activeTodo([2]string{am.ID, c.SessionID})
 			return rpc.NotSent(recipient.CheckAssignment(now.ID, task.todo.ID))
 		}
 		priorEffort, priorPending := agentwait.PriorEffortSnapshot(c)
@@ -1152,7 +1156,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			}
 			if handoff != nil {
 				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
-					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, todobook.ReviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -1844,14 +1848,14 @@ func (s *Service) resolveAgentStartTodo(ctx context.Context, self, explicit, pro
 		if err != nil {
 			return Todo{}, fmt.Errorf("todo_id: %w; no agent was started", err)
 		}
-		if t.closedForGood() {
+		if t.ClosedForGood() {
 			return Todo{}, fmt.Errorf("todo_id: %s is already done or cancelled; no agent was started", explicit)
 		}
 		return t, nil
 	}
 	var candidates []Todo
 	for _, id := range dispatchguard.PromptTodoIDs(prompt) {
-		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.closedForGood() {
+		if t, err := s.taskTodoForConversation(ctx, self, id); err == nil && !t.ClosedForGood() {
 			candidates = append(candidates, t)
 		}
 	}
@@ -2105,14 +2109,14 @@ func (s *Service) reserveDecision(ctx context.Context, id, todo string, i *decis
 		}
 		s.questions.mu.Unlock()
 	}
-	err = i.History(len(v.Reviews), v.State == reviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
+	err = i.History(len(v.Reviews), v.State == todobook.ReviewNeedsUser, time.Now(), func(j int) decisionbrief.Round {
 		r := v.Reviews[j]
 		recheck := r.RecheckAt
 		if a, ok := s.accept.Ask(todo); ok && j == len(v.Reviews)-1 && a.Open(taskFacts(t)) {
 			recheck = maxTime(recheck, a.RaisedAt) // back from its supervisor: asking the same again confirms it
 		}
 		return decisionbrief.ReviewRound(r.DecisionKey, r.At, r.OwnerResponseAt, recheck, r.RestateAt,
-			r.OwnerResponse, r.Verdict == reviewNeedsUser, r.WithdrewNeedsUser)
+			r.OwnerResponse, r.Verdict == todobook.ReviewNeedsUser, r.WithdrewNeedsUser)
 	})
 	if err != nil {
 		release()

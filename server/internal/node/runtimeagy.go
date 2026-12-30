@@ -185,6 +185,7 @@ func agyRuntimeOf(hello runtimeHello, facts runtimeTraits) runtimeAgent {
 	facts.coldCall, facts.readonlySandbox, facts.isolatesVisitors, facts.autoMayBypass = agyRuntimeColdCallTimeout, true, true, true
 	facts.orchestrator, facts.idleCompacts, facts.confirmsModes, facts.plansHere = true, true, true, true
 	facts.mcpAhead, facts.stopMarks, facts.sendNowUnmarks, facts.writeProfile = true, true, true, true
+	facts.companionSteer = true
 	if strings.TrimSpace(hello.CompanionSource) != "" {
 		facts.companionHost = proto.HostAgy
 	}
@@ -241,7 +242,7 @@ func (agyRuntime) refusedAuto(err error) bool { return runtimeextras.IsAgyAutoMo
 
 // keepsText: the machine's switch for the engine is off, or nobody has the session open (#26900).
 func (agyRuntime) keepsText(n *Node, h *runtimeConn, session string) bool {
-	return n.live.agyOff.Load() || !n.runtimes.watchedOn(h, session)
+	return n.live.agyOff.Load() || !n.hubWatches().On(h.serial, session)
 }
 
 func (agyRuntime) callError(err error, launcher string) error {

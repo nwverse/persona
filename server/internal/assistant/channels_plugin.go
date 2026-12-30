@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/channelimages"
+	"github.com/nwverse/persona/server/internal/assistant/channelimages/channelfiles"
 	"github.com/nwverse/persona/server/internal/assistant/channelpace"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	channelbook "github.com/nwverse/persona/server/internal/assistant/conversation/channels"
@@ -38,12 +39,9 @@ func (s *Service) channelSend(ctx context.Context, id, ref, text, kind, replyTo 
 // channelSendFrom is channelSend for an answer of a conversation on machine, whose pictures may also be files there,
 // written with tone card card (the ledger row of a mention channel's answer names it).
 func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.SendParams, machine, session string, card proto.ToneCardRef, current func() bool, into func(map[string]any) bool) error {
-	collect := func(v channel.View, text string) (string, []channel.Blob) {
-		var local channelimages.Root
-		if reply.Kind == channel.OutAnswer && v.Kind != channel.KindMention {
-			local = s.channelLocalRoot(ctx, machine)
-		}
-		return channelimages.Collect(ctx, id, text, s.lang(ctx), local, s.remoteImages, s.channelPicture, s.logf)
+	collect := func(v channel.View, text string) (string, []channel.Blob, []channel.Blob) {
+		d, ok := s.device(ctx, machine)
+		return channelfiles.CollectAll(ctx, id, text, reply.Kind, v, s.lang(ctx), ok && d.Kind == "local", s.assistantCwd(d), d.Home, d.Name, s.remoteImages, s.channelPicture, s.logf)
 	}
 	ports := channelPorts{s}
 	err := s.channels().SendPieces(ctx, ports, ports.channelsApp, id, reply, session, card, collect, current, into)
@@ -54,7 +52,7 @@ func (s *Service) channelSendFrom(ctx context.Context, id string, reply channel.
 	return err
 }
 func (p channelPorts) WorkPending(ctx context.Context, session string) bool {
-	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.workCache.Supervising(session, p.s.todos.gen.Load(), p.s.withTodoWorkSource)
+	return p.s.ensureTodosLoaded(ctx) != nil || p.s.todos.supervises(session, p.s.briefingHolds)
 }
 func (s *Service) channelLocalRoot(ctx context.Context, machine string) channelimages.Root {
 	if d, ok := s.device(ctx, machine); ok && d.Kind == "local" {
@@ -304,27 +302,12 @@ func (s *Service) channelDrives(ctx context.Context, id, machine, session string
 	return err == nil && !rt.isNew && rt.machine == machine && rt.session.SessionID == session
 }
 
-// channelInteraction: a new card (interaction.announced): sent as text to the plugin channels that drive its
-// conversation (or take every agent's).
-func (s *Service) channelInteraction(ix proto.Interaction) {
-	channelpace.InteractionFanout(context.Background(), channelPorts{s}, ix)
-}
-
-func (s *Service) askInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	s.channels().Ask(ctx, channelPorts{s}, id, ix)
-}
-
-// channelInteractionEnded handles a card being over (answered anywhere, withdrawn, expired). What was sent as text
-// cannot be taken back: it only stops waiting, and a reply just after is told so (AnswerAsk). inChat means the card was
-// taken back because the user wrote in the conversation, so their next words are no late answer to it.
-func (s *Service) channelInteractionEnded(ix proto.Interaction, how string, inChat bool) {
-	s.channels().CardEnded(context.Background(), channelPorts{s}, ix, how, inChat)
-}
-
 // channelInteractionBack: a card that went is back as the same question: the chats that asked it take its answer again.
 func (s *Service) channelInteractionBack(ix proto.Interaction) {
 	s.channels().CardBack(context.Background(), channelPorts{s}, ix)
-	s.larkModule().AskBack(ix)
+	if s.nativeBot(context.Background()) {
+		s.larkModule().AskBack(ix)
+	}
 }
 
 // resolveInteractionAt answers a card as the user did in channel ch (interactions.resolve), with the owner's action the
@@ -479,7 +462,7 @@ func (p channelPorts) Drives(ctx context.Context, id, machine, session string) b
 	return p.s.channelDrives(ctx, id, machine, session)
 }
 func (p channelPorts) AskInChannel(ctx context.Context, id string, ix proto.Interaction) {
-	p.s.askInChannel(ctx, id, ix)
+	p.s.channels().Ask(ctx, p, id, ix)
 }
 func (p channelPorts) Logf(format string, args ...any) { p.s.logf(format, args...) }
 func (p channelPorts) PrefTarget(ctx context.Context, id string) (channel.Target, bool) {

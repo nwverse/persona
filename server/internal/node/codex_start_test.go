@@ -110,13 +110,16 @@ func codexStartHerdr(t *testing.T, delay time.Duration) (*Node, *fakeHerdr, stri
 func withCodexLaunchers(t *testing.T, launchers map[string][]string) {
 	t.Helper()
 	saveAndRestoreNodeLauncherState(t)
-	launcherCache.Lock()
 	aliases := make(map[string]bool, len(launchers))
 	for name := range launchers {
 		aliases[name] = true
 	}
-	launcherCache.codex, launcherCache.at, launcherCache.rc, launcherCache.list, launcherCache.codexAliases, launcherCache.scripts, launcherCache.codexBin, launcherCache.codexScript, launcherCache.shellPath = launchers, time.Now(), "", nil, aliases, nil, "", "", ""
-	launcherCache.Unlock()
+	tkSetDiscoveryLoaded(true)
+	tkSetDiscoveryCodex(launchers)
+	tkSetDiscoveryList(nil)
+	tkSetDiscoveryCodexAliases(aliases)
+	tkSetDiscoveryScripts(nil)
+	tkSetDiscoveryCodexPaths("", "", "")
 }
 
 func TestCodexStartAnswersWithTheThread(t *testing.T) {
@@ -1065,7 +1068,7 @@ func TestCodexStartExecKeepsExplicitAssignmentsOutOfArgv(t *testing.T) {
 	t.Setenv("PERSONA_AGENT_SANDBOX", "off")
 	secretValue := "private value with spaces"
 	secretAssignment := "CODEX_HOME=" + secretValue
-	_, argv, env, _ := codexStartExec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment})
+	_, argv, env, _ := codexstart.Exec("/opt/bin/codex", []string{"codex", "--flag"}, nil, []string{secretAssignment}, codexLoginShell(), codexBoundary{})
 	joinedArgv := strings.Join(argv, "\x00")
 	if strings.Contains(joinedArgv, secretAssignment) || strings.Contains(joinedArgv, secretValue) {
 		t.Fatalf("explicit launcher secret appeared in helper argv: %q", argv)

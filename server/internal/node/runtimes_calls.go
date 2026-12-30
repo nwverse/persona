@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/transcriptindex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/secretref"
 	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -776,20 +777,26 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 		return out, err, true
 	case "session.watch":
 		defer n.enterRuntimeForeground(h)()
-		attempt := n.runtimes.watch(h, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
+		attempt, ok := n.hubWatches().Watch(h.serial, p.SessionID, p.SinceSeq, p.History, rpc.ConnContext(ctx))
+		if !ok {
+			return nil, sessionexec.ErrStaleGeneration, true
+		}
 		params := map[string]any{"session_id": p.SessionID, "since_seq": p.SinceSeq}
 		if p.History != "" {
 			params["history"] = p.History
 		}
 		_, err := call("session.watch", params)
 		if err != nil {
-			n.runtimes.watchFailed(h, p.SessionID, attempt.token)
+			attempt.Failed()
 		}
 		return okResult(err), err, true
 	case "session.unwatch":
 		defer n.enterRuntimeForeground(h)()
-		n.runtimes.unwatch(p.SessionID)
-		if n.runtimes.clearLive(p.SessionID) {
+		book := n.hubWatches()
+		if !book.Unwatch(p.SessionID) {
+			return nil, sessionexec.ErrStaleGeneration, true
+		}
+		if book.EndLive(p.SessionID) {
 			n.pushLive(p.SessionID, nil)
 		}
 		_, err := call("session.unwatch", map[string]any{"session_id": p.SessionID})
@@ -829,10 +836,10 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			return res, err, true
 		}
 		orch := p.Orchestrator.Normalized()
-		var retry *echoRecord
+		var retry *transcriptindex.EchoRecord
 		var previous *sessionexec.Receipt
 		if method == proto.MethodSessionSendUnseen {
-			if r, ok := n.echoes.recordOwned(scopeKey, h.serial, expectGen, opts.ClientMsgID); ok && r.Line != "" && time.Since(r.SentAt) <= echoKeep {
+			if r, ok := n.echoes.RecordOwned(scopeKey, h.serial, expectGen, opts.ClientMsgID); ok && r.Line != "" && time.Since(r.SentAt) <= transcriptindex.EchoKeep {
 				return map[string]any{"ok": true}, nil, true
 			}
 			check := n.checkEchoOwned(ctx, p.SessionID, opts.ClientMsgID, scopeKey, h.serial, expectGen)
@@ -1012,7 +1019,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 			}
 			var after echoAfter
 			if opts.ClientMsgID != "" {
-				after = echoAfter{seq: n.runtimes.lastPushed(p.SessionID), in: echoInRuntime}
+				after = echoAfter{seq: n.hubWatches().Cursor(p.SessionID), in: transcriptindex.EchoInRuntime}
 				if n.runtimeTranscript(p.SessionID) != "" { // its items are the transcript's: its copy comes after its end
 					after = n.echoBase(p.SessionID)
 				}
@@ -1477,7 +1484,7 @@ func isRPCError(err error) bool { return runtimeextras.IsRPCError(err) }
 
 func (n *Node) logRuntimeSendErr(h *runtimeConn, method, sessionID string, err error) {
 	if h != nil {
-		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, nodekit.RedactSecrets)
+		runtimeextras.LogRuntimeSendErr(n.logf, h.id(), method, sessionID, err, secretref.MaskFreeText)
 	}
 }
 
@@ -1525,7 +1532,7 @@ func (n *Node) purgeRuntimeTrackers(conn *runtimeConn, minGen uint64) {
 	if n == nil || conn == nil || conn.serial <= 0 {
 		return
 	}
-	n.echoes.purgeConn(conn.serial, minGen)
+	n.echoes.PurgeConn(conn.serial, minGen)
 	n.toolViews.purgeConn(conn.serial, minGen)
 	n.ttft.purgeConn(conn.serial, minGen)
 }
@@ -1625,7 +1632,7 @@ func (n *Node) processRuntimeItemsPayload(sessionID string, raw json.RawMessage,
 
 func (n *Node) processRuntimeItemsPayloadOwned(serial int, gen uint64, scopeKey string, raw json.RawMessage, p runtimeCallParams, allowMutate func() bool) json.RawMessage {
 	allowBind := p.BeforeSeq == 0 && p.ThroughSeq == 0
-	return runtimeextras.ProcessRuntimeItemsPayload(raw, n.echoes.knownOwned(scopeKey, serial, gen), n.toolViews.mayAttachRawOwned(scopeKey, serial, gen, raw, allowBind),
+	return runtimeextras.ProcessRuntimeItemsPayload(raw, n.echoes.KnownOwned(scopeKey, serial, gen), n.toolViews.mayAttachRawOwned(scopeKey, serial, gen, raw, allowBind),
 		n.ttft.mayAnnotateRawOwned(scopeKey, serial, gen, raw), p.FoldWork && p.AfterSeq == nil && p.ThroughSeq <= 0, p.BeforeSeq, allowMutate,
 		func(items []proto.Item) ([]proto.Item, bool) {
 			return n.echoedRuntimeItemsOwned(scopeKey, serial, gen, items, allowMutate)

@@ -93,6 +93,7 @@ type runtimeTraits struct {
 	autoMayBypass    bool          // a start in auto mode may run in bypass instead, and says so
 	localStore       bool          // it starts in this computer's directories and lists the conversations its CLI keeps here
 	companionHost    string        // the start host it serves beside its own runtime id
+	companionSteer   bool          // the companion owns the active prompt: a follow-up steers natively without an interrupt
 	orchestrator     bool          // it takes an Orchestrator model
 	idleCompacts     bool          // the node has it compact an idle session before the next message
 	confirmsModes    bool          // it answers a mode change with the mode the session is in, which the node keeps
@@ -327,17 +328,10 @@ type runtimeConn struct {
 	// sessionsListed is true once this connection has pushed its first runtime.sessions list.
 	// Before that arrives (for example while a freshly started runtime scans disk), absence from
 	// runtimeRegistry.owner/known cannot prove a runtime session is gone.
-	sessionsListed bool
-	watched        map[string]bool // sessions this connection was asked to watch, including an attempt still pending
-	// watchTokens identifies the current attempt for each watched session. The counter is per connection and is never
-	// reset while it can have an RPC outstanding, so a late error cannot clear a newer attempt or a later hub watch.
-	watchTokens      map[string]uint64
-	nextWatchToken   uint64
+	sessionsListed   bool
 	assistantPIDs    map[string]int
 	assistantProcIDs map[string]osproc.ProcIdentity
 	attestedPIDs     map[string]attestedWorker
-	// onWatchFailed is nil in production and used by concurrency tests to observe completion after locks are released.
-	onWatchFailed func()
 	// drivenTold: sessions this connection was told the hub started through another runtime (runtime.driven).
 	drivenTold map[string]bool
 	// What its list said beyond the rows the apps see: the terminal pane a session runs in (pane_id: the extension of a

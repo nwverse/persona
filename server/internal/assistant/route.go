@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"slices"
 	"strings"
 	"sync"
@@ -271,7 +272,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			out := make([]tododir.ClaimCandidate, 0, len(all))
 			for _, item := range all {
 				t := item.Todo
-				if isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) || t.closedForGood() || t.Cancelled() {
+				if isAskTodo(t.ID) || isOutsideDecisionTodo(t.ID) || t.ClosedForGood() || t.Cancelled() {
 					continue
 				}
 				sup := supervisorOf(t)
@@ -282,20 +283,10 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			}
 			return out
 		},
-		func(id string) []string {
-			var ids []string
-			s.todos.mu.RLock()
-			for _, t := range s.todos.todos {
-				if t != nil && !isAskTodo(t.ID) && !t.closedForGood() && supervisorOf(*t) == "" && t.DirectionID == id {
-					ids = append(ids, t.ID)
-				}
-			}
-			s.todos.mu.RUnlock()
-			return ids
-		},
+		s.todos.unsupervisedIn,
 		func(tid, dir string) bool {
 			cur, ok := s.todoNow(tid)
-			return ok && !cur.closedForGood() && supervisorOf(cur) == "" && cur.DirectionID == dir
+			return ok && !cur.ClosedForGood() && supervisorOf(cur) == "" && cur.DirectionID == dir
 		},
 		func(ctx context.Context, tid string, edit db.TodoEdit, check func() error) error {
 			_, err := s.editTodoChecked(ctx, tid, edit, false, todoBlockerBindings{}, func(Todo) error { return check() })
@@ -309,7 +300,7 @@ func (s *Service) directionTodoOps() convpins.DirectionTodoOps {
 			func(tid string) (bool, bool, bool, bool, bool, bool) {
 				cur, ok := s.todoNow(tid)
 				_, rep := s.reporterOf(ctx, cur.Origin)
-				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.active() }), rep, ok
+				return cur.Supervision != nil, cur.DoneAt != nil, cur.Cancelled(), slices.ContainsFunc(cur.Agents, func(a TodoAgent) bool { return a.Active() }), rep, ok
 			},
 			func(ctx context.Context, tid, dir string) (bool, error) {
 				return s.superviseTodoGuarded(ctx, tid, dir, nil, 0, true, "plan")
@@ -328,7 +319,7 @@ func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 		func(ctx context.Context, main string) error { return s.transferTarget(ctx, cfg, main) },
 		func(ctx context.Context, dir string) []Todo {
 			return s.todosWhere(ctx, "*", func(t *Todo) bool {
-				return !t.closedForGood() && t.Supervision != nil && t.Supervision.Supervisor == dir
+				return !t.ClosedForGood() && t.Supervision != nil && t.Supervision.Supervisor == dir
 			})
 		},
 		func(t Todo) string { return t.ID },
@@ -336,7 +327,7 @@ func (s *Service) handBackDirectionTasks(ctx context.Context, id string) int {
 			s.supervise.routingMu.Lock()
 			defer s.supervise.routingMu.Unlock()
 			cur, ok := s.todoNow(tid)
-			if !ok || cur.closedForGood() {
+			if !ok || cur.ClosedForGood() {
 				return false, nil
 			}
 			_, blockedBy, err := s.transferTaskLocked(ctx, cur, main, dir)
@@ -614,21 +605,17 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 		s.ensureTodosLoaded,
 		func() []convpins.HandoffTransferTask {
 			var out []convpins.HandoffTransferTask
-			s.todos.mu.RLock()
-			for _, t := range s.todos.todos {
-				sup := supervisorOf(*t)
-				if !isAskTodo(t.ID) && !t.closedForGood() && !t.Cancelled() &&
-					(sup == oldID || (t.Origin == oldID && sup == "") || ((t.DirectionID == oldID || t.ConversationID == oldID) && (sup == "" || s.agentSupervised(*t)))) {
-					out = append(out, toTask(copyTodoLocked(t)))
+			for _, t := range s.todos.handoffTasks(oldID) {
+				if sup := supervisorOf(t); sup == oldID || sup == "" || s.agentSupervised(t) {
+					out = append(out, toTask(t))
 				}
 			}
-			s.todos.mu.RUnlock()
 			return out
 		},
 		s.supervise.routingMu.Lock, s.supervise.routingMu.Unlock,
 		func(id string) (convpins.HandoffTransferTask, bool) {
 			cur, ok := s.todoNow(id)
-			if !ok || cur.closedForGood() || cur.Cancelled() {
+			if !ok || cur.ClosedForGood() || cur.Cancelled() {
 				return convpins.HandoffTransferTask{}, false
 			}
 			return toTask(cur), true
@@ -638,13 +625,13 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 			wasPending := false
 			v, changed, err := s.updateSupervisionGuarded(ctx, taskID, func(live Todo) bool {
 				cur = live
-				return !live.closedForGood() && !live.Cancelled()
+				return !live.ClosedForGood() && !live.Cancelled()
 			}, func(v *Supervision) bool {
 				if v.Supervisor != oldID && !(v.Supervisor == "" && cur.Origin == oldID) {
 					return false
 				}
-				v.assignSupervisor(newID)
-				wasPending = v.state(cur) == reviewPending
+				v.AssignSupervisor(newID)
+				wasPending = v.StateOf(cur) == todobook.ReviewPending
 				return true
 			}, db.TodoSupervisionGuard{DirectionID: &newID})
 			if err != nil || !changed || !wasPending {
@@ -667,11 +654,7 @@ func (h directionHandoffHost) TransferSupervision(ctx context.Context, oldID, ne
 				return err
 			}
 			if setOrigin {
-				s.todos.mu.Lock()
-				if m := s.todos.todos[taskID]; m != nil {
-					m.Origin = newID
-				}
-				s.todos.unlockMutated(taskID)
+				s.todos.setOrigin(taskID, newID)
 				s.todosChanged(ctx)
 			}
 			return nil

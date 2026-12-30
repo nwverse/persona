@@ -132,7 +132,7 @@ func (n *Node) codexTerminalSettingsOf(id string, t codexTerminal, m quickMeta) 
 	argv := a.ForegroundArgv
 	var launcherModel string
 	if len(argv) == 0 || progName(argv[0]) != "codex" {
-		if launcher, ok := n.managedLauncher(st.Launcher); ok && launcher.AgentType() == "codex" {
+		if launcher, ok := n.managed.Launcher(st.Launcher); ok && launcher.AgentType() == "codex" {
 			argv = append([]string{"codex"}, launcher.Args...)
 			launcherModel = launcher.Model
 		} else {
@@ -288,9 +288,9 @@ func (n *Node) typeCodexSettings(ctx context.Context, id string, t codexTerminal
 func (n *Node) forgetMeta(path string) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if m, ok := n.metas[path]; ok {
+	if m, ok := n.transcriptMetaCache.Metas().Get(path); ok {
 		m.readAt = time.Time{}
-		n.metas[path] = m
+		n.transcriptMetaCache.Metas().Put(path, m)
 	}
 }
 

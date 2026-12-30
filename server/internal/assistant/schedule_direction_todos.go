@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	todobook "github.com/nwverse/persona/server/internal/assistant/task/book"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -32,11 +33,11 @@ func (s *Service) directionUnassignedTodos(ctx context.Context, lead string) str
 	remaining := 0
 	for _, t := range all {
 		if owners.effectiveDirs[t.ID] != lead || t.DoneAt != nil || t.Cancelled() || t.DueAt != nil ||
-			t.DueDate != "" || t.SomedayUntil != nil || t.Responsible != nil || todoHasActiveAgent(t.Todo) {
+			t.DueDate != "" || t.SomedayUntil != nil || t.Responsible != nil || todobook.TodoHasActiveAgent(t.Todo) {
 			continue
 		}
 		// What the lead marked as waiting, and personal items, are not work to hand out: autopull leaves them too
-		// (autopullTodoStructurallyReady). The stored item type is read: the listed one is filled only for the API.
+		// (todobook.AutopullStructurallyReady). The stored item type is read: the listed one is filled only for the API.
 		if strings.TrimSpace(t.WaitingKind) != "" || strings.TrimSpace(t.WaitingOn) != "" || t.Todo.ItemType == db.ItemTypePersonal {
 			continue
 		}

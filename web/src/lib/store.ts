@@ -26,7 +26,7 @@ import { requestHome, requestHomeMachine, SESSIONS_CROSS_MACHINE_HIERARCHY_FEATU
 import { SESSIONS_SIDE_FOLD_FEATURE, setSideFold } from "./side-fold";
 import { applySessionDelta, assistantSessionLookup, SESSIONS_DELTA_FEATURE, sessionRefreshed, sessionSnapshot } from "./sessions-delta";
 import { isCompleteSessionRow, markCompleteSessionRow } from "./complete-session-rows";
-import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
+import { dueMarks, heldRows, liveMarks, markEnded, markOver, newMark, nextDue, seenCopy, settleMarks, unansweredMarks, unseen, type SeenMark, type SeenMarks } from "./seen-outbox";
 import { manualRead, onManualReadChange } from "./manual-read";
 import { clearEdgeAuthReloadLock, probeEdge } from "./edge-auth";
 import { RestartReadRetry } from "./restart-read-retry";
@@ -665,11 +665,13 @@ onRuntimeAgentChanges((upsert) => {
 onRuntimeChanges((upsert, remove) => {
   for (const row of upsert) if (rowHints.has(runtimeIdentity(row))) rowHints.set(runtimeIdentity(row), row);
   // Older paged hubs return complete rows. Update only details already retained; never materialize the delta backlog.
-  const known = new Set(Object.values(state.sessions).flat().map(runtimeIdentity));
-  const updates = runtimeSessions.isSummary() ? [] : upsert.filter((row) => known.has(runtimeIdentity(row)));
+  const summary = runtimeSessions.isSummary();
+  // A paged list has no folded rows: one that leaves it because the hub folds it now still has its open chat (#50239).
+  const known = new Set(Object.values(state.sessions).flat().filter((row) => !summary || row.folded_under).map(runtimeIdentity));
+  const updates = summary ? [] : upsert.filter((row) => known.has(runtimeIdentity(row)));
   const sessions = evictUnlistedSessions(upsert);
   if (sessions) set({ sessions });
-  applyCompleteSessions(updates, remove);
+  applyCompleteSessions(updates, summary ? remove.filter((id) => !known.has(runtimeRemoval(id))) : remove);
   followConversations(upsert);
   keepTaskRows(upsert, remove.map(runtimeRemoval));
   cardRowsChanged(upsert, remove.map(runtimeRemoval));
@@ -1372,7 +1374,7 @@ export interface ItemsEvent {
 
 type SessionListener = {
   items?: (e: ItemsEvent) => void;
-  delta?: (text: string) => void;
+  delta?: (text: string, itemId?: string) => void;
   /** The hub's `revs` event: the transcript grew to this rev; the list's row keeps the rev it had (lib/stale-page.ts). */
   rev?: (rev: number) => void;
   reconnected?: () => void;
@@ -1408,6 +1410,7 @@ const hubListeners = new Map<string, Set<HubListener>>();
 const privateStreamListeners = new Set<(raw: string) => void>();
 const uiPlacementListeners = new Set<HubListener>();
 const socketListeners = new Set<(connected: boolean, code: number | undefined, heardAt: number) => void>();
+const socketOpenListeners = new Set<() => void>();
 export function onPrivateUIStream(listener: (raw: string) => void) {
   privateStreamListeners.add(listener);
   return () => { privateStreamListeners.delete(listener); };
@@ -1422,6 +1425,11 @@ export function onUIPlacementMessage(listener: HubListener) {
 export function onAppSocket(listener: (connected: boolean, code: number | undefined, heardAt: number) => void) {
   socketListeners.add(listener);
   return () => { socketListeners.delete(listener); };
+}
+/** Socket-open transition before authenticated hello; onAppSocket(true) still means hello. */
+export function onAppSocketOpen(listener: () => void) {
+  socketOpenListeners.add(listener);
+  return () => { socketOpenListeners.delete(listener); };
 }
 let receiptOwner: string | undefined;
 function socketChanged(connected: boolean, code?: number) {
@@ -1454,6 +1462,10 @@ let retry = 0;
 let retryTimer: number | undefined;
 let lastMessage = 0;
 let lastPing = 0;
+let connectStartedAt = 0;
+let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
+const HANDSHAKE_LIMIT = 70_000;
+const WAKE_LIMIT = 40_000;
 let stopped = true;
 // A reconnect after a drop is invisible for a while (lib/reconnect.ts): the drop that began while online, the
 // attempts since, the ones in the quick phase after a restart, and the timer that shows the drop once the grace ends.
@@ -1512,6 +1524,7 @@ export function evaluateHubCompat(
 
 onClientCompatRefusal((refusal) => {
   stopped = true;
+  clearTimeout(handshakeTimer);
   clearTimeout(retryTimer);
   cancelLinkProbe();
   if (ws && authenticatedSocket === ws && ws.readyState === WebSocket.OPEN) ws.close();
@@ -1555,9 +1568,11 @@ const FEATURES_CHANGED = "features_changed";
 export function connect() {
   if (state.compatIssue) return;
   setCompatibilityFeatures([]);
+  clearTimeout(handshakeTimer);
   const cold = stopped && !state.loaded;
   stopped = false;
   clearTimeout(retryTimer);
+  stopSocketCheck();
   ws?.close();
   socketChanged(false);
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
@@ -1569,16 +1584,28 @@ export function connect() {
   const query = wsQuery(cursor, [SESSIONS_LIST_FEATURE, SESSIONS_LIST_CHANGES_FEATURE, SESSIONS_DELTA_FEATURE, SESSION_LIVE_FEATURE, FEATURES_CHANGED, ...CLIENT_FEATURES.slice(4, 7)]);
   const sock = new WebSocket(`${proto}//${location.host}${BASE}/api/v1/ws?${query}`, wsAuthProtocols(socketToken));
   ws = sock;
+  connectStartedAt = Date.now();
+  // A handshake must time out even if the heartbeat only runs after open.
+  handshakeTimer = setTimeout(function checkHandshake() {
+    if (ws !== sock || stopped || !isSocketConnecting(sock)) return;
+    const delay = Math.max(connectStartedAt + HANDSHAKE_LIMIT + 1, refusedUntil) - Date.now();
+    if (delay > 0) handshakeTimer = setTimeout(checkHandshake, delay);
+    else connect();
+  }, HANDSHAKE_LIMIT + 1);
   restartNotice = false;
   // an attempt does not move offline back to connecting: the pill stays on one phase while the hub is down instead of
   // flipping at every backoff tick (the app's ConnectionTitle); shownConn decides it when the attempt fails
   let opened = false; // the handshake went through: a close before the hello is no refusal
   sock.onopen = () => {
+    if (ws !== sock) return;
+    clearTimeout(handshakeTimer);
     opened = true;
+    socketOpenListeners.forEach((listener) => listener());
     socketOpenedAt = Date.now(); // a direction tree read since then serves this hello (lib/direction-tree.ts)
     sendHello(sock);
     lastMessage = Date.now();
     lastPing = Date.now();
+    if (ws === sock) startSocketCheck();
   };
   sock.onmessage = (ev) => {
     if (ws !== sock) return;
@@ -1645,10 +1672,12 @@ export function connect() {
   };
   sock.onclose = (ev) => {
     flushDerived();
+    if (ws === sock) clearTimeout(handshakeTimer);
     if (ws === sock) directionTreeAwaitsHello(false); // no hello: whoever waited for the tree reads it now
     if (ws !== sock) return;
     const wasLive = authenticatedSocket === sock;
     ws = null;
+    stopSocketCheck();
     setCompatibilityFeatures([]);
     socketChanged(false, ev.code);
     if (ev.code === 1008 && isCompatCode(ev.reason)) {
@@ -1806,11 +1835,14 @@ export function disconnect() {
   refusedUntil = 0;
   // a reconnect scheduled after a drop would otherwise fire connect(), which clears stopped (signed out: an empty token)
   clearTimeout(retryTimer);
+  stopSocketCheck();
   back();
   ws?.close();
   ws = null;
   if (state.link.lastError) set({ link: { ...state.link, lastError: undefined } });
   socketChanged(false);
+  lastMessage = 0;
+  clearTimeout(handshakeTimer);
 }
 
 // A socket that went quiet (sleep, network change) is reconnected. The hub's own pings are WebSocket control frames
@@ -1819,12 +1851,30 @@ export function disconnect() {
 // as before: the quiet limit alone, so a hub with nothing to say is reconnected now and then. Checked every 5 s, so a
 // ping goes out every 25 to 30 s while timers run normally; background tabs can delay it further.
 const APP_PING_EVERY = 25_000;
+const SOCKET_CHECK_EVERY = 5_000;
 let pingSeq = 0;
+let socketCheckTimer: ReturnType<typeof setInterval> | undefined;
+
+function startSocketCheck() {
+  if (socketCheckTimer !== undefined) return;
+  socketCheckTimer = setInterval(() => checkSocket(), SOCKET_CHECK_EVERY);
+}
+
+function stopSocketCheck() {
+  if (socketCheckTimer === undefined) return;
+  clearInterval(socketCheckTimer);
+  socketCheckTimer = undefined;
+}
 
 /** One look at the socket (every 5 s): reconnect a quiet one, or ask a hub with app_ping whether it is there. */
 export function checkSocket() {
   const now = Date.now();
-  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  if (!ws || stopped || now < refusedUntil) return;
+  if (isSocketConnecting(ws)) {
+    if (now - connectStartedAt > HANDSHAKE_LIMIT) connect();
+    return;
+  }
+  if (ws.readyState !== WebSocket.OPEN) return;
   if (now - lastMessage > 70_000) {
     connect();
     return;
@@ -1834,7 +1884,6 @@ export function checkSocket() {
     send({ type: "ping", id: `web-${++pingSeq}` });
   }
 }
-setInterval(() => checkSocket(), 5_000);
 if (typeof document !== "undefined") {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState !== "visible") return;
@@ -1842,20 +1891,47 @@ if (typeof document !== "undefined") {
     // websocket push can be missed while frozen; a cheap list reconciliation on return retires it before the owner
     // presses a button that can no longer work.
     if (!stopped) void refreshTodos({ coalesce: true });
-    if (!pageInFront()) return;
-    if (pushedHidden) todosPushed();
-    if (!stopped && (!ws || Date.now() - lastMessage > 40_000)) connect();
+    handleVisibilityChange();
   });
 }
 if (typeof window !== "undefined") {
-  window.addEventListener("online", () => {
-    set({ link: { ...state.link, networkUp: true } });
-    if (!stopped) {
-      cancelLinkProbe();
-      connect();
-    }
-  });
-  window.addEventListener("offline", () => set({ link: { ...state.link, networkUp: false } }));
+  window.addEventListener("online", handleNetworkOnline);
+  window.addEventListener("offline", handleNetworkOffline);
+}
+
+function isSocketConnecting(sock: WebSocket): boolean {
+  return sock.readyState === 0;
+}
+
+function reconnectOnWake(networkRestored: boolean) {
+  const now = Date.now();
+  if (stopped || now < refusedUntil) return;
+  if (ws && isSocketConnecting(ws)) {
+    if (now - connectStartedAt <= WAKE_LIMIT) return;
+  } else if (ws?.readyState === WebSocket.OPEN) {
+    if (!networkRestored && now - lastMessage <= WAKE_LIMIT) return;
+  } else if (state.link.nextTry > now && (!networkRestored || refusals > 0)) {
+    // Only a real network recovery can shorten ordinary backoff.
+    return;
+  }
+  if (networkRestored) cancelLinkProbe();
+  connect();
+}
+
+export function handleVisibilityChange() {
+  if (!pageInFront()) return;
+  if (pushedHidden) todosPushed();
+  reconnectOnWake(false);
+}
+
+export function handleNetworkOnline() {
+  const wasOffline = !state.link.networkUp;
+  set({ link: { ...state.link, networkUp: true } });
+  reconnectOnWake(wasOffline);
+}
+
+export function handleNetworkOffline() {
+  set({ link: { ...state.link, networkUp: false } });
 }
 
 /** The tree read again: its leaders become the assistant's (a new one not listed yet: the assistant is read again). */
@@ -2203,10 +2279,12 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
     case "todos":
       todosPushed();
       break;
-    case "delta":
+    case "delta": {
       if (conversationDeleted(msg.machine_id as string, msg.session_id as string)) break;
-      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string));
+      const itemId = typeof msg.item_id === "string" && msg.item_id ? msg.item_id : undefined;
+      sessionListeners.get(key(msg.machine_id as string, msg.session_id as string))?.forEach((l) => l.delta?.(msg.text as string, itemId));
       break;
+    }
   }
   if (typeof msg.type !== "string") return;
   // another manager's schedule than the assistant page shows (lib/manager-choice.ts) is not this page's; what names a
@@ -4148,7 +4226,11 @@ export function markSeenLocally(mid: string, sid: string, manual = false) {
   if (!manual && manualRead()) return;
   const s = getSession(mid, sid);
   if (s?.unlisted || s?.deleted || (s && markSingleSeen(s, undefined, manual))) return;
-  if (!s && !manual) return;
+  if (!manual) {
+    if (!s) return;
+    const m = state.seen[runtimeIdentity(s)];
+    if (m?.recordedAt !== undefined && !markEnded(s, m, Date.now())) return;
+  }
   send({ type: "seen", machine_id: mid, session_id: sid, ...(manual ? { manual: true } : {}), ...(s?.updated_at ? { observed_at: s.updated_at } : {}) });
 }
 
@@ -4182,7 +4264,9 @@ onQuietSettingsSaved(() => { void refresh(); if (supportsPagedAgents(state.featu
 onManualReadChange((on) => {
   flushDerived();
   if (!on) {
-    seeViewed(true);
+    settlePendingDrag();
+    if (pointerDown || dragging || focusViewed) scheduleFocusSeen();
+    else seeViewed(true);
     return;
   }
   // A look the hub already recorded stays (its read is real); one it has not recorded will not be, now.
@@ -4212,46 +4296,201 @@ onManualReadChange((on) => {
 
 // ── chats on screen ─────────────────────────────────────
 // The agent conversations shown on this page, by runtimeIdentity, with how many views show each (the page and a side
-// panel can show the same one). While the page is in front, one of them that turns Unread (its turn ended while the
-// user watched) is marked seen in the same update that brought it: the list never shows it green (iOS
-// AppModel.notifyTransitions, ChatView's onChange(state)). In a background tab nothing is marked; coming back is.
+// panel can show the same one). While the page is visible and focused, one of them that turns Unread (its turn ended
+// while the user watched) is marked seen in the same update that brought it: the list never shows it green (iOS
+// AppModel.notifyTransitions, ChatView's onChange(state)). In a hidden tab or unfocused window nothing is marked; coming
+// back to focus marks what is still on screen.
 const viewed = new Map<string, number>();
 
-/** The page is what the user is looking at: its tab shows (a focused window is not required: a second screen counts). */
+/** The tab is visible (used for list refreshes and push reconciliation; unfocused visible windows keep syncing). */
 function pageInFront(): boolean {
   return typeof document === "undefined" || document.visibilityState === "visible";
 }
 
-/** Marks every viewed chat that is Unread (or Just finished) now. `always`: an opened chat, or the page coming back to the front, tells
- *  the hub even when this page has it seen already (another device's view, an older seen the hub lost). */
+/** The page is visible and its window has focus (used for automatic read receipts so unfocused desktop windows do not
+ *  silently clear unread marks). Falls back to visible when `hasFocus` is unavailable. */
+function pageFocused(): boolean {
+  return pageInFront() && (typeof document === "undefined" || typeof document.hasFocus !== "function" || document.hasFocus());
+}
+
+// Clicking or dragging from a sidebar row in an unfocused desktop window fires window `focus` before `pointerup` /
+// `drop` and `click` switch or replace sessions. Defer focus-triggered seen until the pointer/drag settles and a short
+// grace window passes so navigation or drop can release the outgoing session before it is marked read.
+const FOCUS_SEEN_DELAY_MS = 180;
+let focusSeenTimer: ReturnType<typeof setTimeout> | undefined;
+let focusViewed: Set<string> | undefined;
+let pointerDown = false;
+let dragging = false;
+let pendingDrag: Event | undefined;
+
+function settlePendingDrag() {
+  const ev = pendingDrag;
+  if (!ev) return;
+  pendingDrag = undefined;
+  if (!ev.defaultPrevented) {
+    dragging = true;
+    pointerDown = false;
+    clearTimeout(focusSeenTimer);
+    focusSeenTimer = undefined;
+  } else if (!pointerDown && !dragging && focusViewed && pageFocused()) {
+    armFocusSeen();
+  }
+}
+
+function clearPointerState() {
+  pointerDown = dragging = false;
+  pendingDrag = undefined;
+}
+
+function cancelFocusSeen() {
+  clearTimeout(focusSeenTimer);
+  focusSeenTimer = undefined;
+  focusViewed = undefined;
+}
+
+function armFocusSeen() {
+  clearTimeout(focusSeenTimer);
+  focusSeenTimer = setTimeout(() => {
+    focusSeenTimer = undefined;
+    // Drain queued WS derived passes while `focusViewed` still fences `seeViewed(false)` so the timer and a pending
+    // `sessions_delta` cannot both send `seen` for the same turn.
+    flushDerived();
+    const ids = focusViewed;
+    focusViewed = undefined;
+    if (!ids || !pageFocused()) return;
+    for (const id of ids) {
+      if (!viewed.has(id)) continue;
+      const [mid, sid] = JSON.parse(id) as [string, string];
+      markSeenLocally(mid, sid);
+    }
+  }, FOCUS_SEEN_DELAY_MS);
+}
+
+function scheduleFocusSeen() {
+  settlePendingDrag();
+  if (!viewed.size || !pageFocused()) return;
+  if (focusViewed) {
+    for (const id of viewed.keys()) focusViewed.add(id);
+  } else {
+    focusViewed = new Set(viewed.keys());
+  }
+  if (pointerDown || dragging) {
+    clearTimeout(focusSeenTimer);
+    focusSeenTimer = undefined;
+    return;
+  }
+  armFocusSeen();
+}
+
+/** Marks every viewed chat that is Unread (or Just finished) now. `always`: an opened chat, or the page coming back to focus, tells
+ *  the hub even when this page has it seen already (another device's view, an older seen the hub lost), except a mark
+ *  the hub already recorded that is only settling (docs/protocol/agent-states.md "Seen"). */
 function seeViewed(always: boolean) {
-  if (!viewed.size || !pageInFront()) return;
+  if (!viewed.size || !pageFocused()) return;
+  if (always) {
+    // Discard queued WS `seeViewed(false)` before walking `viewed` directly so a pending `sessions_delta` cannot
+    // double-send `seen` when `getSession()` calls `flushDerived()`.
+    pendingSeeViewed = false;
+  }
   for (const id of viewed.keys()) {
+    if (focusViewed?.has(id)) continue;
     const [mid, sid] = JSON.parse(id) as [string, string];
     const s = getSession(mid, sid);
     if (always || (s && unseen(s) && !state.seen[id])) markSeenLocally(mid, sid);
   }
 }
 
-/** A chat is on screen: it is seen now (if the page is in front) and whenever a turn ends while it stays. Returns the
- *  release. Subagent transcripts are not their own agents: their views do not call this. */
+/** A chat is on screen: it is seen now (if the page is visible and focused) and whenever a turn ends while it stays.
+ *  Returns the release. Subagent transcripts are not their own agents: their views do not call this. */
 export function viewSession(mid: string, sid: string): () => void {
+  flushDerived();
   const id = runtimeIdentity({ machine_id: mid, session_id: sid } as Session);
   viewed.set(id, (viewed.get(id) ?? 0) + 1);
-  if (pageInFront()) markSeenLocally(mid, sid);
+  if (pageFocused()) {
+    settlePendingDrag();
+    if (pointerDown || dragging || focusViewed?.has(id)) {
+      scheduleFocusSeen();
+    } else {
+      markSeenLocally(mid, sid);
+    }
+  }
   return () => {
     flushDerived();
     const n = (viewed.get(id) ?? 1) - 1;
     if (n > 0) viewed.set(id, n);
     else {
       viewed.delete(id);
+      if (focusViewed?.delete(id) && !focusViewed.size) cancelFocusSeen();
       releaseOpenSeen(`${mid}/${sid}`);
     }
   };
 }
 
 if (typeof document !== "undefined") {
-  document.addEventListener("visibilitychange", () => seeViewed(true));
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") {
+      clearPointerState();
+      cancelFocusSeen();
+      return;
+    }
+    if (!pageFocused()) {
+      cancelFocusSeen();
+      return;
+    }
+    settlePendingDrag();
+    if (pointerDown || dragging || focusViewed) {
+      scheduleFocusSeen();
+      return;
+    }
+    seeViewed(true);
+  });
+}
+if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+  const settleGesture = () => {
+    if (!pointerDown && !dragging && !pendingDrag && focusViewed && pageFocused()) armFocusSeen();
+  };
+  const onPointerCancel = () => {
+    settlePendingDrag();
+    if (!pointerDown) return;
+    pointerDown = false;
+    settleGesture();
+  };
+  const onPointerUp = () => {
+    settlePendingDrag();
+    if (!pointerDown && !dragging) return;
+    pointerDown = dragging = false;
+    settleGesture();
+  };
+  const onDragEnd = () => {
+    pendingDrag = undefined;
+    if (!dragging) return;
+    dragging = false;
+    settleGesture();
+  };
+  window.addEventListener("focus", scheduleFocusSeen);
+  window.addEventListener("blur", () => {
+    clearPointerState();
+    cancelFocusSeen();
+  });
+  window.addEventListener("pointerdown", (e) => {
+    if (e.button !== 0) return;
+    pointerDown = true;
+    clearTimeout(focusSeenTimer);
+    focusSeenTimer = undefined;
+  }, true);
+  window.addEventListener("pointerup", onPointerUp, true);
+  window.addEventListener("pointercancel", onPointerCancel, true);
+  window.addEventListener("contextmenu", onPointerUp, true);
+  window.addEventListener("dragstart", (e) => {
+    // Capture runs before component handlers that may call `preventDefault()` (e.g. hold-arrange) or `stopPropagation()`
+    // (e.g. SidebarDirections). Resolve after the dispatch finishes so cancelled drags never stick `dragging = true`.
+    pendingDrag = e;
+    clearTimeout(focusSeenTimer);
+    focusSeenTimer = undefined;
+    queueMicrotask(() => { if (pendingDrag === e) settlePendingDrag(); });
+  }, true);
+  window.addEventListener("drop", onDragEnd, true);
+  window.addEventListener("dragend", onDragEnd, true);
 }
 
 /** Over the socket while it is open, else over HTTP, which answers. Returns the mark as it was sent. */
@@ -4375,6 +4614,8 @@ export function reset() {
   clearMemoryPages();
   clearTimeout(seenTimer);
   seenTimer = undefined;
+  clearPointerState();
+  cancelFocusSeen();
   clearTimeout(handoffTimer);
   handoffTimer = undefined;
   Object.values(state.launches).forEach((launch) => releaseAttachments(launch.attachments));

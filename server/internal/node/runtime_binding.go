@@ -29,7 +29,6 @@ type runtimeEndpoint interface {
 	runtimePeer() *rpc.Peer
 	runtimePaths() (home, bin, dir string)
 	gateReleaser() func([]string)
-	keptSessionList() []string
 	engineHostOff(string) bool
 	pushLive(string, *proto.SessionLive)
 	notifySessions()
@@ -49,7 +48,7 @@ type runtimeEndpoint interface {
 	runtimeWorkerBoundToSession(*runtimeConn, string) bool
 	foundTranscripts(map[string]string) map[string]string
 	normalizeRuntimeSessionsWithForkDenied(*runtimeConn, []proto.Session, map[string]bool) []proto.Session
-	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimeWatchAttempt, []string)
+	publishRuntimeList(*runtimeConn, json.RawMessage, []proto.Session, []string, map[string]runtimereg.Attempt, []string)
 	runtimeEvent(*runtimeConn, string, json.RawMessage)
 }
 
@@ -279,7 +278,7 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	return res, err
 }
 
-func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimeWatchAttempt, live []string) {
+func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list []proto.Session, moved []string, rewatch map[string]runtimereg.Attempt, live []string) {
 	if n.peer != nil {
 		observedModes := runtimeextras.ObservedModes(params)
 		for _, s := range list {
@@ -316,14 +315,11 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 	h.runs().listed(n, h, list)
 	n.quotaWindows().NoteProfileTurns(h, list)
 	for _, id := range moved {
-		n.transcriptMoved(h, id)
+		n.transcriptMoved(h, id, rewatch[id])
+		delete(rewatch, id)
 	}
 	for id, attempt := range rewatch {
-		go func() {
-			if err := n.runtimeWatch(h, id, attempt.since); err != nil {
-				n.runtimes.watchFailed(h, id, attempt.token)
-			}
-		}()
+		go n.runtimeWatch(h, id, attempt)
 	}
 	n.publishSessionsSoon()
 }
@@ -533,7 +529,7 @@ func (n *Node) attestSessionGuest(reg *runtimeRegistry, h *runtimeConn, params j
 			} else {
 				n.state.startGuest(sid, launcher, cwd, proofKind, proofTools)
 				if proofRoom != "" {
-					// Keep the deterministic room mapping provisional in memory until assistantSendRuntime verifies
+					// Keep the deterministic room mapping provisional in memory until sendRuntimeInput verifies
 					// session.start succeeded, so an aborted start never leaves a resurrectable guest_room_id in Postgres
 					// and any abort/revoke path below preserves the room tombstone.
 					n.state.reserveGuestRoom(sid, proofRoom)
