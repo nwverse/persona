@@ -5,6 +5,7 @@
 #   NO_UPLOAD=1 ./scripts/release/release.sh               # archive + check + export only (build-release/export)
 #   NO_PUBLISH=1 ./scripts/release/release.sh              # TestFlight only, no personad at publish.site_url (publish.sh)
 #   UPLOADER=asc ./scripts/release/release.sh              # export the ipa, check it, upload it with asc (asc_cli.py)
+#   IPA_PATH=Persona.ipa ./scripts/release/release.sh [n]  # verify an already-exported signed ipa and upload with asc
 #
 # The App Store Connect API key, bundle id and team come from the config (docs/operations/config.md). Builds into build-release/
 # so it never touches the simulator build. The export re-signs manually with the "Persona App Store" / "Persona Watch
@@ -26,6 +27,23 @@ if [ -n "${PERSONA_RELEASE_SOURCE:-}" ]; then
 fi
 _env=$(python3 scripts/persona_config.py env) || exit $?
 eval "$_env"; unset _env
+# Reuse an already-exported signed IPA without re-running the multi-hour archive and export (#33470).
+if [ -n "${IPA_PATH:-}" ]; then
+  if [ -n "${NO_UPLOAD:-}" ]; then
+    echo "IPA_PATH cannot be combined with NO_UPLOAD=1" >&2
+    exit 1
+  fi
+  UPLOAD_ARGS=(--ipa "$IPA_PATH" --output table)
+  if [ -n "${1:-}" ]; then
+    UPLOAD_ARGS+=(--build-number "$1")
+  fi
+  if [ -n "${IPA_METADATA:-}" ]; then
+    UPLOAD_ARGS+=(--metadata "$IPA_METADATA")
+  fi
+  ASC_TIMEOUT="${ASC_TIMEOUT:-180s}" python3 scripts/release/asc_cli.py upload-ipa "${UPLOAD_ARGS[@]}"
+  echo "Exported IPA uploaded. It appears in App Store Connect → TestFlight in ~10–30 min (python3 scripts/release/asc_testflight.py wait 45 ${1:-<build>})."
+  exit 0
+fi
 python3 scripts/persona_config.py xcconfig
 # A TestFlight / App Store build must name the push relay, or a phone that installs it makes every hub without its own
 # APNs key drop its relay and stop pushing (#25892): stop before the archive, and check the archived App below.
@@ -138,7 +156,7 @@ if [ -n "$EXPORT_ONLY" ]; then
   python3 scripts/release/entitlements.py check "$OUT/export/Persona.ipa"
 fi
 if [ -z "${NO_UPLOAD:-}" ] && [ "${UPLOADER:-}" = asc ]; then
-  python3 scripts/release/asc_cli.py builds upload --ipa "$OUT/export/Persona.ipa" --build-number "$BUILD" --output table
+  ASC_TIMEOUT="${ASC_TIMEOUT:-180s}" python3 scripts/release/asc_cli.py builds upload --ipa "$OUT/export/Persona.ipa" --build-number "$BUILD" --output table
 fi
 git tag -f "testflight/$BUILD" >/dev/null 2>&1 || true
 if [ -n "${NO_UPLOAD:-}" ]; then
