@@ -185,7 +185,7 @@ const activeRouteController = new ActiveRouteController<SavedHubRoute, BrowserWi
 const routePreferences = new WeakMap<SavedHubRoute, HubRoutePreferences>();
 let hubPins: Record<string, string> = {};
 const verifiedLinkPins = new Map<string, string>();
-let pendingInitialURL: { readonly origin: string; readonly href: string } | undefined;
+let pendingInitialURL: { readonly ownerHref: string; readonly origin: string; readonly href: string } | undefined;
 let connectionFailed = false;
 let quitting = false;
 let pendingDeepLink: string | undefined;
@@ -195,6 +195,30 @@ let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
 const windowZoom = new WindowZoom(process.platform, zoomFactor => store().update({ zoomFactor }));
+
+function isSetupWindowOpen(): boolean {
+  return Boolean(setupWindow && !setupWindow.isDestroyed());
+}
+
+function matchesPendingInitialURL(
+  pending: { readonly ownerHref: string; readonly origin: string; readonly href: string } | undefined,
+  owner: HubAddress,
+): pending is { readonly ownerHref: string; readonly origin: string; readonly href: string } {
+  return Boolean(
+    pending &&
+    pending.href &&
+    pending.ownerHref === owner.url.href &&
+    pending.origin === owner.url.origin &&
+    inHub(owner, pending.href),
+  );
+}
+
+function consumePendingInitialURL(owner: HubAddress, provisional = false): string | undefined {
+  if (provisional || !matchesPendingInitialURL(pendingInitialURL, owner)) return undefined;
+  const href = pendingInitialURL.href;
+  pendingInitialURL = undefined;
+  return href;
+}
 
 function normalizeHubKey(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -915,16 +939,15 @@ async function showMain(): Promise<BrowserWindow | undefined> {
   const generation = hubWindow.generation;
   const owner = hub;
   if (!owner) {
-    pendingInitialURL = undefined;
     if (!setupWindow || setupWindow.isDestroyed()) await showSetup();
     return undefined;
   }
   if (mainWindow && !mainWindow.isDestroyed()) {
     connectionFailed = false;
-    const initial = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
-      ? pendingInitialURL.href
+    const mainOwner = keptWindows.get(mainWindow)?.owner;
+    const initial = !mainOwner || mainOwner.url.href === owner.url.href
+      ? consumePendingInitialURL(owner)
       : undefined;
-    pendingInitialURL = undefined;
     if (initial || windowPins.get(mainWindow) !== sessionPinKey(activePinFor(owner))) {
       await applySessionPin(mainWindow, owner);
       if (quitting || owner !== hub || generation !== hubWindow.generation || mainWindow.isDestroyed()) return undefined;
@@ -1123,12 +1146,12 @@ function restorePreviousHub(expectedHub: HubAddress, expectedGeneration: number)
 }
 
 async function prewarmRecentHubs(): Promise<void> {
-  if (prewarmStarted || process.env.PERSONA_HUB_URL || quitting || switchingHub || !hubViews.active) return;
+  if (prewarmStarted || process.env.PERSONA_HUB_URL || quitting || switchingHub || isSetupWindowOpen() || !hubViews.active) return;
   prewarmStarted = true;
   try {
     // Insert oldest first. retainBackground keeps the foreground as the newest entry.
     for (const key of [...recentHubs].reverse()) {
-      if (quitting || switchingHub || hubViews.views.length >= hubViews.limit) break;
+      if (quitting || switchingHub || isSetupWindowOpen() || hubViews.views.length >= hubViews.limit) break;
       const primary = parseHubAddress(key);
       const routeLookup = lookupSavedHubRoute(primary.url.href);
       if (routeLookup.kind === "ambiguous") continue;
@@ -1138,11 +1161,11 @@ async function prewarmRecentHubs(): Promise<void> {
       const signal = AbortSignal.timeout(10_000);
       try {
         const owner = route ? await pickSavedRoute(route, signal) ?? primary : primary;
-        if (signal.aborted || quitting || switchingHub || retained(owner.url.href) || (route && retainedHub(route.primary)) || !recentHubs.includes(key)) continue;
+        if (signal.aborted || quitting || switchingHub || isSetupWindowOpen() || retained(owner.url.href) || (route && retainedHub(route.primary)) || !recentHubs.includes(key)) continue;
         const candidate = await createHubView(owner, route, undefined, true, signal);
         const kept = candidate && keptWindows.get(candidate);
         if (!kept) continue;
-        if (quitting || switchingHub || !recentHubs.includes(key) || !hubViews.retainBackground(kept)) {
+        if (quitting || switchingHub || isSetupWindowOpen() || !recentHubs.includes(key) || !hubViews.retainBackground(kept)) {
           kept.dispose();
           continue;
         }
@@ -1507,10 +1530,14 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
   });
   if (owner) {
     await applySessionPin(current, owner);
-    const targetURL = pendingInitialURL && pendingInitialURL.origin === owner.url.origin && inHub(owner, pendingInitialURL.href)
-      ? pendingInitialURL.href
-      : initialURL ?? owner.url.href;
-    pendingInitialURL = undefined;
+    if (signal?.aborted || quitting || (!provisional && (owner !== hub || generation !== hubWindow.generation)) || current.isDestroyed()) {
+      removeIPC();
+      htmlSandbox.dispose();
+      if (mainWindow === current) mainWindow = undefined;
+      if (!current.isDestroyed()) current.destroy();
+      return undefined;
+    }
+    const targetURL = consumePendingInitialURL(owner, provisional) ?? initialURL ?? owner.url.href;
     const abort = () => { if (!current.isDestroyed()) current.destroy(); };
     signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -1774,7 +1801,9 @@ async function showSetup(): Promise<void> {
             ...(verifiedPin ? { [verifiedPin.origin]: verifiedPin.fp } : {}),
           };
         }
-        pendingInitialURL = nextInitialURL ? { origin: next.url.origin, href: nextInitialURL } : undefined;
+        pendingInitialURL = nextInitialURL
+          ? { ownerHref: next.url.href, origin: next.url.origin, href: nextInitialURL }
+          : undefined;
         const loadedWindow = await showMain();
         // An obsolete or destroyed load cannot persist or close setup.
         if (generation !== hubWindow.generation || hub?.url.href !== next.url.href ||
@@ -2028,7 +2057,7 @@ else {
     if (quitting) return;
     if (hub && mainWindow && !mainWindow.isDestroyed()) {
       rememberHub(hubRoute?.primary ?? hub.url.href);
-      void prewarmRecentHubs();
+      if (!isSetupWindowOpen()) void prewarmRecentHubs();
     }
     if (!mainWindow) await showSetup();
     tray = installTray(trayLabels(strings), () => {

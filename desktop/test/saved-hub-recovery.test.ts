@@ -209,6 +209,7 @@ interface MainScenarioResult {
   readonly quitCalls: number;
   readonly quitDuringSwitch: number;
   readonly maxLiveViews: number;
+  readonly totalCreatedViews: number;
   readonly storeUpdateRejections: number;
   readonly setupOpens: number;
   readonly liveSetupCount: number;
@@ -218,6 +219,8 @@ interface MainScenarioResult {
   readonly themeListeners: number;
   readonly hubALoadCount: number;
   readonly hubBLoadCount: number;
+  readonly loadCounts: Readonly<Record<string, number>>;
+  readonly loadedURLs: ReadonlyArray<{ readonly url: string; readonly partition: string | undefined }>;
   readonly savedHub: string | undefined;
   readonly savedHubRoute: SavedRouteSnapshot | undefined;
   readonly connectHealthRequests: readonly string[];
@@ -335,6 +338,9 @@ const state = {
   storeUpdateRejections: 0,
   storeReadHook: null,
   storeUpdateHook: null,
+  sessionCloseHook: null,
+  healthRequestHook: null,
+  tray: null,
   inFlightStoreReads: 0,
   inFlightStoreWrites: 0,
   inFlightLoads: 0,
@@ -350,6 +356,7 @@ const state = {
   nextContentsId: 1,
   loadBehavior: new Map(),
   loadCounts: new Map(),
+  loadedURLs: [],
   pendingLoads: new Map(),
 };
 
@@ -375,7 +382,11 @@ function makeSession(partition) {
       state.inFlightSessionCloses++;
       noteActivity();
       try {
-        await Promise.resolve();
+        if (typeof state.sessionCloseHook === "function") {
+          await state.sessionCloseHook(key);
+        } else {
+          await Promise.resolve();
+        }
       } finally {
         state.inFlightSessionCloses--;
         noteActivity();
@@ -419,6 +430,7 @@ class FakeWebContents extends EventEmitter {
   async loadURL(url) {
     const count = (state.loadCounts.get(url) ?? 0) + 1;
     state.loadCounts.set(url, count);
+    state.loadedURLs.push({ url, partition: this.partition });
     this._loading = true;
     state.inFlightLoads++;
     noteActivity();
@@ -600,10 +612,10 @@ const electronStub = {
   ipcMain,
   Menu: { buildFromTemplate: t => t, setApplicationMenu() {}, getApplicationMenu: () => null },
   Tray: class FakeTray extends EventEmitter {
-    constructor() { super(); this._destroyed = false; }
+    constructor() { super(); this._destroyed = false; this._menu = []; state.tray = this; }
     isDestroyed() { return this._destroyed; }
     setToolTip() {}
-    setContextMenu() {}
+    setContextMenu(menu) { this._menu = Array.isArray(menu) ? menu : []; }
   },
   nativeTheme,
   nativeImage: { createFromPath: () => ({ isEmpty: () => true, resize: () => ({}) }), createFromBuffer: () => ({}) },
@@ -634,7 +646,7 @@ const httpsStub = {
     req.destroy = () => { destroyed = true; };
     req.end = () => {
       const entry = activeHealthMap?.[href];
-      queueMicrotask(() => {
+      const deliver = () => {
         if (destroyed) return;
         if (!entry) {
           req.emit("error", Object.assign(new Error("ERR_CONNECTION_REFUSED"), { code: "ERR_CONNECTION_REFUSED" }));
@@ -646,7 +658,14 @@ const httpsStub = {
         req.emit("response", res);
         res.emit("data", Buffer.from(JSON.stringify(entry.body), "utf8"));
         res.emit("end");
-      });
+      };
+      if (typeof state.healthRequestHook === "function") {
+        void Promise.resolve(state.healthRequestHook(href)).then(deliver, () => {
+          if (!destroyed) req.emit("error", Object.assign(new Error("ERR_CONNECTION_REFUSED"), { code: "ERR_CONNECTION_REFUSED" }));
+        });
+        return;
+      }
+      queueMicrotask(deliver);
     };
     return req;
   },
@@ -696,6 +715,11 @@ const liveSetups = () => state.setupWindows.filter(w => !w.isDestroyed());
 function openSettingsFromHub(view) {
   const wc = view.webContents;
   wc.ipc.emit("desktop:open-local-settings", { sender: wc, senderFrame: wc.mainFrame });
+}
+
+function emitKnownHubs(view, entries) {
+  const wc = view.webContents;
+  wc.ipc.emit("desktop:known-hubs", { sender: wc, senderFrame: wc.mainFrame }, entries);
 }
 
 async function invokeHubSet(setup, raw) {
@@ -1462,6 +1486,186 @@ if (scenario === "switch-fail-restores-healthy-hub" || scenario === "switch-fail
     await waitFor(() => liveSetups().length === 0, "follow-up settings closed");
     await waitForQuiescence("post-follow-up quiescence");
   }
+} else if (
+  scenario === "prewarm-other-hub-preserves-pending-initial-url" ||
+  scenario === "prewarm-same-hub-does-not-steal-pending-initial-url"
+) {
+  const { hubPartition } = await import(new URL("./sessions.js", mainUrl).href);
+  const { parseHubAddress } = await import(new URL("./urls.js", mainUrl).href);
+  const prewarmTarget = scenario === "prewarm-same-hub-does-not-steal-pending-initial-url" ? HUB_B : HUB_C;
+  const connectTarget = HUB_B;
+  const tokenURL = scenario === "prewarm-same-hub-does-not-steal-pending-initial-url"
+    ? HUB_B + "#token=same-target-signin"
+    : HUB_B + "#token=alpha-signin";
+  const prewarmPartition = hubPartition(parseHubAddress(prewarmTarget));
+  const prewarmPinEntered = deferred();
+  const prewarmPinRelease = deferred();
+  const targetReadEntered = deferred();
+  const targetReadRelease = deferred();
+  let pausedPrewarm = false;
+  let pausedTargetRead = false;
+  let connectStarted = false;
+
+  state.sessionCloseHook = async partition => {
+    if (!pausedPrewarm && partition === prewarmPartition) {
+      pausedPrewarm = true;
+      prewarmPinEntered.resolve();
+      await prewarmPinRelease.promise;
+    }
+  };
+  state.storeReadHook = async proceed => {
+    if (connectStarted && !pausedTargetRead) {
+      pausedTargetRead = true;
+      targetReadEntered.resolve();
+      await targetReadRelease.promise;
+    }
+    return proceed();
+  };
+
+  await import(mainUrl);
+  const initialView = await waitFor(() => liveViews().find(v => v.webContents.getURL() === HUB_A), "initial hub A load");
+  await prewarmPinEntered.promise;
+
+  // Open settings while background provisional prewarm is paused right before URL consumption.
+  openSettingsFromHub(initialView);
+  const setup = await waitFor(() => liveSetups()[0], "settings open during in-flight prewarm");
+  connectStarted = true;
+  const connectPromise = invokeHubSet(setup, tokenURL);
+  await targetReadEntered.promise;
+
+  // Let the provisional prewarm view finish before the foreground target view consumes pendingInitialURL.
+  prewarmPinRelease.resolve();
+  await waitFor(
+    () => state.loadedURLs.some(entry => entry.partition === prewarmPartition),
+    "provisional prewarm view loadURL invoked",
+  );
+  await flushTurn();
+
+  targetReadRelease.resolve();
+  connectResult = await connectPromise;
+  await waitFor(() => liveViews().some(v => v.getVisible()) && liveSetups().length === 0, "foreground target loaded");
+  await waitForQuiescence(scenario);
+  void connectTarget;
+} else if (
+  scenario === "stale-restore-view-preserves-target-pending-initial-url" ||
+  scenario === "same-origin-root-does-not-steal-subpath-pending-initial-url" ||
+  scenario === "stale-same-hub-restore-does-not-steal-newer-token"
+) {
+  const { hubPartition } = await import(new URL("./sessions.js", mainUrl).href);
+  const { parseHubAddress } = await import(new URL("./urls.js", mainUrl).href);
+  const SHARED_ROOT = "https://shared.example.test/";
+  const SHARED_TEAM_B = "https://shared.example.test/team-b/";
+  const initialHub = scenario === "same-origin-root-does-not-steal-subpath-pending-initial-url" ? SHARED_ROOT : HUB_A;
+  const followUpTokenURL = scenario === "same-origin-root-does-not-steal-subpath-pending-initial-url"
+    ? SHARED_TEAM_B + "#token=subpath-signin"
+    : scenario === "stale-same-hub-restore-does-not-steal-newer-token"
+      ? HUB_A + "#token=newer-gen-signin"
+      : HUB_C + "#token=follow-up-signin";
+  const initialPartition = hubPartition(parseHubAddress(initialHub));
+  const restorePinEntered = deferred();
+  const restorePinRelease = deferred();
+  const followUpReadEntered = deferred();
+  const followUpReadRelease = deferred();
+  let initialPinCount = 0;
+  let followUpStarted = false;
+  let pausedFollowUpRead = false;
+
+  state.loadBehavior.set(HUB_B, async () => { throw new Error("ERR_CONNECTION_REFUSED"); });
+  state.sessionCloseHook = async partition => {
+    if (partition === initialPartition) {
+      initialPinCount++;
+      if (initialPinCount === 2) {
+        restorePinEntered.resolve();
+        await restorePinRelease.promise;
+      }
+    }
+  };
+  state.storeReadHook = async proceed => {
+    if (followUpStarted && !pausedFollowUpRead) {
+      pausedFollowUpRead = true;
+      followUpReadEntered.resolve();
+      await followUpReadRelease.promise;
+    }
+    return proceed();
+  };
+
+  await import(mainUrl);
+  const initialView = await waitFor(() => liveViews().find(v => v.webContents.getURL() === initialHub), "initial hub load");
+  await waitForQuiescence("initial hub startup");
+  openSettingsFromHub(initialView);
+  const setup = await waitFor(() => liveSetups()[0], "settings open");
+  connectResult = await invokeHubSet(setup, HUB_B);
+  await restorePinEntered.promise;
+
+  // Submit a superseding #token= connection while the older non-provisional restore view is paused inside applySessionPin.
+  followUpStarted = true;
+  const followUpPromise = invokeHubSet(setup, followUpTokenURL);
+  await followUpReadEntered.promise;
+
+  // Resume the stale non-provisional view first; it must neither steal nor clear pendingInitialURL.
+  restorePinRelease.resolve();
+  await flushTurn();
+
+  followUpReadRelease.resolve();
+  secondConnectResult = await followUpPromise;
+  await waitFor(() => liveViews().some(v => v.getVisible()) && liveSetups().length === 0, "follow-up target loaded");
+  await waitForQuiescence(scenario);
+} else if (
+  scenario === "consumed-token-not-replayed-on-fresh-view-reopen" ||
+  scenario === "consumed-token-not-replayed-on-reused-showmain-reopen"
+) {
+  const targetBase = scenario === "consumed-token-not-replayed-on-fresh-view-reopen" ? HUB_B : HUB_A;
+  const tokenURL = scenario === "consumed-token-not-replayed-on-fresh-view-reopen"
+    ? HUB_B + "#token=once-fresh-signin"
+    : HUB_A + "#token=once-reused-signin";
+  await import(mainUrl);
+  const initialView = await waitFor(() => liveViews().find(v => v.webContents.getURL() === HUB_A), "initial hub A load");
+  await waitForQuiescence("initial hub A startup");
+  openSettingsFromHub(initialView);
+  const setup = await waitFor(() => liveSetups()[0], "settings open");
+  connectResult = await invokeHubSet(setup, tokenURL);
+  await waitFor(() => hasVisibleHub(tokenURL) && liveSetups().length === 0, "token URL loaded once");
+  await waitForQuiescence("after initial token connect");
+
+  // Reopen the hub through the tray action after closing the current view; the consumed token must never replay.
+  const activeView = liveViews().find(v => v.getVisible());
+  activeView.webContents.close();
+  await waitFor(() => liveViews().length === 0, "active view closed before reopen");
+  const openMenuItem = state.tray?._menu?.[0];
+  if (!openMenuItem || typeof openMenuItem.click !== "function") throw new Error("tray open handler missing");
+  openMenuItem.click();
+  await waitFor(() => liveViews().some(v => v.getVisible()), "reopened view loaded");
+  await waitForQuiescence(scenario);
+} else if (scenario === "skip-prewarm-while-settings-open") {
+  await import(mainUrl);
+  const initialView = await waitFor(() => liveViews().find(v => v.webContents.getURL() === HUB_A), "initial hub A load");
+  await waitForQuiescence("initial hub A startup");
+  openSettingsFromHub(initialView);
+  await waitFor(() => liveSetups().length === 1, "settings open");
+  emitKnownHubs(initialView, [
+    { url: HUB_A, label: "Hub Alpha" },
+    { url: HUB_B, label: "Hub Beta" },
+    { url: HUB_C, label: "Hub Gamma" },
+  ]);
+  await waitForQuiescence(scenario);
+} else if (scenario === "skip-prewarm-stops-during-route-probe-when-settings-opens") {
+  const probeEntered = deferred();
+  const probeRelease = deferred();
+  let pausedProbe = false;
+  state.healthRequestHook = async href => {
+    if (!pausedProbe && href.includes("hub-b")) {
+      pausedProbe = true;
+      probeEntered.resolve();
+      await probeRelease.promise;
+    }
+  };
+  await import(mainUrl);
+  const initialView = await waitFor(() => liveViews().find(v => v.webContents.getURL() === HUB_A), "initial hub A load");
+  await probeEntered.promise;
+  openSettingsFromHub(initialView);
+  await waitFor(() => liveSetups().length === 1, "settings open during prewarm probe");
+  probeRelease.resolve();
+  await waitForQuiescence(scenario);
 }
 
 let savedHub;
@@ -1476,6 +1680,7 @@ parentPort.postMessage({
   quitCalls: state.quitCalls,
   quitDuringSwitch: state.quitDuringSwitch,
   maxLiveViews: state.maxLiveViews,
+  totalCreatedViews: state.views.length,
   storeUpdateRejections: state.storeUpdateRejections,
   setupOpens: state.setupOpens,
   liveSetupCount: liveSetups().length,
@@ -1485,6 +1690,8 @@ parentPort.postMessage({
   themeListeners: nativeTheme.listenerCount("updated"),
   hubALoadCount: state.loadCounts.get(HUB_A) ?? 0,
   hubBLoadCount: state.loadCounts.get(HUB_B) ?? 0,
+  loadCounts: Object.fromEntries(state.loadCounts),
+  loadedURLs: state.loadedURLs,
   savedHub,
   savedHubRoute,
   connectHealthRequests,
@@ -2763,4 +2970,155 @@ test("auto-sign-in with conflicting hubId, unpinned saved route plus explicit hu
   assert.equal(differentPrimarySameHubId.connectResult?.ok, true);
   assert.equal(differentPrimarySameHubId.savedHub, hubB);
   assert.equal(differentPrimarySameHubId.savedHubRoute, undefined, "different primary must never reuse the old hubRoute even when hubId matches");
+});
+
+test("background provisional prewarm never steals or clears pendingInitialURL during concurrent settings auto-sign-in", async () => {
+  const hubA = "https://hub-a.example.test/";
+  const hubB = "https://hub-b.example.test/";
+  const hubC = "https://hub-c.example.test/";
+  const otherToken = `${hubB}#token=alpha-signin`;
+  const sameToken = `${hubB}#token=same-target-signin`;
+
+  // 1. Provisional prewarm for hub C running concurrently with settings auto-sign-in to hub B must not wipe hub B's token.
+  const otherPrewarm = await runMainScenario("prewarm-other-hub-preserves-pending-initial-url", {
+    hub: hubA,
+    recentHubs: [hubA, hubC],
+  });
+  assert.equal(otherPrewarm.connectResult?.ok, true, "settings auto-sign-in to hub B must succeed");
+  assert.equal(otherPrewarm.liveSetupCount, 0, "settings must close after auto-sign-in completes");
+  assert.equal(otherPrewarm.liveViews.length, 1, "provisional prewarm view must be disposed while settings is open");
+  assert.equal(otherPrewarm.liveViews[0]?.url, otherToken, "foreground hub B view must receive its #token= initial URL");
+  assert.equal(otherPrewarm.loadCounts[otherToken] ?? 0, 1, "hub B token URL must load once on the target view");
+  assert.equal(otherPrewarm.loadCounts[hubC] ?? 0, 1, "provisional prewarm view must only load its plain hub URL");
+
+  // 2. Provisional prewarm for hub B itself running concurrently with settings auto-sign-in to hub B must not steal the token.
+  const samePrewarm = await runMainScenario("prewarm-same-hub-does-not-steal-pending-initial-url", {
+    hub: hubA,
+    recentHubs: [hubA, hubB],
+  });
+  assert.equal(samePrewarm.connectResult?.ok, true, "settings auto-sign-in to hub B must succeed");
+  assert.equal(samePrewarm.liveSetupCount, 0);
+  assert.equal(samePrewarm.liveViews.length, 1, "provisional prewarm view must not remain retained over the foreground target");
+  assert.equal(samePrewarm.liveViews[0]?.url, sameToken, "foreground non-provisional hub B view must receive the #token= URL");
+  assert.equal(samePrewarm.loadCounts[sameToken] ?? 0, 1, "token URL must only be loaded by the foreground target view");
+  assert.equal(samePrewarm.loadCounts[hubB] ?? 0, 1, "provisional background view for hub B must load plain hub B without consuming the token");
+});
+
+test("non-target, same-origin root, and stale-generation views never steal or clear pendingInitialURL reserved for the target hub", async () => {
+  const hubA = "https://hub-a.example.test/";
+  const hubC = "https://hub-c.example.test/";
+  const sharedRoot = "https://shared.example.test/";
+  const sharedTeamB = "https://shared.example.test/team-b/";
+  const followUpToken = `${hubC}#token=follow-up-signin`;
+  const subpathToken = `${sharedTeamB}#token=subpath-signin`;
+  const newerGenToken = `${hubA}#token=newer-gen-signin`;
+
+  // 1. Stale non-provisional hub A restore finishing applySessionPin must not clear hub C's pendingInitialURL.
+  const differentTarget = await runMainScenario("stale-restore-view-preserves-target-pending-initial-url", { hub: hubA });
+  assert.equal(differentTarget.connectResult?.ok, false);
+  assert.equal(differentTarget.secondConnectResult?.ok, true);
+  assert.equal(differentTarget.liveViews.length, 1);
+  assert.equal(differentTarget.liveViews[0]?.url, followUpToken, "target hub C must still receive its #token= initial URL");
+  assert.equal(differentTarget.loadCounts[followUpToken] ?? 0, 1);
+
+  // 2. Same-origin root hub (/) must not match, steal, or clear a subpath hub (/team-b/) pendingInitialURL.
+  const sameOriginSubpath = await runMainScenario("same-origin-root-does-not-steal-subpath-pending-initial-url", { hub: sharedRoot });
+  assert.equal(sameOriginSubpath.connectResult?.ok, false);
+  assert.equal(sameOriginSubpath.secondConnectResult?.ok, true);
+  assert.equal(sameOriginSubpath.liveViews.length, 1);
+  assert.equal(sameOriginSubpath.liveViews[0]?.url, subpathToken, "subpath target hub must receive its #token= initial URL");
+  assert.equal(sameOriginSubpath.liveViews[0]?.partition, hubPartition(parseHubAddress(sharedTeamB)));
+  assert.equal(sameOriginSubpath.loadCounts[subpathToken] ?? 0, 1);
+
+  // 3. Stale-generation restore for the same hub A must not steal a newer generation's #token= auto-sign-in.
+  const staleSameHub = await runMainScenario("stale-same-hub-restore-does-not-steal-newer-token", { hub: hubA });
+  assert.equal(staleSameHub.connectResult?.ok, false);
+  assert.equal(staleSameHub.secondConnectResult?.ok, true);
+  assert.equal(staleSameHub.liveViews.length, 1);
+  assert.equal(staleSameHub.liveViews[0]?.url, newerGenToken, "newer generation hub A view must receive its #token= initial URL");
+  assert.equal(staleSameHub.loadCounts[newerGenToken] ?? 0, 1);
+});
+
+test("target non-provisional view consumes and clears pendingInitialURL once so subsequent reloads never replay the token", async () => {
+  const hubA = "https://hub-a.example.test/";
+  const hubB = "https://hub-b.example.test/";
+  const freshToken = `${hubB}#token=once-fresh-signin`;
+  const reusedToken = `${hubA}#token=once-reused-signin`;
+
+  // 1. Fresh createHubView path: token loads once, then reopening via tray loads plain hub B without the token.
+  const fresh = await runMainScenario("consumed-token-not-replayed-on-fresh-view-reopen", { hub: hubA });
+  assert.equal(fresh.connectResult?.ok, true);
+  assert.equal(fresh.loadCounts[freshToken] ?? 0, 1, "fresh view must consume and load the token exactly once");
+  assert.equal(fresh.loadCounts[hubB] ?? 0, 1, "reopened view must load plain hub B without replaying the consumed token");
+  assert.equal(fresh.liveViews.length, 1);
+  assert.equal(fresh.liveViews[0]?.url, hubB);
+
+  // 2. Reused showMain path: token loads once on the live hub A window, then reopening via tray loads plain hub A.
+  const reused = await runMainScenario("consumed-token-not-replayed-on-reused-showmain-reopen", { hub: hubA });
+  assert.equal(reused.connectResult?.ok, true);
+  assert.equal(reused.loadCounts[reusedToken] ?? 0, 1, "reused showMain window must consume and load the token exactly once");
+  assert.equal(reused.loadCounts[hubA] ?? 0, 2, "startup load plus reopened plain load must equal two without replaying the token");
+  assert.equal(reused.liveViews.length, 1);
+  assert.equal(reused.liveViews[0]?.url, hubA);
+});
+
+test("background prewarm is skipped while the settings window is open", async () => {
+  const hubA = "https://hub-a.example.test/";
+  const hubB = "https://hub-b.example.test/";
+  const hubBAlt = "https://hub-b-alt.example.test/";
+  const hubC = "https://hub-c.example.test/";
+
+  // 1. Known-hub updates arriving while Settings is open must not start background prewarm views.
+  const whileOpen = await runMainScenario("skip-prewarm-while-settings-open", { hub: hubA });
+  assert.equal(whileOpen.liveSetupCount, 1, "settings window remains open");
+  assert.equal(whileOpen.totalCreatedViews, 1, "no background prewarm view may be created while settings is open");
+  assert.equal(whileOpen.liveViews.length, 1);
+  assert.equal(whileOpen.liveViews[0]?.url, hubA);
+  assert.equal(whileOpen.loadCounts[hubB] ?? 0, 0);
+  assert.equal(whileOpen.loadCounts[hubC] ?? 0, 0);
+
+  // 2. Opening Settings while prewarmRecentHubs is mid-probe must stop before creating a background view.
+  const midProbe = await runMainScenario(
+    "skip-prewarm-stops-during-route-probe-when-settings-opens",
+    {
+      hub: hubA,
+      recentHubs: [hubA, hubB],
+      hubRoutes: {
+        [hubB]: { primary: hubB, hubId: "hub-beta-id", alt: [hubBAlt] },
+      },
+    },
+    undefined,
+    {
+      healthMap: {
+        [`${hubB}api/v1/health`]: { body: { ok: true, hub_id: "hub-beta-id" } },
+        [`${hubBAlt}api/v1/health`]: { body: { ok: true, hub_id: "hub-beta-id" } },
+      },
+    },
+  );
+  assert.equal(midProbe.liveSetupCount, 1, "settings window remains open");
+  assert.equal(midProbe.totalCreatedViews, 1, "opening settings during prewarm route probing must skip background view creation");
+  assert.equal(midProbe.liveViews.length, 1);
+  assert.equal(midProbe.liveViews[0]?.url, hubA);
+  assert.equal(midProbe.loadCounts[hubB] ?? 0, 0);
+  assert.equal(midProbe.loadCounts[hubBAlt] ?? 0, 0);
+});
+
+test("showMain and createHubView consume pendingInitialURL only via owner-matched non-provisional helper without unconditional clearing", async () => {
+  const main = await source("main.ts");
+  const consumerSection = section(main, "function matchesPendingInitialURL", "function normalizeHubKey");
+  assert.match(consumerSection, /pending\.ownerHref === owner\.url\.href/, "pendingInitialURL matching must require exact normalized owner href");
+  assert.match(consumerSection, /pending\.origin === owner\.url\.origin/, "pendingInitialURL matching must require exact origin");
+  assert.match(consumerSection, /inHub\(owner,\s*pending\.href\)/, "pendingInitialURL matching must verify hub path containment");
+  assert.match(consumerSection, /if \(provisional \|\| !matchesPendingInitialURL\(pendingInitialURL,\s*owner\)\) return undefined;/, "provisional or mismatched views must return without clearing pendingInitialURL");
+
+  const showMainSection = section(main, "async function showMain", "interface SetupRollbackTarget");
+  assert.match(showMainSection, /consumePendingInitialURL\(owner\)/, "showMain must consume pendingInitialURL via owner-matched helper");
+  assert.doesNotMatch(showMainSection, /\bpendingInitialURL\s*=\s*undefined\b/, "showMain must never unconditionally clear pendingInitialURL");
+
+  const createViewSection = section(main, "async function createHubView", "async function showSetup");
+  assert.match(createViewSection, /consumePendingInitialURL\(owner,\s*provisional\)/, "createHubView must pass provisional flag to pendingInitialURL consumer");
+  assert.doesNotMatch(createViewSection, /\bpendingInitialURL\s*=\s*undefined\b/, "createHubView must never unconditionally clear pendingInitialURL");
+
+  const prewarmSection = section(main, "async function prewarmRecentHubs", "const keptWindows");
+  assert.match(prewarmSection, /isSetupWindowOpen\(\)/, "prewarmRecentHubs must skip background prewarm while settings window is open");
 });
