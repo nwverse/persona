@@ -1186,7 +1186,7 @@ function Shell({ onSignIn }: { onSignIn: () => void }) {
             <ConnectionPill />
           </div>
         </Collapse>
-        <div className="relative min-h-0 flex-1" data-fs-route={pageHref} data-fs-ready={loaded}>
+        <div className="relative min-h-0 flex-1">
           <PageBoundary page={pageHref}><Suspense fallback={<PageLoading />}><div key={pageHref} data-fs-content="" className="h-full"><PerAssistant route={route}>{main}</PerAssistant></div></Suspense></PageBoundary>
           {!narrow && route.name === "session" && <SingleChatSplitDropDock mid={route.mid} sid={route.sid} />}
         </div>

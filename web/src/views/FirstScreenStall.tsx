@@ -1,4 +1,4 @@
-import { appSocketReady, isOpen } from "../lib/store";
+import { appSocketReady, getState, isOpen } from "../lib/store";
 import { setFirstScreenStall } from "../lib/first-screen-watchdog";
 import { FirstScreenWatchdog, firstScreenPhase, newAnonymousNavigationID } from "../lib/first-screen-watchdog-engine";
 
@@ -8,8 +8,7 @@ let watchdog: FirstScreenWatchdog | null = null;
 let navigationKey = "";
 
 function sync(): void {
-  const host = document.querySelector<HTMLElement>("[data-fs-route]");
-  const routeKey = host?.dataset.firstScreenRoute ?? "";
+  const routeKey = `${location.pathname}${location.search}`;
   if (navigationKey !== routeKey) {
     watchdog?.dispose();
     setFirstScreenStall(null);
@@ -30,10 +29,10 @@ function sync(): void {
   }
   watchdog?.setVisible(document.visibilityState === "visible");
   const readiness = {
-    routeReady: Boolean(host?.querySelector("[data-fs-content]")),
+    routeReady: Boolean(document.querySelector("[data-fs-content]")),
     socketOpen: isOpen(),
     helloReceived: appSocketReady(),
-    criticalDataReady: host?.dataset.fsReady === "true",
+    criticalDataReady: getState().loaded,
   };
   watchdog?.update(readiness);
   if (firstScreenPhase(readiness) === null) setFirstScreenStall(null);
