@@ -40,6 +40,7 @@ import { EntryPreferences, type SavedEntries } from "./entry-preferences.js";
 import { JSONStore } from "./store.js";
 import { restoreWindow, DEFAULT_WINDOW } from "./window-state.js";
 import { WindowZoom } from "./window-zoom.js";
+import { MacCloseShortcut } from "./close-shortcut.js";
 import { closeToTray, installTray } from "./tray.js";
 import { openDesktop, trayLabels } from "./tray-menu.js";
 import type { DesktopTray } from "./tray.js";
@@ -451,6 +452,7 @@ let presenceTimer: ReturnType<typeof setInterval> | undefined;
 const hubWindow = new HubWindowLifecycle<BrowserWindow | undefined>();
 const store = () => JSONStore.inUserData(app.getPath("userData"));
 const windowZoom = new WindowZoom(process.platform, zoomFactor => store().update({ zoomFactor }));
+const closeShortcut = new MacCloseShortcut(process.platform);
 
 function normalizeHubKey(raw: unknown): string | undefined {
   if (typeof raw !== "string" || !raw.trim()) return undefined;
@@ -1505,6 +1507,31 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
   }
   if (!provisional) mainWindow = current;
   windowZoom.attach(current.webContents);
+  const closeRequest = closeShortcut.attach({
+    webContents: current.webContents,
+    canAskRenderer: () => {
+      if (
+        quitting ||
+        switchingHub ||
+        mainWindowRecovery.isFallbackActive ||
+        current !== mainWindow ||
+        !hostWindow ||
+        hostWindow.isDestroyed() ||
+        !hostWindow.isVisible() ||
+        current.isDestroyed() ||
+        current.webContents.isDestroyed()
+      ) return false;
+      try {
+        const frame = current.webContents.mainFrame;
+        return Boolean(frame && !frame.detached && inHub(owner, frame.url));
+      } catch {
+        return false;
+      }
+    },
+    closeWindow: () => {
+      if (hostWindow && !hostWindow.isDestroyed()) hostWindow.close();
+    },
+  });
   let surfaceStyle: DesktopSurfaceStyle = initialStyle;
   if (process.platform === "darwin") {
     seedMacSurfaceState(current, {
@@ -1756,6 +1783,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
       void store().update({ themeSource: theme });
     },
     htmlSandbox,
+    closeRequest,
   });
   const save = () => {
     if (current.isDestroyed() || current.isMinimized()) return;
@@ -1801,6 +1829,7 @@ async function createHubView(owner: HubAddress, route: SavedHubRoute | undefined
     nativeTheme.removeListener("updated", onThemeUpdated);
     removeIPC();
     removeTerminalIPC();
+    closeRequest.dispose();
     activeRouteController.windowClosed(current);
     hubViews.forget(kept);
     sessionOwners.release(hubSession, sessionOwner);
