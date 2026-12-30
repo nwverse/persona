@@ -1900,6 +1900,8 @@ in the `memory.entries.contract` initialization capability. Go providers using
 task-scoped request directly. Only an explicit `unsupported` RPC error on the first page permits a
 single task-scoped retry within the same deadline. An absent acknowledgement on an advertised read,
 a service error or a timeout fails the lookup. Ordinary reads ignore the new response field.
+The host allows this read 3 seconds, even when the binding's `timeout_ms` is shorter.
+Serve every page of one read from a single recall.
 
 The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
 `assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current

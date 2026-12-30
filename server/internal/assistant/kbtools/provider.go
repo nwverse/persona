@@ -203,7 +203,7 @@ func primaryFactReads(ctx context.Context, reader memorySearchReader, p wire.Mem
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
 	bounds.TimeoutScope = timeoutScope
 	if p.AllSharedProjects {
-		bounds.WorkerFallbackProject = fallback
+		bounds.WorkerFallbackProject, bounds.EngineTimeout = fallback, memoryapp.SharedSearchTimeout
 	}
 	reads := reader.PrimaryMemorySceneReads(ctx, bounds, p, includeAssistantOnly)
 	classifyPrimaryReads(ctx, reads)

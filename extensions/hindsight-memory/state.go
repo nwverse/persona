@@ -232,6 +232,7 @@ type engine struct {
 	client  *hindsightClient
 	dir     string
 	changed func(string)
+	recalls *heldRecalls
 }
 
 func (e *engine) snapshot() (config, *hindsightClient, string, func(string)) {

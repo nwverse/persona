@@ -47,7 +47,12 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "", false
 		}
 		start := time.Now()
-		ctx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
+		crossProject := c.crossProjectSearch(ctx)
+		timeout := semanticSearchTimeout
+		if crossProject {
+			timeout = memoryapp.SharedSearchTimeout
+		}
+		ctx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		task, project := authorize(ctx)
 		if task == "" || ctx.Err() != nil {
@@ -69,8 +74,7 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 		if versioned {
 			generation = source.MemorySourcesGeneration()
 		}
-		scope := workerScope{project: project, all: c.crossProjectSearch(ctx)}
-		crossProject := scope.all
+		scope := workerScope{project: project, all: crossProject}
 		entries, ok := scope.read(ctx, c, e, strings.TrimSpace(query), &counts)
 		if !ok {
 			return nil, "unavailable", false
@@ -79,6 +83,9 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			return nil, "unavailable", false
 		}
 		if id, p := authorize(ctx); id != task || p != project || p != "" && !workerProject(e, p) || ctx.Err() != nil {
+			if crossProject && ctx.Err() != nil {
+				return nil, "unavailable", false
+			}
 			return nil, "", false
 		}
 		if c.host.OutwardReader(ctx) || versioned && source.MemorySourcesGeneration() != generation {
@@ -96,7 +103,10 @@ func (c *Component) WorkerSearch(store any, authorize func(context.Context) (str
 			}
 			rows, status, limited := scope.deliver(ctx, c, e, entries)
 			if crossProject {
-				if ctx.Err() != nil || c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) ||
+				if ctx.Err() != nil {
+					return nil, "unavailable", false
+				}
+				if c.host.OutwardReader(ctx) || !c.crossProjectSearch(ctx) ||
 					versioned && source.MemorySourcesGeneration() != generation {
 					return nil, "", false
 				}
@@ -276,6 +286,9 @@ func (scope workerScope) deliver(ctx context.Context, c *Component, e *kb.Engine
 		}
 		if len(projects) > 0 {
 			text = "[project:" + strings.Join(projects, ", project:") + "] " + text
+		} else if scope.all {
+			// Say so, or the worker could take a general note for its own project's.
+			text = "[no project] " + text
 		}
 		row := assistantwire.KBAgentMatch{Kind: "memory", ID: proto.AssistantEntryID(entry.ID()), Text: text, Note: note}
 		if slices.Contains(projects, scope.project) {

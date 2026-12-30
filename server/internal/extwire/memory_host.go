@@ -59,6 +59,8 @@ const (
 type MemoryReadBounds struct {
 	// Local fallback for a worker read against a peer without all_shared_projects.
 	WorkerFallbackProject string `json:"-"`
+	// EngineTimeout, when longer, replaces a configured engine's timeout_ms for this read. The caller's deadline still applies.
+	EngineTimeout time.Duration `json:"-"`
 	// PageLimit is the limit each call asks for. MaxPages (when > 0), ReadTimeout and TotalMost bound the complete read, never a prefix.
 	PageLimit   int
 	MaxPages    int
