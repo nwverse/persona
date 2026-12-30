@@ -235,14 +235,14 @@ func TestOverviewRefreshHonorsImmediateMode(t *testing.T) {
 			a.reloadLedgerChanged()
 			a.reloadOverviewChanged()
 			a.reloadPortraitFromDisk(a.stateDir())
-			waitForTestBackground(a)
-			before, _ := servedPublishFloorAndReason(a)
 
 			// This case isolates overview from the portrait half of the same refresh.
-			a.c.St.Dir = ""
-			a.dataDir = ""
-			a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
-			after, reason := servedPublishFloorAndReason(a)
+			before, after, reason := measurePublishRefreshWithRecallBlock(t, a, func() {
+				a.c.St.Dir = ""
+				a.dataDir = ""
+			}, func() {
+				a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+			})
 			if reason != "curate" {
 				t.Fatalf("overview did not produce a real refresh change: reason=%q", reason)
 			}
@@ -262,10 +262,9 @@ func TestPortraitRefreshHonorsImmediateMode(t *testing.T) {
 			a, c, _ := newServedPublishApp(t, 6)
 			readServedPage(t, a, memsrc.Params{})
 			st := deleteServedGardenEntry(t, a, c)
-			before, _ := servedPublishFloorAndReason(a)
-
-			a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
-			after, reason := servedPublishFloorAndReason(a)
+			before, after, reason := measurePublishRefreshWithRecallBlock(t, a, nil, func() {
+				a.runPublishRefreshWithMode(st, false, a.pubCfgGen, immediate)
+			})
 			if reason != "portrait" {
 				t.Fatalf("portrait did not produce a real refresh change: reason=%q", reason)
 			}
