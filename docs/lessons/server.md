@@ -2614,7 +2614,7 @@ and add that directory to image workflow PR paths.
 ## State surviving node connections can't belong to `Node` (2026-11-05, #1830)
 
 - `node.Node` is per connection (new on hub reconnect); `nodeupdate.Manager` is process-wide. Plugin programs on computers must survive hub reconnect (leases),
-  so store them in a process-level table keyed by node directory (`pluginHosts` in `node/plugins.go`), sending events to the newest connection peer.
+  so store them in a process-level table keyed by node directory (`hosts` in `node/localext/program/host.go`), sending events to the newest connection peer.
 - Change event destinations only when a real peer exists: every `plugin.node.*` request accesses the table; peerless calls (tests, local commands) mustn't clear the destination and lose events.
 
 ## "Ready" is not "loaded": the spool replay waited 2 s for a state that takes up to 20 s, or never comes (2026-11-06, #5889)
