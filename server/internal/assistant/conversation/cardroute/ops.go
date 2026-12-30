@@ -87,6 +87,30 @@ func (r *Route) ResetRungClock(now time.Time) {
 // elapsed time (cardpolicy.HoldPause).
 func (r *Route) PauseHold(now time.Time) { r.since = now }
 
+// PauseStandalone restarts a standalone card's hold at now while its reviewer is busy, preserving the hold duration
+// without extending past held+busyMax or expiresAt.
+func (r *Route) PauseStandalone(now time.Time, busyMax time.Duration, expiresAt time.Time) {
+	if r == nil || r.standaloneUntil.IsZero() {
+		return
+	}
+	if !r.since.IsZero() && r.standaloneUntil.After(r.since) {
+		hold := r.standaloneUntil.Sub(r.since)
+		next := now.Add(hold)
+		if busyMax > 0 && !r.held.IsZero() {
+			if cap := r.held.Add(busyMax); next.After(cap) {
+				next = cap
+			}
+		}
+		if !expiresAt.IsZero() && next.After(expiresAt) {
+			next = expiresAt
+		}
+		if next.After(r.standaloneUntil) {
+			r.standaloneUntil = next
+		}
+	}
+	r.since = now
+}
+
 // Advance moves a non-chain route one rung up its ladder, resetting the rung clock and delivery markers. It returns the
 // new rung ("" when the step is past the ladder).
 func (r *Route) Advance(now time.Time) string {
