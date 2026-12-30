@@ -74,10 +74,12 @@ func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
 	if ls == nil || e == nil {
 		return nil
 	}
-	linked := ls.Resolve(e.LedgerRef)
+	if r := ls.Resolve(e.LedgerRef); r != nil && r.Status != ledger.StatusRetired && r.MergedInto == "" {
+		return r
+	}
 	best := ""
 	for _, r := range ls.Rules {
-		matched := r == linked
+		matched := false
 		for _, evidenceID := range r.EvidenceIDs {
 			if evidenceID == e.ID || ledger.BaseEntryID(evidenceID) == e.ID {
 				matched = true
@@ -125,12 +127,30 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 		if d := e.LatestDisposition(); d != nil && (d.Action == "discard" || d.Action == "route") && d.PendingDay < pendingDay {
 			return nil, fmt.Sprintf("last disposition on %s was %s; the correction was mentioned again later, so its old rule is not suggested", d.PendingDay, d.Action)
 		}
-		if r := ruleForCorrection(ls, e); r != nil {
-			if err := dispositionMergeTarget(ls, r.ID); err != nil {
-				return nil, err.Error()
-			}
-			return map[string]any{"action": "merge", "rule_id": r.ID}, ""
+	}
+	var target *ledger.LedgerRule
+	if fresh && sug.Action == "attach" {
+		target = ls.Resolve(sug.RuleID)
+		if target == nil {
+			return nil, "daily mapping referenced a rule that is no longer available"
 		}
+	} else if !fresh || sug.Action == "new" {
+		target = ruleForCorrection(ls, e)
+	}
+	if target != nil {
+		if fresh && sug.Action == "new" && target.Status == ledger.StatusProposed && !target.UserEdited {
+			return map[string]any{"action": "new", "rule_id": target.ID}, ""
+		}
+		if err := dispositionMergeTarget(ls, target.ID); err != nil {
+			return nil, err.Error()
+		}
+		out := map[string]any{"action": "merge", "rule_id": target.ID}
+		if fresh && sug.Action == "attach" {
+			out["day"] = sug.Day
+		}
+		return out, ""
+	}
+	if !fresh {
 		return nil, "daily mapping has not processed this correction occurrence yet"
 	}
 	switch sug.Action {
@@ -138,15 +158,6 @@ func correctionDailySuggestion(e *entry.Entry, ls *ledger.State) (map[string]any
 		// map.md uses skip for one-off shells, env runbooks and non-constraining
 		// observations alike; it is not proof that the line is not a requirement.
 		return nil, "daily mapping skipped this entry; skip is not a judgment that it is not a requirement"
-	case "attach":
-		r := ls.Resolve(sug.RuleID)
-		if r == nil {
-			return nil, "daily mapping referenced a rule that is no longer available"
-		}
-		if err := dispositionMergeTarget(ls, r.ID); err != nil {
-			return nil, err.Error()
-		}
-		return map[string]any{"action": "merge", "rule_id": r.ID, "day": sug.Day}, ""
 	case "new":
 		out := map[string]any{"action": "new", "day": sug.Day}
 		if scope := strings.TrimSpace(sug.Scope); scope != "" && scope != "global" {
@@ -287,9 +298,6 @@ func dispositionRuleWritable(r *ledger.LedgerRule, action string) error {
 }
 
 func dispositionMergeTarget(ls *ledger.State, id string) error {
-	if ls == nil {
-		return errors.New("rule ledger is unavailable")
-	}
 	r, err := dispositionNamedRule(ls, id)
 	if err != nil {
 		return err
@@ -298,11 +306,8 @@ func dispositionMergeTarget(ls *ledger.State, id string) error {
 }
 
 func (a *app) undrainedCorrectionEvent(st *store.State, ids []string) error {
-	if st == nil || len(ids) == 0 {
-		return nil
-	}
 	snap := a.c.St.LiveDelta().Snapshot()
-	if snap == nil {
+	if st == nil || len(ids) == 0 || snap == nil {
 		return nil
 	}
 	for _, ev := range snap.Events {
@@ -362,11 +367,7 @@ func (a *app) validateDispositions(ls *ledger.State, st *store.State, ds []dispo
 			if err != nil {
 				return err
 			}
-			if d.Action == "merge" {
-				if err := dispositionMergeTarget(ls, rid); err != nil {
-					return err
-				}
-			} else if d.Action == "rewrite" || d.Action == "who" {
+			if d.Action == "merge" || d.Action == "rewrite" || d.Action == "who" {
 				if err := dispositionRuleWritable(r, d.Action); err != nil {
 					return err
 				}

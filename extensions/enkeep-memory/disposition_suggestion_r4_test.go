@@ -92,6 +92,9 @@ func TestPriorDiscardOrRouteSuppressesOldRuleUntilFreshMapResult(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				rule := dispRule("rule-"+name, ledger.StatusActive)
+				if fresh {
+					rule.Status = ledger.StatusProposed
+				}
 				e := dispEntry("entry-"+name, "2026-12-29")
 				e.LedgerRef = rule.ID
 				e.Verdicts = []entry.Verdict{{Disposition: &entry.DispositionRecord{
@@ -103,8 +106,8 @@ func TestPriorDiscardOrRouteSuppressesOldRuleUntilFreshMapResult(t *testing.T) {
 				a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, rule)
 				item := r4List(t, a)[e.ID]
 				if fresh {
-					if item.Suggestion == nil || item.Suggestion["action"] != "new" {
-						t.Fatalf("fresh map result must win: %#v (%s)", item.Suggestion, item.SuggestionReason)
+					if item.Suggestion == nil || item.Suggestion["action"] != "new" || item.Suggestion["rule_id"] != rule.ID {
+						t.Fatalf("fresh new candidate suggestion=%#v reason=%q", item.Suggestion, item.SuggestionReason)
 					}
 					return
 				}
@@ -132,24 +135,31 @@ func TestRuleForCorrectionResolvesAliasesAndLowestStableID(t *testing.T) {
 			}
 		}
 	})
-	t.Run("lowest-current-id-wins", func(t *testing.T) {
-		first := dispRule("rule-a-first", ledger.StatusActive)
-		second := dispRule("rule-b-second", ledger.StatusActive)
-		e := dispEntry("entry-lowest", "2026-12-29")
-		e.LedgerRef = second.ID
-		first.EvidenceIDs = []string{e.ID}
-		second.EvidenceIDs = []string{e.ID}
-		a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, second, first)
-		item := r4List(t, a)[e.ID]
-		if item.RuleID != first.ID || item.Suggestion["rule_id"] != first.ID {
-			t.Fatalf("rule=%q suggestion=%#v, want lowest %s", item.RuleID, item.Suggestion, first.ID)
-		}
-	})
+	for _, tc := range []struct {
+		name, linked, want string
+	}{
+		{"explicit-ledger-ref-wins", "rule-b-second", "rule-b-second"},
+		{"lowest-without-ledger-ref", "", "rule-a-first"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := dispRule("rule-a-first", ledger.StatusActive)
+			second := dispRule("rule-b-second", ledger.StatusActive)
+			e := dispEntry("entry-lowest", "2026-12-29")
+			e.LedgerRef = tc.linked
+			first.EvidenceIDs = []string{e.ID}
+			second.EvidenceIDs = []string{e.ID}
+			a, _ := newDispositionApp(t, map[string]*entry.Entry{e.ID: e}, second, first)
+			item := r4List(t, a)[e.ID]
+			if item.RuleID != tc.want || item.Suggestion["rule_id"] != tc.want {
+				t.Fatalf("rule=%q suggestion=%#v, want %s", item.RuleID, item.Suggestion, tc.want)
+			}
+		})
+	}
 }
 
 func newPersistedR4App(t *testing.T, rules ...*ledger.LedgerRule) (*app, *store.Store, *entry.Entry) {
 	t.Helper()
-	day := "2026-12-29"
+	day := "2026-12-28"
 	e := dispEntry("entry-persisted", day)
 	e.Grain = entry.Action
 	e.ID = curate.EntryID(e.Facet, e.Grain, e.Text, e.Person)

@@ -134,8 +134,9 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	}
 	var mapped struct {
 		Items []struct {
-			CorrectionID string         `json:"correction_id"`
-			Suggestion   map[string]any `json:"suggestion"`
+			CorrectionID     string         `json:"correction_id"`
+			Suggestion       map[string]any `json:"suggestion"`
+			SuggestionReason string         `json:"suggestion_reason"`
 		} `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(text), &mapped); err != nil {
@@ -146,6 +147,10 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	}
 	if action, _ := mapped.Items[0].Suggestion["action"].(string); action != "new" && action != "merge" {
 		t.Fatalf("unexpected suggestion action: %s", text)
+	}
+	suggestedRuleID, _ := mapped.Items[0].Suggestion["rule_id"].(string)
+	if suggestedRuleID == "" {
+		t.Fatalf("suggestion has no candidate rule id: %s", text)
 	}
 	beforeSave, _ := json.Marshal(mapped.Items[0].Suggestion)
 	a.c.St.Lock()
@@ -174,14 +179,24 @@ func TestFastRequirementReachesCorrectionListFromRealTool(t *testing.T) {
 	if mappedRuleID == "" {
 		t.Fatal("daily map did not create or attach a ledger rule")
 	}
-	rev := a.ledgerSnapshot().Rules[mappedRuleID].Revision
+	rev := a.ledgerSnapshot().Rules[suggestedRuleID].Revision
 	if _, err := callDecide(a, dispositionDecision{
-		Action: "harden", RuleID: mappedRuleID, CorrectionIDs: []string{correctionID}, ExpectedRevision: &rev,
+		Action: "harden", RuleID: suggestedRuleID, CorrectionIDs: []string{correctionID}, ExpectedRevision: &rev,
 	}); err != nil {
 		t.Fatalf("supervisor harden: %v", err)
 	}
-	r := a.ledgerSnapshot().Rules[mappedRuleID]
+	r := a.ledgerSnapshot().Rules[suggestedRuleID]
 	if r.Status != ledger.StatusHard || r.ConfirmedBy != ledger.ConfirmedBySupervisor {
 		t.Fatalf("supervisor decision did not enter long-term ledger: %+v", r)
+	}
+	rev = a.ledgerSnapshot().Rules[suggestedRuleID].Revision
+	if _, err := callDecide(a, dispositionDecision{
+		Action: "catalog", RuleID: suggestedRuleID, CorrectionIDs: []string{correctionID},
+		Text: "Catalog the confirmed synthetic requirement", ExpectedRevision: &rev,
+	}); err != nil {
+		t.Fatalf("supervisor catalog using the same suggestion rule_id: %v", err)
+	}
+	if r = a.ledgerSnapshot().Rules[suggestedRuleID]; r.Status != ledger.StatusActive || r.ConfirmedBy != ledger.ConfirmedBySupervisor {
+		t.Fatalf("catalog decision did not confirm the candidate: %+v", r)
 	}
 }
