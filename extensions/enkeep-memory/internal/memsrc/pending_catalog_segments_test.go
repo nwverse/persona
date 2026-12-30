@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/entry"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/exitline"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/settle"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/store"
 )
 
@@ -28,14 +30,26 @@ func segmentLedgerRule(id, text string) entry.ResidentLedgerItem {
 	}
 }
 
-func compileSegmentFixture(t *testing.T, st *store.State, extras []Extra, profile string) ([]Entry, []Candidate, []entry.ExitTraceItem) {
+func compileSegmentFixture(t *testing.T, st *store.State, extras []Extra, profile string, wireSources ...*exitline.ClaimsSource) ([]Entry, []Candidate, []entry.ExitTraceItem) {
 	t.Helper()
 	ClearPagePoolCache()
-	opts := CompileOptions{StandingProfile: profile, AsOfDay: segmentAsOf, UnifiedLine: true}
+	var claims *exitline.ClaimsSource
+	if len(wireSources) > 0 {
+		claims = wireSources[0]
+	}
+	var fold *WireFoldOptions
+	if claims != nil {
+		fold = &WireFoldOptions{Now: segmentAsOf, Source: claims}
+	}
+	opts := CompileOptions{
+		StandingProfile: profile, AsOfDay: segmentAsOf, UnifiedLine: true,
+		ClaimsSource: claims, WireApplicabilityActive: claims != nil, WireFoldOptions: fold,
+	}
 	cands, traces := CompileResidentWithOptions(st, extras, Nucleus4KTotalBudgetBytes, opts)
 	res, _, err := HubPageWith(st, nil, extras, Params{
 		Contribution: "memory", Limit: 500, AsOfDay: segmentAsOf,
 		StandingProfile: profile, ResidentBytes: Nucleus4KTotalBudgetBytes, UnifiedLine: true,
+		ClaimsSource: claims, WireApplicability: claims != nil, WireSource: claims,
 	})
 	if err != nil {
 		t.Fatalf("HubPageWith: %v", err)
@@ -97,66 +111,103 @@ func TestRealPath11PendingAnd61CatalogRowsNotLost(t *testing.T) {
 	}
 }
 
-func TestRealPathOldProfilesKeepSevenDayHotSlot(t *testing.T) {
-	e := pendingStoreEntry("i-oldpending", "Synthetic old unresolved correction")
-	st := &store.State{Entries: map[string]*entry.Entry{e.ID: e}}
+func TestRealPathOldProfilesKeepSevenDayAndKindGate(t *testing.T) {
+	old := pendingStoreEntry("i-oldpending", "Synthetic old unresolved correction")
+	recent := pendingStoreEntry("i-recent-understanding", "Synthetic recent non-rule correction")
+	recent.Facet = entry.Judgement
+	recent.Flags = []string{entry.FlagFastHot + "2026-12-26"}
+	st := &store.State{Entries: map[string]*entry.Entry{old.ID: old, recent.ID: recent}}
 	now, _ := time.Parse("2006-01-02", segmentAsOf)
-	if _, ok := HotSlotCandidate(st, e, nil, now); ok {
+	if _, ok := HotSlotCandidate(st, old, nil, now); ok {
 		t.Fatal("hardeval-compatible HotSlotCandidate accepted an expired fast_hot row")
 	}
+	if _, ok := HotSlotCandidate(st, recent, nil, now); ok {
+		t.Fatal("hardeval-compatible HotSlotCandidate accepted a non-rule row")
+	}
 	for _, profile := range []string{StandingProfileLegacy, StandingProfileCore15, StandingProfileApplicability, StandingProfileNucleus4K} {
-		_, cands, _ := compileSegmentFixture(t, st, nil, profile)
-		found := false
-		for _, c := range cands {
-			found = found || c.ID == e.ID && c.Bucket == BucketHot
-		}
-		if profile == StandingProfileNucleus4K && !found {
-			t.Fatalf("%s did not admit old pending correction", profile)
-		}
-		if profile != StandingProfileNucleus4K && found {
-			t.Fatalf("%s admitted expired pending correction into hot layer", profile)
+		entries, cands, _ := compileSegmentFixture(t, st, nil, profile)
+		byID := pageByID(entries)
+		for _, id := range []string{old.ID, recent.ID} {
+			hot := false
+			for _, c := range cands {
+				hot = hot || c.ID == id && c.Bucket == BucketHot
+			}
+			wantStanding := profile == StandingProfileNucleus4K
+			if hot != wantStanding || byID[id].Standing != wantStanding {
+				t.Fatalf("%s %s hot=%v standing=%v, want both %v", profile, id, hot, byID[id].Standing, wantStanding)
+			}
 		}
 	}
 }
 
-func TestRealPathPendingDomainsAndSubjects(t *testing.T) {
+func TestRealPathPendingDomainsSubjectsAndPersonalDetail(t *testing.T) {
 	life := pendingStoreEntry("i-lifedomain", "Synthetic life-domain correction")
 	life.Domain = entry.Life
 	health := pendingStoreEntry("i-healthdomain", "Synthetic health-domain correction")
 	health.Domain = "health"
 	work := pendingStoreEntry("i-workdomain", "Synthetic work-domain correction")
 	work.Domain = entry.Work
-	st := &store.State{Entries: map[string]*entry.Entry{life.ID: life, health.ID: health, work.ID: work}}
+	sensitive := pendingStoreEntry("i-derivedsensitive", "Synthetic correction with a derived sensitive subject")
+	sensitive.Object = "health"
+	mention := pendingStoreEntry("i-mentionslife", "Synthetic interaction correction mentioning life and 生活 only in passing") // i18n-ignore
+	mention.Status = entry.Stable
+	space := pendingStoreEntry("i-lifespace", "Synthetic correction originating in a personal life space")
+	space.OriginSpace = "life"
+	personal := pendingStoreEntry("i-personaldetail", "Synthetic personal detail correction")
+	personal.Facet = entry.Persona
+	personal.Type = "values"
+	personal.Status = entry.Stable
+	personal.Origin = entry.SelfReport
+	st := &store.State{Entries: map[string]*entry.Entry{
+		life.ID: life, health.ID: health, work.ID: work, sensitive.ID: sensitive,
+		mention.ID: mention, space.ID: space, personal.ID: personal,
+	}}
 	entries, _, traces := compileSegmentFixture(t, st, nil, StandingProfileNucleus4K)
 	byID := pageByID(entries)
-	if !byID[work.ID].Standing {
-		t.Fatalf("work-domain correction blocked: %+v", byID[work.ID])
+	for _, id := range []string{work.ID, mention.ID} {
+		if !byID[id].Standing {
+			t.Fatalf("%s was blocked: reason=%q", id, traceReason(traces, id))
+		}
 	}
-	for _, id := range []string{life.ID, health.ID} {
+	for _, id := range []string{life.ID, health.ID, sensitive.ID, space.ID} {
 		if byID[id].Standing {
-			t.Fatalf("%s was sent despite life/health domain", id)
+			t.Fatalf("%s was sent despite life/health subject, domain or space", id)
 		}
 		if reason := traceReason(traces, id); reason != entry.ExitReasonNucleus4KDomainRecallOnly {
 			t.Fatalf("%s reason=%q", id, reason)
 		}
 	}
+	if byID[personal.ID].Standing {
+		t.Fatal("personal-detail correction was sent")
+	}
+	if reason := traceReason(traces, personal.ID); reason != entry.ExitReasonNucleus4KPersonalDetailRecallOnly {
+		t.Fatalf("personal-detail reason=%q", reason)
+	}
 	sum := SummarizePendingCorrections(st, traces)
-	if sum.Total != 3 || sum.Sent != 1 || sum.Blocked != 2 || sum.Reasons[entry.ExitReasonNucleus4KDomainRecallOnly] != 2 {
+	if sum.Total != 7 || sum.Sent != 2 || sum.Blocked != 5 ||
+		sum.Reasons[entry.ExitReasonNucleus4KDomainRecallOnly] != 4 ||
+		sum.Reasons[entry.ExitReasonNucleus4KPersonalDetailRecallOnly] != 1 {
 		t.Fatalf("summary=%+v", sum)
 	}
 }
 
 func TestRealPathCatalogActorLimitBeforeWireGate(t *testing.T) {
+	coord := entry.ClaimCoord{
+		S: entry.SrcAssistant, RK: "chats", Cls: string(entry.SessionCodingAgent), Ro: "user",
+	}
+	backing := synthAppRuleEntry(t, "i-worker-claims", "Synthetic worker-owned backing evidence", "", "", "2026-12-01",
+		entry.ClaimKey{Sc: []entry.ClaimScope{{K: entry.ScopeGlobal}}, Ss: entry.ClaimStated, D: true, To: []string{string(settle.ActorWorker)}}, coord)
 	worker := segmentLedgerRule("lr-workeronly", "Synthetic worker-only catalog rule")
-	worker.Executors = []string{"worker"}
+	worker.CoveredIDs = []string{backing.ID}
 	hard := entry.ResidentLedgerItem{
 		ID: "lr-hard-prefix", Kind: entry.LedgerKindRule, Scope: "global", Status: entry.LedgerStatusHard,
 		Origin: "user_authored", ConfirmedBy: "user", HardReason: "user_confirmed",
 		Text:      "[场合] Synthetic hard rule whose own wording starts with the catalog tag",
 		Executors: []string{"worker"}, EvidenceCount: 1, LastEvidenceAt: "2026-12-01",
 	}
-	st := &store.State{Entries: map[string]*entry.Entry{}}
-	entries, _, traces := compileSegmentFixture(t, st, []Extra{{LedgerItems: []entry.ResidentLedgerItem{worker, hard}}}, StandingProfileNucleus4K)
+	st := &store.State{Entries: map[string]*entry.Entry{backing.ID: backing}}
+	src := synthAppClaimsSource(st, nil, nil, nil)
+	entries, _, traces := compileSegmentFixture(t, st, []Extra{{LedgerItems: []entry.ResidentLedgerItem{worker, hard}}}, StandingProfileNucleus4K, src)
 	byID := pageByID(entries)
 	if byID[worker.ID].Standing {
 		t.Fatal("worker-only catalog row was sent")

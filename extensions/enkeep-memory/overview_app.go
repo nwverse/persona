@@ -1037,7 +1037,7 @@ func (a *app) writeV05OverviewStatus(b *strings.Builder) {
 			room = memsrc.ClampResidentBytes(rb)
 		}
 		st = a.effectiveState(st)
-		cands, traces := a.exitTraces(st)
+		cands, traces := a.exitTracesOnEffective(st)
 		topExcl := memsrc.TopExcludedTraces(traces, 20)
 		if a.standingProfile() == memsrc.StandingProfileNucleus4K {
 			pending := memsrc.SummarizePendingCorrections(st, traces)

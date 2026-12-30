@@ -106,11 +106,14 @@ func TestOverviewPendingSummaryUsesEffectiveLiveDeltaState(t *testing.T) {
 	}
 	var listed struct {
 		Total int `json:"total"`
+		Items []struct {
+			CorrectionID string `json:"correction_id"`
+		} `json:"items"`
 	}
 	if err := json.Unmarshal([]byte(raw), &listed); err != nil {
 		t.Fatal(err)
 	}
-	if listed.Total != 1 {
-		t.Fatalf("list total=%d, effective summary total=1", listed.Total)
+	if listed.Total != 1 || len(listed.Items) != 1 || listed.Items[0].CorrectionID != fresh.ID {
+		t.Fatalf("list total=%d items=%+v, overview must describe only %s", listed.Total, listed.Items, fresh.ID)
 	}
 }

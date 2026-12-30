@@ -63,9 +63,9 @@ func correctionEntryID(id string) string { return stripMemoryIDPrefix(strings.Tr
 
 func (a *app) dispositionSnapshot() *store.State {
 	if snap := a.c.Live.Snapshot(); snap != nil && snap.State != nil {
-		return snap.State
+		return a.effectiveState(snap.State)
 	}
-	return a.c.St.S
+	return a.effectiveState(a.c.St.S)
 }
 
 func ruleForCorrection(ls *ledger.State, e *entry.Entry) *ledger.LedgerRule {
