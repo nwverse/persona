@@ -618,6 +618,13 @@ func TestNucleus4KStandingEntriesPassHubFromWireContract(t *testing.T) {
 	if standingCount != 2 {
 		t.Fatalf("expected the hard rule and confirmed active catalog row in standing, got %d", standingCount)
 	}
+	for _, e := range res.Entries {
+		if e.ID == "lg-contract-1" {
+			if e.Who == nil || e.Who.Mode != settle.WireModeLimited || len(e.Who.Executors) != 2 {
+				t.Fatalf("catalog who = %+v, want limited main/leader", e.Who)
+			}
+		}
+	}
 }
 
 func TestNucleus4KExitTraceMatchesServedStandingSet(t *testing.T) {
