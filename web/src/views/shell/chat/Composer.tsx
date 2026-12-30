@@ -560,6 +560,11 @@ function ComposerBody({
     }
   }, [draftKey, editingPrompt, closeConfirmation, ime.reset]);
 
+  // Re-sync focus ownership when draftKey changes while the same input keeps DOM focus (e.g. carryDraft or in-place switch).
+  useEffect(() => {
+    if (!disabled && focused && document.activeElement === input.current?.element) onFocusChange?.(true);
+  }, [draftKey, disabled, focused, onFocusChange]);
+
   // not on a touch screen alone or in headset spatial mode: there autoFocus ambushes the user with a floating virtual
   // keyboard over the conversation just opened. Nor when the person already went to another field or a dialog by then.
   useEffect(() => {
@@ -1340,7 +1345,7 @@ function ComposerBody({
   };
 
   const submit = async (value = doc, now = false) => {
-    if (dictating || submittingPreFlight.current) return;
+    if (disabled || dictating || submittingPreFlight.current) return;
     if (!canWriteDraft() || ime.tracker.current.active) return;
     const liveDraft = value === doc;
     const text = editorText(value);
@@ -2086,7 +2091,7 @@ function ComposerBody({
                 {!toolbar.some((e) => e.id === "core/composer.open-attachments") && plusButton}
                 {inComposerLeft.map(({ id }) => slotNode(id))}
                 {/* not overflow-hidden: the chips' tap areas reach past this row (touch-hit); the footer truncates its own text */}
-                <div className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", footer ? "px-1" : "-mx-[calc(var(--tool-gap)/2)]")}>{footer}</div>
+                <div title={typeof footer === "string" ? footer : undefined} className={cx("min-w-0 flex-1 text-[11.5px] whitespace-nowrap text-ink-3", footer ? "truncate px-1" : "-mx-[calc(var(--tool-gap)/2)]")}>{footer}</div>
                 {inComposerRight.map(({ id }) => slotNode(id))}
                 {!toolbar.some((e) => e.id === "module/voice/dictation") && (dictating || overflowDictating) && makeDictationNode(overflowDictating)}
                 {bottomActionEl && actionNode && bottomBar.some((e) => e.id === COMPOSER_VOICE_CALL) ? createPortal(actionNode, bottomActionEl) : null}
