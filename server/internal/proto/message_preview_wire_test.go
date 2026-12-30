@@ -110,19 +110,28 @@ func TestEnforceMessagePreviewReviewFloor(t *testing.T) {
 	outward := func(p *ApprovalMessagePreview, editable string) Interaction {
 		return Interaction{Kind: IxPermission, OutwardWrite: true, MessagePreview: p, EditableText: editable}
 	}
+	command := func(p *ApprovalMessagePreview, editable string) Interaction {
+		ix := outward(p, editable)
+		ix.GatedCommand = &GatedCommandSummary{}
+		return ix
+	}
 	for name, tc := range map[string]struct {
 		ix   Interaction
 		want bool
 	}{
-		"absent preview":               {outward(nil, ""), true},
-		"empty body":                   {outward(&ApprovalMessagePreview{Body: "  "}, ""), true},
-		"truncated preview":            {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, ""), true},
-		"full preview":                 {outward(&ApprovalMessagePreview{Body: "hi"}, ""), false},
-		"absent preview with edit":     {outward(nil, "draft"), false},
-		"truncated with edit":          {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, "draft"), false},
-		"non outward card":             {Interaction{Kind: IxPermission, MessagePreview: nil}, false},
-		"outward channel without flag": {Interaction{Kind: IxPermission, ToolName: "message_send"}, true},
-		"larkx channel without flag":   {Interaction{Kind: IxPermission, ToolName: "larkx_send"}, true},
+		"absent preview":                    {outward(nil, ""), true},
+		"empty body":                        {outward(&ApprovalMessagePreview{Body: "  "}, ""), true},
+		"truncated preview":                 {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, ""), true},
+		"full preview":                      {outward(&ApprovalMessagePreview{Body: "hi"}, ""), false},
+		"absent preview with edit":          {outward(nil, "draft"), false},
+		"blank body with edit":              {outward(&ApprovalMessagePreview{Body: "  "}, "draft"), false},
+		"command missing preview with edit": {command(nil, "draft"), true},
+		"command blank body with edit":      {command(&ApprovalMessagePreview{Body: "  "}, "draft"), true},
+		"command complete body":             {command(&ApprovalMessagePreview{Body: "hi"}, "draft"), false},
+		"truncated with edit":               {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, "draft"), true},
+		"non outward card":                  {Interaction{Kind: IxPermission, MessagePreview: nil}, false},
+		"outward channel without flag":      {Interaction{Kind: IxPermission, ToolName: "message_send"}, true},
+		"larkx channel without flag":        {Interaction{Kind: IxPermission, ToolName: "larkx_send"}, true},
 		"truncated channel without flag": {Interaction{Kind: IxPermission, ToolName: "larkx_send",
 			MessagePreview: &ApprovalMessagePreview{Channel: "larkx_send", Body: "hi", Truncated: true}}, true},
 		"full channel without flag": {Interaction{Kind: IxPermission, ToolName: "message_send",
@@ -130,6 +139,7 @@ func TestEnforceMessagePreviewReviewFloor(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ix := tc.ix
+			ix.EnforceMessagePreviewReviewFloor()
 			ix.EnforceMessagePreviewReviewFloor()
 			if ix.RequiresReview != tc.want {
 				t.Fatalf("RequiresReview = %v, want %v", ix.RequiresReview, tc.want)
@@ -154,6 +164,9 @@ func TestAutonomousAllowedBlocksEveryoneMentionAndUnusablePreview(t *testing.T) 
 		"unicode_ellipsis": {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: full("larkx_send", "hello", "Alice\u2026")},
 		"ascii_ellipsis":   {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: full("larkx_send", "hello", "Alice...")},
 		"body_tag":         {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: full("larkx_send", `<at user_id="all">Everyone</at>`)},
+		"body_plain_all":   {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: full("larkx_send", "Heads up @all please check")},
+		"body_plain_cjk":   {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: full("larkx_send", "@所有人 请确认一下")},
+		"edit_plain_cjk":   {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), EditableText: "通知 @所有人 明天发布", MessagePreview: full("larkx_send", "send update")},
 		"truncated":        {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: &ApprovalMessagePreview{Channel: "larkx_send", Body: "hello", Truncated: true}},
 		"missing_preview":  {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute)},
 		"blank_body":       {Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute), MessagePreview: &ApprovalMessagePreview{Channel: "larkx_send", Body: "  "}},
@@ -169,7 +182,7 @@ func TestAutonomousAllowedBlocksEveryoneMentionAndUnusablePreview(t *testing.T) 
 		})
 	}
 	clean := Interaction{Kind: IxPermission, ToolName: "larkx_send", OutwardWrite: true, ExpiresAt: now.Add(time.Minute),
-		MessagePreview: full("larkx_send", "hello", "Alice")}
+		MessagePreview: full("larkx_send", "hello ops@all.example.com and @allan", "Alice")}
 	if !AutonomousApprovalEligible(clean) || !AutonomousAllowed(clean, res, now) {
 		t.Fatal("clean full preview with no everyone mention should remain autonomously eligible")
 	}

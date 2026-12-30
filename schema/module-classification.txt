@@ -628,6 +628,7 @@ go server/internal/assistant/task/background/backgroundtest core
 go server/internal/assistant/task/background/internal/door core
 go server/internal/assistant/task/briefs core
 go server/internal/assistant/task/briefs/briefstest core
+go server/internal/assistant/task/decisionbridge core
 go server/internal/assistant/task/events core
 go server/internal/assistant/task/events/eventsadapt core
 go server/internal/assistant/task/gates core
@@ -651,6 +652,7 @@ go server/internal/assistant/task/rounds core
 go server/internal/assistant/task/rounds/integration core
 # The Task Kernel HTTP catalog includes reads and commands on the shared ledger.
 go server/internal/assistant/task/routes core
+go server/internal/assistant/task/sourcereport core
 go server/internal/assistant/task/stages core
 go server/internal/assistant/task/supervision core
 go server/internal/assistant/task/supervisionpolicy core
@@ -658,6 +660,8 @@ go server/internal/assistant/task/taskapp core
 go server/internal/assistant/task/taskapp/integration core
 go server/internal/assistant/task/taskapp/roundbind core
 go server/internal/assistant/task/taskfiles core
+go server/internal/assistant/task/tokens core
+go server/internal/assistant/task/wakemarks core
 go server/internal/assistant/task/workspace core
 go server/internal/assistant/task/workspace/boardtest core
 go server/internal/assistant/threadguard core
@@ -794,6 +798,7 @@ go server/internal/db/dbtest core
 go server/internal/db/lockhealth core
 go server/internal/db/settingmap core
 go server/internal/db/todohistory core
+go server/internal/db/workspace core
 go server/internal/deeplink core
 go server/internal/depguard core
 go server/internal/devicecontrol core
@@ -850,10 +855,12 @@ go server/internal/extmgr/nodecallback core
 go server/internal/extmgr/outboundhooks core
 go server/internal/extmgr/owneraction core
 go server/internal/extmgr/procdrain core
+go server/internal/extmgr/programerr core
 go server/internal/extmgr/settingspatch core
 go server/internal/extmgr/sourcesubs core
 go server/internal/extmgr/storage core
 go server/internal/extmgr/twinmigrate core
+go server/internal/extmgr/workspacetarget core
 go server/internal/extmgr/xcall core
 go server/internal/extsignal core
 go server/internal/extwire core
@@ -943,6 +950,7 @@ go server/internal/kb/kblexicon core
 go server/internal/kb/kbrel core
 go server/internal/kbcli core
 go server/internal/kbwire core
+go server/internal/keyqueue core
 go server/internal/knowledgeuihost core
 go server/internal/knowledgeuihost/historyadapt knowledge-history
 go server/internal/larkcommentwire core
@@ -1152,7 +1160,6 @@ go server/internal/node/turnresume core
 go server/internal/node/usagezst core
 go server/internal/node/usagezst/zsttest core
 go server/internal/node/workspace core
-go server/internal/node/workspace/deliveryrepo core
 go server/internal/node/workspace/gitops core
 go server/internal/nodeclient core
 go server/internal/nodecmd core
