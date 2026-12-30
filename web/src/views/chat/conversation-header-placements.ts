@@ -85,9 +85,9 @@ export const conversationHeaderPlacementBinding = {
     [CONVERSATION_BACKGROUND_ACTIVITY]: [() => t("chat-chatview.background_activity"), "list"],
     [CONVERSATION_DIRECTION_HANDOFF]: [() => t("assistant-assistantchat.direction_handoff_ellipsis"), "arrowLeftRight"],
     [CONVERSATION_REWIND_LIST]: [() => t("chat-rewind-list.menu"), "undo"],
+    [CONVERSATION_EXTENSION_PANELS]: [() => t("chat-chatview.extension_panels"), "extension"],
     [CONVERSATION_CHAT_WIDTH]: [() => chatWidthControl.now()?.chatWidthLabel() ?? t("common.loading"), "columns"],
     [CONVERSATION_BOT_CHATS]: [() => t("bot-chats.action"), "chat"],
-    [CONVERSATION_EXTENSION_PANELS]: [() => t("chat-chatview.extension_panels"), "extension"],
   },
 } as const;
 

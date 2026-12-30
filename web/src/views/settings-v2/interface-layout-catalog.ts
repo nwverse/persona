@@ -1119,6 +1119,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         defaultVisibility: "hidden",
       },
       {
+        id: "core/conversation.extension-panels",
+        titleKey: "settings-ui-layout.item_header_extension_panels",
+        descKey: "settings-ui-layout.item_header_extension_panels_desc",
+        icon: "extension",
+        defaultVisibility: "hidden",
+      },
+      {
         id: "core/conversation.chat-width",
         common: true,
         titleKey: "settings-ui-layout.item_header_chat_width",
@@ -1132,13 +1139,6 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         titleKey: "settings-ui-layout.item_header_bot_chats",
         descKey: "settings-ui-layout.item_header_bot_chats_desc",
         icon: "chat",
-        defaultVisibility: "hidden",
-      },
-      {
-        id: "core/conversation.extension-panels",
-        titleKey: "settings-ui-layout.item_header_extension_panels",
-        descKey: "settings-ui-layout.item_header_extension_panels_desc",
-        icon: "extension",
         defaultVisibility: "hidden",
       },
       {
