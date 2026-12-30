@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"maps"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/launch"
@@ -215,7 +217,7 @@ func (s *Service) repoMappedCwd(ctx context.Context, task PlanTask, from, alt De
 	if len(paths) == 0 || task.Cwd == "" {
 		return "", false
 	}
-	identity, ok := readStandingIdentity(ctx, s, from.ID, taskRunDir(task))
+	identity, ok := standing.ReadIdentity(ctx, s, from.ID, taskRunDir(task))
 	if !ok || identity.Origin == "" {
 		return "", false
 	}
@@ -631,7 +633,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if t.AgyMode != nil {
 		effectiveAgyMode = strings.TrimSpace(*t.AgyMode)
 	}
-	if facts.Guest || facts.Origin == OriginInbox {
+	if facts.Guest || facts.Origin == conversationhistory.OriginInbox {
 		if effectiveAgyMode != "" {
 			s.logf("task %s: agy_mode %q blocked (%s)", t.TodoID, effectiveAgyMode, agyRestrictionLabel(facts.Origin, facts.Guest))
 		}
@@ -680,7 +682,8 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		prompt += "\n\n" + prompts.RenderWorkspaceRepositories(string(rows), answerLanguage(s.hello(ctx).Locale))
 	}
-	slim := t.Role != roleLeader && s.promptWorkerSlimOn(ctx)
+	cfg := s.settings(ctx)
+	slim := t.Role != roleLeader && cfg.Prompt.WorkerSlim(cfg.promptAutonomous())
 	current, ok := s.todoNow(t.TodoID)
 	investigation := t.Readonly || t.MultiIssueReport || ok && current.Supervision != nil && !current.Supervision.Investigation.unreportedEmpty()
 	var rules []string
@@ -811,7 +814,7 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if len(t.Attachments)+len(t.Mentioned) > 0 {
 		handed = s.handAttachments(ctx, t.AttachFrom, m.ID, t.Attachments, t.Mentioned)
 	}
-	buildPrompt := func(list StandingAuthorizations) (string, error) {
+	buildPrompt := func(list standing.StandingAuthorizations) (string, error) {
 		pText, err := s.withStandingAuthorizationsFromList(ctx, list, m.ID, t.Cwd, basePrompt, repoPaths...)
 		if err != nil {
 			return "", err

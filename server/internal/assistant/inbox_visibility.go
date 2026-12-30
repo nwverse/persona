@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxvisibility"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownerstyle"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -210,7 +211,7 @@ func (b *inboxBook) ownerStyleTargetLocked(it *record.InboxItem) ownerstyle.Targ
 		it.Lark != nil, larkFeed, larkSender, larkGroup, larkTopic,
 		it.Mail != nil, mailAcct, mailFrom,
 		it.Connector != nil, connThread, connTags,
-		migratedConnectorID, messageTarget, larkChatFeed, unambiguousConnectorSender,
+		migratedConnectorID, outboundvoice.MessageTarget, outboundvoice.LarkChatFeed, unambiguousConnectorSender,
 	)
 	out := ownerstyle.Target{Source: src, Conversation: conv, KbChat: b.sources.KBChat(it), ItemID: strings.TrimSpace(it.ID), TodoID: todoID, ContactID: contactID, Account: account, IsDirect: isDirect, IsBot: isBot}
 	if isMail {
@@ -375,7 +376,7 @@ func (s *Service) ownerStyleHasBotInboxItem(ctx context.Context, target ownersty
 	return s.inbox.sources.HasBot(ownerStyleConversation(target, chats, targetIDs))
 }
 
-// ownerStyleInboxItemIDExcluded reports whether a specific inbox item (e.g. an OriginInbox
+// ownerStyleInboxItemIDExcluded reports whether a specific inbox item (e.g. an conversationhistory.OriginInbox
 // session's Ref) or any member of its merge component is visibility-excluded or linked to a
 // blocked session/todo. Fails closed if the inbox store cannot be loaded.
 func (s *Service) ownerStyleInboxItemIDExcluded(ctx context.Context, itemID string, visCfg *assistantwire.InboxVisibilityConfig, requireKnown ...bool) bool {

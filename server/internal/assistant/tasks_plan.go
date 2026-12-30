@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
@@ -278,7 +279,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 						extra = append(extra, scope.task.Supervision.Supervisor)
 					}
 				}
-				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == OriginInbox {
+				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == conversationhistory.OriginInbox {
 					return "", fmt.Errorf("task %d: agy_mode is not allowed in %s conversations", i+1, agyRestrictionLabel(origin, guest))
 				}
 			}
@@ -600,7 +601,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
 				targetDir = t.WorkspaceResolved.Path
 			}
-			if warn := managedworkspace.BaseDirDispatchWarning(s.settings(ctx).WorkspaceRules, fitMachine.Home, fitMachine.HomeReal, targetDir, t.Title); warn != "" {
+			if warn := managedworkspace.BaseDirDispatchWarning(s.settings(ctx).Workspaces.Rules(), fitMachine.Home, fitMachine.HomeReal, targetDir, t.Title); warn != "" {
 				policyWarnings = append(policyWarnings, warn)
 			}
 		}

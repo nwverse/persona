@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -58,7 +57,7 @@ func (s *Service) handOverUnreviewed(ctx context.Context, now time.Time) {
 			s.handOverSideTask(ctx, t, side, cfg.Main, status)
 			continue
 		}
-		if convpins.HasPin(cfg.PinnedConversations, side) {
+		if cfg.Lists.Has(side) {
 			continue // pinned conversations are durable lines; do not silently hand their pending reviews to main after 30m
 		}
 		if t.DoneAt != nil || v.state(t) != reviewPending || now.Sub(v.UpdatedAt) < sideReviewAfter {
@@ -80,7 +79,7 @@ func (s *Service) handOverArchivedSide(ctx context.Context, id string) {
 		return
 	}
 	machine := s.directionMachine(ctx, cfg, id)
-	if _, known := s.inboxOrigin(ctx, machine, id); !known {
+	if _, known := s.origins().Inbox(ctx, machine, id); !known {
 		return // retry through the next watch after the origin book recovers
 	}
 	s.handOverOpenWork(ctx, id, cfg.Main, "archived")
@@ -133,7 +132,7 @@ func (s *Service) sideConversationStatus(ctx context.Context, cfg Settings, id s
 // not a fact a digest's routing waits on.
 func (s *Service) sideConversationRead(ctx context.Context, cfg Settings, id string) (status string, known, missing bool) {
 	machine := s.directionMachine(ctx, cfg, id)
-	inbox, known := s.inboxOrigin(ctx, machine, id)
+	inbox, known := s.origins().Inbox(ctx, machine, id)
 	if !known {
 		return "", false, false
 	}

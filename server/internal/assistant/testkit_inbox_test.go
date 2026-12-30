@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/origins"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -27,6 +28,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -1127,7 +1129,7 @@ const relatedMemoryFooter = "\n<oai-mem-citation>\n<citation_entries>\n" +
 func deliveryOn(t *testing.T, s *Service) {
 	t.Helper()
 	on := true
-	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.DoneNeedsDelivery = &on; return nil }); err != nil {
+	if _, err := s.updateSettings(context.Background(), func(v *Settings) error { v.Delivery.SetDoneNeedsDelivery(on); return nil }); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -2170,7 +2172,7 @@ func (l *logBuffer) String() string {
 type originErrorStore struct{ Store }
 
 func (s originErrorStore) Setting(ctx context.Context, key string, out any) (bool, error) {
-	if key == originsKey {
+	if key == origins.Key {
 		return false, fmt.Errorf("origin store unavailable")
 	}
 	return s.Store.Setting(ctx, key, out)
@@ -2368,7 +2370,7 @@ func newQuietServiceWithOpts(t testing.TB, st Store, times superviseTimings, opt
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newQuietServiceOnHub(t, f, st, times, opts), f
 }
 

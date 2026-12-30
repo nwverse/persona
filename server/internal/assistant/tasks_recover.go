@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -121,7 +122,7 @@ func (s *Service) reportInterruptedStart(ctx context.Context, p *TaskPlan, pt Pl
 		Summary: i18n.T(s.lang(ctx), "assistant-tasks.failed_start", i18n.Args{"reason": reason})}, time.Now())
 	if todo, ok := s.todoNow(pt.TodoID); ok {
 		s.taskStartFailed(ctx, todo, pt.Machine, pt.Start, reason)
-		s.taskReport(todo, reportFailed, pt.Machine, [2]string{}, reason, nil)
+		s.taskReport(todo, reports.Failed, pt.Machine, [2]string{}, reason, nil)
 	}
 	return err
 }
