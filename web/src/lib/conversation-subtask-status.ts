@@ -39,6 +39,8 @@ export interface ConversationSubtaskStatus {
   needsYou: number;
   /** Active subtasks/sessions currently executing. */
   running: number;
+  /** Whether the direction has an active running signal even when `phase` is masked by `needs_you`. */
+  nodeRunning?: boolean;
   /** Dispatched subtasks currently starting their agent (not yet working). */
   starting: number;
   /** Badge count: needsYou when phase === "needs_you", else running + starting when active, else 0. */
@@ -1197,11 +1199,25 @@ export function computeConversationSubtaskStatuses(input: ConversationSubtaskInp
     else if (starting > 0) phase = "starting";
 
     const activeCount = phase === "idle" ? 0 : phase === "needs_you" ? needsYou : running + starting;
+    const hasRunningSignal = running > 0 || nodeRunning ||
+      candidates.some((cand) => hasLiveWorkingAgent(cand.todo, cand.treeTask, lookup));
 
     if (phase === "idle" && userCheck === 0 && !deliveryChecks && !suppressedTreeNeeds && deferredCount === 0 && !treeMarkedRunning) continue;
 
     items.sort((a, b) => PHASE_RANK[a.phase] - PHASE_RANK[b.phase] || a.key.localeCompare(b.key));
-    out.set(convId, { phase, needsYou, running, starting, activeCount, userCheck, deferred: deferredCount, deferredItems, items, ...(deliveryChecks > 0 && { deliveryChecks }) });
+    out.set(convId, {
+      phase,
+      needsYou,
+      running,
+      ...(hasRunningSignal ? { nodeRunning: true } : {}),
+      starting,
+      activeCount,
+      userCheck,
+      deferred: deferredCount,
+      deferredItems,
+      items,
+      ...(deliveryChecks > 0 && { deliveryChecks }),
+    });
   }
 
   return out;
@@ -1215,7 +1231,7 @@ export function mergeLeaderCountsWithSubtasks(
   const out = new Map(base);
   for (const [id, st] of subtasks) {
     const prev = out.get(id);
-    const running = Boolean(st.running > 0 || st.phase === "running");
+    const running = Boolean(st.running > 0 || st.phase === "running" || st.nodeRunning);
     const starting = !running && (st.starting > 0 || st.phase === "starting");
     const needs_you = st.needsYou;
     const user_check = Math.max((prev?.user_check ?? 0) - (st.deliveryChecks ?? 0), st.userCheck);
@@ -1236,6 +1252,7 @@ export function sameSubtaskStatus(a: ConversationSubtaskStatus | undefined, b: C
   for (const k of ["phase", "needsYou", "running", "starting", "activeCount", "userCheck", "deliveryChecks", "deferred"] as const) {
     if (a[k] !== b[k]) return false;
   }
+  if (Boolean(a.nodeRunning) !== Boolean(b.nodeRunning)) return false;
   if (a.deferredItems.length !== b.deferredItems.length ||
     a.deferredItems.some((x, i) => x.key !== b.deferredItems[i].key || x.title !== b.deferredItems[i].title)) return false;
   if (a.items.length !== b.items.length) return false;

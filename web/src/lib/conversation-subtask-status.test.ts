@@ -2698,5 +2698,81 @@ describe("computeConversationSubtaskStatuses", () => {
         expect(got, patch.session_id).toMatchObject({ phase: "running", running: 1, activeCount: 1 });
       }
     });
+
+    it("preserves running in merged leader counts when needs_you coexists with bare node.running or a working task agent (#50532)", () => {
+      const bareTree: DirectionTree = {
+        directions: [{
+          id: "dir-bare-needs",
+          name: "Bare running + needs you",
+          running: true,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [],
+        }],
+      };
+      const bareStatuses = computeConversationSubtaskStatuses({
+        directionTree: bareTree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-bare-needs"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      expect(bareStatuses.get("dir-bare-needs")).toMatchObject({ phase: "needs_you", needsYou: 1, nodeRunning: true });
+      const bareMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-bare-needs", { needs_you: 1, running: true }]]),
+        bareStatuses,
+      );
+      expect(bareMerged.get("dir-bare-needs")).toEqual({ needs_you: 1, running: true });
+
+      const activeTaskTree: DirectionTree = {
+        directions: [{
+          id: "dir-needs-working-agent",
+          name: "Needs you task with working agent",
+          running: true,
+          counts: { working: 0, needs_you: 1, stuck: 0, review: 0 },
+          tasks: [{
+            id: "t-needs-work",
+            title: "Needs approval while agent works",
+            state: "needs_you",
+            agents: [{ machine_id: "mac", session_id: "s-active", title: "Worker", state: "working" }],
+          }],
+        }],
+      };
+      const activeStatuses = computeConversationSubtaskStatuses({
+        directionTree: activeTaskTree,
+        todos: [],
+        sessions: [],
+        knownConversationIds: new Set(["dir-needs-working-agent"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const activeMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-needs-working-agent", { needs_you: 1, running: true }]]),
+        activeStatuses,
+      );
+      expect(activeMerged.get("dir-needs-working-agent")).toEqual({ needs_you: 1, running: true });
+
+      // Pure background-waiting agent on a needs_you task must NOT keep running true.
+      const pureWaitStatuses = computeConversationSubtaskStatuses({
+        directionTree: activeTaskTree,
+        todos: [],
+        sessions: [makeSession({
+          machine_id: "mac",
+          session_id: "s-active",
+          status: "working",
+          state: "working",
+          background_working: true,
+          background_waiting: true,
+        })],
+        knownConversationIds: new Set(["dir-needs-working-agent"]),
+        mainId: "main",
+        now: Date.parse("2026-12-22T10:35:00Z"),
+      });
+      const pureWaitMerged = mergeLeaderCountsWithSubtasks(
+        new Map([["dir-needs-working-agent", { needs_you: 1, running: true }]]),
+        pureWaitStatuses,
+      );
+      expect(pureWaitMerged.get("dir-needs-working-agent")).toEqual({ needs_you: 1, running: false });
+    });
   });
 });
