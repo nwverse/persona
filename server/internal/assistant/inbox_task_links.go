@@ -220,7 +220,7 @@ func (s *Service) linkInboxTaskURLs(ctx context.Context) {
 			return false
 		}
 		if sent, was := it.Forwarded(); was && sent.TodoID == it.Todo() {
-			if wait, _ := inboxForwardWait(t); len(prs) == 0 || taskapp.WaitsOnPR(wait, it.Kind(), prs, excludedOf[t.ID]) {
+			if wait, _ := todobook.InboxForwardWait(t); len(prs) == 0 || taskapp.WaitsOnPR(wait, it.Kind(), prs, excludedOf[t.ID]) {
 				return false
 			}
 		}
