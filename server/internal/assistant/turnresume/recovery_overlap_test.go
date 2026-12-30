@@ -25,7 +25,7 @@ func TestSweepOverlappingWaits(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, elapsed := range []time.Duration{15, 164, 1, 60} {
-			time.Sleep(elapsed * time.Second)
+			<-time.After(elapsed * time.Second)
 			h.sweepTwice(t, time.Now())
 			t.Logf("age=%v state=%s notices=%d", time.Since(start), h.row().State, len(h.fh.restartNotices))
 			if time.Since(start) < 3*time.Minute {
