@@ -15,10 +15,13 @@ import (
 // MeshPlaintextConfig is the mesh.plaintext subset the peer link admission
 // policy reads. The root hub owns the authoritative config; the federation
 // component sees a fresh value snapshot on every call.
-type MeshPlaintextConfig struct {
+type meshPlaintextConfig struct {
 	Allow     []string
 	Advertise []string
 }
+
+// MeshPlaintextConfig is the exported alias over the unexported record.
+type MeshPlaintextConfig = meshPlaintextConfig
 
 // plainRules are the parsed mesh.plaintext.allow entries.
 type plainRules struct {
