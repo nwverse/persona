@@ -12,10 +12,12 @@ import (
 )
 
 // Ledger is the durable turn execution store. *db.DB implements it.
+var _ Ledger = (*db.DB)(nil)
+
 type Ledger interface {
-	RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
-	RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
-	RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte) error
+	RecordFirstOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
+	RecordOwnerTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
+	RecordSystemTurnInput(context.Context, string, string, string, int64, []byte, []byte, *db.TurnExecutionConfig) error
 	RecordTurnStop(context.Context, string, string) error
 	RecoverableTurns(context.Context, string, string, int) ([]db.TurnExecution, error)
 	InterruptedTurns(context.Context, time.Time, db.TurnExecution, int) ([]db.TurnExecution, error)
@@ -34,12 +36,6 @@ type Ledger interface {
 type LogicalStore interface {
 	LogicalConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error)
 	LogicalConversations(ctx context.Context) ([]db.LogicalConversation, error)
-}
-
-// ConfigStore persists execution identity captured at the owner send.
-type ConfigStore interface {
-	SetConversationPick(context.Context, string, string, int64, db.ConversationPick) error
-	SetConversationSegmentModes(context.Context, string, string, int64, string, *string, *string, *string) error
 }
 
 // Host is what the component takes from the assistant root. platform.Base supplies
@@ -182,4 +178,3 @@ func New(h Host, opts ...Option) *Component {
 
 func (c *Component) ledger() Ledger             { l, _ := c.host.Store().(Ledger); return l }
 func (c *Component) logicalStore() LogicalStore { st, _ := c.host.Store().(LogicalStore); return st }
-func (c *Component) configStore() ConfigStore   { st, _ := c.host.Store().(ConfigStore); return st }

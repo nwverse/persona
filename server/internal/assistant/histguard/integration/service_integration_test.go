@@ -93,7 +93,7 @@ func (s *memHistoryLogicalStore) LogicalConversations(_ context.Context) ([]db.L
 	return out, nil
 }
 
-func (s *memHistoryLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, []string) error {
+func (s *memHistoryLogicalStore) AdoptConversationAliases(context.Context, string, string, string, string, string, string, []string) error {
 	return nil
 }
 func (s *memHistoryLogicalStore) AcquireConversationLease(context.Context, db.ConversationLeaseRequest) (*db.ConversationLease, *db.LogicalConversation, error) {
