@@ -133,16 +133,16 @@ internal class AnnualReviewModel(
         sendMessage: suspend (SessionKey, String, String) -> Unit,
         onOpened: (SessionKey) -> Unit,
         idGenerator: () -> String = { UUID.randomUUID().toString() },
-    ): Boolean {
-        val current = mutable.value.review ?: return false
+    ) {
+        val current = mutable.value.review ?: return
         val trimmed = prompt.trim()
-        if (trimmed.isEmpty() || mutable.value.sending) return false
+        if (trimmed.isEmpty() || mutable.value.sending) return
 
         sessionGate.markClaimed(scopeKey, current.year)
         mutable.update { it.copy(sending = true, sendError = false) }
         seenScope.launch { markSeenQuietly(current.year) }
 
-        return try {
+        try {
             val conversation = if (pendingYear == current.year && pendingConversation != null) {
                 pendingConversation!!
             } else {
@@ -163,13 +163,11 @@ internal class AnnualReviewModel(
                 )
             }
             onOpened(conversation)
-            true
         } catch (cancelled: CancellationException) {
             mutable.update { it.copy(sending = false) }
             throw cancelled
         } catch (_: Exception) {
             mutable.update { it.copy(sending = false, sendError = true) }
-            false
         }
     }
 

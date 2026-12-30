@@ -163,7 +163,7 @@ class AnnualReviewModelTest {
         var sentClientId: String? = null
         var openedKey: SessionKey? = null
 
-        val ok = model.sendLetter(
+        model.sendLetter(
             prompt = "  Write me an honest 2026 letter.  ",
             seenScope = this,
             startConversation = {
@@ -180,7 +180,6 @@ class AnnualReviewModelTest {
         )
         advanceUntilIdle()
 
-        assertTrue(ok)
         assertEquals(1, starts)
         assertEquals(standaloneKey, sentKey)
         assertEquals("Write me an honest 2026 letter.", sentText)
@@ -203,7 +202,7 @@ class AnnualReviewModelTest {
         var attempts = 0
         var openedKey: SessionKey? = null
 
-        val firstAttempt = model.sendLetter(
+        model.sendLetter(
             prompt = "Custom prompt",
             seenScope = this,
             startConversation = {
@@ -218,7 +217,6 @@ class AnnualReviewModelTest {
         )
         advanceUntilIdle()
 
-        assertFalse(firstAttempt)
         assertTrue(model.state.value.visible)
         assertTrue(model.state.value.sendError)
         assertFalse(model.state.value.sending)
@@ -226,7 +224,7 @@ class AnnualReviewModelTest {
         assertEquals(1, starts)
         assertEquals(1, attempts)
 
-        val secondAttempt = model.sendLetter(
+        model.sendLetter(
             prompt = "Custom prompt",
             seenScope = this,
             startConversation = {
@@ -241,7 +239,6 @@ class AnnualReviewModelTest {
         )
         advanceUntilIdle()
 
-        assertTrue(secondAttempt)
         assertEquals(1, starts)
         assertEquals(2, attempts)
         assertEquals(standaloneKey, openedKey)

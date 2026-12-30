@@ -284,7 +284,7 @@ internal fun AnnualReviewSheet(
     sending: Boolean,
     sendError: Boolean,
     onDismiss: () -> Unit,
-    onSendLetter: (suspend (String) -> Boolean)?,
+    onSendLetter: (suspend (String) -> Unit)?,
 ) {
     val scope = rememberCoroutineScope()
     val zone = remember(review.zone) { usageZone(review.zone) }

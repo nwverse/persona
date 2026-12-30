@@ -39,7 +39,7 @@ import persona.core.designsystem.AppStyle
 import persona.core.designsystem.PersonaTheme
 
 @RunWith(AndroidJUnit4::class)
-@Config(sdk = [35], qualifiers = "en-w400dp-h900dp-xhdpi")
+@Config(sdk = [35], qualifiers = "en-w400dp-h1400dp-xhdpi")
 class AnnualReviewUiTest {
     @get:Rule val rule = createAndroidComposeRule<ComponentActivity>()
 
@@ -117,7 +117,6 @@ class AnnualReviewUiTest {
                     onDismiss = {},
                     onSendLetter = { prompt ->
                         sentPrompt = prompt
-                        true
                     },
                 )
             }
@@ -151,17 +150,17 @@ class AnnualReviewUiTest {
                     sending = false,
                     sendError = true,
                     onDismiss = {},
-                    onSendLetter = { true },
+                    onSendLetter = {},
                 )
             }
         }
         rule.onNodeWithTag("annual-review-hero").assertExists()
-        rule.onNodeWithTag("annual-review-list").performScrollToNode(hasTestTag("annual-review-send-error"))
+        rule.onNodeWithTag("annual-review-list").performScrollToNode(hasTestTag("annual-review-letter-card"))
         rule.onNodeWithTag("annual-review-send-error").assertExists()
     }
 
     @Test
-    @Config(sdk = [35], qualifiers = "zh-w400dp-h900dp-xhdpi")
+    @Config(sdk = [35], qualifiers = "zh-w400dp-h1400dp-xhdpi")
     fun zhLocaleUsesVerbatimAnnualLetterPrompt() {
         val actual = rule.activity.getString(R.string.assistant_annual_review_letter_prompt, 2026)
         val lines = actual.split("\n")
@@ -177,11 +176,12 @@ class AnnualReviewUiTest {
                     sending = false,
                     sendError = false,
                     onDismiss = {},
-                    onSendLetter = { true },
+                    onSendLetter = {},
                 )
             }
         }
-        rule.onNodeWithText("2026", substring = true).assertExists()
+        rule.onNodeWithTag("annual-review-hero").assertExists()
+        rule.onNodeWithText(rule.activity.getString(R.string.assistant_annual_review_total_label, 2026)).assertExists()
     }
 
     private companion object {
