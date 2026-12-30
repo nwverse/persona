@@ -19,11 +19,13 @@ type recordingElectionStore struct {
 	groupWriteCtxOK []bool
 	revoked         []string
 
-	saveGroupErr error
-	savePeerErr  error
-	onSavePeer   func(ctx context.Context, p db.Peer) error
-	onPeers      func(ctx context.Context) ([]db.Peer, error)
-	onEvent      func(event string)
+	saveGroupErr   error
+	savePeerErr    error
+	appTokensErr   error
+	appTokensCalls int
+	onSavePeer     func(ctx context.Context, p db.Peer) error
+	onPeers        func(ctx context.Context) ([]db.Peer, error)
+	onEvent        func(event string)
 }
 
 func newRecordingElectionStore() *recordingElectionStore {
@@ -118,6 +120,10 @@ func (s *recordingElectionStore) SaveMeshGroup(ctx context.Context, _, center st
 }
 
 func (s *recordingElectionStore) AppTokens(context.Context) ([]db.ExportedToken, error) {
+	s.appTokensCalls++
+	if s.appTokensErr != nil {
+		return nil, s.appTokensErr
+	}
 	return nil, nil
 }
 func (s *recordingElectionStore) ImportDeviceTokens(context.Context, []db.ExportedToken) (int, error) {
@@ -158,11 +164,13 @@ func (h *electionWriteHost) ForgetToken(id string) {
 		h.onForgetToken(id)
 	}
 }
-func (h *electionWriteHost) GroupChanged(oldCenter, newCenter string) {
+func (h *electionWriteHost) CenterChangedEffects(oldCenter, newCenter string) {
 	if h.onGroupChanged != nil {
 		h.onGroupChanged(oldCenter, newCenter)
 	}
 }
+func (h *electionWriteHost) SendLinkEndpoints()   {}
+func (h *electionWriteHost) AssistantUpdated()    {}
 func (h *electionWriteHost) BuildRecord() *Record { return &Record{HubID: h.id} }
 func (h *electionWriteHost) MeshRebuild()         {}
 

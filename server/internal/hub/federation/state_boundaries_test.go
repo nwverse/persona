@@ -122,8 +122,9 @@ func newBoundaryDRHost(id, inst string, st *recordingElectionStore, rs RecordSto
 	}
 }
 
-func (h *boundaryDRHost) SelfFenced() bool { return h.fenced.Load() }
-func (h *boundaryDRHost) Instance() string { return h.selfInst }
+func (h *boundaryDRHost) Quarantined() bool { return false }
+func (h *boundaryDRHost) SelfFenced() bool  { return h.fenced.Load() }
+func (h *boundaryDRHost) Instance() string  { return h.selfInst }
 func (h *boundaryDRHost) KnownInstance(id string) string {
 	h.rememberedMu.Lock()
 	defer h.rememberedMu.Unlock()

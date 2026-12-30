@@ -31,6 +31,11 @@ type peer struct {
 	peerServerMu sync.Mutex
 	peerServer   *peerHTTPServer
 
+	handoverMu    sync.Mutex
+	handedTo      Group
+	handoverRetry *time.Timer
+	handoverGen   uint64
+
 	// decodeCfg normalizes a remote machine cfg through the root's concrete
 	// MachineConfig type so it is never retained as map[string]any.
 	decodeCfg MachineCfgDecoder

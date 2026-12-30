@@ -15,19 +15,12 @@ import (
 // Refresh round trips and expire stale records at this interval.
 var meshRefreshEvery = 30 * time.Second
 
-// meshState holds only root-owned gateway, credential-handover, LAN-discovery,
-// routing-view, and peer-stream-server state. All federation runtime state
+// meshState holds root-owned gateway, LAN-discovery and routing-view state. All federation runtime state
 // (peers, links, records, dialers, election, snapshot persistence) is owned
 // solely by Hub.peerFed (server/internal/hub/federation).
 type meshState struct {
-	// mu guards handedTo, handoverRetry, handoverGen, discovered and server. It
-	// is never nested with federation.Peer's internal mutexes.
+	// mu guards discovered; it is never nested with federation.Peer's mutexes.
 	mu sync.Mutex
-
-	// handedTo: the center (and term) this hub last handed its device credentials to.
-	handedTo      federation.Group
-	handoverRetry *time.Timer
-	handoverGen   uint64
 
 	view atomic.Pointer[federation.TopologyView]
 	// kick coalesces work for viewLoop outside the link reader.
@@ -67,41 +60,6 @@ func (h *Hub) startMesh(ctx context.Context) {
 
 // topologyView is the current lock-free routing picture; nil while the mesh is not running.
 func (h *Hub) topologyView() *federation.TopologyView { return h.mesh.view.Load() }
-
-// buildRecord is this hub's record as things are now (epoch and rev are set when it is published).
-func (h *Hub) buildRecord() *federation.Record {
-	port, fp, fpNext := h.tlsPins()
-	rec := &federation.Record{HubID: h.hubID(), Name: h.hubName(), Version: h.version, TLSPort: port, FP: fp, FPNext: fpNext, PlainEndpoints: h.peerComponent().PlainEndpoints(), Instance: h.peerComponent().DRInstance(), CenterInstance: h.peerComponent().DRCenterInstance()}
-	rec.Endpoints = h.meshEndpoints(false)
-	rec.Neighbors, rec.Center, rec.Term = h.peerComponent().RecordHeader()
-	rec.Machines = h.recordEntries() // how the manager reaches each (devices_link.go)
-	rec.AppOrigins = h.localArtifactAppOrigins()
-	rec.ShareOrigins = h.sharing().LocalPublicShareOrigins()
-	if h.peerComponent().IsCenter() {
-		if origin, _, dedicated := h.sharing().SharingOriginTarget(); origin != "" {
-			rec.SharingOrigin = origin
-			rec.SharingDedicated = dedicated
-		}
-		if origin := h.artifactsOrigin(); origin != "" {
-			rec.ArtifactsOrigin = origin
-			rec.ArtifactsAliasOrigins = h.localArtifactsAliasOrigins()
-			rec.ArtifactsAllowIndexing = h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.AllowIndexing
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), meshSignInTimeout)
-		rec.SignIn = h.meshSignInIdentity(ctx)
-		cancel()
-		rec.RevokedSync = true
-		rec.RevokedMachines, rec.RevokedNodeUIDs = h.trust.revocations.Snapshot()
-		rec.RevokedEntries = h.trust.revocations.SnapshotEntries(h.machinesWithUID)
-	}
-	return rec
-}
-
-func (h *Hub) maybeSyncCenterRevocations(from *federation.Link, rec *federation.Record) {
-	if from != nil && from.HubID == rec.HubID && !h.peerComponent().IsCenter() && rec.HubID == h.peerComponent().CenterID() && rec.RevokedSync {
-		go h.syncCenterMachineRevocations(rec)
-	}
-}
 
 func meshWake(ch chan<- struct{}) {
 	select {
@@ -154,7 +112,7 @@ func (h *Hub) viewLoop(ctx context.Context) {
 			}
 		}
 		h.fleetRegroup()
-		h.handOverCredentials()
+		h.peerComponent().HandOverCredentials()
 		h.peerComponent().SendRevocations(federation.NewlyReachable(applied, v))
 		applied = v
 	}

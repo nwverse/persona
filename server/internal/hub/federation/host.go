@@ -94,7 +94,12 @@ type Host interface {
 	Revoked(id string)
 
 	FleetRegroup()
-	GroupChanged(oldCenter, newCenter string)
+	// CenterChangedEffects runs the hub's app/device effects for a center switch.
+	CenterChangedEffects(oldCenter, newCenter string)
+	// SendLinkEndpoints refreshes the device link endpoint picture after a switch.
+	SendLinkEndpoints()
+	// AssistantUpdated notifies the assistant that the center role changed.
+	AssistantUpdated()
 
 	// RawStore exposes the hub store for optional capability interfaces (DR
 	// persistence). It is the same untyped store the root already passes around.
@@ -103,10 +108,12 @@ type Host interface {
 	// applied a STONITH self-fence (assistant, device config, app connections).
 	OnSelfFenced()
 
-	BuildRecord() *Record
+	RecordFacts() RecordFacts
+	CenterRecordFacts(ctx context.Context) CenterRecordFacts
 	MeshRebuild()
 	BeginMeshPersist(onDefer func()) (end func(), ok bool)
-	MaybeSyncCenterRevocations(from *Link, rec *Record)
+	// SyncCenterRevocations applies a center record's machine revocations to this member.
+	SyncCenterRevocations(rec *Record)
 	View() *TopologyView
 	// IndexPeerMachines records this hub's current machines in the peer-count index for the admin peer list.
 	IndexPeerMachines(idx *peercount.Index)
@@ -148,6 +155,4 @@ type Host interface {
 	ServeLocalAPI(w http.ResponseWriter, r *http.Request)
 	// ManagerKnownForRequest reports whether r names no manager or one this hub knows locally.
 	ManagerKnownForRequest(r *http.Request) bool
-
-	StopHandoverRetry()
 }

@@ -44,7 +44,7 @@ func (h *peer) loadGroup(ctx context.Context) {
 	h.groupUnread = false
 	h.mu.Unlock()
 	if recovered {
-		h.Host.GroupChanged("", g.Center)
+		h.OnGroupChanged("", g.Center)
 	} else if g.Center != self {
 		h.logf("mesh: a member of the group whose center is %s (term %d)", shortID(g.Center), g.Term)
 	}
@@ -213,7 +213,7 @@ func (h *peer) installGroup(cur, next meshGroup, why string) {
 	h.mu.Unlock()
 	if cur != next {
 		h.logf("mesh: the center is now %s, term %d (%s)", h.hubLabel(next.Center), next.Term, why)
-		h.Host.GroupChanged(cur.Center, next.Center)
+		h.OnGroupChanged(cur.Center, next.Center)
 	}
 }
 

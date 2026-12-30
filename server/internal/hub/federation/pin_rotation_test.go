@@ -319,7 +319,9 @@ func (h *stubPeerHost) DRCenterInstance() string                 { return "" }
 func (h *stubPeerHost) EnterDRSelfFence(context.Context, int64, int64, string, string) {
 }
 func (h *stubPeerHost) RememberDRCenterInstance(string, string) {}
-func (h *stubPeerHost) GroupChanged(string, string)             {}
+func (h *stubPeerHost) CenterChangedEffects(string, string)     {}
+func (h *stubPeerHost) SendLinkEndpoints()                      {}
+func (h *stubPeerHost) AssistantUpdated()                       {}
 func (h *stubPeerHost) ForgetToken(string)                      {}
 func (h *stubPeerHost) BuildRecord() *Record                    { return &Record{HubID: h.id} }
 func (h *stubPeerHost) MeshRebuild()                            {}

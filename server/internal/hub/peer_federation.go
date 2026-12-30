@@ -98,10 +98,12 @@ func (p federationPort) RecordStore() federation.RecordStore {
 	return p.Hub.store
 }
 
-func (p federationPort) GroupChanged(oldCenter, newCenter string) {
-	p.Hub.groupChanged(oldCenter, newCenter)
+func (p federationPort) CenterChangedEffects(oldCenter, newCenter string) {
+	p.Hub.centerChangedEffects(oldCenter, newCenter)
 }
-func (p federationPort) RawStore() any { return p.Hub.store }
+func (p federationPort) SendLinkEndpoints() { p.Hub.sendLinkEndpoints() }
+func (p federationPort) AssistantUpdated()  { p.Hub.assistantUpdated() }
+func (p federationPort) RawStore() any      { return p.Hub.store }
 func (p federationPort) OnSelfFenced() {
 	h := p.Hub
 	h.forceAssistantUpdated()
@@ -166,15 +168,40 @@ func (p federationPort) ManagerKnownForRequest(r *http.Request) bool {
 func (p federationPort) View() *federation.TopologyView           { return p.Hub.mesh.view.Load() }
 func (p federationPort) IndexPeerMachines(idx *peercount.Index)   { p.Hub.indexPeerMachines(idx) }
 func (p federationPort) RouteMachines() []federation.RouteMachine { return p.Hub.routeMachines() }
-func (p federationPort) BuildRecord() *federation.Record          { return p.Hub.buildRecord() }
+func (p federationPort) RecordFacts() federation.RecordFacts {
+	h := p.Hub
+	return federation.RecordFacts{
+		Endpoints:    h.meshEndpoints(false),
+		Machines:     h.recordEntries(),
+		AppOrigins:   h.localArtifactAppOrigins(),
+		ShareOrigins: h.sharing().LocalPublicShareOrigins(),
+	}
+}
+func (p federationPort) CenterRecordFacts(ctx context.Context) federation.CenterRecordFacts {
+	h := p.Hub
+	c := federation.CenterRecordFacts{}
+	if origin, _, dedicated := h.sharing().SharingOriginTarget(); origin != "" {
+		c.SharingOrigin = origin
+		c.SharingDedicated = dedicated
+	}
+	if origin := h.artifactsOrigin(); origin != "" {
+		c.ArtifactsOrigin = origin
+		c.ArtifactsAliasOrigins = h.localArtifactsAliasOrigins()
+		c.ArtifactsAllowIndexing = h.cfg != nil && h.cfg.Artifacts != nil && h.cfg.Artifacts.AllowIndexing
+	}
+	c.SignIn = h.meshSignInIdentity(ctx)
+	c.RevokedMachines, c.RevokedNodeUIDs = h.trust.revocations.Snapshot()
+	c.RevokedEntries = h.trust.revocations.SnapshotEntries(h.machinesWithUID)
+	return c
+}
 func (p federationPort) BeginMeshPersist(onDefer func()) (func(), bool) {
 	if !p.Hub.quiesce.beginOrDefer(onDefer) {
 		return nil, false
 	}
 	return p.Hub.quiesce.end, true
 }
-func (p federationPort) MaybeSyncCenterRevocations(from *federation.Link, rec *federation.Record) {
-	p.Hub.maybeSyncCenterRevocations(from, rec)
+func (p federationPort) SyncCenterRevocations(rec *federation.Record) {
+	go p.Hub.syncCenterMachineRevocations(rec)
 }
 
 func (p federationPort) PrincipalOf(ctx context.Context) federation.Principal {
@@ -227,14 +254,6 @@ func (p federationPort) PeerProxyError(w http.ResponseWriter, r *http.Request, e
 }
 
 func (p federationPort) WSDone() { p.Hub.wsHandlers.Done() }
-
-func (p federationPort) StopHandoverRetry() {
-	ms := &p.Hub.mesh
-	ms.mu.Lock()
-	ms.handoverGen++
-	ms.stopHandoverRetry()
-	ms.mu.Unlock()
-}
 
 func (p federationPort) WithPublicProxy(ctx context.Context) context.Context {
 	return context.WithValue(ctx, publicProxyKey{}, true)
@@ -290,9 +309,9 @@ func (h *Hub) centerStore() centerStore {
 	return cs
 }
 
-// Switch local responsibilities and redirect clients to the new center.
-func (h *Hub) groupChanged(oldCenter, newCenter string) {
-	defer h.assistantUpdated() // a member's assistant stands by
+// centerChangedEffects runs the hub-local app/device effects of a center switch.
+// Federation owns the rest of the switch sequence and notifies the assistant.
+func (h *Hub) centerChangedEffects(oldCenter, newCenter string) {
 	self := h.hubID()
 	switch {
 	case oldCenter == self && newCenter != self:
@@ -306,14 +325,6 @@ func (h *Hub) groupChanged(oldCenter, newCenter string) {
 	case oldCenter != newCenter:
 		h.dropAppConnections("the group has another center") // passing on to the old one: reconnect to the new one
 	}
-	h.mesh.mu.Lock()
-	h.mesh.handedTo = federation.Group{}
-	h.mesh.stopHandoverRetry()
-	h.mesh.mu.Unlock()
-	h.peerComponent().ForgetIdentities()
-	h.peerComponent().MeshPublish(true)
-	h.meshRebuild()
-	h.sendLinkEndpoints()
 }
 
 // Reconnect both local and proxied clients after a center change.
@@ -331,67 +342,6 @@ func (h *Hub) dropAppConnections(why string) {
 
 // meshSettle: how long a hub that starts with peers waits for a link before driving its computers.
 const meshSettle = 10 * time.Second
-
-var credsHandoverRetryEvery = 30 * time.Second
-
-func (ms *meshState) stopHandoverRetry() {
-	if ms.handoverRetry != nil {
-		ms.handoverRetry.Stop()
-		ms.handoverRetry = nil
-	}
-}
-
-// Hand a member's device credentials to each reachable center once per term.
-func (h *Hub) handOverCredentials() {
-	if h.admin.dr.Quarantined() {
-		return
-	}
-	cs := h.centerStore()
-	if cs == nil {
-		return
-	}
-	g, parent, running := h.peerComponent().HandoverTarget()
-	if !running || parent == nil || parent.Err() != nil || g.Center == "" ||
-		g.Center == h.hubID() || !h.mesh.view.Load().Reachable(g.Center) {
-		return
-	}
-	ms := &h.mesh
-	ms.mu.Lock()
-	if ms.handedTo == g {
-		ms.mu.Unlock()
-		return
-	}
-	ms.handedTo = g
-	gen := ms.handoverGen
-	ms.stopHandoverRetry()
-	ms.mu.Unlock()
-	go func() {
-		ctx, cancel := context.WithTimeout(parent, 20*time.Second)
-		defer cancel()
-		list, err := cs.AppTokens(ctx)
-		if err == nil && len(list) > 0 {
-			var res struct {
-				Added int `json:"added"`
-			}
-			err = h.peerComponent().MeshCall(ctx, g.Center, "creds.import", map[string]any{"tokens": list}, &res)
-			if err == nil {
-				h.logf("mesh: handed %d device credentials to the center (%d new there)", len(list), res.Added)
-			}
-		}
-		if err != nil {
-			h.logf("mesh: hand the device credentials to the center: %v", err)
-			stillRunning := h.peerComponent().Running()
-			ms.mu.Lock()
-			if ms.handedTo == g {
-				ms.handedTo = federation.Group{}
-				if stillRunning && ms.handoverGen == gen && parent.Err() == nil {
-					ms.handoverRetry = time.AfterFunc(credsHandoverRetryEvery, h.handOverCredentials)
-				}
-			}
-			ms.mu.Unlock()
-		}
-	}()
-}
 
 // Advertise both discovery names with the same identity. Pairing still requires a code.
 const meshService = "_persona-hub._tcp"

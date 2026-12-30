@@ -235,7 +235,7 @@ func (h *peer) meshTouch() {
 func (h *peer) MeshPublish(force bool) { h.meshPublish(force) }
 
 func (h *peer) meshPublish(force bool) {
-	h.meshPublishRecord(force, h.Host.BuildRecord)
+	h.meshPublishRecord(force, h.BuildRecord)
 }
 
 // MeshPublishRecord builds a record via build, CAS-assigns a monotonic revision under mu,
@@ -323,7 +323,7 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 		pinChanged := h.applyDirectDuplicatePeerPinsLocked(fromID, cur, rec)
 		h.mu.Unlock()
 		if cur != nil && rec.Epoch == cur.Epoch && rec.Rev == cur.Rev {
-			h.Host.MaybeSyncCenterRevocations(from, rec)
+			h.maybeSyncCenterRevocations(from, rec)
 		}
 		if pinChanged {
 			h.meshRebuild()
@@ -356,7 +356,7 @@ func (h *peer) meshRecord(from *peerLink, rec *Record) {
 		propInst = rec.Instance
 	}
 	h.adoptPeerGroupInstance(from, meshGroup{Center: rec.Center, Term: rec.Term}, propInst, "the record of "+shortID(rec.HubID))
-	h.Host.MaybeSyncCenterRevocations(from, rec)
+	h.maybeSyncCenterRevocations(from, rec)
 	h.meshRebuild()
 }
 
@@ -921,4 +921,16 @@ func (h *peer) ResetFixture(running bool, g Group, peers map[string]db.Peer, rec
 		h.changed = make(chan struct{})
 	}
 	h.mu.Unlock()
+}
+
+// maybeSyncCenterRevocations judges whether a record relayed directly from the
+// center carries revocations this member must apply.
+func (h *peer) maybeSyncCenterRevocations(from *Link, rec *Record) {
+	if from == nil || rec == nil || from.HubID != rec.HubID {
+		return
+	}
+	if h.IsCenter() || rec.HubID != h.CenterID() || !rec.RevokedSync {
+		return
+	}
+	h.Host.SyncCenterRevocations(rec)
 }

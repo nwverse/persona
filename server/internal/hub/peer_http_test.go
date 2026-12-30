@@ -13,7 +13,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/federation"
 	"github.com/nwverse/persona/server/internal/streams"
 )
@@ -136,34 +135,9 @@ func TestPeerTLSRequestClosesPendingHandshake(t *testing.T) {
 	}
 }
 
-type historyHandoverStore struct {
-	*meshStore
-	attempts int
-}
-
-func (s *historyHandoverStore) AppTokens(context.Context) ([]db.ExportedToken, error) {
-	s.attempts++
-	return nil, errors.New("offline")
-}
-
 func TestMeshWorkersStopWithTheirGeneration(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := &historyHandoverStore{meshStore: newMeshStore()}
-		h := historyHub("a", s)
-		h.peerComponent().SetContext(t.Context())
-		h.peerComponent().SetGroupState(federation.Group{Center: "other"})
-		h.mesh.view.Store(federation.NewTopologyView("a", map[string]*federation.ViewHub{"other": {Reachable: true, Next: "other"}}))
-		h.handOverCredentials()
-		synctest.Wait()
-		if s.attempts != 1 || h.mesh.handoverRetry == nil {
-			t.Fatal("failed handover did not schedule one retry")
-		}
-		h.peerComponent().StopPeerLinks()
-		synctest.Sleep(2 * credsHandoverRetryEvery)
-		if s.attempts != 1 || h.mesh.handoverRetry != nil {
-			t.Fatal("handover retried after shutdown")
-		}
-		h = historyHub("a", newMeshStore())
+		h := historyHub("a", newMeshStore())
 		h.peerComponent().SetContext(t.Context())
 		winner := historyLink(h, "other", "a", "current")
 		h.peerComponent().SetLink("other", winner)

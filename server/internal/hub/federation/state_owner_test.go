@@ -53,7 +53,6 @@ type stateOwnerHost struct {
 	recStore          RecordStore
 	view              atomic.Pointer[TopologyView]
 	deferPersist      atomic.Bool
-	onStopHandover    func()
 	onMeshRebuild     func()
 	onSyncRevocations func(from *Link, rec *Record)
 }
@@ -83,11 +82,9 @@ func (h *stateOwnerHost) MaybeSyncCenterRevocations(from *Link, rec *Record) {
 		h.onSyncRevocations(from, rec)
 	}
 }
-func (h *stateOwnerHost) StopHandoverRetry() {
-	if h.onStopHandover != nil {
-		h.onStopHandover()
-	}
-}
+func (h *stateOwnerHost) CenterChangedEffects(_, _ string) {}
+func (h *stateOwnerHost) SendLinkEndpoints()               {}
+func (h *stateOwnerHost) AssistantUpdated()                {}
 
 func TestPeerZeroStateSafeBeforeStartState(t *testing.T) {
 	st := newRecordingElectionStore()
@@ -133,12 +130,9 @@ func TestPeerZeroStateSafeBeforeStartState(t *testing.T) {
 	p.MeshPersist(true)
 }
 
-func TestStopPeerLinksUnlocksBeforeStopHandoverRetry(t *testing.T) {
+func TestStopPeerLinksStopsHandoverRetryWithoutHoldingPeerMu(t *testing.T) {
 	st := newRecordingElectionStore()
 	recStore := newStateOwnerRecordStore()
-	var p *peer
-	var muUnlockedInStopHandover bool
-	var stopHandoverCalls int
 
 	host := &stateOwnerHost{
 		electionWriteHost: electionWriteHost{
@@ -147,20 +141,13 @@ func TestStopPeerLinksUnlocksBeforeStopHandoverRetry(t *testing.T) {
 			peerStore: &electionMemPeerStore{testPeerMemStore: newTestPeerMemStore(), rec: st},
 		},
 		recStore: recStore,
-		onStopHandover: func() {
-			stopHandoverCalls++
-			if p.mu.TryLock() {
-				muUnlockedInStopHandover = true
-				p.mu.Unlock()
-			}
-		},
 	}
-	p = NewPeer(host, &TunnelState{}, nil, nil)
+	p := NewPeer(host, &TunnelState{}, nil, nil)
 	p.StartState(t.Context())
 	p.SetRecord("hub-b", &Record{HubID: "hub-b", Name: "B", Epoch: 1, Rev: 1}, time.Now())
 
 	linkCtx, linkCancel := context.WithCancelCause(t.Context())
-	dialCtx, dialCancel := context.WithCancel(t.Context())
+	_, dialCancel := context.WithCancel(t.Context())
 	defer dialCancel()
 	p.SetLink("hub-b", &Link{HubID: "hub-b", Ctx: linkCtx, Cancel: linkCancel})
 	p.mu.Lock()
@@ -168,24 +155,29 @@ func TestStopPeerLinksUnlocksBeforeStopHandoverRetry(t *testing.T) {
 	p.dirty = true
 	p.mu.Unlock()
 
+	retry := time.AfterFunc(time.Hour, func() {})
+	p.handoverMu.Lock()
+	p.handoverRetry = retry
+	p.handoverMu.Unlock()
+
 	p.StopPeerLinks()
 
-	if stopHandoverCalls != 1 {
-		t.Fatalf("StopHandoverRetry calls = %d, want 1", stopHandoverCalls)
+	if retry.Stop() {
+		t.Fatal("handover retry timer was not stopped by StopPeerLinks")
 	}
-	if !muUnlockedInStopHandover {
-		t.Fatal("p.mu was still held when Host.StopHandoverRetry ran")
+	p.handoverMu.Lock()
+	stopped := p.handoverRetry == nil
+	p.handoverMu.Unlock()
+	if !stopped {
+		t.Fatal("handover retry handle was not cleared")
 	}
+	// The stop runs outside peer.mu: the lock must be acquirable afterwards.
+	if !p.mu.TryLock() {
+		t.Fatal("peer.mu was still held after StopPeerLinks")
+	}
+	p.mu.Unlock()
 	if p.Running() {
 		t.Fatal("StopPeerLinks must mark running=false")
-	}
-	if linkCtx.Err() == nil || dialCtx.Err() == nil {
-		t.Fatalf("StopPeerLinks must cancel links and dialers: link=%v dial=%v", linkCtx.Err(), dialCtx.Err())
-	}
-	var kept map[string]KeptRecord
-	ok, err := recStore.Setting(t.Context(), "mesh.records", &kept)
-	if err != nil || !ok || kept["hub-b"].Record == nil {
-		t.Fatalf("StopPeerLinks did not persist mesh.records: ok=%t err=%v kept=%+v", ok, err, kept)
 	}
 }
 

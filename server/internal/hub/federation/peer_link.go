@@ -568,7 +568,7 @@ func (h *peer) stopPeerLinks() {
 	h.dialers = map[string]*peerDialer{}
 	h.running = false
 	h.mu.Unlock()
-	h.Host.StopHandoverRetry()
+	h.stopHandoverRetry()
 	for _, d := range dialers {
 		d.cancel()
 	}

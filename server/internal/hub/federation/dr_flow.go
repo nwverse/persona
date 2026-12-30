@@ -9,6 +9,7 @@ import (
 // federation only drives its named operations.
 type DRBook interface {
 	SelfFenced() bool
+	Quarantined() bool
 	Instance() string
 	KnownInstance(hubID string) string
 	RememberInstance(hubID, instance string)

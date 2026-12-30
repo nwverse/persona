@@ -242,6 +242,7 @@ type drFenceTestHost struct {
 func (h *drFenceTestHost) HubID() string                { return h.selfID }
 func (h *drFenceTestHost) HubName() string              { return "Primary" }
 func (h *drFenceTestHost) Version() string              { return "test" }
+func (h *drFenceTestHost) Quarantined() bool            { return false }
 func (h *drFenceTestHost) SelfFenced() bool             { return h.selfFenced }
 func (h *drFenceTestHost) Instance() string             { return h.selfInstance }
 func (h *drFenceTestHost) KnownInstance(string) string  { return "" }
