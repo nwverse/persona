@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -95,4 +96,17 @@ func TestSweepSameLineAfterClipNote(t *testing.T) {
 		sweepUnreadEarlier(t, handoff+pasted+"B", pasted+"A").expect(t, db.TurnResuming, 1, 0)
 		sweepUnreadEarlier(t, handoff+pasted+"A", pasted+"A").expect(t, db.TurnPending, 0, 0)
 	})
+}
+
+func TestSweepHandoffOnlyPreviewWaits(t *testing.T) {
+	for _, lang := range []string{"zh-Hans", "en"} {
+		t.Run(lang, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				summary := strings.Repeat("摘", 8000)
+				body := strings.Repeat("文", 50000)
+				input := segmentrotate.RenderBoundedHandoff(lang, "", "", summary, nil, "", false, body)
+				sweepUnreadEarlier(t, input, input).expect(t, db.TurnPending, 0, 0)
+			})
+		})
+	}
 }

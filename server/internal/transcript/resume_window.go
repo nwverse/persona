@@ -56,7 +56,10 @@ func ResumeWindow(items []proto.Item, id string, hash []byte, admitted time.Time
 
 // possibleRepeat reports whether the uncut form of clip could still be full.
 func possibleRepeat(clip proto.Item, full string) bool {
-	seen := strings.TrimSpace(withoutFinalNote(strings.TrimSpace(DisplayUserPrompt(clip))))
+	// The note can be the only text after a handoff. Both the display
+	// helper and TrimSpace can consume its leading newline.
+	clip.Text = withoutFinalNote(clip.Text)
+	seen := strings.TrimSpace(DisplayUserPrompt(clip))
 	raw := strings.TrimSpace(full)
 	plain := strings.TrimSpace(StripAutomaticPromptContext(full))
 	if strings.HasPrefix(raw, seen) || strings.HasPrefix(plain, seen) {

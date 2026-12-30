@@ -53,3 +53,7 @@ func TestWithoutFinalNote(t *testing.T) {
 		}
 	}
 }
+
+// PossibleRepeatForTest lets external tests use the production handoff
+// renderer, which itself imports transcript.
+var PossibleRepeatForTest = possibleRepeat
