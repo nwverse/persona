@@ -7621,7 +7621,7 @@ type standing struct {
 	// Delivery must not reapply recall-tier disqualification to this entry;
 	// tombstone, privacy, scope and visibility gates still apply.
 	prequalified bool
-	who []string
+	who          []string
 }
 
 type standingCacheEntry struct {
