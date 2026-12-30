@@ -17,6 +17,7 @@ import time
 import urllib.parse
 import urllib.request
 import zlib
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 from .emoji import text as _emoji_text
@@ -54,12 +55,10 @@ def owner_reaction_keys(types):
 
 def reaction_seconds(value):
     """A reaction's time in seconds, whatever unit the field carries (nanoUpdateTime and the misspelt udpateTimes differ);
-    0 when there is none."""
-    try:
-        value = int(value or 0)
-    except (TypeError, ValueError):
-        return 0.0
-    if value <= 0:
+    0 when there is none, or something that is not a whole number."""
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{1,20}", value):
+        value = int(value)
+    if type(value) is not int or value <= 0:
         return 0.0
     for floor, unit in ((10 ** 17, 1e9), (10 ** 14, 1e6), (10 ** 11, 1e3)):
         if value >= floor:
@@ -67,29 +66,42 @@ def reaction_seconds(value):
     return float(value)
 
 
+def _wire_id(value):
+    """An id exactly as Feishu writes it, a non-empty string that is not "0"; "" for anything else. Nothing is converted:
+    a number or a flag that would read like the user's id is not the user."""
+    return value if isinstance(value, str) and value and value != "0" and value == value.strip() else ""
+
+
+def _wire_items(value):
+    """The entries of a repeated field, pushed (protobuf) or pulled (a list); none when it is something else."""
+    return list(value) if isinstance(value, Sequence) and not isinstance(value, (str, bytes)) else []
+
+
+def _wire_users(value):
+    """The users of a reaction; none at all when one of them is not an id, since the list then cannot be trusted."""
+    users = _wire_items(value)
+    return set(users) if all(_wire_id(u) for u in users) else set()
+
+
 def _reaction_event(message, key, at, user):
-    message, key = str(message or ""), str(key or "")
-    if message in ("", "0") or not key or key == TYPING_REACTION:
+    message = _wire_id(message)
+    if not message or not isinstance(key, str) or not EMOJI_KEY.fullmatch(key) or key == TYPING_REACTION:
         return None
     return {"message": message, "key": key, "at": reaction_seconds(at), "user": user}
 
 
 def _own_time(times, me):
-    """One user's entry in a per-user time map: a protobuf map (pushed) or a dict (pulled)."""
-    for user, value in (times.items() if hasattr(times, "items") else ()):
-        if str(user) == me:
-            return value
-    return 0
+    """User me's entry in a per-user time map, a protobuf map (pushed) or a dict (pulled). Never somebody else's."""
+    return times[me] if isinstance(times, Mapping) and me in times else 0
 
 
 def own_reaction_events(message_reactions, me):
     """The reactions user me has on now in MessageReaction items, as {message, key, at, user}. Everybody else's are left out
     here already; at is 0 when Feishu did not say when this user reacted."""
-    out = []
-    for item in message_reactions or ():
-        for reaction in _proto_value(item, "reactions", None) or ():
-            users = {str(u) for field in ("userIds", "chatterIds") for u in _proto_value(reaction, field, None) or ()}
-            if not me or me not in users:
+    out, me = [], _wire_id(me)
+    for item in _wire_items(message_reactions) if me else ():
+        for reaction in _wire_items(_proto_value(item, "reactions", None)):
+            if not any(me in _wire_users(_proto_value(reaction, field, None)) for field in ("userIds", "chatterIds")):
                 continue
             at = (_own_time(_proto_value(reaction, "nanoUpdateTimes", None), me)
                   or _own_time(_proto_value(reaction, "udpateTimes", None), me))
@@ -100,22 +112,24 @@ def own_reaction_events(message_reactions, me):
 
 
 def own_reaction_status_events(push, me):
-    """The reactions a PushReactionStatus says user me just put on; one taken off is left out."""
-    statuses = list(_proto_value(push, "userReactionStatus", None) or ())
+    """The reactions a PushReactionStatus says user me just put on, without those the same push takes off again."""
+    statuses = _wire_items(_proto_value(push, "userReactionStatus", None))
     with_users = _proto_value(push, "reactionStatusWithUsers", None)
     if with_users is not None:
         statuses.append(_proto_value(with_users, "reactionStatus", None))
-    out = []
+    out, me = {}, _wire_id(me)
     for status in statuses:
-        if status is None or not me or str(_proto_value(status, "userId", "") or "") != me:
-            continue
-        if _proto_value(status, "isCancelled", False):
+        if status is None or not me or _proto_value(status, "userId", "") != me:
             continue
         event = _reaction_event(_proto_value(status, "messageId", ""), _proto_value(status, "reactionType", ""),
                                 _proto_value(status, "nanoUpdateTime", 0), me)
-        if event and event not in out:
-            out.append(event)
-    return out
+        if event is None:
+            continue
+        if _proto_value(status, "isCancelled", False) is False:
+            out[(event["message"], event["key"])] = event
+        else:
+            out.pop((event["message"], event["key"]), None)
+    return list(out.values())
 
 
 class Expired(Exception):
@@ -2162,7 +2176,7 @@ class RealBackend:
 
     async def _handle_push_reactions(self, cmd, payload, L, reacted):
         """Hands on the signed-in user's own reactions of one push. Other people's never leave this function."""
-        me = str((self._auth and self._auth.user_id) or "")
+        me = getattr(self._auth, "user_id", "")
         if cmd == PUSH_REACTIONS:
             push = L.reactions.PushReactions()
             push.ParseFromString(payload)
@@ -2529,12 +2543,12 @@ class RealBackend:
 
     def own_reaction_times(self, msg_ids):
         """The user's own reactions on messages with when each was put on ([{message, key, at, user}], PULL_REACTIONS)."""
-        ids = {str(i) for i in msg_ids}
+        ids = [str(i) for i in msg_ids]
         if not ids:
             return []
-        resp = self._api_call("reactions.PullReactionsRequest", {"messageIds": [str(i) for i in msg_ids], "fetchUsers": True})
-        return [e for e in own_reaction_events((resp or {}).get("messageReactions"), str(self._auth.user_id))
-                if e["message"] in ids]
+        resp = self._api_call("reactions.PullReactionsRequest", {"messageIds": ids, "fetchUsers": True})
+        found = resp.get("messageReactions") if isinstance(resp, dict) else None
+        return [e for e in own_reaction_events(found, getattr(self._auth, "user_id", "")) if e["message"] in ids]
 
     def _reaction(self, cmd, request, msg_id, key):
         from larkx.proto import builders
@@ -3364,7 +3378,13 @@ class RealBackend:
         return True
 
     def chat_info(self, chat):
-        return _chat_info(self._client.get_chat_info(chat))
+        """One chat's metadata. id is the chat the answer is about, for a caller that must not take another one's."""
+        info = self._client.get_chat_info(chat)
+        out = _chat_info(info)
+        chat_id = _wire_id(_proto_value(info, "id", ""))
+        if chat_id:
+            out["id"] = chat_id
+        return out
 
     def outbound_chat(self, chat):
         """Read-only destination proof from the signed-in account, never inferred from cached messages."""

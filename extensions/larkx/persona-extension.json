@@ -130,10 +130,10 @@
       },
       {
         "id": "larkx_reaction",
-        "name": "飞书表情触发",
+        "name": "飞书表情触发 / Feishu reactions",
         "kind": "im",
         "connector": "larkx",
-        "description": "你本人给飞书消息贴上「表情触发规则」里的表情，就把那条消息私下交给助手。回答只有你能看到：留在这个频道的目标对话里，规则要求时另发到你和自己的飞书私聊，绝不发回原会话。没有配置规则时不起作用。",
+        "description": "你本人给飞书消息贴上「表情触发规则」里的表情，就把那条消息私下交给助手。回答留在这个频道的 Persona 对话里，规则要求时另发到你和自己的飞书私聊，不会发回原会话。没有规则时不起作用。\nPut a chosen reaction on a Feishu message to hand it to the assistant privately. Answers are never posted in the original chat.\n選んだリアクションを Feishu のメッセージに付けると、非公開でアシスタントに渡します。回答は元のチャットに投稿されません。",
         "capabilities": {
           "format": "markdown",
           "max_text": 4000,

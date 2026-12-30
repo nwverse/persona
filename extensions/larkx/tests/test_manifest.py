@@ -287,6 +287,22 @@ class ManifestTest(unittest.TestCase):
         self.assertEqual((channel["kind"], channel["connector"]), ("im", "larkx"))
         self.assertEqual(channel["capabilities"], {"format": "markdown", "max_text": 4000, "asks": "none"})
 
+    def test_the_reaction_channel_is_described_in_every_language(self):
+        folder = Path(__file__).resolve().parents[1] / "l10n"
+        channel = next(c for c in self.manifest["contributes"]["channel"] if c["id"] == "larkx_reaction")
+        names, descriptions = set(), set()
+        for language in ("en", "ja", "zh-Hans"):
+            text = json.loads((folder / (language + ".json")).read_text(encoding="utf-8"))["channel"]["larkx_reaction"]
+            self.assertEqual(set(text), {"name", "description"})
+            self.assertLessEqual(len(text["name"]), 40)
+            names.add(text["name"])
+            descriptions.add(text["description"])
+        self.assertEqual((len(names), len(descriptions)), (3, 3))
+        # The hub shows a channel's own text in every language for now, so that has to be readable in each.
+        self.assertLessEqual(len(channel["name"]), 40)
+        self.assertIn("Feishu reactions", channel["name"])
+        self.assertEqual(len(channel["description"].splitlines()), 3)
+
     def test_guest_rules_are_optional_localized_scalar_rows(self):
         for key, identity in (("guest_sender_rules", "sender_id"), ("guest_group_rules", "chat_id")):
             field = self.manifest["configuration"]["properties"][key]

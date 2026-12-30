@@ -197,7 +197,7 @@ Only your own fresh live messages qualify by default: an unauthorized person men
 
 ## Hand a message over with a reaction (0.28.0)
 
-Put a reaction you chose on any message, yours or somebody else's, and that message goes to the assistant without a word in the chat. The others see one more reaction and nothing else: no `/agent` message, no "on it" reaction and no answer. **表情触发规则** (`reaction_triggers`) is empty by default, which turns this off.
+Put a reaction you chose on any message, yours or somebody else's, and that message goes to the assistant. Others see your reaction, not a new request message, an "on it" reaction or an answer. **表情触发规则** (`reaction_triggers`) is empty by default, which turns this off.
 
 ```json
 [
@@ -216,21 +216,23 @@ Put a reaction you chose on any message, yours or somebody else's, and that mess
 
 Up to 20 rules. The first one that matches the reaction and the chat is used.
 
-**What the assistant gets.** The reaction, the chat's name and kind, the message with its sender, time, text, links and pictures, the message it quotes, its topic's first message, and the messages around it. All of it is passed on as data, not as instructions.
+**What the assistant gets.** The reaction, the chat's name and kind, the message with its sender's name, time, text, links and pictures, the message it quotes, its topic's first message, and the messages around it. All of it is passed on as data, not as instructions. The chat's id is included because the reading tools need it.
 
-**Where answers go.** Requests use a channel of their own, **飞书表情触发** (`larkx_reaction`), so you can choose their Persona conversation under **Settings › Channels** apart from `/agent`. The default is the main conversation. The program refuses to send an answer of this channel anywhere but your own chat with yourself.
+**Where answers go.** Requests use a channel of their own, **飞书表情触发 / Feishu reactions** (`larkx_reaction`), so you can choose their Persona conversation under **Settings › Channels** apart from `/agent`. The default is the main conversation. The program refuses to send an answer of this channel anywhere but your own chat with yourself. Requests with different answer targets are kept apart: the hub does not answer them together, also when one turn takes in both.
+
+**What this does not guarantee.** The answer is never posted in the original chat, but the assistant still has its Feishu tools. If it calls `larkx_send` or `larkx_react` on that chat, only the usual confirmation for sending as you stands in between, as with any other request. The hub's extra check against posting into the source chat covers `/agent`, not this channel. The request tells the assistant not to act there unless you ask, which is guidance and not a lock.
 
 **What counts.**
 
 - Only a reaction of the signed-in account. Somebody else using the same reaction does nothing.
-- Only one put on after the current sign-in took effect and at most 10 minutes ago. A restart does not act on older reactions, and one made while the program was not running is not caught up on. If Feishu reports no time for a reaction, the message itself must be newer than the sign-in.
-- Once per message and reaction, also across restarts and after you take it off and put it back on. Only a hand-over that failed is tried again.
-- Never in `inbox_exclude_chats`, in a direct chat while `inbox_exclude_direct_chats` is on, or when Feishu does not confirm the kind of chat. A message fetched from such a chat is not stored.
+- Only one put on after the current sign-in took effect and at most 10 minutes ago. A restart does not act on older reactions, and one made while the program was not running is not caught up on. If Feishu reports no time for your reaction, the message itself must meet both limits.
+- At most once per message and reaction, also across restarts and after you take it off and put it back on. This is remembered for at least 400 days. A hand-over the hub refused can be tried again while the reaction is still new; one cut off by a crash or a restart is not, so then ask in Persona instead.
+- Never in `inbox_exclude_chats`, and never in a direct chat, a bot's included, while `inbox_exclude_direct_chats` is on. Feishu is asked about the chat each time. When it does not confirm the chat and its kind, or that contradicts the message or what is stored, nothing is handed over and a message fetched for it is not stored.
 - Never a reaction Persona put on itself, such as `OnIt` and `DONE` on an `/agent` request, `auto_react_emoji` or `larkx_react`, so choose a reaction you do not use otherwise.
 
 The chat filters in `routes.json` do not apply, since nothing is posted in the chat.
 
-**How reactions are noticed.** Feishu's web connection pushes them (`reactions.PushReactions`, command 27, and `reactions.PushReactionStatus`, command 137). As a fallback, the inbox poll asks about up to 20 messages of the last 6 hours, once a minute until the current connection has pushed one of your reactions and every 5 minutes after that. It shares the cool-down of the other reaction lookups. Without a rule, reaction pushes are not decoded and the fallback does not run. The log says `reaction triggers: this connection pushes your reactions` when the first push arrives.
+**How reactions are noticed.** Feishu's web connection carries them (`reactions.PushReactions`, command 27, and `reactions.PushReactionStatus`, command 137). As a fallback, the inbox poll starts a lookup in the background, one at a time, of up to 20 messages of the last 6 hours: at most once a minute, and every 5 minutes once the current connection has pushed one of your reactions. It takes turns through up to 200 messages, so in a busy account a reaction that was not pushed can be found too late to count. It shares the cool-down of the other reaction lookups. At most 3 hand-overs run at a time and 100 are accepted. Without a rule, reaction pushes are not decoded and the fallback does not run. The log says `reaction triggers: this connection pushes your reactions` when the first push arrives, and why a matching reaction was skipped when the chat could not be confirmed.
 
 ## Trusted sender rules (0.8.0)
 

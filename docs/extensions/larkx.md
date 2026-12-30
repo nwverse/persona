@@ -24,7 +24,7 @@ not declare `images_out`, and the local-image answer path is private-chat only.
 
 ## Reaction triggers
 
-A reaction you choose can hand a message to the assistant without posting anything in the chat.
+A reaction you choose can hand a message to the assistant. Others see the reaction, not a request message.
 Answers stay in Persona or go to your own chat with yourself, never to the original chat.
 This is off until you [add a rule](../../extensions/larkx/README.md#hand-a-message-over-with-a-reaction-0280).
 

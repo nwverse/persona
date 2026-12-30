@@ -486,6 +486,17 @@ class MuteStateTest(unittest.TestCase):
         backend._client.api.return_value = None
         self.assertEqual(backend.chat_infos(["6001"]), {"6001": {"name": "", "last_position": 0, "mute": "unknown"}})
 
+    def test_chat_info_names_the_chat_it_is_about(self):
+        backend = RealBackend(ROOT, "", "test")
+        backend._client = mock.Mock()
+        backend._client.get_chat_info.return_value = {"id": "6002", "type": 1}
+        got = backend.chat_info("6001")
+        self.assertEqual((got["id"], got["kind"]), ("6002", "dm"))
+        for value in (6001, "", "0", None, ["6001"]):
+            with self.subTest(value=value):
+                backend._client.get_chat_info.return_value = {"id": value, "type": 1}
+                self.assertNotIn("id", backend.chat_info("6001"))
+
     def test_chat_info_says_a_member_count_only_when_feishu_does(self):
         # memberCount (Chat field 12 of the pinned proto) becomes members; anything but a positive whole number is no
         # count at all, so the connector leaves chat_members out instead of guessing.

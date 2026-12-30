@@ -2,9 +2,9 @@
 
 ## 0.28.0 - 2026-12-30
 
-- Hand a message to the assistant privately by putting a chosen reaction on it (`reaction_triggers`, empty and off by default). Rules set the reaction, prompt, chat scope, answer target and number of surrounding messages. Only the signed-in account's own reactions after sign-in count, once per message and reaction, and never in excluded chats.
-- Add the `larkx_reaction` channel for these requests. Its answers stay in the chosen Persona conversation or also go to your own Feishu chat with yourself, never to the original chat. The upgrade asks you to confirm the added channel.
-- Read reaction pushes (commands 27 and 137, also compacted into 6000) from the long connection while a rule is set, with a bounded lookup of recent messages as the fallback.
+- Hand a message to the assistant privately by putting a chosen reaction on it (`reaction_triggers`, empty and off by default). Rules set the reaction, prompt, chat scope, answer target and number of surrounding messages. Only the signed-in account's own reactions after sign-in and at most 10 minutes old count, at most once per message and reaction, and never in excluded chats or ones Feishu does not confirm.
+- Add the `larkx_reaction` channel for these requests. Its answers stay in the chosen Persona conversation or also go to your own Feishu chat with yourself, and are never posted in the original chat. The upgrade asks you to confirm the added channel, and **Settings › Channels** lists it even without a rule.
+- Read reaction pushes (commands 27 and 137, also compacted into 6000) from the long connection while a rule is set, with a bounded background lookup of recent messages as the fallback.
 
 ## 0.27.2 - 2026-12-30
 

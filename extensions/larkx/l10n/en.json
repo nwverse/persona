@@ -272,5 +272,11 @@
       "title": "Coordinate with memory and outbound style hints",
       "description": "Enabled by default when Owner Perspective guidance is on (inactive while Perspective is off). Instructs the assistant to consult available authorized memory and relationship hints (such as enkeep-memory when installed and same-chat history) strictly within authorized scope and defer final phrasing calibration to outbound-style when present, with no cross-extension code dependency."
     }
+  },
+  "channel": {
+    "larkx_reaction": {
+      "name": "Feishu reactions",
+      "description": "Put a reaction from your reaction trigger rules on a Feishu message to hand it to the assistant privately. Answers stay in this channel's Persona conversation, or also go to your own Feishu chat with yourself. They are never posted in the original chat. Does nothing without a rule."
+    }
   }
 }

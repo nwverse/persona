@@ -38,6 +38,7 @@ class ReactionBackend(Backend):
         self.pulled = []
         self.pull_calls = []
         self.pull_error = None
+        self.pull_gate = None
         self.by_id = {}
         self.by_id_calls = []
 
@@ -45,8 +46,14 @@ class ReactionBackend(Backend):
         self.on_reaction, self.on_link = on_reaction, on_link
         super().listen(on_message, on_link, stop)
 
+    def chat_info(self, chat):
+        info = super().chat_info(chat)
+        return dict({"id": chat}, **info) if info.get("kind") else info
+
     def own_reaction_times(self, ids):
         self.pull_calls.append(list(ids))
+        if self.pull_gate:
+            self.pull_gate.wait(5)
         if self.pull_error:
             raise self.pull_error
         return [e for e in self.pulled if e["message"] in ids]
@@ -81,11 +88,44 @@ class OwnReactionEventsTest(unittest.TestCase):
                                           "reactionStatusWithUsers": {"reactionStatus": status}}, ME)
         self.assertEqual(got, [{"message": "m1", "key": KEY, "at": 1_800_000_000.0, "user": ME}])
 
+    def test_a_reaction_put_on_and_taken_off_in_one_push_is_not_reported(self):
+        on = {"userId": ME, "messageId": "m1", "reactionType": KEY, "nanoUpdateTime": 1_800_000_000 * 10 ** 9}
+        off = dict(on, isCancelled=True)
+        self.assertEqual(own_reaction_status_events({"userReactionStatus": [on, off]}, ME), [])
+        self.assertEqual(len(own_reaction_status_events({"userReactionStatus": [off, on]}, ME)), 1)
+        self.assertEqual(own_reaction_status_events({"userReactionStatus": [dict(on, isCancelled=0)]}, ME), [])
+
+    def test_something_that_only_reads_like_my_id_is_not_me(self):
+        good = {"userIds": ["7001"], "nanoUpdateTimes": {"7001": 1_800_000_000}}
+        self.assertEqual(len(own_reaction_events(self.reactions(**good), "7001")), 1)
+        for users in ({"7001": False}, {"7001": True}, [7001], 7001, "7001", b"7001", [["7001"]], [None, "7001"], ["7001", 7001],
+                      ["7001", ""], None, True):
+            with self.subTest(users=users):
+                self.assertEqual(own_reaction_events(self.reactions(userIds=users), "7001"), [])
+        for me in ("", "0", " ", None, 7001, True, ["7001"], "7001 "):
+            with self.subTest(me=me):
+                self.assertEqual(own_reaction_events(self.reactions(userIds=["0", "7001", "True"]), me), [])
+                self.assertEqual(own_reaction_status_events({"userReactionStatus": [
+                    {"userId": me, "messageId": "m1", "reactionType": KEY}]}, me), [])
+        for user in (7001, True, ["7001"], None):
+            with self.subTest(user=user):
+                self.assertEqual(own_reaction_status_events({"userReactionStatus": [
+                    {"userId": user, "messageId": "m1", "reactionType": KEY}]}, "7001"), [])
+
+    def test_one_malformed_entry_does_not_hide_the_others(self):
+        good, = self.reactions(userIds=[ME])
+        for bad in (None, 5, "x", {"messageId": 5, "reactions": good["reactions"]}, {"messageId": "m2", "reactions": 7},
+                    {"messageId": "m2", "reactions": [None, 3, {"type": 1, "userIds": [ME]}, {"userIds": [ME]}]}):
+            with self.subTest(bad=bad):
+                self.assertEqual([e["message"] for e in own_reaction_events([bad, good], ME)], ["m1"])
+        for value in (5, "x", {"a": 1}, None):
+            self.assertEqual(own_reaction_events(value, ME), [])
+
     def test_a_time_is_read_in_any_unit_and_a_missing_one_is_zero(self):
         for scale in (1, 10 ** 3, 10 ** 6, 10 ** 9):
             self.assertEqual(reaction_seconds(1_800_000_000 * scale), 1_800_000_000.0)
             self.assertEqual(reaction_seconds(str(1_800_000_000 * scale)), 1_800_000_000.0)
-        for value in (0, None, "", "x", -5):
+        for value in (0, None, "", "x", -5, True, 1.5, float("inf"), float("nan"), [1]):
             self.assertEqual(reaction_seconds(value), 0.0)
         self.assertEqual(own_reaction_events(self.reactions(userIds=[ME]), ME)[0]["at"], 0.0)
         self.assertEqual(own_reaction_events(self.reactions(userIds=[ME], udpateTimes={ME: 1_800_000_000}), ME)[0]["at"],
@@ -139,7 +179,7 @@ class TriggerCase(unittest.TestCase):
 
     def settle(self):
         until = time.time() + 5
-        while self.c.reaction_triggers._working:
+        while self.c.reaction_triggers._working or self.c.reaction_triggers._polling:
             self.assertLess(time.time(), until, "a hand-over never ended")
             time.sleep(0.005)
 
@@ -167,15 +207,17 @@ class HandOverTest(TriggerCase):
         got, = self.react("m10")
         self.assertEqual(self.hub.received[0]["contribution"], "larkx_reaction")
         self.assertEqual(got["text"], "【飞书表情 VRHeadset】整理成待办并跟进")
-        # Without these the hub uses the channel's target and treats the answer as private to the user.
-        for field in ("chat", "chat_id", "chat_kind", "topic", "topic_id", "thread", "reply_to"):
+        # Private to the user, and never the chat the message is in.
+        self.assertEqual((got["chat_kind"], got["chat_id"]), ("direct", "larkx-reaction:private"))
+        for field in ("chat", "topic", "topic_id", "thread", "reply_to"):
             self.assertNotIn(field, got)
         self.assertNotIn("m10", got["id"])
         context = got["forward"]
-        for part in ("贴了表情 VRHeadset", "不会发回原会话", "飞书群「项目群」", "chat_id=g1 chat_kind=group",
-                     "目标消息 id=m10 发送人：小明（id=u_a）", "https://example.com/spec", "它引用的消息：小明（",
+        for part in ("贴了表情 VRHeadset", "不会发回原会话", "飞书群「项目群」", "chat_id=g1（仅供读取更多消息）chat_kind=group",
+                     "目标消息 id=m10 发送人：小明 时间：", "https://example.com/spec", "它引用的消息：小明（",
                      "目标消息之前的 6 条：", "目标消息之后的 1 条：", "我（"):
             self.assertIn(part, context)
+        self.assertNotIn("u_a", context)
         self.assertIn("第4句", context)
         self.assertNotIn("第3句", context)
         self.assertRegex(context, r"时间：\d{4}-\d\d-\d\dT")
@@ -256,11 +298,30 @@ class RedLineTest(TriggerCase):
         self.assertEqual(self.react("m1", at=now - rt.FRESH_SECONDS - 5), [])
         self.assertEqual(len(self.react("m1", at=now - rt.FRESH_SECONDS + 30)), 1)
 
-    def test_without_a_time_only_a_message_newer_than_the_sign_in_counts(self):
-        self.c.on_message(message("m1", "c1", 1, at=time.time() - 30))
-        self.c.on_message(message("m2", "c1", 2, at=time.time() + 1))
-        self.assertEqual(self.react("m1", at=0), [])
-        self.assertEqual(len(self.react("m2", at=0)), 1)
+    def test_without_a_time_the_message_itself_has_to_be_new(self):
+        now = time.time()
+        self.c.on_message(message("before", "c1", 1, at=now - 30))
+        self.c.on_message(message("after", "c1", 2, at=now + 1))
+        self.assertEqual(self.react("before", at=0), [])
+        self.c.reaction_triggers._since = now - 3600
+        for mid, at in (("old", now - 1800), ("edge", now - rt.FRESH_SECONDS - 1), ("future", now + 3600)):
+            self.c.on_message(message(mid, "c1", 3, at=at))
+            self.backend.chat_info_calls.clear()
+            self.assertEqual(self.react(mid, at=0), [])
+            self.assertEqual(self.backend.chat_info_calls, [])
+        self.assertEqual(len(self.react("after", at=0)), 1)
+        self.assertEqual(len(self.react("before", at=0)), 2)
+
+    def test_another_user_s_time_never_stands_in_for_mine(self):
+        now = time.time()
+        self.c.reaction_triggers._since = now - 3600
+        self.c.on_message(message("m1", "c1", 1, at=now - 1800))
+        event, = own_reaction_events([{"messageId": "m1", "reactions": [
+            {"type": KEY, "userIds": [ME, "u_a"], "nanoUpdateTimes": {"u_a": int(now * 1e9)}}]}], ME)
+        self.assertEqual(event["at"], 0.0)
+        self.backend.on_reaction(event)
+        self.settle()
+        self.assertEqual(self.hub.received, [])
 
     def test_a_reaction_works_once_also_when_taken_off_put_back_and_after_a_restart(self):
         self.c.on_message(message("m1", "c1", 1))
@@ -320,13 +381,67 @@ class RedLineTest(TriggerCase):
         self.assertIsNone(self.c.store.message("d9"))
         self.assertEqual(len(self.react("m1")), 1)
 
-    def test_a_direct_chat_stored_as_a_group_is_still_excluded_and_an_unknown_kind_never_triggers(self):
+    def refused(self, msg_id):
+        """The reaction hands nothing over, and a message fetched for it is not kept."""
+        stored = self.c.store.message(msg_id) is not None
+        self.assertEqual(self.react(msg_id), [])
+        self.assertEqual(self.c.store.message(msg_id) is not None, stored)
+
+    def test_direct_chats_stay_excluded_whatever_is_stored_about_them(self):
         self.c.inbox_exclude_direct_chats = True
         self.c.on_message(message("m1", "c1", 1, kind="group"))
+        self.refused("m1")
+        for kind in ("official", "bot", "system"):
+            with self.subTest(stored=kind):
+                self.c.store._do("UPDATE chats SET kind = ? WHERE id = 'c1'", kind)
+                self.backend.chat_info_calls.clear()
+                self.refused("m1")
+                self.assertEqual(self.backend.chat_info_calls, ["c1"])
+
+    def test_a_fetched_message_that_says_direct_chat_is_excluded_whatever_the_lookup_says(self):
+        self.c.inbox_exclude_direct_chats = True
+        self.backend.by_id["m9"] = message("m9", "g1", 9, kind="dm")
+        self.refused("m9")
+        self.assertIsNone(self.c.store.chat("g1"))
+
+    def test_contradictory_or_unconfirmed_chats_never_trigger(self):
+        cases = {
+            "the message says direct, Feishu a group": (dict(message("m9", "g1", 9, kind="dm")), {}),
+            "the message says group, Feishu direct": (dict(message("m9", "c1", 9, kind="group")), {}),
+            "the message's kind is a guess": (dict(message("m9", "g1", 9, kind="group"), chat_kind_unknown=True), {}),
+            "the lookup answers for another chat": (dict(message("m9", "g1", 9, kind="group")), {"id": "g2"}),
+            "the lookup names no chat": (dict(message("m9", "g1", 9, kind="group")), {"id": None}),
+            "the lookup names no kind": (dict(message("m9", "g1", 9, kind="group")), {"kind": None}),
+            "the lookup names an unknown kind": (dict(message("m9", "g1", 9, kind="group")), {"kind": "meeting"}),
+        }
+        for name, (found, info) in cases.items():
+            with self.subTest(name):
+                self.backend.by_id["m9"] = found
+                with mock.patch.dict(self.backend.chats[found["chat"]], info):
+                    self.refused("m9")
+        with mock.patch.object(self.c, "_log") as log, mock.patch.dict(self.backend.chats["g1"], {"id": "g2"}):
+            self.backend.by_id["m8"] = message("m8", "g1", 8, kind="group")
+            self.refused("m8")
+            self.refused("m8")
+        log.assert_called_once_with("reaction trigger skipped: Feishu did not confirm the chat")
+        with self.subTest("the lookup fails"), mock.patch.object(self.backend, "chat_info", side_effect=OSError):
+            self.refused("m9")
+        self.c.on_message(message("m1", "c1", 1, kind="group"))
+        self.c.on_message(message("m2", "g1", 1, kind="dm"))
+        for mid in ("m1", "m2"):
+            with self.subTest("stored kind contradicts the lookup", message=mid):
+                self.refused(mid)
+        self.c.store._do("UPDATE chats SET kind = 'bot' WHERE id = 'g1'")
+        with self.subTest("a bot's chat that is a group"):
+            self.refused("m2")
+
+    def test_a_bot_s_chat_is_a_direct_chat_to_feishu_and_needs_the_all_scope(self):
+        self.c.on_message(message("m1", "c1", 1))
+        self.c.store._do("UPDATE chats SET kind = 'bot' WHERE id = 'c1'")
+        self.c.reaction_triggers.rules = rt.normalize_reaction_triggers(
+            [{"emoji": KEY, "scope": "dm"}, {"emoji": "Pin"}])
         self.assertEqual(self.react("m1"), [])
-        self.c.inbox_exclude_direct_chats = False
-        self.backend.chats["c1"].pop("kind")
-        self.assertEqual(self.react("m1"), [])
+        self.assertEqual(len(self.react("m1", key="Pin")), 1)
 
     def test_a_recalled_or_missing_message_does_nothing(self):
         self.c.on_message(dict(message("m1", "c1", 1), recalled=True))
@@ -368,6 +483,30 @@ class RedLineTest(TriggerCase):
             self.react(mid, key=key)
         self.assertEqual([p["contribution"] for p in self.hub.received], ["larkx"])
 
+    def test_persona_s_own_reactions_are_remembered_while_any_reaction_still_counts(self):
+        triggers = self.c.reaction_triggers
+        self.assertGreater(rt.OWN_SECONDS, rt.FRESH_SECONDS + rt.CLOCK_SKEW_SECONDS)
+        self.c.on_message(message("m1", "c1", 1))
+        triggers.note_own("m1", KEY)
+        for i in range(2000):
+            triggers.note_own("other%d" % i, KEY)
+        self.assertEqual(self.react("m1"), [])
+        self.c.logout({})
+        self.c.login_step({"step": "scan"})
+        self.assertEqual(self.react("m1"), [])
+        with mock.patch.object(rt.time, "time", return_value=time.time() + rt.OWN_SECONDS + 1):
+            triggers.note_own("late", KEY)
+        self.assertEqual(list(triggers._own), [("late", KEY.casefold())])
+
+    def test_when_too_many_are_remembered_the_reaction_stops_counting_instead(self):
+        with mock.patch.object(rt, "OWN_MOST", 2):
+            for mid in ("a", "b", "m1"):
+                self.c.reaction_triggers.note_own(mid, KEY)
+        self.c.on_message(message("m1", "c1", 1))
+        self.c.on_message(message("m2", "c1", 2))
+        self.assertEqual(self.react("m1"), [])
+        self.assertEqual(self.react("m2"), [])
+
 
 class AnswerTest(TriggerCase):
     rules = [{"emoji": KEY}, {"emoji": "Pin", "reply_target": "self_chat"}]
@@ -392,6 +531,25 @@ class AnswerTest(TriggerCase):
         self.assertEqual([(s["chat"], s["text"], s["root"]) for s in self.backend.sent_calls],
                          [("c_me", "结果\n\n" + AGENT_SUFFIX, None)])
         self.assertEqual(self.backend.reactions, [])
+
+    def test_requests_answered_in_different_places_name_different_chats_in_either_order(self):
+        # The hub answers requests of one chat together, and keeps those of two apart (channel.Run.SameDestination).
+        for order in ((KEY, "Pin"), ("Pin", KEY)):
+            with self.subTest(order=order):
+                self.hub.received.clear()
+                self.backend.sent_calls.clear()
+                name = "-".join(order)
+                for i, key in enumerate(order):
+                    self.c.on_message(message(name + str(i), "g1", 10 + i, kind="group"))
+                    self.react(name + str(i), key=key)
+                got = [p["message"] for p in self.hub.received]
+                chats = {KEY: "larkx-reaction:private", "Pin": "larkx-reaction:self_chat"}
+                self.assertEqual([m["chat_id"] for m in got], [chats[key] for key in order])
+                self.assertEqual([m["chat_kind"] for m in got], ["direct", "direct"])
+                for m, key in zip(got, order):
+                    out = self.answer(m["id"], ref=name + key)
+                    self.assertEqual("suppressed" in out, key == KEY)
+                self.assertEqual([s["chat"] for s in self.backend.sent_calls], ["c_me"])
 
     def test_a_self_chat_answer_never_falls_back_to_another_chat(self):
         request = self.ask("Pin")
@@ -437,12 +595,52 @@ class FallbackTest(TriggerCase):
         self.poll()
         self.poll(later=30)
         self.assertEqual(len(self.backend.pull_calls), 1)
-        self.poll(later=60)
+        self.poll(later=60.1)
         first, second = self.backend.pull_calls
         self.assertEqual((len(first), len(second)), (20, 20))
         self.assertEqual(set(first) | set(second), {"m%d" % i for i in range(2, 32)})
 
-    def test_it_asks_less_often_once_a_push_came_and_again_after_a_reconnect(self):
+    def test_it_never_holds_up_the_inbox_and_runs_one_at_a_time(self):
+        self.c.on_message(message("m1", "c1", 1))
+        self.backend.pull_gate = threading.Event()
+        started = time.monotonic()
+        self.c.inbox_collect({})
+        self.assertLess(time.monotonic() - started, 2)
+        now = time.time() + 1000
+        self.assertFalse(self.c.reaction_triggers.poll(now, self.c._account_gen))
+        self.backend.pull_gate.set()
+        self.settle()
+        self.assertEqual(len(self.backend.pull_calls), 1)
+        self.assertTrue(self.c.reaction_triggers.poll(now, self.c._account_gen))
+
+    def test_two_callers_at_once_do_not_ask_twice(self):
+        self.c.on_message(message("m1", "c1", 1))
+        barrier, blocked, started = threading.Barrier(2), self.c._reaction_blocked, []
+
+        def together(*args):
+            barrier.wait(5)
+            return blocked(*args)
+
+        now = time.time()
+        with mock.patch.object(self.c, "_reaction_blocked", together):
+            threads = [threading.Thread(target=lambda: started.append(
+                self.c.reaction_triggers.poll(now, self.c._account_gen))) for _ in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.settle()
+        self.assertEqual(sorted(started), [False, True])
+        self.assertEqual(self.backend.pull_calls, [["m1"]])
+
+    def test_a_lookup_that_could_not_start_is_not_counted(self):
+        self.c.on_message(message("m1", "c1", 1))
+        with mock.patch.object(connector_mod.threading.Thread, "start", side_effect=RuntimeError):
+            self.assertFalse(self.c.reaction_triggers.poll(time.time(), self.c._account_gen))
+        self.poll()
+        self.assertEqual(len(self.backend.pull_calls), 1)
+
+    def test_it_asks_less_often_once_a_push_came_and_a_reconnect_does_not_ask_at_once(self):
         self.c.on_message(message("m1", "c1", 1))
         self.poll()
         self.react("m1", key="THUMBSUP")
@@ -450,9 +648,12 @@ class FallbackTest(TriggerCase):
         self.assertEqual(len(self.backend.pull_calls), 1)
         self.poll(later=300)
         self.assertEqual(len(self.backend.pull_calls), 2)
-        self.backend.on_link("down")
-        self.backend.on_link("up")
-        self.poll(later=301)
+        for later in (301, 310, 359):
+            self.backend.on_link("down")
+            self.backend.on_link("up")
+            self.poll(later=later)
+        self.assertEqual(len(self.backend.pull_calls), 2)
+        self.poll(later=361)
         self.assertEqual(len(self.backend.pull_calls), 3)
 
     def test_failures_share_the_reaction_backoff(self):
@@ -480,8 +681,84 @@ class FallbackTest(TriggerCase):
         self.hub.call = call
         self.poll()
         self.assertEqual([p["message"]["id"] for p in self.hub.received], [failed])
-        self.poll(later=60)
+        self.poll(later=61)
         self.assertEqual(len(self.hub.received), 1)
+
+
+class WorkerTest(TriggerCase):
+    def hold(self):
+        """Makes every hand-over wait; the returned event lets them go."""
+        gate, self.running, self.most, lock = threading.Event(), 0, 0, threading.Lock()
+        info = self.backend.chat_info
+
+        def slow(chat):
+            with lock:
+                self.running += 1
+                self.most = max(self.most, self.running)
+            gate.wait(5)
+            with lock:
+                self.running -= 1
+            return info(chat)
+
+        self.backend.chat_info = slow
+        self.addCleanup(gate.set)
+        return gate
+
+    def test_only_a_few_run_at_once_and_the_waiting_ones_are_bounded(self):
+        for i in range(30):
+            self.c.on_message(message("m%d" % i, "c1", i + 1))
+        gate = self.hold()
+        with mock.patch.object(rt, "PENDING_MOST", 20):
+            taken = [self.backend.on_reaction(self.event("m%d" % i)) for i in range(30)]
+        self.assertEqual((taken.count(True), len(self.c.reaction_triggers._working)), (20, 20))
+        gate.set()
+        self.settle()
+        self.assertEqual(self.most, rt.WORKERS_MOST)
+        self.assertEqual(len(self.hub.received), 20)
+        self.assertEqual(len(self.react("m29")), 21)  # one that found no room is not lost for good
+
+    def test_a_thread_that_does_not_start_leaves_nothing_behind(self):
+        self.c.on_message(message("m1", "c1", 1))
+        with mock.patch.object(connector_mod.threading.Thread, "start", side_effect=RuntimeError):
+            self.assertFalse(self.backend.on_reaction(self.event("m1")))
+        triggers = self.c.reaction_triggers
+        self.assertEqual((triggers._working, len(triggers._queue), triggers._workers), (set(), 0, 0))
+        self.assertEqual(len(self.react("m1")), 1)
+
+    def test_closing_waits_for_what_runs_and_gives_up_what_waits(self):
+        for i in range(10):
+            self.c.on_message(message("m%d" % i, "c1", i + 1))
+        gate = self.hold()
+        for i in range(10):
+            self.backend.on_reaction(self.event("m%d" % i))
+        closing = threading.Thread(target=self.c.close)
+        closing.start()
+        self.assertTrue(self.c._close_event.wait(5))
+        self.assertTrue(closing.is_alive())
+        gate.set()
+        closing.join(10)
+        self.assertFalse(closing.is_alive())
+        triggers = self.c.reaction_triggers
+        self.assertEqual((triggers._working, len(triggers._queue), triggers._workers), (set(), 0, 0))
+        self.assertLessEqual(self.most, rt.WORKERS_MOST)
+        self.assertEqual(self.hub.received, [])
+        self.assertFalse(self.backend.on_reaction(self.event("m9")))
+
+    def test_closing_does_not_wait_out_the_retries(self):
+        self.c.on_message(message("m1", "c1", 1))
+        failed = threading.Event()
+
+        def away(*_):
+            failed.set()
+            raise RuntimeError("hub away")
+
+        self.hub.call = away
+        with mock.patch.object(connector_mod, "AGENT_RETRY_SECONDS", [60]):
+            self.backend.on_reaction(self.event("m1"))
+            self.assertTrue(failed.wait(5))
+            started = time.monotonic()
+            self.c.close()
+        self.assertLess(time.monotonic() - started, 10)
 
 
 class PluginTest(unittest.TestCase):

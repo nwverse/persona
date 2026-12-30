@@ -990,6 +990,28 @@ class Connector:
             self._workers.add(thread)
             thread.start()
 
+    def _start_worker(self, target, name):
+        """Runs target on a thread that close waits for. False when it could not start, or the program is closing."""
+        def work():
+            try:
+                target()
+            finally:
+                with self._worker_lock:
+                    self._workers.discard(threading.current_thread())
+
+        with self._worker_lock:
+            if self._closed:
+                return False
+            thread = threading.Thread(target=work, name=name, daemon=True)
+            self._workers.add(thread)
+            try:
+                thread.start()
+                return True
+            except Exception:  # the system has no thread to give
+                self._workers.discard(thread)
+        self._log("starting %s failed" % name)
+        return False
+
     def close(self):
         """Stop receiving and wait for history writes before closing the store; safe to call more than once."""
         if self.guest_pace is not None:
@@ -2077,11 +2099,11 @@ class Connector:
             message["images"] = images
         return self._channel_receive(ID, message, trigger, generation, me)
 
-    def _channel_receive(self, contribution, message, what, generation, account):
-        """Hands message to the hub on one of the extension's channels, trying again when the call fails. True once the
-        hub has it."""
+    def _channel_receive(self, contribution, message, what, generation, account, stop=None):
+        """Hands message to the hub on one of the extension's channels, trying again when the call fails, until stop is
+        set. True once the hub has it."""
         for wait in AGENT_RETRY_SECONDS + [None]:
-            if not self._generation_active(generation, account):
+            if stop is not None and stop.is_set() or not self._generation_active(generation, account):
                 return False
             try:
                 # The hub keeps each message id once: handing it over again after a cut-off call answers it once.
@@ -2091,7 +2113,10 @@ class Connector:
                 if wait is None:
                     self._log("handing %s to the hub failed: %s" % (what, type(e).__name__))
                     return False
-                time.sleep(wait)
+                if stop is None:
+                    time.sleep(wait)
+                else:
+                    stop.wait(wait)
 
     def _same_chat_message(self, chat, msg_id):
         """A stored message by id only when it belongs to chat, preventing cross-chat leaks."""
