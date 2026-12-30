@@ -1088,6 +1088,7 @@ private fun AssistantScreenContent(inputs: AssistantScreenInputs) {
     SideEffect {
         sharedSidebar?.personaState = faceState
         sharedSidebar?.active = ctx.active
+        sharedSidebar?.starterInFront = ctx.active == null && !view.viewingMainQueue.value && !ctx.healthPage && !ctx.spacePage && !inputs.demo
         sharedSidebar?.healthInFront = ctx.onHealthChat || ctx.healthPage
         sharedSidebar?.spaceInFront = if (view.newSpaceOpen.value) SpacesModel.NEW else ctx.frontSpace
     }
@@ -2019,9 +2020,6 @@ private fun AssistantMainBodyContent(
             historyApi = ctx.healthEntry.historyApi,
             unsupportedHistoryScopes = ctx.healthEntry.unsupportedHistoryScopes,
             contentPadding = padding,
-            onOpenExtensionHome = if (ctx.healthEntry.mode == persona.feature.assistant.health.HealthEntryRouteMode.ExtensionHome) ({
-                ctx.openHealthExtensionHome()
-            }) else null,
             chatRow = { index, total, session ->
                 ConversationRow(
                     session,
@@ -2826,7 +2824,11 @@ internal fun AssistantDrawer(
     }
     val mainSelected = shadeConversations && groups.main?.key == active && (merged != null || groups.main != null)
     val mainEnd = groups.main?.let { m -> onEnd?.let { action -> { action(m) } } }
+    // Gates the main conversation row (#49623 review). The narrow title menu also reads this id in its own
+    // registered container; ordinary conversation rows stay unbound.
+    val sidebarMenuPlacement = rememberSecondaryPlacement(SecondaryPlacementRegion.SidebarConversationMenu)
     val mainEditTags = groups.main?.let { m -> onEditTags?.let { action -> { action(m) } } }
+        ?.takeIf { sidebarMenuPlacement.shown(SecondaryAction.MainEditTags) }
     val mainDiagnostics = groups.main?.let { m -> onDiagnostics?.let { action -> { action(m) } } }
     Column(Modifier.fillMaxHeight().padding(horizontal = if (PersonaTheme.style == AppStyle.Brief) Tokens.Space.Standard.l else if (drawer || narrowDrawer) Tokens.Space.s else 12.dp.dense)) {
         SidebarDrawerTopBar(

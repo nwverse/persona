@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 )
 
@@ -17,9 +18,9 @@ type Forward struct {
 
 func (f Forward) Item() record.InboxItem { return f.snap }
 
-// Forwards are the items pick accepts for a task: ones that may go to one, muted ones included. own are the addresses of
-// the user's mail accounts. pick only reads what it is given.
-func (l *Linker) Forwards(pick func(it *record.InboxItem, own []string) bool) (out []Forward) {
+// Forwards are the items pick accepts for a task: ones that may go to one, muted ones included, and that owner, the user, did
+// not write. pick knows the tasks; it runs while the items are held.
+func (l *Linker) Forwards(owner string, pick func(Subject) bool) (out []Forward) {
 	l.book.Step(func(b *ledger.Step) {
 		var own []string
 		b.Kept(func(it *record.InboxItem) {
@@ -28,7 +29,7 @@ func (l *Linker) Forwards(pick func(it *record.InboxItem, own []string) bool) (o
 			}
 		})
 		b.Kept(func(it *record.InboxItem) {
-			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || !pick(it, own) {
+			if it.VisibilityExcluded || !it.Open() && it.NowKey() != record.NowDoneMuted || it.ExternallyRouted() || it.CommandFYI() || source.OwnWriting(it, owner, own) || !pick(SubjectOf(it)) {
 				return
 			}
 			out = append(out, Forward{it: it, snap: inboxread.Clone(*it)})
@@ -45,6 +46,18 @@ func (l *Linker) Stands(f Forward, waited bool) (ok bool) {
 			(f.snap.NowKey() != record.NowDoneMuted || waited && it.NowKey() == record.NowDoneMuted)
 	})
 	return ok
+}
+
+// Reached records the supervisor cursor after a forward was already delivered (to the bound Agent, or already to the
+// supervisor fallback) but its record could not be saved: the supervisor route must not send the same message again,
+// while the forward record itself is retried.
+func (l *Linker) Reached(f Forward, todoID string) {
+	l.book.Step(func(b *ledger.Step) {
+		it := f.it
+		if b.Item(f.snap.ID) == it && it.Last == f.snap.Last && it.Agent != nil && it.Agent.TodoID == todoID {
+			it.Agent.SignalUpTo(it.Count, it.Last)
+		}
+	})
 }
 
 // Forwarded records on the item where it went. committed: it arrived, and exact: by a link rather than a judgement.

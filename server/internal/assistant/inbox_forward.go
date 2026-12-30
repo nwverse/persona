@@ -8,7 +8,6 @@ import (
 	"maps"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +15,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
-	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -47,11 +46,11 @@ const (
 	// Internal retryable ledger status when a node send/resume returned an ambiguous (sendUnknown) outcome.
 	todoForwardUncertain = "uncertain"
 
-	todoForwardMatchPR    = "pull_request"
-	todoForwardMatchIssue = "issue"
-	todoForwardMatchLink  = "link"
-	todoForwardMatchChat  = "chat"
-	todoForwardMatchJudge = "judge"
+	todoForwardMatchPR    = inboxlink.MatchPullRequest
+	todoForwardMatchIssue = inboxlink.MatchIssue
+	todoForwardMatchLink  = inboxlink.MatchLink
+	todoForwardMatchChat  = inboxlink.MatchChat
+	todoForwardMatchJudge = inboxlink.MatchJudge
 	inboxForwardFailure   = "todo_forward_failed"
 
 	inboxTodoForwardLedgerCap = 2000
@@ -112,120 +111,8 @@ func (s *Service) forwardInboxSoon(ctx context.Context) {
 	}()
 }
 
-func githubCanonicalRepoNum(canonical string) string {
-	return taskapp.GitHubCanonicalRepoNum(canonical)
-}
-
-func normalizeTaskLinkURL(raw string) (string, string, bool) {
-	return taskapp.NormalizeTaskLinkURL(raw)
-}
-
 func extractInboxTaskURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
-	return extractInboxURLs(it, false)
-}
-
-func extractInboxGitHubURLs(it *record.InboxItem) (prs, issues, fallbackRepoNums []string) {
-	return extractInboxURLs(it, true)
-}
-
-func extractInboxURLs(it *record.InboxItem, githubOnly bool) (prs, issues, fallbackRepoNums []string) {
-	direct, ghThread := inboxlink.Links(it), ""
-	if githubOnly && direct != nil {
-		direct = direct[:2] // its address and open link
-	}
-	if it.Source == "github" && it.Connector != nil {
-		ghThread = it.Connector.Thread
-	}
-	return taskapp.ExtractInboxTaskURLs(direct, cmp.Or(it.Mail, &record.InboxMail{}).MessageID, inboxlink.Texts(it), ghThread, githubOnly)
-}
-
-// inboxForwardTodoIndex holds canonical PR and Issue URL bindings for open task to-dos.
-type inboxForwardTodoIndex struct {
-	open           map[string]Todo
-	registered     map[string][]string
-	waiting        map[string][]string
-	chats          map[string]map[string]time.Time
-	prByURL        map[string][]string
-	issueByURL     map[string][]string
-	prByRepoNum    map[string][]string
-	issueByRepoNum map[string][]string
-}
-
-func newInboxForwardTodoIndex() *inboxForwardTodoIndex {
-	return &inboxForwardTodoIndex{
-		open:           map[string]Todo{},
-		registered:     map[string][]string{},
-		waiting:        map[string][]string{},
-		chats:          map[string]map[string]time.Time{},
-		prByURL:        map[string][]string{},
-		issueByURL:     map[string][]string{},
-		prByRepoNum:    map[string][]string{},
-		issueByRepoNum: map[string][]string{},
-	}
-}
-
-// add indexes open task t; excluded names the PRs it references or removed: they are the delivering task's.
-func (idx *inboxForwardTodoIndex) add(t Todo, repos []repository.TaskRepository, excluded map[string]bool) {
-	idx.open[t.ID] = t
-	addLink := func(raw string) {
-		if excluded[normalizePRKey(raw)] {
-			return
-		}
-		addInboxForwardLink(idx.registered, raw, t.ID)
-		canonical, kind, ok := normalizeTaskLinkURL(raw)
-		if !ok {
-			return
-		}
-		repoNum := githubCanonicalRepoNum(canonical)
-		if kind == todoForwardMatchPR {
-			if !slices.Contains(idx.prByURL[canonical], t.ID) {
-				idx.prByURL[canonical] = append(idx.prByURL[canonical], t.ID)
-			}
-			if repoNum != "" && !slices.Contains(idx.prByRepoNum[repoNum], t.ID) {
-				idx.prByRepoNum[repoNum] = append(idx.prByRepoNum[repoNum], t.ID)
-			}
-		} else if kind == todoForwardMatchIssue {
-			if !slices.Contains(idx.issueByURL[canonical], t.ID) {
-				idx.issueByURL[canonical] = append(idx.issueByURL[canonical], t.ID)
-			}
-			if repoNum != "" && !slices.Contains(idx.issueByRepoNum[repoNum], t.ID) {
-				idx.issueByRepoNum[repoNum] = append(idx.issueByRepoNum[repoNum], t.ID)
-			}
-		}
-	}
-	if t.PRURL != "" {
-		addLink(t.PRURL)
-	}
-	for _, raw := range t.PRs {
-		addLink(raw)
-	}
-	for _, row := range repos {
-		for _, link := range row.Links {
-			addLink(link.CanonicalURL)
-		}
-	}
-	if t.Supervision != nil { // a review's link is what the supervisor looked at: a PR there is not one the task delivers
-		for _, r := range t.Supervision.Reviews {
-			if _, kind, _ := normalizeTaskLinkURL(r.Link); kind != todoForwardMatchPR {
-				addInboxForwardLink(idx.registered, r.Link, t.ID)
-			}
-		}
-	}
-	if raw, _ := inboxForwardWait(t); !taskapp.WaitExcluded(raw, excluded) {
-		addInboxForwardLink(idx.waiting, raw, t.ID)
-	}
-}
-
-func addInboxForwardLink(table map[string][]string, raw, id string) {
-	if key := inboxForwardLink(raw); key != "" && !slices.Contains(table[key], id) {
-		table[key] = append(table[key], id)
-	}
-}
-
-func inboxForwardLink(raw string) string { return taskapp.ForwardLink(raw) }
-
-func inboxForwardSourceLinks(it *record.InboxItem) []string {
-	return taskapp.ForwardSourceLinks(inboxlink.Links(it), cmp.Or(it.Mail, &record.InboxMail{}).MessageID)
+	return inboxlink.SubjectOf(it).TaskURLs(false)
 }
 
 func inboxForwardWait(t Todo) (string, time.Time) {
@@ -247,13 +134,14 @@ func inboxForwardWait(t Todo) (string, time.Time) {
 	return "", time.Time{}
 }
 
-func (idx *inboxForwardTodoIndex) addChatWriters(rows []db.SentAsUser, allowed func(string, time.Time) bool) {
+// addForwardChatWriters records the Lark chats each open task spoke in, for the index's chat match.
+func addForwardChatWriters(idx *inboxlink.ForwardIndex, open map[string]Todo, rows []db.SentAsUser, allowed func(string, time.Time) bool) {
 	tasksByAgent := map[SessionRef][]string{}
-	for _, t := range idx.open {
+	for id, t := range open {
 		for _, a := range t.Agents {
 			if a.ReleasedAt == nil && a.DismissedAt == nil {
 				ref := SessionRef{MachineID: a.MachineID, SessionID: a.SessionID}
-				tasksByAgent[ref] = append(tasksByAgent[ref], t.ID)
+				tasksByAgent[ref] = append(tasksByAgent[ref], id)
 			}
 		}
 	}
@@ -267,50 +155,14 @@ func (idx *inboxForwardTodoIndex) addChatWriters(rows []db.SentAsUser, allowed f
 		if !chat || !writer || len(tasks) == 0 || !allowed(feed, row.At) {
 			continue
 		}
-		if idx.chats[feed] == nil {
-			idx.chats[feed] = map[string]time.Time{}
-		}
 		for _, id := range tasks {
-			t := idx.open[id]
+			t := open[id]
 			if t.Thread != nil && t.Thread.ChatID == feed {
 				continue // the verified topic follow-up owns messages in this bound chat
 			}
-			if row.At.After(idx.chats[feed][id]) {
-				idx.chats[feed][id] = row.At
-			}
+			idx.AddChatWriter(feed, id, row.At)
 		}
 	}
-}
-
-func (idx *inboxForwardTodoIndex) matchChat(it *record.InboxItem) (todoForwardMatch, bool) {
-	if it.Group == nil || it.Group.Connector != migratedConnectorID {
-		return todoForwardMatch{}, false
-	}
-	feed, _ := larkChatFeed(it.Group.Thread)
-	var m todoForwardMatch
-	for id, written := range idx.chats[feed] {
-		if !it.UpdatedAt.After(written) {
-			continue
-		}
-		if m.todo.ID != "" {
-			return todoForwardMatch{}, true // more than one task spoke here
-		}
-		m = todoForwardMatch{todo: idx.open[id], matchKind: todoForwardMatchChat}
-	}
-	return m, m.todo.ID != ""
-}
-
-func (idx *inboxForwardTodoIndex) matchJudge(it *record.InboxItem) (todoForwardMatch, bool) {
-	a := it.Agent
-	// Unconfirmed judge suggestions live only in task_links and never populate a.TodoID;
-	// DB state is additionally re-verified in forwardInboxToTodos.
-	if a != nil && a.TodoID != "" && a.TaskMatchOf != "" && a.TaskMatchOf == it.Last && a.TaskMatchHigh {
-		prs, _ := inboxlink.PRs(it) // an item about PRs goes only to a task delivering one or made from it, whatever was judged
-		if t, ok := idx.open[a.TodoID]; ok && (t.InboxItem == it.ID || len(prs) == 0 || slices.ContainsFunc(prs, func(pr string) bool { return slices.Contains(idx.prByURL[pr], t.ID) })) {
-			return todoForwardMatch{todo: t, matchKind: todoForwardMatchJudge}, true
-		}
-	}
-	return todoForwardMatch{}, false
 }
 
 type todoForwardMatch struct {
@@ -318,269 +170,6 @@ type todoForwardMatch struct {
 	canonicalURL string
 	matchKind    string
 	wait         bool
-}
-
-// matchWait considers only explicitly registered waits, including current notification text; never a conflict notice.
-func (idx *inboxForwardTodoIndex) matchWait(it *record.InboxItem) (todoForwardMatch, bool, bool) {
-	if it.Kind == "review_conflict" {
-		return todoForwardMatch{}, false, false
-	} else if prs, _ := inboxlink.PRs(it); len(prs) > 0 {
-		return idx.matchCandidates(prs, idx.waiting, todoForwardMatchLink) // an item about PRs is theirs alone, as in match
-	}
-	links := inboxForwardSourceLinks(it)
-	// A platform notification may carry the exact awaited object link only in its text. Use those links solely
-	// for explicit waits, never as a general inferred task assignment or as proof that the event succeeded.
-	waitLinks := slices.Clone(links)
-	texts := []string{it.Title, it.Preview, it.Body}
-	if it.Source == "larkcli" {
-		// CLI context includes older chat history. Only the newest source messages may wake an explicit wait.
-		_, current, ok := strings.Cut(it.Context, inboxread.LarkCurrentMessages)
-		if ok {
-			current, _, _ = strings.Cut(current, inboxread.LarkBackground)
-			positions := inboxread.LarkContextMessageLine.FindAllStringIndex(current, -1)
-			for i, pos := range positions {
-				end := len(current)
-				if i+1 < len(positions) {
-					end = positions[i+1][0]
-				}
-				message := current[pos[0]:end]
-				if strings.HasPrefix(message, "["+it.UpdatedAt.UTC().Format(time.RFC3339)+"] ") {
-					texts = append(texts, message)
-				}
-			}
-		}
-	} else if it.Mail != nil {
-		if it.BodyOf == it.Last && it.Last != "" {
-			texts = append(texts, it.Context) // readMailBody pins this context to the newest message
-		}
-	} else if it.Lark == nil && !strings.HasPrefix(it.Source, "lark") {
-		texts = append(texts, it.Context)
-	}
-	for _, text := range texts {
-		for _, raw := range inboxTaskURL.FindAllString(text, -1) {
-			if key := inboxForwardLink(raw); key != "" && !slices.Contains(waitLinks, key) {
-				waitLinks = append(waitLinks, key)
-			}
-		}
-	}
-	return idx.matchCandidates(waitLinks, idx.waiting, todoForwardMatchLink)
-}
-
-// match prefers registered task links, the PRs the item is about among them, then explicit waits, before inferred forge
-// hints: a task delivering a PR owns the item before one waiting on it, and an item about PRs (inboxlink.PRs; a PR's own
-// thread by that PR and number alone) matches by them alone. Ambiguous matches select no task, nor does a merge conflict
-// notice without a registered (delivery) link.
-func (idx *inboxForwardTodoIndex) match(it *record.InboxItem) (todoForwardMatch, bool) {
-	prs, own := inboxlink.PRs(it)
-	links := append(inboxForwardSourceLinks(it), prs...)
-	if own {
-		links = prs
-	}
-	if m, found, ambiguous := idx.matchCandidates(links, idx.registered, todoForwardMatchLink); found {
-		return m, true
-	} else if ambiguous || it.Kind == "review_conflict" {
-		return todoForwardMatch{}, false
-	}
-	if m, found, ambiguous := idx.matchWait(it); found {
-		_, since := inboxForwardWait(m.todo)
-		if !it.UpdatedAt.IsZero() && !it.UpdatedAt.Before(since) {
-			m.wait = true
-			return m, true
-		}
-		return todoForwardMatch{}, false
-	} else if ambiguous || !it.TaskLinkEligible() {
-		return todoForwardMatch{}, false
-	}
-	if m, decided := idx.matchChat(it); decided {
-		return m, m.todo.ID != ""
-	}
-	var issues, fallbackRepoNums []string
-	if len(prs) == 0 { // an item about PRs matches by them alone: never by an issue or number its text names
-		prs, issues, fallbackRepoNums = extractInboxTaskURLs(it)
-	}
-	if len(prs) == 0 && len(issues) == 0 && len(fallbackRepoNums) == 0 {
-		return idx.matchJudge(it)
-	}
-
-	// 1. Exact canonical PR URL match (highest precedence).
-	if m, matched, ambiguous := idx.matchCandidates(prs, idx.prByURL, todoForwardMatchPR); matched {
-		return m, true
-	} else if ambiguous {
-		return todoForwardMatch{}, false
-	}
-
-	// 2. Exact canonical Issue URL match.
-	if m, matched, ambiguous := idx.matchCandidates(issues, idx.issueByURL, todoForwardMatchIssue); matched {
-		return m, true
-	} else if ambiguous {
-		return todoForwardMatch{}, false
-	}
-
-	// 3. Fallback for GitHub shared numbering (e.g. notification URL uses /issues/N for PR #N, or thread owner/repo#N).
-	// Still prefer PR bindings over Issue bindings, while preserving the event's exact canonical URL and kind when known.
-	candidates := make([]repoNumCandidate, 0, len(prs)+len(issues)+len(fallbackRepoNums))
-	seen := map[string]bool{}
-	addCandidate := func(c repoNumCandidate) {
-		if c.repoNum != "" && !seen[c.repoNum] {
-			seen[c.repoNum] = true
-			candidates = append(candidates, c)
-		}
-	}
-	for _, u := range prs {
-		addCandidate(repoNumCandidate{repoNum: githubCanonicalRepoNum(u), canonicalURL: u, matchKind: todoForwardMatchPR})
-	}
-	for _, u := range issues {
-		addCandidate(repoNumCandidate{repoNum: githubCanonicalRepoNum(u), canonicalURL: u, matchKind: todoForwardMatchIssue})
-	}
-	for _, rn := range fallbackRepoNums {
-		addCandidate(repoNumCandidate{repoNum: rn})
-	}
-
-	if m, matched, ambiguous := idx.matchRepoNumCandidates(candidates, idx.prByRepoNum, todoForwardMatchPR); matched {
-		return m, true
-	} else if ambiguous {
-		return todoForwardMatch{}, false
-	}
-	if m, matched, _ := idx.matchRepoNumCandidates(candidates, idx.issueByRepoNum, todoForwardMatchIssue); matched {
-		return m, true
-	}
-	return idx.matchJudge(it)
-}
-
-type repoNumCandidate struct {
-	repoNum      string
-	canonicalURL string
-	matchKind    string
-}
-
-func (idx *inboxForwardTodoIndex) matchCandidates(urls []string, table map[string][]string, kind string) (todoForwardMatch, bool, bool) {
-	found := map[string]string{} // todoID -> first matched canonical URL
-	for _, u := range urls {
-		for _, id := range table[u] {
-			if _, exists := found[id]; !exists {
-				found[id] = u
-			}
-		}
-	}
-	if len(found) == 0 {
-		return todoForwardMatch{}, false, false
-	}
-	if len(found) > 1 {
-		return todoForwardMatch{}, false, true
-	}
-	for id, u := range found {
-		if kind == todoForwardMatchLink {
-			if _, linkKind, ok := normalizeTaskLinkURL(u); ok {
-				kind = linkKind
-			}
-		}
-		return todoForwardMatch{todo: idx.open[id], canonicalURL: u, matchKind: kind}, true, false
-	}
-	return todoForwardMatch{}, false, false
-}
-
-func (idx *inboxForwardTodoIndex) matchRepoNumCandidates(candidates []repoNumCandidate, table map[string][]string, fallbackKind string) (todoForwardMatch, bool, bool) {
-	found := map[string]todoForwardMatch{} // todoID -> first matched candidate
-	seg := "issues"
-	if fallbackKind == todoForwardMatchPR {
-		seg = "pull"
-	}
-	for _, c := range candidates {
-		canonical, kind := c.canonicalURL, c.matchKind
-		if canonical == "" {
-			repo, num, ok := strings.Cut(c.repoNum, "#")
-			if !ok || repo == "" {
-				continue
-			}
-			n, err := strconv.ParseUint(num, 10, 64)
-			if err != nil || n == 0 {
-				continue
-			}
-			canonical = fmt.Sprintf("https://github.com/%s/%s/%d", repo, seg, n)
-			kind = fallbackKind
-		}
-		for _, id := range table[c.repoNum] {
-			if _, exists := found[id]; !exists {
-				found[id] = todoForwardMatch{todo: idx.open[id], canonicalURL: canonical, matchKind: kind}
-			}
-		}
-	}
-	if len(found) == 0 {
-		return todoForwardMatch{}, false, false
-	}
-	if len(found) > 1 {
-		return todoForwardMatch{}, false, true
-	}
-	for _, m := range found {
-		return m, true, false
-	}
-	return todoForwardMatch{}, false, false
-}
-
-// isSelfAuthoredInboxItem returns true when the Inbox item was authored by the owner themselves or by Persona.
-func isSelfAuthoredInboxItem(it *record.InboxItem, owner string, ownEmails []string) bool {
-	if it == nil {
-		return true
-	}
-	if it.Source == inboxPostSource && it.Kind != inboxcontext.DeploymentSkipKind {
-		return true
-	}
-	if it.DoneBy == connector.DoneReplied || it.DoneBy == "replied" {
-		return true
-	}
-	if it.RepliedOf != "" && it.Last != "" && it.RepliedOf == it.Last {
-		return true
-	}
-	if it.Agent != nil && it.Agent.SentOf != "" && it.Last != "" && it.Agent.SentOf == it.Last {
-		return true
-	}
-	if it.Connector != nil {
-		for _, tag := range it.Connector.Tags {
-			if strings.EqualFold(strings.TrimSpace(tag.Key), "self") && strings.EqualFold(strings.TrimSpace(tag.Value), "true") {
-				return true
-			}
-		}
-	}
-
-	mailAccount := ""
-	if it.Mail != nil {
-		mailAccount = it.AccountName
-	}
-	matchesOwn := inboxcontext.MatchOwnerAuthor(owner, ownEmails, mailAccount)
-
-	if matchesOwn(it.Sender) {
-		return true
-	}
-	if it.Lark != nil && matchesOwn(it.Lark.SenderID) {
-		return true
-	}
-	if it.Mail != nil {
-		if matchesOwn(it.Mail.From.Email) || matchesOwn(it.Mail.From.Name) {
-			return true
-		}
-	}
-	if it.Connector != nil {
-		// Prefer explicit event sender over object author tags (e.g., an MR's owner
-		// when another reviewer or CI posts an event on that MR).
-		hasExplicitSender := strings.TrimSpace(it.Sender) != ""
-		for _, tag := range it.Connector.Tags {
-			k := strings.ToLower(strings.TrimSpace(tag.Key))
-			if k == "sender" && strings.TrimSpace(tag.Value) != "" {
-				hasExplicitSender = true
-				if matchesOwn(tag.Value) {
-					return true
-				}
-			}
-		}
-		if !hasExplicitSender {
-			for _, tag := range it.Connector.Tags {
-				if strings.EqualFold(strings.TrimSpace(tag.Key), "author") && matchesOwn(tag.Value) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 func inboxTodoForwardKey(itemID, todoID string) string {
@@ -814,9 +403,25 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 		s.logf("inbox: task repository links could not be read: %v", err)
 		return
 	}
-	idx := newInboxForwardTodoIndex()
+	openByID := map[string]Todo{}
 	for _, t := range openTodos {
-		idx.add(t, reposByTodo[t.ID], repository.ExcludedPRKeys(reposByTodo[t.ID], seen[t.ID], normalizePRKey))
+		openByID[t.ID] = t
+	}
+	idx := inboxlink.NewForwardIndex()
+	for _, t := range openTodos {
+		waitRef, waitAt := inboxForwardWait(t)
+		var reviewLinks []string
+		if t.Supervision != nil { // a review's link is what the supervisor looked at: a PR there is not one the task delivers
+			for _, r := range t.Supervision.Reviews {
+				reviewLinks = append(reviewLinks, r.Link)
+			}
+		}
+		idx.Add(inboxlink.NewForwardTask(t.ID).
+			WithDelivery(t.PRURL, t.PRs).
+			WithInboxItem(t.InboxItem).
+			WithReviewLinks(reviewLinks).
+			WithWait(waitRef, waitAt),
+			reposByTodo[t.ID], repository.ExcludedPRKeys(reposByTodo[t.ID], seen[t.ID], normalizePRKey))
 	}
 	if st, ok := s.store().(chatSentStore); ok {
 		cfg := s.settings(ctx)
@@ -824,7 +429,7 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 			now := time.Now()
 			rows, err := st.SentAsUsersForArchive(ctx, connector.Lark, now.Add(-chatReplyWindow), now)
 			if err == nil {
-				idx.addChatWriters(rows, func(feed string, at time.Time) bool {
+				addForwardChatWriters(idx, openByID, rows, func(feed string, at time.Time) bool {
 					return !chatReplyChatMuted(cfg, feed) && !s.chatReplyTakenOver(ctx, feed, at, now)
 				})
 			}
@@ -834,27 +439,43 @@ func (s *Service) forwardInboxToTodos(ctx context.Context) {
 	hello := s.hello(ctx)
 	owner := strings.TrimSpace(hello.Owner)
 
-	matches := map[string]todoForwardMatch{}
-	forwards := s.inboxLinks().Forwards(func(it *record.InboxItem, ownEmails []string) bool {
-		if isSelfAuthoredInboxItem(it, owner, ownEmails) {
-			return false
+	waitSince := func(id string) time.Time {
+		if t, ok := openByID[id]; ok {
+			_, at := inboxForwardWait(t)
+			return at
 		}
-		m, ok := idx.match(it)
-		if !it.Open() {
+		return time.Time{}
+	}
+	matches := map[string]todoForwardMatch{}
+	forwards := s.inboxLinks().Forwards(owner, func(it inboxlink.Subject) bool {
+		var fm inboxlink.ForwardMatch
+		var ok bool
+		if it.Open() {
+			fm, ok = idx.Match(it, waitSince)
+		} else {
 			// A mute still files the ordinary notification. Only its exact current wait may notify supervision.
 			var ambiguous bool
-			m, ok, ambiguous = idx.matchWait(it)
+			fm, ok, ambiguous = idx.MatchWait(it)
 			if !ok || ambiguous {
 				return false
 			}
-			_, since := inboxForwardWait(m.todo)
-			ok = !it.UpdatedAt.IsZero() && !it.UpdatedAt.Before(since)
-			m.wait = true
+			if t, exists := openByID[fm.TaskID()]; exists {
+				_, since := inboxForwardWait(t)
+				if it.At().IsZero() || it.At().Before(since) {
+					return false
+				}
+			}
+			fm = fm.WithWait()
 		}
-		if tf := it.TodoForward; !ok || tf != nil && tf.TodoID == m.todo.ID && isTerminalTodoForwardStatus(tf.Status) && (it.Last == "" || tf.Last == "" || tf.Last == it.Last) {
+		t, exists := openByID[fm.TaskID()]
+		if !ok || !exists {
 			return false
 		}
-		matches[it.ID] = m
+		m := todoForwardMatch{todo: t, canonicalURL: fm.CanonicalURL(), matchKind: fm.Kind(), wait: fm.Wait()}
+		if tf, was := it.Forwarded(); was && tf.TodoID == m.todo.ID && isTerminalTodoForwardStatus(tf.Status) && (it.Last() == "" || tf.Last == "" || tf.Last == it.Last()) {
+			return false
+		}
+		matches[it.ID()] = m
 		return true
 	})
 
@@ -918,7 +539,7 @@ func (s *Service) stalePRWake(ctx context.Context, it *record.InboxItem) bool {
 		return false
 	}
 	url := normalizePRKey(it.Connector.URL)
-	matches := func(p TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
+	matches := func(p stages.TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
 	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
 		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
 	})
@@ -967,7 +588,7 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	if m.wait { // still that wait, on a PR the task has not made a reference or removed since (read failing: not now)
 		ref, since := inboxForwardWait(curTodo)
 		excluded, err := s.stagePRExclusions(ctx, curTodo.ID)
-		if inboxForwardLink(ref) != m.canonicalURL || snap.UpdatedAt.Before(since) || err != nil || taskapp.WaitExcluded(ref, excluded) {
+		if taskapp.ForwardLink(ref) != m.canonicalURL || snap.UpdatedAt.Before(since) || err != nil || taskapp.WaitExcluded(ref, excluded) {
 			_ = s.finishTodoForward(ctx, inboxTodoForwardRecord{InboxItemID: snap.ID, TodoID: m.todo.ID}, false)
 			return
 		}
@@ -1028,7 +649,12 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 
 	if res.commitLedger {
 		if err := s.finishTodoForward(ctx, rec, true); err != nil {
-			// Ledger persistence failed: do not mark the Inbox item as delivered so the next pass retries.
+			// Device delivery succeeded but the record failed: advance the supervisor cursor so its second route
+			// does not resend, and the next pass retries the record with the same message id.
+			s.inboxLinks().Reached(f, curTodo.ID)
+			if res.status != TodoForwardFallback {
+				s.emitForwardNeedsUserInfo(ctx, curTodo, snap, m.canonicalURL, prs)
+			}
 			return
 		}
 	} else {
@@ -1068,11 +694,20 @@ func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.For
 	}
 	// If the task is in reviewNeedsUser and auto-forward delivered to the bound Agent (not already to the supervisor),
 	// also emit a non-destructive external-info wake so supervision can evaluate superseding the pending ask (#13112).
-	if res.commitLedger && res.status != TodoForwardFallback && needsUserWakeEligible(curTodo) {
-		if foreign, err := s.inboxForeignPRChecked(ctx, curTodo, snap.ID, prs); !foreign || err != nil { // unread: its recheck reads them
-			s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
-				Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: m.canonicalURL, PRs: prs}, "inbox_forward:"+snap.ID+"@"+snap.Last)
-		}
+	if res.commitLedger && res.status != TodoForwardFallback {
+		s.emitForwardNeedsUserInfo(ctx, curTodo, snap, m.canonicalURL, prs)
+	}
+}
+
+// emitForwardNeedsUserInfo wakes the supervisor with the forwarded item when the task waits for the owner's decision.
+// It shares the "inbox:" key shape and round suffix used by superviseInbox, so the two paths dedupe on one wake.
+func (s *Service) emitForwardNeedsUserInfo(ctx context.Context, curTodo Todo, snap record.InboxItem, canonicalURL string, prs []string) {
+	if !needsUserWakeEligible(curTodo) {
+		return
+	}
+	if foreign, err := s.inboxForeignPRChecked(ctx, curTodo, snap.ID, prs); !foreign || err != nil { // unread: its recheck reads them
+		s.emitNeedsUserInboxInfo(ctx, curTodo, prompts.SuperviseInbox{Item: snap.ID, Title: clip(oneLine(snap.Title), 80), Sender: clip(oneLine(snap.Sender), 40),
+			Preview: clip(oneLine(snap.Preview), 140), Count: max(snap.Count, 1), URL: canonicalURL, PRs: prs}, "inbox:"+snap.ID+"@"+snap.Last)
 	}
 }
 
@@ -1545,7 +1180,7 @@ func (s *Service) recordTodoForwardAudit(ctx context.Context, it *record.InboxIt
 	if reason != "" {
 		body["reason"] = reason
 	}
-	if _, err := s.appendFeed(ctx, conv, feedRouted, t.ID, body); err != nil {
+	if _, err := s.appendFeedAt(ctx, conv, feedRouted, t.ID, body, time.Now()); err != nil {
 		s.logf("task %s: todo forward audit feed: %v", t.ID, err)
 	}
 }

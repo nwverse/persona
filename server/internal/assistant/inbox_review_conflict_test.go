@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -39,7 +40,7 @@ func TestReviewConflictRestartBeforeForwardResumesStoredItem(t *testing.T) {
 	oldInbox.forwarding.Lock()
 	defer oldInbox.forwarding.Unlock()
 	f.collect(t, w.InboxSource{ID: "github", Extension: true})
-	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "restart-head", BaseOID: "base", CheckedAt: time.Now()}
+	status := stages.TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "restart-head", BaseOID: "base", CheckedAt: time.Now()}
 	mustDo(t, f.Service.publishReviewConflict(ctx, string(target.ID), status))
 	if got := f.sent(); len(got) != 0 {
 		t.Fatalf("sent before simulated restart: %v", got)
@@ -105,11 +106,11 @@ func TestReviewConflictExternalCaptureAdmission(t *testing.T) {
 				mustDo(t, err)
 				f.bind(t, path[0], target, externalRealtime())
 			}
-			status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "conflict-head", BaseOID: "base-one", CheckedAt: time.Now()}
+			status := stages.TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "conflict-head", BaseOID: "base-one", CheckedAt: time.Now()}
 			s := f.Service
 			if tc.newer != "" {
 				other := f.todo(t, "todo_other", "other_agent")
-				newer := TodoPRStatus{URL: url, State: "open", HeadOID: status.HeadOID, BaseOID: status.BaseOID, Mergeable: true, CheckedAt: status.CheckedAt.Add(time.Second)}
+				newer := stages.TodoPRStatus{URL: url, State: "open", HeadOID: status.HeadOID, BaseOID: status.BaseOID, Mergeable: true, CheckedAt: status.CheckedAt.Add(time.Second)}
 				if tc.newer == "changed" {
 					newer.HeadOID = "new"
 				}
@@ -166,7 +167,7 @@ func TestReviewConflictInboxDedupAndForward(t *testing.T) {
 	const url = "https://github.com/example/repo/pull/303"
 	setTodoPRURL(s, url, task)
 	f.setSessions("box", proto.Session{SessionID: "sec00001", MachineID: "box", Cwd: "/code/desk", Agent: "claude", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()})
-	status := TodoPRStatus{URL: url, Title: "Review conflict", State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
+	status := stages.TodoPRStatus{URL: url, Title: "Review conflict", State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
 	before := len(sentToAgent(f))
 	// Ingestion works with forwarding off; it must never opt the owner in.
 	mustDo(t, s.publishReviewConflict(ctx, task.ID, status))
@@ -217,7 +218,7 @@ func TestReviewConflictInboxScope(t *testing.T) {
 			task := agentTask(t, h.Service, h.f)
 			const url = "https://github.com/example/repo/pull/304"
 			setTodoPRURL(h.Service, url, task)
-			st := TodoPRStatus{URL: url, State: "open", Own: tc != "not-owned", Conflicts: tc != "clean", HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
+			st := stages.TodoPRStatus{URL: url, State: "open", Own: tc != "not-owned", Conflicts: tc != "clean", HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
 			switch tc {
 			case "closed-pr":
 				st.State = "closed"
@@ -272,7 +273,7 @@ func TestReviewConflictStatusClaimUsesInboxWithoutSecondWake(t *testing.T) {
 	forwardInbox(t, s, f, nil)
 	turnPREventsRouteOn(t, s)
 	before := len(sentToAgent(f))
-	status := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
+	status := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "head-one", BaseOID: "base-one", CheckedAt: time.Now()}
 	s.inbox.forwarding.Lock()
 	defer s.inbox.forwarding.Unlock()
 	for _, step := range []struct {
@@ -307,7 +308,7 @@ func TestReviewConflictInboxRetriesFailedPersistence(t *testing.T) {
 	task := agentTask(t, h.Service, h.f)
 	const url = "https://github.com/example/repo/pull/306"
 	setTodoPRURL(h.Service, url, task)
-	status := TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
+	status := stages.TodoPRStatus{URL: url, State: "open", Own: true, Conflicts: true, HeadOID: "head", BaseOID: "base", CheckedAt: time.Now()}
 	mustDo(t, h.Service.inboxReady(context.Background()))
 	h.st.imu.Lock()
 	h.st.down = fmt.Errorf("database unavailable")
@@ -325,17 +326,17 @@ func TestReviewConflictInboxRetriesFailedPersistence(t *testing.T) {
 	openItem(t, h)
 }
 
-type conflictFactsHost struct{ facts TodoPRStatus }
+type conflictFactsHost struct{ facts stages.TodoPRStatus }
 
 func (conflictFactsHost) Name() string { return "Another forge" }
 func (conflictFactsHost) ReviewStatus(context.Context, string) (repository.ReviewStatus, error) {
 	panic("state-only method should not run")
 }
-func (h conflictFactsHost) ReviewFacts(context.Context, string) (TodoPRStatus, error) {
+func (h conflictFactsHost) ReviewFacts(context.Context, string) (stages.TodoPRStatus, error) {
 	return h.facts, nil
 }
 func TestReviewConflictProviderFactsSeam(t *testing.T) {
-	want := TodoPRStatus{State: "open", Own: true, Conflicts: true, HeadOID: "h", BaseOID: "b"}
+	want := stages.TodoPRStatus{State: "open", Own: true, Conflicts: true, HeadOID: "h", BaseOID: "b"}
 	got, err := otherPRStatus(context.Background(), conflictFactsHost{want}, "https://gitlab.com/example/repo/-/merge_requests/7")
 	if err != nil || got != want {
 		t.Fatalf("provider facts lost: %+v %v", got, err)
@@ -350,7 +351,7 @@ func TestParkedTaskSkipsResolvedReviewConflict(t *testing.T) {
 	s.inbox.forwarding.Lock()
 	defer s.inbox.forwarding.Unlock()
 	at := time.Now().UTC().Add(-time.Minute)
-	st := TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "old-head", BaseOID: "base", CheckedAt: at}
+	st := stages.TodoPRStatus{URL: task.PRURL, State: "open", Own: true, Conflicts: true, HeadOID: "old-head", BaseOID: "base", CheckedAt: at}
 	mustDo(t, s.applyPRStatus(ctx, task, st))
 	id := source.ItemID("github", "review-conflict:"+task.PRURL+"@"+st.HeadOID, st.HeadOID)
 	if it, ok := s.inbox.Live(id); !ok || !it.Open() || it.TodoForward != nil {
@@ -402,7 +403,7 @@ func TestDeploymentSkipOlderThanRecordedHead(t *testing.T) {
 			s.deploy.listPaths = []string{t.TempDir() + "/manifest"}
 			s.todos.mu.Lock()
 			td := s.todos.todos[task.ID]
-			td.PRStatus = &TodoPRStatus{URL: url, State: state, HeadOID: strings.Repeat("b", 40), CheckedAt: now}
+			td.PRStatus = &stages.TodoPRStatus{URL: url, State: state, HeadOID: strings.Repeat("b", 40), CheckedAt: now}
 			if state == "unbound" {
 				td.PRStatus.State = "open"
 			} else {

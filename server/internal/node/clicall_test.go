@@ -23,6 +23,8 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -30,8 +32,8 @@ import (
 // A caller is the assistant's when its process, or one of its ancestors, is an assistant process the node started.
 func TestAssistantOf(t *testing.T) {
 	n, _ := testNode(t)
-	n.processes.Register("s1", "", &assistantProc{id: "s1", cmd: &exec.Cmd{Process: &os.Process{Pid: 100}}})
-	n.processes.Register("s2", "", &assistantProc{id: "s2"}) // not started yet
+	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cmd: &exec.Cmd{Process: &os.Process{Pid: 100}}}))
+	n.processes.Register("s2", "", testProc(agentexec.ProcessStart{ID: "s2"})) // not started yet
 	parents := map[int]int{300: 200, 200: 100, 100: 1, 400: 1, 500: 500}
 	parent := func(pid int) (int, error) {
 		if p, ok := parents[pid]; ok {
@@ -298,36 +300,9 @@ func TestCLICallOnlyForTheAssistant(t *testing.T) {
 	go func() { _ = n.peer.Serve(ctx, h2nR) }()
 	t.Cleanup(func() { _ = n2hW.Close(); _ = h2nW.Close() })
 
-	ln, err := net.Listen("unix", filepath.Join(t.TempDir(), "s"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go n.serveSock(ctx, c)
-		}
-	}()
 	ask := func(name string) proto.ToolResult {
 		t.Helper()
-		c, err := net.Dial("unix", ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer c.Close()
-		b, _ := json.Marshal(map[string]any{"kind": "cli.call", "name": name, "args": map[string]any{}, "assistant": true})
-		_, _ = c.Write(append(b, '\n'))
-		line, err := bufio.NewReader(c).ReadBytes('\n')
-		if err != nil {
-			t.Fatal(err)
-		}
-		var res proto.ToolResult
-		_ = json.Unmarshal(line, &res)
-		return res
+		return serveOneSockCall(t, n, map[string]any{"kind": "cli.call", "name": name, "args": map[string]any{}, "assistant": true})
 	}
 
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
@@ -340,7 +315,7 @@ func TestCLICallOnlyForTheAssistant(t *testing.T) {
 		t.Fatalf("not the assistant: %+v, the hub was asked %v", res, asked)
 	}
 	n.mu.Lock()
-	n.processes.Register("s1", "", &assistantProc{id: "s1", cwd: first, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
+	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cwd: first, Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}))
 	n.mu.Unlock()
 	if res := ask("phone_contacts"); !res.IsError || len(asked) != 0 {
 		t.Fatalf("not a signed-in connector's: %+v", res)
@@ -360,7 +335,7 @@ func TestCLICallOnlyForTheAssistant(t *testing.T) {
 	}
 	n.mu.Lock()
 	n.processes.Forget("s1", "", n.processes.Session("s1"))
-	n.processes.Register("s2", "", &assistantProc{id: "s2", cwd: second, cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}})
+	n.processes.Register("s2", "", testProc(agentexec.ProcessStart{ID: "s2", Cwd: second, Cmd: &exec.Cmd{Process: &os.Process{Pid: os.Getpid()}}}))
 	n.mu.Unlock()
 	if res := ask("example_list"); !res.IsError {
 		t.Fatalf("second assistant called the first one's connector: %+v", res)
@@ -370,7 +345,7 @@ func TestCLICallOnlyForTheAssistant(t *testing.T) {
 	}
 	for _, cwd := range []string{"", filepath.Join(n.dir, "unprepared")} {
 		n.mu.Lock()
-		n.processes.Session("s2").cwd = cwd
+		n.processes.Register("s2", "", startedLike(n.processes.Session("s2"), func(s *procNow) { s.Cwd = cwd }))
 		n.mu.Unlock()
 		if res := ask("other_list"); !res.IsError {
 			t.Fatalf("unprepared directory called a connector: %+v", res)
@@ -768,7 +743,7 @@ func TestMCPAssistantOnlyFromTheAssistantsProcesses(t *testing.T) {
 	check(mcpCall(true, "s1"), false, "s1")
 
 	n.mu.Lock()
-	n.processes.Register("s1", "", &assistantProc{id: "s1", cmd: self})
+	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cmd: self}))
 	n.mu.Unlock()
 	check(mcpTools(true, "s1"), true, "s1")
 	check(mcpTools(true, ""), true, "s1") // the conversation's session, whatever the server names
@@ -780,14 +755,16 @@ func TestMCPAssistantOnlyFromTheAssistantsProcesses(t *testing.T) {
 	// The warm spare's server lists the tools as it starts, before a conversation adopts it.
 	n.mu.Lock()
 	n.processes.Forget("s1", "", n.processes.Session("s1"))
-	n.spare = &assistantProc{id: "spare-1", cmd: self}
+	n.processes.KeepSpare(testProc(agentexec.ProcessStart{ID: "spare-1", Cmd: self}))
 	n.mu.Unlock()
 	check(mcpTools(true, "spare-1"), true, "spare-1")
 
 	// A Codex process's server says the process's key until its thread exists.
 	n.mu.Lock()
-	n.spare = nil
-	n.processes.Register("", "proc-k", &assistantProc{cmd: self, cx: &codexConn{key: "proc-k"}})
+	n.processes.TakeSpare()
+	n.processes.Register("", "proc-k", testProc(agentexec.ProcessStart{Cmd: self}, func(p *nodeassistant.Process) {
+		nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-k"}, nil, nil, nil)
+	}))
 	n.mu.Unlock()
 	check(mcpTools(true, "proc-k"), true, "proc-k")
 
@@ -834,7 +811,9 @@ func TestMCPAssistantFromARuntime(t *testing.T) {
 	n.runtimes.claim(conn("dsh"), "session-r")
 	n.state.put("session-r", sessionState{Cwd: identity.AssistantDir(n.home)})
 	n.mu.Lock()
-	n.processes.Register("", "proc-k", &assistantProc{cmd: &exec.Cmd{Process: &os.Process{Pid: 1 << 22}}, cx: &codexConn{key: "proc-k"}})
+	n.processes.Register("", "proc-k", testProc(agentexec.ProcessStart{Cmd: &exec.Cmd{Process: &os.Process{Pid: 1 << 22}}}, func(p *nodeassistant.Process) {
+		nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-k"}, nil, nil, nil)
+	}))
 	n.mu.Unlock()
 	for _, c := range []struct {
 		session string
@@ -895,8 +874,10 @@ func TestMCPAssistantRetainedAgy(t *testing.T) {
 // the node runs for the assistant, or an assistant conversation of a connected runtime that runs them.
 func TestMCPAssistantWithoutPeer(t *testing.T) {
 	n, _ := testNode(t)
-	n.processes.Register("s1", "", &assistantProc{id: "s1", cmd: &exec.Cmd{Process: &os.Process{Pid: 100}}})
-	n.processes.Register("", "proc-k", &assistantProc{cmd: &exec.Cmd{Process: &os.Process{Pid: 200}}, cx: &codexConn{key: "proc-k"}})
+	n.processes.Register("s1", "", testProc(agentexec.ProcessStart{ID: "s1", Cmd: &exec.Cmd{Process: &os.Process{Pid: 100}}}))
+	n.processes.Register("", "proc-k", testProc(agentexec.ProcessStart{Cmd: &exec.Cmd{Process: &os.Process{Pid: 200}}}, func(p *nodeassistant.Process) {
+		nodeassistant.NewCodexConn(p, agentexec.CodexLink{Key: "proc-k"}, nil, nil, nil)
+	}))
 	n.state.put("session-r", sessionState{Cwd: identity.AssistantDir(n.home)})
 	n.state.put("session-w", sessionState{Cwd: filepath.Join(n.home, "work")})
 	check := func(cases map[string]bool) {
@@ -1083,33 +1064,8 @@ func TestMCPAssistantOfForcesAttestedInboxWorkerSessionID(t *testing.T) {
 	}
 	// An originInbox worker forging another pane on an agent callerTool (todo_decisions) must be refused locally
 	// (never spoofing the forged pane's Agent session).
-	dir2, err := os.MkdirTemp("/tmp", "cli-inbox")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(dir2) })
-	ln2, err := net.Listen("unix", filepath.Join(dir2, "s"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln2.Close()
-	go func() {
-		if c, err := ln2.Accept(); err == nil {
-			defer c.Close()
-			var res proto.ToolResult
-			res = n.cliCall(t.Context(), c, sockRequest{Name: "todo_decisions", Pane: "w9:p9", SessionID: ordinaryID})
-			_ = json.NewEncoder(c).Encode(res)
-		}
-	}()
-	c2, err := net.Dial("unix", ln2.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer c2.Close()
-	var forgedPaneRes proto.ToolResult
-	if err := json.NewDecoder(c2).Decode(&forgedPaneRes); err != nil {
-		t.Fatal(err)
-	}
+	peerConn, _ := dialLocalUnixPair(t)
+	forgedPaneRes := n.cliCall(t.Context(), peerConn, sockRequest{Name: "todo_decisions", Pane: "w9:p9", SessionID: ordinaryID})
 	if !forgedPaneRes.IsError {
 		t.Fatalf("originInbox worker spoofed forged pane on todo_decisions: %+v", forgedPaneRes)
 	}
@@ -1217,5 +1173,56 @@ func TestWebPublishRequiresVerifiedCallerAcrossHarnesses(t *testing.T) {
 	}
 	if got := n.a2aAgentCallerOf(510, parentOf, sockRequest{Kind: "mcp.call", Name: assistantwire.ArtifactToolName, MCPConversationID: "unowned-conv"}, ""); got != "" {
 		t.Fatalf("Antigravity Desktop unowned conversation = %q, want empty", got)
+	}
+}
+
+func TestCLIWorkerKnowledgeRefusal(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("no local peer process lookup")
+	}
+	n, _ := runtimeNode(t)
+	c, _ := dialLocalUnixPair(t)
+	const thread = "01a22c63-aaaa-7aaa-8aaa-aaaaaaaaaaaa"
+	n.codices = newCodexRegistry()
+	n.codices.threads[thread] = codexSource{thread: thread}
+	orig := paneEnvOfPID
+	t.Cleanup(func() { paneEnvOfPID = orig })
+	known := false
+	paneEnvOfPID = func(pid int) map[string]string {
+		if known && pid == os.Getpid() {
+			return map[string]string{"CODEX_THREAD_ID": thread}
+		}
+		return nil
+	}
+	refusal := func(name string) string {
+		t.Helper()
+		res := n.cliCall(t.Context(), c, sockRequest{Name: name, SessionID: thread, CodexThreadID: thread})
+		if !res.IsError || res.ErrorKind != proto.ToolErrorUnavailable || len(res.Content) != 1 {
+			t.Fatalf("%s: %+v", name, res)
+		}
+		return res.Content[0].Text
+	}
+	old := refusal("task_status")
+	known = true
+	if refusal("kb_get") != old {
+		t.Fatal("ordinary session got task guidance")
+	}
+	n.state.put(thread, sessionState{TodoCreationID: "todo_example"})
+	known = false
+	if refusal("kb_search") != old {
+		t.Fatal("unverified peer got task guidance")
+	}
+	known = true
+	if refusal("task_status") != old {
+		t.Fatal("unrelated refusal changed")
+	}
+	for _, name := range []string{"kb_get", "kb_search", "kb_list", "kb_update", "kb_graph", "kb_relations"} {
+		got := refusal(name)
+		for _, part := range []string{old, `kb_agent_search '{"query":"Why was rollout paused?"}'`, "256 bytes", "20", "by meaning", "when enabled", "paths", "kb_agent_read", "retry", "supervisor"} {
+			if strings.Contains(got, "agent-notes.md") || !strings.Contains(got, part) {
+				t.Errorf("%s: unexpected path or missing %q in %q", name, part, got)
+				break
+			}
+		}
 	}
 }

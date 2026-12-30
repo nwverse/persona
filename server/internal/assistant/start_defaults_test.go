@@ -16,8 +16,12 @@ import (
 	"time"
 
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/startdefaults"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -324,13 +328,13 @@ func TestStartDefaultsFactsSayWhoSupervises(t *testing.T) {
 	planWait(3)
 	waitFor(t, "the starts to finish their bookkeeping", func() bool { return s.taskStarting.Load() == 0 })
 	got := seen()
-	if a := got[0]; a.Supervisor != dispatchClassLeader || a.Readonly || a.Role != "worker" || a.DoneWhen != 1 || a.Machine != "box" {
+	if a := got[0]; a.Supervisor != dc.ClassLeader || a.Readonly || a.Role != "worker" || a.DoneWhen != 1 || a.Machine != "box" {
 		t.Fatalf("task planned by the leader: %+v", a)
 	}
-	if b := got[1]; b.Supervisor != dispatchClassMain || !b.Readonly {
+	if b := got[1]; b.Supervisor != dc.ClassMain || !b.Readonly {
 		t.Fatalf("main's own task: %+v", b)
 	}
-	if c := got[2]; c.Supervisor != dispatchClassLeader {
+	if c := got[2]; c.Supervisor != dc.ClassLeader {
 		t.Fatalf("task with an explicit supervisor: %+v", c)
 	}
 }
@@ -449,8 +453,8 @@ func TestStartDefaultsRoute(t *testing.T) {
 			t.Errorf("%s: %d %s", c.name, code, body)
 		}
 	}
-	if p := s.activeStartDefaults(context.Background()); p == nil || p.By != "kit" {
-		t.Fatalf("the extension's policy is not the one in force: %+v", p)
+	if d, ok, _ := s.startDefaults(context.Background(), StartFacts{Role: "worker"}); !ok || d.By != "kit" {
+		t.Fatalf("the extension's policy is not the one in force: %+v", d)
 	}
 	// The policy in force reaches a task start.
 	task := defaultsTask()
@@ -461,8 +465,7 @@ func TestStartDefaultsRoute(t *testing.T) {
 		t.Fatalf("the policy did not reach the start: %v", st)
 	}
 	// Expired: gone from GET and from starts.
-	past := time.Now().Add(-time.Minute)
-	setSettings(t, s, func(v *Settings) { v.StartDefaults.ExpiresAt = &past })
+	storeStartDefaults(t, s, expiredStartDefaults)
 	rec := httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/start-defaults", nil))
 	if got := strings.TrimSpace(rec.Body.String()); got != `{"start_defaults":{"rules":[]}}` {
@@ -479,7 +482,7 @@ func TestStartDefaultsRoute(t *testing.T) {
 	if code, body := putStartDefaults(t, s, roleExtension, "kit", `{"start_defaults":{"rules":[]}}`); code != http.StatusOK {
 		t.Fatalf("clear: %d %s", code, body)
 	}
-	if s.settings(context.Background()).StartDefaults != nil {
+	if !s.settings(context.Background()).StartDefaults.InForce(time.Time{}).Empty() {
 		t.Fatal("not cleared")
 	}
 }
@@ -587,12 +590,12 @@ func TestStartDefaultsRouteRejectsEmptyThenAndAnUnknownExtension(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("PUT settings: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := s.settings(context.Background()).StartDefaults; got == nil || got.By != "owner" {
+	if got := s.settings(context.Background()).StartDefaults.InForce(time.Now()); got.Empty() || got.Author() != "owner" {
 		t.Fatalf("the settings write was not applied: %+v", got)
 	}
 	rec = httptest.NewRecorder()
 	s.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"start_defaults":{"rules":[]}}`)))
-	if rec.Code != http.StatusOK || s.settings(context.Background()).StartDefaults != nil {
+	if rec.Code != http.StatusOK || !s.settings(context.Background()).StartDefaults.InForce(time.Time{}).Empty() {
 		t.Fatalf("empty rules did not clear the policy: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -603,10 +606,7 @@ func TestStartDefaultsHiddenFromTheGeneralSettingsRoute(t *testing.T) {
 	stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
 		return StartDefaults{Effort: "max"}, true
 	})
-	expires := time.Now().Add(time.Minute)
-	setSettings(t, s, func(v *Settings) {
-		v.StartDefaults = &StartDefaultsPolicy{ExpiresAt: &expires, Rules: []StartDefaultsRule{{Then: StartDefaultsThen{Effort: "max"}}}}
-	})
+	storeStartDefaults(t, s, `{"rules":[{"then":{"effort":"max"}}]}`)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/assistant", nil)
 	req.Header.Set(RoleHeader, roleExtension)
@@ -704,7 +704,7 @@ func TestStartDefaultsRoleAndLeaderWorkerFacts(t *testing.T) {
 	if _, _, err := s.startTaskAgent(ctx, &leader, false); err != nil {
 		t.Fatal(err)
 	}
-	if got.Role != roleLeader || got.Supervisor != dispatchClassLeader {
+	if got.Role != roleLeader || got.Supervisor != dc.ClassLeader {
 		t.Fatalf("the leader task: %+v", got)
 	}
 
@@ -716,7 +716,7 @@ func TestStartDefaultsRoleAndLeaderWorkerFacts(t *testing.T) {
 	if _, _, err := s.startTaskAgent(ctx, &worker, false); err != nil {
 		t.Fatal(err)
 	}
-	if got.Role != "worker" || got.Supervisor != dispatchClassLeader {
+	if got.Role != "worker" || got.Supervisor != dc.ClassLeader {
 		t.Fatalf("the leader's worker: %+v", got)
 	}
 }
@@ -912,7 +912,9 @@ func TestStartDefaultsARuleThatFillsNothingStoresAsWithout(t *testing.T) {
 		t.Helper()
 		s, _ := defaultsHub(t)
 		if rule {
-			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Goal: GoalFromDoneWhen}, true })
+			stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+				return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+			})
 		}
 		task := defaultsTask()
 		task.DoneWhen = nil
@@ -1044,18 +1046,6 @@ func TestStartDefaultsGoalOffAndExplicitRule(t *testing.T) {
 // The goal is decided by the first fitting rule that names one, whichever rule supplies the rest: an earlier fitting
 // rule silent on the goal keeps its effort and presets, and a later goal "off" (or done_when) still applies.
 func TestStartDefaultsGoalFromFirstFittingRuleThatNamesIt(t *testing.T) {
-	yes := true
-	p := &StartDefaultsPolicy{By: "owner", Rules: []StartDefaultsRule{
-		{When: StartDefaultsMatch{Readonly: &yes}, Then: StartDefaultsThen{Goal: GoalFromDoneWhen}},
-		{When: StartDefaultsMatch{Role: "worker"}, Then: StartDefaultsThen{Effort: "max", Presets: []StartDefaultsPreset{{Name: "deep"}}}},
-		{When: StartDefaultsMatch{}, Then: StartDefaultsThen{Goal: GoalOff, Effort: "low"}},
-	}}
-	if d, ok := matchStartDefaults(p, StartFacts{Role: "worker"}); !ok || d.Effort != "max" || len(d.Presets) != 1 || d.Goal != GoalOff {
-		t.Fatalf("writable worker: %+v %v", d, ok)
-	}
-	if d, ok := matchStartDefaults(p, StartFacts{Role: "worker", Readonly: true}); !ok || d.Goal != GoalFromDoneWhen || d.Effort != "" {
-		t.Fatalf("read-only worker: %+v %v", d, ok)
-	}
 	policy := func(s *Service) {
 		body := `{"start_defaults":{"rules":[{"when":{"role":"worker"},"then":{"plan_first":true}},{"when":{},"then":{"goal":"off"}}]}}`
 		if code, res := putStartDefaults(t, s, roleFull, "", body); code != http.StatusOK {
@@ -1093,7 +1083,9 @@ func TestStartDefaultsRefusedDefaultGoalLeavesNoNote(t *testing.T) {
 	}
 	asked := func(s *Service, f *fakeHub) {
 		refuse(s, f)
-		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) { return StartDefaults{Goal: GoalFromDoneWhen}, true })
+		stubStartDefaults(s, func(StartFacts) (StartDefaults, bool) {
+			return StartDefaults{Goal: startdefaults.GoalFromDoneWhen}, true
+		})
 	}
 	starts, task = codexStarts(t, "codex-app", criteria, asked)
 	if len(starts) != 2 || starts[0]["goal"] == nil || starts[1]["goal"] != nil || !strings.Contains(task.Why, "screenless host") {
@@ -1109,7 +1101,7 @@ func assertNoFeedNotice(t *testing.T, s *Service, conversations ...string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if i := slices.IndexFunc(items, func(it FeedItem) bool { return it.Kind == feedNotice }); i >= 0 {
+		if i := slices.IndexFunc(items, func(it assistantwire.FeedItem) bool { return it.Kind == feedNotice }); i >= 0 {
 			t.Fatalf("%s: unexpected feed notice: %+v", conv, items[i])
 		}
 	}
@@ -1380,24 +1372,14 @@ func TestStoredCodexFallbackRowsLeaveConversation(t *testing.T) {
 			todo := Todo{ID: "todo_effort", Origin: "owner"}
 			putTodo(s, todo)
 			text := i18n.T(lang, "assistant-tasks.codex_effort_terminal")
-			if _, err := s.appendFeed(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := s.appendFeed(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}); err != nil {
-				t.Fatal(err)
-			}
+			keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportProgress, Text: text}, time.Now())
+			keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: text}, time.Now())
 			if _, err := s.appendFeedOnce(ctx, "feed_codex_effort_0011", todo.Origin, feedNotice, todo.ID, noticeBody{Text: "An earlier wording"}); err != nil {
 				t.Fatal(err)
 			}
-			other, err := s.appendFeed(ctx, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."})
-			if err != nil {
-				t.Fatal(err)
-			}
-			done, err := s.appendFeed(ctx, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."})
-			if err != nil {
-				t.Fatal(err)
-			}
-			check := func(items []FeedItem, err error) {
+			other := keepFeed(t, s, todo.Origin, feedNotice, todo.ID, noticeBody{Text: "The task moved to another computer."}, time.Now())
+			done := keepFeed(t, s, todo.Origin, feedReport, todo.ID, reportBody{Kind: upReportDone, Text: "Export verified."}, time.Now())
+			check := func(items []assistantwire.FeedItem, err error) {
 				t.Helper()
 				if err != nil {
 					t.Fatal(err)
@@ -1545,4 +1527,12 @@ func TestStartDefaultsDirectionAndProjectMatching(t *testing.T) {
 			t.Fatalf("preview %s: code=%d out=%+v", tc.body, pRec.Code, out)
 		}
 	}
+}
+
+// expiredStartDefaults applies to every task, but no longer.
+const expiredStartDefaults = `{"expires_at":"2026-01-02T03:04:05Z","rules":[{"then":{"effort":"max"}}]}`
+
+func storeStartDefaults(t *testing.T, s *Service, policy string) {
+	t.Helper()
+	setSettings(t, s, func(v *Settings) { v.StartDefaults.Save(savedtest.From[startdefaults.Policy](policy)) })
 }

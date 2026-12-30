@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,7 +67,7 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	if sess := listed(t, s, "mac", "s1"); sess.Work.Phase != proto.WorkBlocked || sess.Work.Line != "删掉这个分支吗？" {
 		t.Fatalf("the agent's own question first: %+v", sess.Work)
 	}
-	s.finishInteraction("own")
+	s.FinishInteraction("own")
 
 	s1 := stopped("s1", "又改了一点")
 	s1.UpdatedAt = turnEnd.Add(time.Hour)
@@ -249,7 +250,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	s := ft.s
 	ft.f.devices = []Device{{ID: "server", Name: "服务器", Online: true, Reachable: true}, {ID: "laptop", Name: "笔记本"}, {ID: "desk", Name: "台式机"}}
 	ft.d.add("server", "服务器")
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	at := time.Now().Add(-10 * time.Minute).UTC()
 	ft.d.setSessions("server", []proto.Session{
 		{SessionID: "aaaaaaaa-1", Cwd: "/code/demo", Title: "修登录", Status: proto.StatusDone, UpdatedAt: at},

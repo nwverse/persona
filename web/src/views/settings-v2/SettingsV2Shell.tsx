@@ -192,10 +192,6 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const integrationUnavailable = integration?.view.kind === "unavailable";
   const namedManager = integration && integrationManager(integration.scope);
   const hasWebShells = useWebShells(integrationUnavailable).length > 0;
-  const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features],
-  );
   const scroller = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const streamApiRef = useRef<ContinuousScrollApi>(null);
@@ -331,6 +327,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
     let resize: ResizeObserver | undefined;
 
     const highlight = (el: HTMLElement) => {
+      // Late-mounted rows and repeated same-anchor picks must reveal their group before it is measured.
+      el.closest("[data-settings-advanced]")?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
       const row = el.hasAttribute("data-settings-row");
       const align = () => {
         if (streamActive) streamApiRef.current?.lockSpy();
@@ -538,6 +536,21 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const modifiedAssistant = storeMatchesExplicit
     ? (assistantStore as unknown as Record<string, unknown> | null)
     : verifiedForExplicit;
+
+  // The row is drawn only for a hub that has the setting, so the search finds it only then. What a page read of the
+  // assistant shown is newer than the store. The store speaks only for its own assistant: one named in the address
+  // whose profile no page has read yet is taken to lack the setting.
+  const shownManager = explicitManager ?? targetManager;
+  const shownAssistant = verifiedProfile?.owner === owner && verifiedProfile.manager === shownManager
+    ? verifiedProfile.profile
+    : sameManager(assistantStore?.manager, shownManager)
+      ? (assistantStore as unknown as Record<string, unknown> | null)
+      : null;
+  const hasDirectionDecisionsWait = typeof shownAssistant?.direction_decisions_wait === "boolean";
+  const searchResults = useMemo(
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait],
+  );
 
   // When "Modified only" is active on an explicit ?manager= that differs from the global assistant store
   // and the current page has not reported its verified profile yet, fetch and verify that target assistant lazily.

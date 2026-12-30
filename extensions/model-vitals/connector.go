@@ -371,6 +371,81 @@ func checkStrictFlatObject(raw []byte, allowed map[string]bool) error {
 	return nil
 }
 
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := 0; i < 4; i++ {
+		var d uint16
+		c := b[i]
+		switch {
+		case c >= '0' && c <= '9':
+			d = uint16(c - '0')
+		case c >= 'a' && c <= 'f':
+			d = uint16(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// hasLoneSurrogateEscape reports whether raw JSON contains an unpaired UTF-16 surrogate
+// escape (\uD800-\uDFFF) inside any JSON string literal. Go's encoding/json silently turns
+// lone surrogates into U+FFFD rather than failing.
+func hasLoneSurrogateEscape(raw []byte) bool {
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		if i+1 >= len(raw) {
+			return false
+		}
+		if raw[i+1] != 'u' {
+			i++
+			continue
+		}
+		if i+6 > len(raw) {
+			return false
+		}
+		u1, ok := parseHex4(raw[i+2 : i+6])
+		if !ok {
+			return false
+		}
+		i += 5
+		switch {
+		case u1 >= 0xDC00 && u1 <= 0xDFFF:
+			return true
+		case u1 >= 0xD800 && u1 <= 0xDBFF:
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return true
+			}
+			u2, ok2 := parseHex4(raw[i+3 : i+7])
+			if !ok2 || u2 < 0xDC00 || u2 > 0xDFFF {
+				return true
+			}
+			i += 6
+		}
+	}
+	return false
+}
+
 func decodeStrictObject(raw json.RawMessage, allowed map[string]bool, out any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -381,6 +456,9 @@ func decodeStrictObject(raw json.RawMessage, allowed map[string]bool, out any) e
 	}
 	if !utf8.Valid(trimmed) {
 		return invalidArgs("arguments must be valid UTF-8 JSON")
+	}
+	if hasLoneSurrogateEscape(trimmed) {
+		return invalidArgs("arguments must not contain unpaired UTF-16 surrogates")
 	}
 	if err := checkStrictFlatObject(trimmed, allowed); err != nil {
 		switch {
@@ -775,7 +853,7 @@ func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 				sh.Code = wire.SyncReadCodeFailed
 			}
 			sh.Failures = int(min(ms.SyncFailures, 1_000_000))
-			sh.Sustained = ms.SyncFailures >= syncSustainedFailureThreshold
+			sh.Sustained = isSustainedSyncFailure(ms.SyncFailures, ms.FailureSince, ds.Now)
 			sh.LastAttemptAt = attemptAt
 			if !ms.FailureSince.IsZero() {
 				sh.FailureSince = ms.FailureSince
@@ -812,6 +890,20 @@ func (a *app) connectorStatus(_ context.Context) wire.ConnectorStatus {
 		st.SyncHealth = health
 	}
 	return st
+}
+
+func syncSustainedWindow() time.Duration {
+	return max(syncSustainedMinDuration, 2*hubSyncInterval)
+}
+
+// isSustainedSyncFailure enforces the frequent-source contract in docs/extensions/subscriptions.md:
+// a sync outage is sustained only after at least syncSustainedFailureThreshold consecutive failures
+// spanning at least max(10m, 2*hubSyncInterval).
+func isSustainedSyncFailure(failures int64, failureSince, now time.Time) bool {
+	if failures < syncSustainedFailureThreshold || failureSince.IsZero() || now.IsZero() {
+		return false
+	}
+	return now.Sub(failureSince) >= syncSustainedWindow()
 }
 
 func fmtAccountSummary(configured, online, synced int, todaySteps, retainedSteps int64, withErrors int) string {

@@ -33,6 +33,32 @@ type pendingDraft struct {
 	record Record
 }
 
+const (
+	maxPendingDrafts     = 64
+	maxUncertainRequests = 1024
+)
+
+// ClearPendingDrafts discards all uncommitted in-memory drafts.
+func (service *Service) ClearPendingDrafts() {
+	service.draftMu.Lock()
+	defer service.draftMu.Unlock()
+	clear(service.drafts)
+}
+
+func (service *Service) evictOldestDraftLocked() {
+	var oldestID string
+	var oldestExpiry time.Time
+	for id, pending := range service.drafts {
+		if oldestID == "" || pending.ExpiresAt.Before(oldestExpiry) || (pending.ExpiresAt.Equal(oldestExpiry) && id < oldestID) {
+			oldestID = id
+			oldestExpiry = pending.ExpiresAt
+		}
+	}
+	if oldestID != "" {
+		delete(service.drafts, oldestID)
+	}
+}
+
 func (service *Service) PrepareDraft(input Record) (Draft, error) {
 	state, version, err := service.load()
 	if err != nil {
@@ -89,6 +115,9 @@ func (service *Service) PrepareDraft(input Record) (Draft, error) {
 	service.draftMu.Lock()
 	defer service.draftMu.Unlock()
 	maps.DeleteFunc(service.drafts, func(_ string, pending pendingDraft) bool { return !now.Before(pending.ExpiresAt) })
+	for len(service.drafts) >= maxPendingDrafts {
+		service.evictOldestDraftLocked()
+	}
 	service.drafts[draft.DraftID] = pending
 	return draft, nil
 }
@@ -138,6 +167,7 @@ func commitNotWritten(err error) bool {
 		errors.Is(err, ErrInvalid) ||
 		errors.Is(err, store.ErrVersionConflict) ||
 		errors.Is(err, store.ErrLocked) ||
+		errors.Is(err, store.ErrVaultTooLarge) ||
 		errors.Is(err, store.ErrCorruptedVault) ||
 		errors.Is(err, store.ErrKeyMode) ||
 		errors.Is(err, store.ErrMissingKey) ||
@@ -156,7 +186,7 @@ func (service *Service) CommitDraft(id string, expectedVersion uint64, requestID
 	if err != nil {
 		return Receipt{}, err
 	}
-	if state.AppliedRequests[requestID] || service.uncertain[requestID] {
+	if state.AppliedRequests[requestID] || service.ledger.isUncertain(requestID) {
 		return Receipt{}, ErrReplay
 	}
 	delete(service.drafts, id)
@@ -173,10 +203,7 @@ func (service *Service) CommitDraft(id string, expectedVersion uint64, requestID
 		if commitNotWritten(err) {
 			return Receipt{}, err
 		}
-		if service.uncertain == nil {
-			service.uncertain = make(map[string]bool)
-		}
-		service.uncertain[requestID] = true
+		service.ledger.recordUncertain(requestID)
 		return Receipt{}, errors.Join(ErrUncertain, err)
 	}
 	return Receipt{RecordID: pending.RecordID, Version: version}, nil

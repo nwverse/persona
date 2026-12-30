@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -319,6 +320,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if !onList[id] { // the list's prompt is no suggestion of its
 			s.Suggestion = n.noteStatus(id, a.Agent, a.PaneID, s.Status) // suggestion.go
+			if nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, a.Agent, s.CodexRoute, codexRouteAppServer, s.Status) {
+				s.Suggestion = n.suggests.Text(id)
+				if s.Suggestion == "" && n.suggests.Pending(id) {
+					s.SetNativeSuggestionPending(true)
+				}
+			}
 			if a.Agent == "claude" {
 				n.atRest(id, s.Status)
 			}
@@ -1396,7 +1403,7 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
 	owner, ownerThread, ownerErr := n.codexOwner(id)
 	if ownerErr == nil {
-		ownerThread.checklist.apply(s, rollout.codexPlanAt)
+		ownerThread.checklist.Apply(s, rollout.codexPlanAt)
 		if ownerThread.model != "" {
 			s.Model = ownerThread.model
 		}

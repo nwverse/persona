@@ -3,6 +3,7 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/askround"
@@ -24,7 +25,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 	}
 	store := s.store()
 	lang := s.commandInputLang(p.Interactions)
-	listed := codexq.BuildListed(machine, p, store, reservedCard,
+	listed := codexq.BuildListed(machine, p, store, approvaldurable.ReservedCard,
 		func(ix proto.Interaction) { s.logf("[%s] codex card %s: %v", machine, ix.ID, errReservedCard) },
 		func(ix proto.Interaction, input bool) proto.Interaction {
 			ix = screencard.CleanTitle(ix)
@@ -79,10 +80,7 @@ func (s *Service) syncCodexInteractions(machine string, params json.RawMessage) 
 // endDepartedCodexQuestions ends machine's native Codex questions whose session is over (codexq.Departed), every machine's for "". One whose answer is at the node stays for that attempt's result, and is asked about again after it.
 func (s *Service) endDepartedCodexQuestions(machine string) {
 	release := s.fleet.codexTurn.Take() // no first save of a card is being written; the evidence is read after it
-	over := codexq.Weigh(machine, s.fleet.cards.Views(), s.agentArchives.snapshot.ArchivedAt, func(ix proto.Interaction) bool {
-		row, listed := s.logicalHistory().NodeSessionNoDB(ix.MachineID, ix.SessionID)
-		return listed && screencard.Ended(row)
-	})
+	over := codexq.Weigh(machine, s.fleet.cards.Views(), s.agentArchives.snapshot.ArchivedAtSession, s.logicalHistory().NodeSessionNoDB, screencard.Ended)
 	ended := s.fleet.cards.EndDeparted(over, nativeCardStore{s})
 	release()
 	for _, card := range ended {

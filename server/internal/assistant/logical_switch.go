@@ -18,11 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/promisecheck"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
-	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -43,10 +43,11 @@ const conversationSegmentsKey = convswitch.SegmentsKey
 type logicalSwitchRequest = convswitch.LogicalSwitchRequest
 
 type logicalInput struct {
-	Method    string               `json:"method"`
-	Params    map[string]any       `json:"params"`
-	Transport *devicewire.NodeCall `json:"transport,omitempty"`
-	Wake      *routedWake          `json:"card_wake,omitempty"`
+	Method    string                    `json:"method"`
+	Params    map[string]any            `json:"params"`
+	Memory    *memoryapp.QueuedDispatch `json:"memory,omitempty"`
+	Transport *devicewire.NodeCall      `json:"transport,omitempty"`
+	Wake      *routedWake               `json:"card_wake,omitempty"`
 }
 
 // mainHandoff is a conversation's handoff as its node answers it (assistant.handoff), for a segment switch and a
@@ -1138,7 +1139,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 		} else if len(handoff) == 0 {
 			// Resolve once for both forwarding and creation. The original carry still controls explicit rotation.
 			carry := p.Carry
-			if carry == assistantwire.SegmentCarryUnset && settings.BoolOn(s.settings(ctx).SwitchReferenceHandoff) {
+			if carry == assistantwire.SegmentCarryUnset && s.settings(ctx).Carry.ByReference() {
 				carry = assistantwire.SegmentCarryReference
 			}
 			summaryTarget := s.convswitch().SummaryTarget(ctx, c.MachineID, c.SessionID, op.OperationID)
@@ -1160,7 +1161,7 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 					return err
 				}
 				h.OpenTodos = s.segmentTodos(ctx, c.SessionID, c.MachineID, h.Summary)
-				if s.settings(ctx).workGuideOn() {
+				if s.settings(ctx).Prompt.WorkGuide() {
 					h.WorkflowProtocols = segmentrotate.FormatWorkflowProtocols([]string{segmentrotate.DefaultWorkGuideProtocolSummary(string(s.lang(ctx)))})
 				}
 				handoff, err = json.Marshal(boundLogicalHandoff(h))
@@ -1563,6 +1564,7 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 	if err = json.Unmarshal(input.Payload, &queued); err != nil {
 		return err
 	}
+	ctx = queued.Memory.Restore(ctx, queued.Params, memoryapp.TodoStateLookup(s.store(), s.location))
 	if queued.Transport != nil {
 		ctx = context.WithValue(ctx, logicalTransportKey{}, *queued.Transport)
 	}
@@ -1675,7 +1677,7 @@ func (s *Service) drainLogicalInput(ctx context.Context, st logicalhistory.Logic
 			}
 		}
 		dispatched = true
-		_, sendErr = s.logicalPhysical(leasedPhysical(lease), a.MachineID, queued.Method, cloneLogicalParams(queued.Params, a))
+		_, sendErr = s.logicalPhysical(leasedPhysical(lease), a.MachineID, queued.Method, logicalhistory.CloneLogicalParams(queued.Params, a))
 		if !preparedApplied && (sendErr == nil || (!errors.Is(sendErr, errStandalonePermissionStale) && !logicalNotTaken(sendErr))) {
 			notesTaken = true
 		}

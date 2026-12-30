@@ -563,7 +563,7 @@ Pitfalls, unusual behavior, and decisions at the time (formerly `CLAUDE.md`; ind
 - Headless `claude -p` auto-compacts via `CLAUDE_CODE_AUTO_COMPACT_WINDOW`; idle compaction only interactive. `stream-json` `/compact` manually compacts. First resumed-process message sometimes does not compact, second does; one miss not proof unsupported.
 - `ssh_host` aliases exist only hub ~/.ssh/config. Giving remote assistant ssh <alias> supplies unusable command.
 - Npm lark-cli has `#!/usr/bin/env node`; nvm paths missing systemd personad PATH (2026-11-03,#273). Command name not found; absolute script still fails env node. Node login-shell `command -v` finds absolute path, prepends its directory to PATH (`larkgate/larkcligate.go`); assistant wrappers same.
-- Lark-cli user sending requires app `im:message.send_as_user`, absent in default app (2026-11-04,#273). `auth login --domain all` gets 200+ scopes but not it; `im +messages-send --as user` `missing_scope`, `auth login --scope …` suggested by the error cannot grant app-disabled permission. Bot `im:message` exists, so assistant send / reply `--as bot`; phone card states identity from --as. Failed upstream only after phone approval: gate confirms intent, success depends permissions.
+- Lark-cli user sending requires app `im:message:send_as_user`, absent in default app (2026-11-04,#273). `auth login --domain all` gets 200+ scopes but not it; `im +messages-send --as user` `missing_scope`, `auth login --scope …` suggested by the error cannot grant app-disabled permission. Bot `im:message` exists, so assistant send / reply `--as bot`; phone card states identity from --as. Failed upstream only after phone approval: gate confirms intent, success depends permissions.
 - Session `last_text` is node preview, whitespace collapsed /200 characters (`node/sessions.go` snippet), not renderable Markdown (2026-11-04,#1508). Completion-card summaries became one-line lists / headings with truncated ** / backticks and web plaintext symbols. Full completion cards read `lastTurn` via `session.items`, `clipMarkdown` by lines without splitting markup. One/two-line progress / pushes strip Markdown (`textfmt.PlainMarkdown` / `textfmt.PushText` in `server/internal/textfmt`, web `lib/plain-markdown.ts`).
 - Hub feed append-only does not mean later Sent status can stay client-memory (2026-11-04,#1519). GitHub comment sent, refresh reverted card to Draft / Send, nearly duplicate. Persist body.sent_at, rebroadcast same ID, replace body by ID; incremental fetch includes later updates. Same investigation found prompt `查不到的用【】标出来` (“mark unknowns in brackets”), sending literal `【预计今晚 / 几点前】` (“[expected tonight / by what time]”). One-tap drafts must not leave blanks for user completion.
 - MCP `tools/list` failure must not return empty list (2026-11-04,#504). Personad mcp declares `listChanged: false`; Claude lists once per chat. Temporary node failure / startup order returned empty, permanently removing Persona tools without connectivity indication. Retry 15 seconds then JSON-RPC error, visible `/mcp` / logs. Node `{"tools":[],"error":…}` is failure too; only valid empty means no tools.
@@ -1685,6 +1685,18 @@ could not confirm the Agent started.", the words for an unknown outcome, about a
 that starts an Agent readies its start with the same steps as the others (`agentStartedHost`,
 `server/internal/assistant/start_host.go`), refuses what it can before anything is recorded, and keeps a definite
 refusal's reason; only an outcome that is really unknown says it is unknown.
+
+Task successors, continued timeouts and pipeline stages missed the setting (#46122). The protection was always on there:
+none of them recorded `ReadonlyMode` on the launch, and an empty value means enforced, so
+`assistant.readonly_mode=prompt` had no effect and nothing said so. A path that starts read-only work for a task records
+it with `WithReadonlyMode`, or with `FollowReadonlyMode` when the Agent continues another one's work
+(`server/internal/assistantwire/launch_resolve.go`). Three things go with it. Loosen only work that is told to be
+read-only: a role merely limited to `plan` is not. Loosen nobody past a card the owner approved
+(`followupReadonlyMode`): while every such start was enforced, the paths of a later Agent had no reason to look at the
+card, and did not. And name the mode of a start on instructions alone (`dispatchcap.PromptOnlyReadonlyMode`): a start
+without one falls back to `plan`, which is harmless behind the guard, but without it Claude Code really plans and waits
+for an approval. A timed-out session also resumes while its launcher is unusable. Nothing is resolved then, so the
+resume names no capability, and the guard went missing with it: `FollowReadonlyMode` now takes it from the prior launch.
 
 Companion placement needs the node's launcher advertisement for the selected name (#24373). A shell wrapper can
 advertise Assistant support through a separate channel and still start its Agent session in a terminal. Check the

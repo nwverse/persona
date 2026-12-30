@@ -372,6 +372,61 @@ func hasAmbiguousUserinfo(authority string) bool {
 	return !isValidPortDigits(trimmed[colon+1:])
 }
 
+func precedingBackslashes(s string, pos int) int {
+	n := 0
+	for pos-1-n >= 0 && s[pos-1-n] == '\\' {
+		n++
+	}
+	return n
+}
+
+func hasEscapedClosingQuote(s string, pos int, quote byte, quoteBS int) bool {
+	if quote == 0 || quoteBS <= 0 || pos >= len(s) {
+		return false
+	}
+	if pos > 0 && s[pos-1] == '\\' {
+		return false
+	}
+	if pos+quoteBS >= len(s) || s[pos+quoteBS] != quote {
+		return false
+	}
+	for k := range quoteBS {
+		if s[pos+k] != '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func startsAuthHeaderAt(s string, pos int) bool {
+	if _, _, ok := matchAuthHeader(s, pos); ok {
+		return true
+	}
+	// Also stop before an opening quote or backslash-escaped quote that begins
+	// an Authorization / Proxy-Authorization header marker.
+	if pos > 0 && s[pos-1] == '\\' {
+		return false
+	}
+	k := pos
+	for k < len(s) && s[k] == '\\' {
+		k++
+	}
+	if k < len(s) && (s[k] == '"' || s[k] == '\'') {
+		_, _, ok := matchAuthHeader(s, k+1)
+		return ok
+	}
+	return false
+}
+
+func findAuthHeaderInRange(s string, start, end int) int {
+	for j := start; j < end; j++ {
+		if startsAuthHeaderAt(s, j) {
+			return j
+		}
+	}
+	return -1
+}
+
 func redactURLUserinfo(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -388,7 +443,33 @@ func redactURLUserinfo(s string) string {
 			authEnd++
 		}
 		authEnd = trimTrailingScheme(s, authStart, authEnd)
+
+		hdrPos := findAuthHeaderInRange(s, authStart, authEnd)
+		atAfterHdr := false
+		if hdrPos >= 0 {
+			atAfterHdr = strings.IndexByte(s[hdrPos:authEnd], '@') >= 0
+			authEnd = hdrPos
+		}
+
 		authority := s[authStart:authEnd]
+		if len(authority) > 0 && atAfterHdr {
+			// When '@' also appears after an intervening auth header marker
+			// inside the URL span (e.g. "http://user:p@frag,Authorization:c@host/"),
+			// an earlier '@' inside authority may be part of the password rather
+			// than the host delimiter. Fail closed over the entire authority and
+			// leave the trailing wrapper/header intact for the header pass.
+			b.WriteString(s[i:authStart])
+			b.WriteString("[REDACTED]")
+			trail := authEnd
+			for trail > authStart && isWrapperPunctuation(s[trail-1]) {
+				if s[trail-1] == ']' && s[authStart] == '[' && strings.Count(s[authStart:trail], "]") == 1 {
+					break
+				}
+				trail--
+			}
+			i = trail
+			continue
+		}
 		if at := strings.LastIndexByte(authority, '@'); at >= 0 {
 			b.WriteString(s[i:authStart])
 			b.WriteString("[REDACTED]")
@@ -396,17 +477,24 @@ func redactURLUserinfo(s string) string {
 			i = authEnd
 			continue
 		}
-		if hasAmbiguousUserinfo(authority) {
+		if len(authority) > 0 && hasAmbiguousUserinfo(authority) {
 			// Fail closed on ambiguous userinfo: if '@' appears later on the
-			// same line before '/', '?', or '#', redact up to that '@';
-			// otherwise redact the ambiguous authority up to trailing wrappers.
+			// same line before '/', '?', '#', or an intervening auth header
+			// marker, redact up to that '@'; otherwise redact the ambiguous
+			// authority up to trailing wrappers (leaving any following auth
+			// header marker intact for the header pass).
 			lineAt := -1
-			for j := authEnd; j < len(s); j++ {
-				switch s[j] {
-				case '\r', '\n', '/', '?', '#':
-					j = len(s)
-				case '@':
-					lineAt = j
+			if hdrPos < 0 {
+				for j := authEnd; j < len(s); j++ {
+					if startsAuthHeaderAt(s, j) {
+						break
+					}
+					switch s[j] {
+					case '\r', '\n', '/', '?', '#':
+						j = len(s)
+					case '@':
+						lineAt = j
+					}
 				}
 			}
 			b.WriteString(s[i:authStart])
@@ -441,19 +529,28 @@ func matchAuthHeader(s string, pos int) (prefixEnd int, outerQuote byte, ok bool
 		}
 		k := pos + len(name)
 		var q byte
-		if pos > 0 && (s[pos-1] == '"' || s[pos-1] == '\'') && !(pos >= 2 && s[pos-2] == '\\') {
+		var quoteBS int
+		if pos > 0 && (s[pos-1] == '"' || s[pos-1] == '\'') {
 			q = s[pos-1]
+			quoteBS = precedingBackslashes(s, pos-1)
 		}
 		keyQuoted := false
-		if q != 0 && k < len(s) && s[k] == q {
-			k++
-			keyQuoted = true
+		if q != 0 {
+			if quoteBS%2 == 0 {
+				if k < len(s) && s[k] == q {
+					k++
+					keyQuoted = true
+				}
+			} else if hasEscapedClosingQuote(s, k, q, quoteBS) {
+				k += quoteBS + 1
+				keyQuoted = true
+			}
 		}
 		for k < len(s) && (s[k] == ' ' || s[k] == '\t') {
 			k++
 		}
 		if k < len(s) && s[k] == ':' {
-			if keyQuoted {
+			if keyQuoted || quoteBS%2 != 0 {
 				return k + 1, 0, true
 			}
 			return k + 1, q, true
@@ -462,11 +559,148 @@ func matchAuthHeader(s string, pos int) (prefixEnd int, outerQuote byte, ok bool
 	return 0, 0, false
 }
 
+func canOpenHeaderQuote(s string, pos, start int) bool {
+	if pos <= start {
+		return true
+	}
+	switch s[pos-1] {
+	case ' ', '\t', '=', ',', ';', ':', '(', '[', '{':
+		return true
+	default:
+		return false
+	}
+}
+
+func isHTTPHeaderNameByte(b byte) bool {
+	if (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+		return true
+	}
+	switch b {
+	case '-', '_', '.', '!', '#', '$', '%', '&', '*', '+', '^', '`', '|', '~':
+		return true
+	default:
+		return false
+	}
+}
+
+// scanHTTPHeaderNameColon scans an RFC 9110 HTTP header field name starting at
+// pos (beginning with an ASCII letter or '_') and returns the index of the
+// terminating ':', or -1 if s[pos:] does not begin with a valid header name.
+func scanHTTPHeaderNameColon(s string, pos int) int {
+	if pos >= len(s) {
+		return -1
+	}
+	c := s[pos]
+	if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+		return -1
+	}
+	k := pos + 1
+	for k < len(s) && isHTTPHeaderNameByte(s[k]) {
+		k++
+	}
+	if k >= len(s) || s[k] != ':' {
+		return -1
+	}
+	return k
+}
+
+// hasSpacedHTTPHeaderPrefix reports whether s[pos:] begins a header line whose
+// colon is followed by whitespace or end-of-line (e.g. "Host: example.com",
+// "X_Request_ID: abc123", or "Empty:").
+func hasSpacedHTTPHeaderPrefix(s string, pos int) bool {
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 {
+		return false
+	}
+	return k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n'
+}
+
+// hasUnmatchedClosingQuoteAhead scans line-by-line from pos (stopping before a
+// blank line, auth header, or spaced HTTP header) to detect whether openQuote
+// has an unmatched closing quote on the current line or a subsequent
+// continuation line (for example "user:secret_tok_99\n\""). Embedded word
+// apostrophes (e.g. "don't") are ignored when openQuote is '\”.
+func hasUnmatchedClosingQuoteAhead(s string, pos int, openQuote byte) bool {
+	for lineStart := pos; lineStart < len(s); {
+		if s[lineStart] == '\r' || s[lineStart] == '\n' {
+			return false
+		}
+		if startsAuthHeaderAt(s, lineStart) || hasSpacedHTTPHeaderPrefix(s, lineStart) {
+			return false
+		}
+		quotes := 0
+		escaped := false
+		j := lineStart
+		for ; j < len(s) && s[j] != '\r' && s[j] != '\n'; j++ {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if s[j] == '\\' {
+				escaped = true
+				continue
+			}
+			if s[j] == openQuote {
+				if openQuote == '\'' && j > lineStart && j+1 < len(s) && isASCIIWordByte(s[j-1]) && isASCIIWordByte(s[j+1]) {
+					continue
+				}
+				quotes++
+			}
+		}
+		if (lineStart == pos && quotes > 0) || quotes%2 != 0 {
+			return true
+		}
+		if j >= len(s) {
+			return false
+		}
+		if s[j] == '\r' && j+1 < len(s) && s[j+1] == '\n' {
+			j += 2
+		} else {
+			j++
+		}
+		lineStart = j
+	}
+	return false
+}
+
+// looksLikeHTTPHeaderLine reports whether s[pos:] begins an independent HTTP
+// header or labeled diagnostic line (such as "X-Keep: ok", "X_Request_ID: abc",
+// compact "Host:example.com", or a quoted auth header marker) rather than a
+// continuation of an unclosed quoted auth value.
+func looksLikeHTTPHeaderLine(s string, pos int, openQuote byte) bool {
+	if pos >= len(s) {
+		return false
+	}
+	if startsAuthHeaderAt(s, pos) {
+		return true
+	}
+	k := scanHTTPHeaderNameColon(s, pos)
+	if k < 0 {
+		return false
+	}
+	if k+1 == len(s) || s[k+1] == ' ' || s[k+1] == '\t' || s[k+1] == '\r' || s[k+1] == '\n' {
+		return true
+	}
+	// Reject URL schemes such as "https://..." inside a multiline quoted value.
+	if strings.HasPrefix(s[k:], "://") {
+		return false
+	}
+	// For compact token:value lines with zero whitespace after ':', keep
+	// redacting if openQuote is closed on this line or a following continuation
+	// line (e.g. "user:secret_tok_99\n\"").
+	if openQuote != 0 && hasUnmatchedClosingQuoteAhead(s, pos, openQuote) {
+		return false
+	}
+	return true
+}
+
 // skipHeaderValueEnd consumes an HTTP header value fail-closed through quoted
-// strings, comma/semicolon-separated parameters (e.g. Digest auth), and RFC
-// 7230 obs-fold continuation lines. When the entire header was wrapped in
-// outerQuote, consumption stops before the matching unescaped closing quote so
-// following independent lines remain intact.
+// strings, comma/semicolon-separated parameters (e.g. Digest auth), RFC 7230
+// obs-fold continuation lines, and malformed unclosed multiline quoted auth
+// continuations while stopping before blank lines or independent HTTP headers.
+// When the entire header was wrapped in outerQuote, consumption stops before
+// the matching unescaped closing quote so following independent lines remain
+// intact.
 func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	if outerQuote != 0 {
 		escaped := false
@@ -490,6 +724,23 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 	escaped := false
 	for j := start; j < len(s); j++ {
 		c := s[j]
+		if c == '\r' || c == '\n' {
+			next := j + 1
+			if c == '\r' && next < len(s) && s[next] == '\n' {
+				next++
+			}
+			if next < len(s) && (s[next] == ' ' || s[next] == '\t') {
+				j = next
+				escaped = false
+				continue
+			}
+			if quote != 0 && next < len(s) && s[next] != '\r' && s[next] != '\n' && !looksLikeHTTPHeaderLine(s, next, quote) {
+				j = next - 1
+				escaped = false
+				continue
+			}
+			return j
+		}
 		if quote != 0 {
 			if escaped {
 				escaped = false
@@ -508,19 +759,8 @@ func skipHeaderValueEnd(s string, start int, outerQuote byte) int {
 			j++
 			continue
 		}
-		switch c {
-		case '"', '\'':
+		if (c == '"' || c == '\'') && canOpenHeaderQuote(s, j, start) {
 			quote = c
-		case '\r', '\n':
-			next := j + 1
-			if c == '\r' && next < len(s) && s[next] == '\n' {
-				next++
-			}
-			if next < len(s) && (s[next] == ' ' || s[next] == '\t') {
-				j = next
-				continue
-			}
-			return j
 		}
 	}
 	return len(s)

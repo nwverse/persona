@@ -1,5 +1,11 @@
 # Lessons: hub / node and networking
 
+## Keep selector values in the read-only proof (#49366)
+
+Matching a CLI prefix consumes global options, but their values still need the node's path checks. Keep the original
+arguments for those checks and resolve environment selectors from the effective working directory too. A bare selector
+can be a symlink into protected state even if it contains no slash.
+
 ## Compare the individual execution import paths (#49082)
 
 The same architecture test can already fail on the base when a new dependency crosses the execution boundary.
@@ -3469,6 +3475,8 @@ A node method that answers a refusal with a plain `errors.New` / `fmt.Errorf` ha
 
 An `os` error is no different (2026-11-29, #18227): the file reads (`file.read`, `file.chunk`, thumbnails, `fs.list`, `fs.find`, `machine.files.*`) handed back `lstat …: no such file or directory` as it was, so a file a conversation linked and someone since deleted opened as "The service couldn't complete this request. Try again later. (HTTP 502)". A read of a path that is not there, or under a folder that is not, goes out as `not_found` (`readMissing`, node/files.go), which the hub answers 404 and the apps word as a file that is gone. Tag it where the asked path is looked up, not around a whole method that also runs other programs (thumbnails, conversions): their own missing temp folder or tool is not the user's file.
 
+A code does not carry the node's sentence to an app either (2026-12-28, #46122): `apierr.Call` words a coded refusal by its code and data `reason` (`rpcFailureKeys`, `reasonKeys`). A better sentence written only on the node showed up in the node's own tests while every app still read the old one. Give the case a data field, word it in `reasonKey`, and pass the node's real error through `apierr.Call` in each language. A field beside the old `reason` suits an older hub better than a new reason: it keeps the sentence it has, where an unknown reason falls back to the code's, which may describe another case (a terminal agent's, for `modes_unsupported`).
+
 ## Hot paths: a list encoded whole for each of its readers, a handler built for each request (2026-11-10, #2997)
 
 - Every inbox change makes each app GET the whole inbox, and the manager copied every item (`listed`) and encoded all of them again each time: 4.1 ms and 1.8 MB at 400 items, 19 ms and 10 MB at 1,600, usually for no change at all. `listed` reads the item alone, so the manager keeps each item's bytes for that item pointer and encodes only the items without them (`inbox_list_memo.go`): 0.33 ms and 0.6 MB at 400, most of it the answer itself. A memo like this is only as good as its invalidation, and a struct field write can't be hooked: forget the bytes where every change already passes, here `touched` (the rollback bookkeeping's stamp) and `saveInboxPrepared` (every change is saved there), and compare against the pointer so an item replaced under its id is not listed from the old one's bytes. `saveInboxPrepared` forgets them before anything else: as it starts (it can wait for another save, and it returned early before the inbox was read), as it takes the rows and after its finish, which may undo a change.
@@ -4368,8 +4376,8 @@ container, and the one live handle (`runnerRecords`) is now a concrete `resident
 
 Some handover state is still a package global on purpose. `node.AdoptOrReclaimRunners` and `node.ArmRunnerHandover` run
 from `nodecmd` before any `Node` or `Resident` exists, so the eight process-scope tables (`runnerSlots`, `runnerInputs`,
-`runnerHandover`, `runnerRecords`, `handoverHerdr`, `liveAssistants`, `liveCompanions`, `codexLedgers`) remain root
-singletons. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
+`runnerHandover`, `runnerRecords`, `handoverHerdr`, `live`, `liveCompanions`, `codexLedgers`) remain package
+singletons, the first two and `live` in `node/assistant` beside the `Runner` and `Process` they belong to and the others in the root. The rule is not "route everything through the Resident"; it is "route instance-reachable state through the
 Resident/Node and keep only genuinely process-scope, pre-construction tables as globals." Never add a second binding or a
 parallel state machine for the same table; the hot-upgrade handover has exactly one authority per row.
 

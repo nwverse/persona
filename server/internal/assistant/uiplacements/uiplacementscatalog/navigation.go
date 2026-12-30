@@ -53,7 +53,12 @@ func navigationRegionDecls() []regionDecl {
 		{
 			id: "core/navigation.sidebar-header", domain: "navigation", countRule: CountRuleOverflow,
 			entries: []entryDecl{
-				webEntry("core/navigation.search-chats", pinned).webVariant("icon"),
+				hostedEntry("core/navigation.search-chats", pinned, "web", "android").
+					webVariant("icon").
+					// Android's pre-adoption search stays shown in place. U6 counts native pre-adoption pinned
+					// actions against the sidebar-header android budget (0), so the mount is `more` rather than
+					// `pinned`; the hidden recommendation still takes effect once a user adopts it.
+					recAtBoth("android", hidden).hostPreAdoption("android", more),
 				hostedEntry("core/navigation.quick-palette", hidden).
 					recAt("harmony:compact", hidden, "harmony").
 					recAt("harmony:regular", hidden, "harmony").
@@ -155,6 +160,10 @@ func navigationRegionDecls() []regionDecl {
 				iosAdopted(webEntry("core/navigation.conversation-archive", more), more),
 				webEntry("core/navigation.conversation-copy-id", more),
 				iosAdopted(webEntry("core/navigation.conversation-delete", more), more),
+				// Android's main-conversation title menu (drawer header) shares the menu builder with conversation
+				// rows; this leaf is read only at the main-title call site (#45619).
+				hostedEntry("core/navigation.main-edit-tags", hidden, "android").
+					recAtBoth("android", hidden).hostPreAdoption("android", more),
 			},
 		},
 		{
@@ -180,6 +189,7 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/navigation.sidebar-footer", domain: "navigation", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/navigation.sidebar-spaces", pinned).webVariant("icon-label"),
+				iosAdopted(hostedEntry("core/navigation.sidebar-new-space", hidden, "ios"), pinned),
 				webEntry("core/navigation.sidebar-usage", pinned).webVariant("summary"),
 			},
 		},
@@ -229,6 +239,14 @@ func navigationRegionDecls() []regionDecl {
 			id: "core/shell.side-workspace", domain: "navigation", countRule: CountRuleNone,
 			entries: []entryDecl{
 				webEntry("core/shell.side-workspace-new-tab", pinned),
+			},
+		},
+		{
+			id: "core/navigation.page-pin", domain: "navigation", countRule: CountRuleNone,
+			entries: []entryDecl{
+				webEntry("core/navigation.pin-to-sidebar", pinned).
+					releasedAt("web:compact", hidden).
+					releasedAt("web:regular", hidden),
 			},
 		},
 		{

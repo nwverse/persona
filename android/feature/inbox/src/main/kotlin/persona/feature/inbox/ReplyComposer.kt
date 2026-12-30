@@ -90,23 +90,41 @@ class ReplyComposer(
 
     init {
         scope.launch {
-            try {
-                val saved = repository.readDraft(target)
-                if (saved != null) pristine = false
-                val draft = saved ?: ReplyDraft(initialText, ai = initialAi && initialText.isNotBlank())
-                val delivery = repository.replyStatus(target, draft.clientId)
-                mutableState.value = ReplyComposerState(
-                    draft = if (delivery == ReplyDelivery.Sent) ReplyDraft("") else draft,
-                    loading = false, sent = delivery == ReplyDelivery.Sent,
-                    delivery = if (delivery == ReplyDelivery.Sent) ReplyDelivery.Ready else delivery,
-                    error = if (delivery == ReplyDelivery.Unknown) ReplyError.Unconfirmed else null,
-                )
-                applyOffer()
+            val saved = try {
+                repository.readDraft(target)
             } catch (error: CancellationException) {
                 throw error
             } catch (_: Exception) {
-                mutableState.value = mutableState.value.copy(error = ReplyError.DraftRead)
+                pristine = false
+                mutableState.update { it.copy(loading = false, error = ReplyError.DraftRead) }
+                return@launch
             }
+            if (saved != null) pristine = false
+            val draft = saved ?: ReplyDraft(initialText, ai = initialAi && initialText.isNotBlank())
+            val delivery = try {
+                repository.replyStatus(target, draft.clientId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                pristine = false
+                mutableState.update {
+                    it.copy(
+                        draft = draft,
+                        loading = false,
+                        sent = false,
+                        delivery = ReplyDelivery.Ready,
+                        error = ReplyError.CheckFailed,
+                    )
+                }
+                return@launch
+            }
+            mutableState.value = ReplyComposerState(
+                draft = if (delivery == ReplyDelivery.Sent) ReplyDraft("") else draft,
+                loading = false, sent = delivery == ReplyDelivery.Sent,
+                delivery = if (delivery == ReplyDelivery.Sent) ReplyDelivery.Ready else delivery,
+                error = if (delivery == ReplyDelivery.Unknown) ReplyError.Unconfirmed else null,
+            )
+            applyOffer()
         }
     }
 
@@ -257,6 +275,14 @@ class ReplyComposer(
                     try {
                         writes.withLock { repository.saveDraft(target, fresh) }
                     } catch (cancelled: CancellationException) {
+                        mutableState.update {
+                            it.copy(
+                                draft = fresh,
+                                sending = false,
+                                delivery = ReplyDelivery.Ready,
+                                error = ReplyError.SenderChanged,
+                            )
+                        }
                         throw cancelled
                     } catch (_: Exception) {
                         // Best-effort draft save on sender refresh.
@@ -271,7 +297,10 @@ class ReplyComposer(
                 }
                 val delivery = if (submitted) {
                     try { repository.replyStatus(target, draft.clientId).takeUnless { it == ReplyDelivery.Ready } ?: ReplyDelivery.Unknown }
-                    catch (e: CancellationException) { throw e }
+                    catch (e: CancellationException) {
+                        mutableState.update { it.copy(sending = false, delivery = ReplyDelivery.Unknown, error = ReplyError.UnconfirmedShort) }
+                        throw e
+                    }
                     catch (_: Exception) { ReplyDelivery.Unknown }
                 } else ReplyDelivery.Ready
                 mutableState.value = state.value.copy(sending = false, delivery = delivery,

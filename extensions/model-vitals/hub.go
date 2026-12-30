@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -37,10 +36,12 @@ const (
 	hubOnDemandFreshTTL           = 15 * time.Second
 	hubMaxSyncConcurrency         = 4
 	syncSustainedFailureThreshold = 3
+	syncSustainedMinDuration      = 10 * time.Minute
 	maxHubMachinesBody            = 4 << 20
 	hubStateFileName              = "hub-state.json"
 	hubSnapshotFileName           = "snapshot.json"
 	pressureL1SyncGap             = 500 * time.Millisecond
+	pressureL2MaxWait             = 60 * time.Second
 )
 
 type configSpec struct {
@@ -152,22 +153,23 @@ type machineSyncStatus struct {
 }
 
 type app struct {
-	mu         sync.Mutex
-	syncMu     sync.Mutex
-	dir        string
-	cfg        configSpec
-	state      *hubState
-	syncStatus map[string]machineSyncStatus
-	nodes      nodeCaller
-	lister     machineLister
-	pressure   pressureReader
-	hub        *ext.Hub
-	stop       chan struct{}
-	now        func() time.Time
-	known      []hubMachine
-	knownAt    time.Time
-	lastSyncAt time.Time
-	initGen    uint64
+	mu                sync.Mutex
+	syncMu            sync.Mutex
+	dir               string
+	cfg               configSpec
+	state             *hubState
+	syncStatus        map[string]machineSyncStatus
+	nodes             nodeCaller
+	lister            machineLister
+	pressure          pressureReader
+	pressureSkipUntil time.Time
+	hub               *ext.Hub
+	stop              chan struct{}
+	now               func() time.Time
+	known             []hubMachine
+	knownAt           time.Time
+	lastSyncAt        time.Time
+	initGen           uint64
 }
 
 func newApp(dir string) *app {
@@ -209,19 +211,19 @@ func cleanMachines(in []string) []string {
 	return out
 }
 
-func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+func (a *app) init(ctx context.Context, in *ext.Init, hub *ext.Hub) (map[string]any, error) {
+	var cfg configSpec
+	if err := in.Config(&cfg); err != nil {
+		return nil, fmt.Errorf("read model-vitals settings: %w", err)
+	}
+	cfg.Machines = cleanMachines(cfg.Machines)
+	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
+
 	a.mu.Lock()
 	if a.stop != nil {
 		close(a.stop)
 		a.stop = nil
 	}
-	var cfg configSpec
-	if err := in.Config(&cfg); err != nil {
-		a.mu.Unlock()
-		return nil, fmt.Errorf("read model-vitals settings: %w", err)
-	}
-	cfg.Machines = cleanMachines(cfg.Machines)
-	cfg.Timezone = strings.TrimSpace(cfg.Timezone)
 	a.cfg = cfg
 
 	if dir := in.Info().DataDir; dir != "" {
@@ -256,8 +258,10 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 	a.known = nil
 	a.knownAt = time.Time{}
 	a.lastSyncAt = time.Time{}
+	a.pressureSkipUntil = time.Time{}
 	a.syncStatus = map[string]machineSyncStatus{}
 	a.initGen++
+	gen := a.initGen
 
 	stop := make(chan struct{})
 	a.stop = stop
@@ -268,17 +272,25 @@ func (a *app) init(_ context.Context, in *ext.Init, hub *ext.Hub) (map[string]an
 		hc.client.CloseIdleConnections()
 	}
 	if startLoop {
-		go a.syncLoop(stop)
+		go a.syncLoop(ctx, stop, gen)
 	}
 	return nil, nil
 }
 
-func (a *app) syncLoop(stop chan struct{}) {
-	ctx, cancel := context.WithCancel(context.Background())
+func (a *app) syncLoop(parentCtx context.Context, stop <-chan struct{}, gen uint64) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parentCtx)
 	defer cancel()
+	done := make(chan struct{})
+	defer close(done)
 	go func() {
-		<-stop
-		cancel()
+		select {
+		case <-stop:
+			cancel()
+		case <-done:
+		}
 	}()
 
 	first := time.NewTimer(hubInitialSyncDelay)
@@ -297,13 +309,13 @@ func (a *app) syncLoop(stop chan struct{}) {
 			firstC = nil
 		case <-tick.C:
 		}
-		if a.shouldSkipForPressure(ctx) {
-			continue
-		}
 		changed := a.syncAll(ctx, hubNodeCallTimeout)
 		if changed {
 			a.mu.Lock()
-			hub := a.hub
+			var hub *ext.Hub
+			if a.initGen == gen {
+				hub = a.hub
+			}
 			a.mu.Unlock()
 			if hub != nil {
 				_ = hub.Invalidate("")
@@ -312,36 +324,50 @@ func (a *app) syncLoop(stop chan struct{}) {
 	}
 }
 
-func (a *app) shouldSkipForPressure(ctx context.Context) bool {
+// hostPressureTier reads the current host pressure grade and normalizes it with ext.ReadPressure,
+// failing open to PressureL0 when unavailable or unreadable. While an L2 retry_after_ms cooldown
+// is active, it yields immediately without re-querying the hub.
+func (a *app) hostPressureTier(ctx context.Context) ext.PressureTier {
 	a.mu.Lock()
 	pr := a.pressure
+	gen := a.initGen
+	skipUntil := a.pressureSkipUntil
+	now := a.now()
 	a.mu.Unlock()
 	if pr == nil {
-		return false
+		return ext.PressureL0
+	}
+	if !skipUntil.IsZero() && now.Before(skipUntil) && skipUntil.Sub(now) <= pressureL2MaxWait {
+		return ext.PressureL2
 	}
 	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	p, err := pr.HostPressure(pctx)
+	p, err = ext.ReadPressure(p, err)
 	if err != nil {
-		return false
+		return ext.PressureL0
 	}
-	return p.Tier == ext.PressureL2
-}
-
-func (a *app) pressureSyncGap(ctx context.Context) time.Duration {
-	a.mu.Lock()
-	pr := a.pressure
-	a.mu.Unlock()
-	if pr == nil {
-		return 0
+	if p.Tier == ext.PressureL2 {
+		a.mu.Lock()
+		if a.initGen == gen && a.pressure != nil {
+			if p.RetryAfterMS > 0 {
+				ms := min(p.RetryAfterMS, int64(pressureL2MaxWait/time.Millisecond))
+				a.pressureSkipUntil = a.now().Add(time.Duration(ms) * time.Millisecond)
+			} else {
+				a.pressureSkipUntil = time.Time{}
+			}
+		}
+		a.mu.Unlock()
+		return ext.PressureL2
 	}
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	p, err := pr.HostPressure(pctx)
-	if err == nil && p.Tier == ext.PressureL1 {
-		return pressureL1SyncGap
+	if !skipUntil.IsZero() {
+		a.mu.Lock()
+		if a.initGen == gen && a.pressure != nil {
+			a.pressureSkipUntil = time.Time{}
+		}
+		a.mu.Unlock()
 	}
-	return 0
+	return p.Tier
 }
 
 func (a *app) fetchKnownMachines(ctx context.Context) []hubMachine {
@@ -443,9 +469,10 @@ func pruneSyncStatus(status map[string]machineSyncStatus, selected []string) {
 }
 
 // syncAll pulls derived numeric aggregates from every online selected computer via nodes.call.
-// Under normal host pressure (gap == 0), selected computers are synced with bounded concurrency
+// Under normal host pressure (L0), selected computers are synced with bounded concurrency
 // and wave-based fair deadlines so one slow computer cannot stall or starve healthy peers.
-// Under L1 host pressure (gap > 0), calls remain serially paced with gap between computers.
+// Under elevated pressure (L1), calls remain serially paced with pressureL1SyncGap between computers.
+// Under high pressure (L2), syncAll yields immediately without calling nodes.
 func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 	if ctx == nil {
 		ctx = context.Background()
@@ -462,6 +489,11 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 	a.mu.Unlock()
 
 	if len(selected) == 0 || nodes == nil {
+		return false
+	}
+
+	tier := a.hostPressureTier(ctx)
+	if tier == ext.PressureL2 {
 		return false
 	}
 
@@ -486,10 +518,18 @@ func (a *app) syncAll(ctx context.Context, callTimeout time.Duration) bool {
 		return false
 	}
 
-	gap := a.pressureSyncGap(ctx)
+	var gap time.Duration
 	workers := 1
-	if gap == 0 && len(candidates) > 1 {
-		workers = min(hubMaxSyncConcurrency, len(candidates))
+	switch tier {
+	case ext.PressureL0:
+		if len(candidates) > 1 {
+			workers = min(hubMaxSyncConcurrency, len(candidates))
+		}
+	case ext.PressureL1:
+		gap = pressureL1SyncGap
+	default:
+		// Defensive: never fan out concurrently unless explicitly at normal L0 pressure.
+		gap = pressureL1SyncGap
 	}
 	totalWaves := (len(candidates) + workers - 1) / workers
 
@@ -639,18 +679,16 @@ finish:
 		pruneSyncStatus(a.syncStatus, a.cfg.Machines)
 		if didChange && a.state != nil {
 			curNow := a.now()
-			_, curZone := resolveLocationAt(a.cfg.Timezone, curNow)
+			loc, curZone := resolveLocationAt(a.cfg.Timezone, curNow)
 			pruneHubState(a.state, a.cfg.Machines, curNow, curZone)
 			_ = saveHubState(curDir, a.state)
+			snap := mergeMachineSnapshots(a.cfg.Machines, byID, a.state.Machines, curNow, loc, curZone)
+			_ = saveSnapshotJSON(curDir, snap)
 		}
 	}
 	a.mu.Unlock()
 
-	if didChange && stillCurrent {
-		snap := a.mergedSnapshot(ctx)
-		_ = saveSnapshotJSON(curDir, snap)
-	}
-	return didChange
+	return didChange && stillCurrent
 }
 
 // maybeRefreshOnDemand runs a bounded refresh when queried if cached data is stale or empty.
@@ -891,7 +929,7 @@ func loadHubState(dir string) *hubState {
 	if dir == "" {
 		return newHubState()
 	}
-	f, err := os.Open(filepath.Join(dir, hubStateFileName))
+	f, err := openRegularNoFollow(filepath.Join(dir, hubStateFileName))
 	if err != nil {
 		return newHubState()
 	}

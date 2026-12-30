@@ -35,6 +35,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
@@ -558,10 +559,7 @@ func answerAsk(s *Service, id string, body map[string]string) *httptest.Response
 // signalled says the supervisor was or is about to be told signal kind of task id: it waits to go out, or a
 // supervision message with text went.
 func signalled(s *Service, f *fakeHub, id, kind, text string) bool {
-	b := &s.supervise
-	b.mu.Lock()
-	_, waiting := b.pending[id+"|"+kind]
-	b.mu.Unlock()
+	_, waiting := pendingSuperviseSignal(s, id, kind)
 	return waiting || slices.ContainsFunc(f.notices(), func(n string) bool { return strings.Contains(n, text) })
 }
 
@@ -645,14 +643,6 @@ func callDirectionSetting(s *Service, session, args string) directionSettingCall
 	r := s.Tool(context.Background(), ToolCall{Name: "persona_settings", MachineID: "server", SessionID: session,
 		Arguments: json.RawMessage(args)})
 	return directionSettingCall{text: r.Content[0].Text, isErr: r.IsError}
-}
-
-func setDirectionSetting(s *Service, session, value string) chan directionSettingCall {
-	done := make(chan directionSettingCall, 1)
-	go func() {
-		done <- callDirectionSetting(s, session, `{"action":"set","key":"direction.conv_lead.prompt","value":`+value+`}`)
-	}()
-	return done
 }
 
 func answerDirectionSettingCard(t *testing.T, s *Service, id string, allow bool, want ...string) {
@@ -3260,11 +3250,9 @@ func newMergeTrainTask(t *testing.T, s *Service, title, prURL string) Todo {
 	return todoNow(s, task.ID)
 }
 
-func observeMergeTrainPR(t *testing.T, s *Service, task Todo, status TodoPRStatus) {
+func observeMergeTrainPR(t *testing.T, s *Service, task Todo, status stages.TodoPRStatus) {
 	t.Helper()
-	if status.URL == "" {
-		status.URL = task.PRURL
-	}
+	status.URL = cmp.Or(status.URL, task.PRURL)
 	if status.CheckedAt.IsZero() {
 		status.CheckedAt = time.Now()
 	}

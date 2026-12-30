@@ -349,6 +349,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/conversation.queue-wait": {
+    "web:compact": {
+      region_id: "core/conversation.queue-wait",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.queue-view-output", visibility: "pinned" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/conversation.queue-wait",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/conversation.queue-view-output", visibility: "pinned" },
+      ],
+    },
+  },
   "core/model.agy-accounts": {
     "web:compact": {
       region_id: "core/model.agy-accounts",
@@ -995,6 +1013,24 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
       ],
     },
   },
+  "core/navigation.page-pin": {
+    "web:compact": {
+      region_id: "core/navigation.page-pin",
+      scope: "web:compact",
+      count_rule: "none",
+      entries: [
+        { id: "core/navigation.pin-to-sidebar", visibility: "hidden" },
+      ],
+    },
+    "web:regular": {
+      region_id: "core/navigation.page-pin",
+      scope: "web:regular",
+      count_rule: "none",
+      entries: [
+        { id: "core/navigation.pin-to-sidebar", visibility: "hidden" },
+      ],
+    },
+  },
   "core/navigation.mobile-tab-bar": {
     "web:compact": {
       region_id: "core/navigation.mobile-tab-bar",
@@ -1428,6 +1464,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.board-find", visibility: "pinned" },
         { id: "core/tasks.open-detail", visibility: "pinned" },
         { id: "module/task-workspace/board-mode", visibility: "pinned" },
+        { id: "module/task-workspace/panorama", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1438,6 +1475,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.board-find", visibility: "pinned" },
         { id: "core/tasks.open-detail", visibility: "pinned" },
         { id: "module/task-workspace/board-mode", visibility: "pinned" },
+        { id: "module/task-workspace/panorama", visibility: "hidden" },
       ],
     },
   },
@@ -1497,6 +1535,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.story-journey-body", visibility: "hidden" },
         { id: "core/tasks.story-scene-journey", visibility: "hidden" },
         { id: "core/tasks.story-shared-journey", visibility: "hidden" },
+        { id: "core/tasks.agent-steps", visibility: "hidden" },
       ],
     },
     "web:regular": {
@@ -1534,6 +1573,7 @@ export const WEB_UI_PLACEMENTS_RELEASED: Readonly<Record<string, Readonly<Partia
         { id: "core/tasks.story-journey-body", visibility: "hidden" },
         { id: "core/tasks.story-scene-journey", visibility: "hidden" },
         { id: "core/tasks.story-shared-journey", visibility: "hidden" },
+        { id: "core/tasks.agent-steps", visibility: "hidden" },
       ],
     },
   },

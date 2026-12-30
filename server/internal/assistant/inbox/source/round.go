@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 )
@@ -194,8 +195,49 @@ func (d *Desk) Recorded(id string) (there bool) {
 	return there
 }
 
-// Copies are copies of the items the Inbox has that pick accepts, by id. pick only reads.
-func (d *Desk) Copies(pick func(*record.InboxItem) bool) (out []record.InboxItem) {
+// Replayed are copies of the items whose newest message is one of those wanted of the chat base names.
+func (d *Desk) Replayed(base string, wanted map[string]struct{}) []record.InboxItem {
+	return d.copies(func(it *record.InboxItem) bool {
+		if it.Source != "larkcli" || it.Connector == nil {
+			return false
+		}
+		_, ok := wanted[inboxview.LarkReplayMessage(base, it.Connector.Thread, it.Last)]
+		return ok
+	})
+}
+
+// BotMentions are copies of the open items that hand a mention of the user's bot over, those among only (all when empty).
+func (d *Desk) BotMentions(only []string) []record.InboxItem {
+	return d.copies(func(it *record.InboxItem) bool {
+		if !((len(only) == 0 || slices.Contains(only, it.ID)) && it.Source == "larkcli" && it.Kind == "bot_handoff" && it.Open() && it.Context != "") {
+			return false
+		}
+		// A user merge with another source appends that source's text to Context; automatic handoff must not forward
+		// it. ReplyPolicySourceSet also keeps the foreign source after Undo, when the merged text is still retained.
+		// Such mixed items stay in the inbox and remain available to an explicit manual handoff.
+		for _, source := range record.ReplyPolicySourceSet(it) {
+			if source != it.Source {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// AtMessage are the ids of a source's items of thread whose newest message is last.
+func (d *Desk) AtMessage(source, thread, last string) (ids []string) {
+	d.aside(func(b *Pass) {
+		b.Kept(func(it *record.InboxItem) {
+			if it.Source == source && it.Connector != nil && it.Connector.Thread == thread && it.Last == last {
+				ids = append(ids, it.ID)
+			}
+		})
+	})
+	return ids
+}
+
+// copies are copies of the items the Inbox has that pick accepts, by id. pick only reads.
+func (d *Desk) copies(pick func(*record.InboxItem) bool) (out []record.InboxItem) {
 	d.aside(func(b *Pass) {
 		b.Kept(func(it *record.InboxItem) {
 			if pick(it) {
