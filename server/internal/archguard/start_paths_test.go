@@ -101,6 +101,7 @@ var nodeStartMethods = []string{`"session.start"`, `"session.start.work"`, `"ses
 // startOptOuts are the start paths that stay unsupervised on purpose, with why. Each is the user's own conversation or
 // Agent, the supervisor itself, or work some other part of the hub already follows.
 var startOptOuts = map[string]string{
+	"organizeWeeklyStart":       "the knowledge base's weekly tidy (Labs, the user's switch): the organize lane follows its session itself, reading its row every run, stopping it past its minutes, and writes only what it checks of the list the session leaves (knowledge/weekly/kb_organize_weekly.go)",
 	"openAside":                 "the owner's side chat has independent history; explicitly dispatched work uses the source conversation's supervision (aside_policy.go)",
 	"startBotRun":               "a Lark message (or the owner's /read in a group) opening a conversation: the user's own conversation",
 	"startChannelConversation":  "a plugin channel's message opens the user's own conversation",

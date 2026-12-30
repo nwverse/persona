@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge/weekly"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
@@ -113,26 +114,26 @@ func (g *organizeRig) handsOff() {
 
 func (g *organizeRig) switchOn(on bool) {
 	g.t.Helper()
-	if _, err := g.c.putOrganizing(context.Background(), kbOrganizingDoc{Enabled: on, Limits: g.limits()}, nil); err != nil {
-		g.t.Fatal(err)
-	}
+	g.putSettings(kbOrganizingDoc{Enabled: on})
 }
 
-// limits are the document's limits as they stand.
-func (g *organizeRig) limits() *kbOrganizingLimits {
-	if cur := g.c.kb.organizing.cur.Load(); cur != nil {
-		return cur.doc.Limits
+func (g *organizeRig) putSettings(doc kbOrganizingDoc) {
+	g.t.Helper()
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		g.t.Fatal(err)
 	}
-	return nil
+	r := httptest.NewRequest("PUT", "/api/v1/kb/organizing/settings", strings.NewReader(string(raw)))
+	w := httptest.NewRecorder()
+	serveHTTP(g.c, w, r)
+	if w.Code != 200 {
+		g.t.Fatalf("organizing settings: %d %s", w.Code, w.Body)
+	}
 }
 
 func (g *organizeRig) setLimits(topics, calls int) {
 	g.t.Helper()
-	doc := g.c.kbOrganizingNow()
-	doc.Limits = &kbOrganizingLimits{DailyTopics: topics, DailyCalls: calls}
-	if _, err := g.c.putOrganizing(context.Background(), doc, nil); err != nil {
-		g.t.Fatal(err)
-	}
+	g.putSettings(kbOrganizingDoc{Enabled: g.c.kb.organizing.Bind(g.c.host).Settings().Enabled(), Limits: &kbOrganizingLimits{DailyTopics: topics, DailyCalls: calls}})
 }
 
 // lane runs the organize lane once.
@@ -166,7 +167,7 @@ func (g *organizeRig) points(slug string, pts ...kb.TopicPoint) {
 	g.t.Helper()
 	next := 1
 	for _, p := range pts {
-		next = max(next, organizeNumber(p.ID)+1)
+		next = max(next, weekly.PointNumber(p.ID)+1)
 	}
 	file, err := json.Marshal(struct {
 		Next   int             `json:"next"`
@@ -849,7 +850,7 @@ func TestKBOrganizeInputFitsTheLimit(t *testing.T) {
 		fresh = append(fresh, pt(fmt.Sprintf("p%d", i), strings.Repeat("A new point. ", 5)))
 	}
 	topic := &kb.Topic{Slug: "huge", Name: "Huge"}
-	blk, paths, shown, fits := organizeFit("", topic, organizeNodes(pts), fresh, organizeInputMax)
+	blk, paths, shown, fits := organizeFit("", topic, weekly.Nodes(pts), fresh, organizeInputMax)
 	if !fits {
 		t.Fatal("a topic of 90 parts under 40 sections under 15 areas did not fit")
 	}
@@ -866,7 +867,7 @@ func TestKBOrganizeInputFitsTheLimit(t *testing.T) {
 		}
 	}
 	// A topic that fits keeps its samples.
-	small, _, _, _ := organizeFit("", topic, organizeNodes(bedsOld()), []kb.TopicPoint{pt("p6", "New")}, organizeInputMax)
+	small, _, _, _ := organizeFit("", topic, weekly.Nodes(bedsOld()), []kb.TopicPoint{pt("p6", "New")}, organizeInputMax)
 	if len(small.Nodes) != 4 || len(small.Nodes[1].Samples) == 0 {
 		t.Fatalf("a small topic was cut down: %+v", small.Nodes)
 	}
@@ -923,7 +924,7 @@ func TestKBOrganizeMoreMovesThanACallTakes(t *testing.T) {
 	}
 	moved := 0
 	for id, path := range g.pathsOf("wide") {
-		if organizeNumber(id) > 100 && path != "" {
+		if weekly.PointNumber(id) > 100 && path != "" {
 			moved++
 		}
 	}

@@ -2,8 +2,6 @@ package knowledge
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"slices"
@@ -14,7 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/assistant/knowledge/weekly"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kbwire"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -37,16 +35,16 @@ import (
 //
 // It runs when the switch is on (kb.organizing, kb_organizing_settings.go), the topics are on, the user's local time
 // is past organizeFrom, today was not tidied, the topics lane has no work left, the user did not change a topic in the
-// last organizeQuiet, and something is new. Turned off, it stops at once (it asks before every model call and every
-// topic) and keeps its state and its batches.
+// last organizeQuiet, no weekly round is in progress (weekly/kb_organize_weekly.go), and something is new. Turned off, it
+// stops at once (it asks before every model call and every topic) and keeps its state and its batches.
 
 const (
 	organizeDailyKey = "kb.organizing_daily"
 	organizeVersion  = 1
 	// organizeFrom is the local hour a day's tidy may start: the day's distilling is on disk by then.
-	organizeFrom = 3
+	organizeFrom = weekly.FromHour
 	// organizeQuiet: the user changed a topic more recently than this, so the lane waits.
-	organizeQuiet = 10 * time.Minute
+	organizeQuiet = weekly.Quiet
 	// organizeRecheck: a look that found nothing new is not repeated sooner.
 	organizeRecheck = 30 * time.Minute
 	// organizeInputMax is the most one model call is sent, in bytes.
@@ -55,13 +53,13 @@ const (
 	organizeTokens  = 4000
 	organizeTimeout = 6 * time.Minute // as the topics steps' (kb.topicModelTimeout)
 	// organizeSampleRunes clips every point shown to the model, organizeSamples is how many a subtopic shows.
-	organizeSampleRunes = 60
+	organizeSampleRunes = weekly.SampleRunes
 	organizeSamples     = 2
 	organizeNameRunes   = 40 // a subtopic's name, as kb's paths take it
 	organizeRenames     = 2  // renames the model may propose in one topic
 	organizeFolds       = 10 // folds in one topic in a day
 	organizeMoves       = 50 // moves (to as many subtopics) in one topic in a day: a call takes 60 edits in all
-	organizeFoldFrom    = 20 // a topic of at least this many points has its small subtopics folded
+	organizeFoldFrom    = weekly.FoldFrom
 	organizeRunsKept    = 30
 	organizeParentsMax  = 12 // new topics asked about in one call
 	organizeWhy         = "daily tidy"
@@ -71,9 +69,10 @@ const (
 const (
 	organizeWaitContent = "new_content" // nothing came in since the last tidy
 	organizeWaitDone    = "done_today"
-	organizeWaitTopics  = "topics_lane" // the topics lane has work left
-	organizeWaitUser    = "user_editing"
-	organizeWaitModel   = "model" // no model is set up, or the connection is paused
+	organizeWaitTopics  = weekly.WaitTopics
+	organizeWaitUser    = weekly.WaitUser
+	organizeWaitModel   = "model"       // no model is set up, or the connection is paused
+	organizeWaitWeekly  = "weekly_pass" // a weekly round is in progress
 )
 
 // organizeDaily is kb.organizing_daily: what the tidy keeps between runs. Only the organize lane writes it.
@@ -142,6 +141,8 @@ type kbOrganizeRuns struct {
 	state *organizeDaily
 	// organize makes an organizing call; nil is the engine's own (OrganizeTopic). A test puts one in to see the calls.
 	organize func(e *kb.Engine, slug string, o kb.TopicOrganize, now time.Time) (kb.TopicOrganizeResult, error)
+	// weekly is the weekly pass's stored state, read at its first run and kept: only this lane writes it.
+	weekly weekly.Runs
 }
 
 func (r *kbOrganizeRuns) now() time.Time {
@@ -151,15 +152,31 @@ func (r *kbOrganizeRuns) now() time.Time {
 	return time.Now()
 }
 
-// kbOrganizeLane is one run of the organize lane: the daily tidy, when it is due. It reports whether it did any work.
+// kbOrganizeLane is one run of the organize lane: a step of the weekly round in progress; else the daily tidy, when it
+// is due; else the weekly round, when it is due. It reports whether it did any work.
 func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns) bool {
-	if !c.host.TopicsNow() {
-		return false
+	pass := c.kb.organizing.Bind(c.host)
+	r.weekly.Prepare(r.now, r.organize)
+	set := pass.Settings()
+	if !c.host.TopicsNow() || !set.Enabled() {
+		return pass.Stop(ctx, &r.weekly) // off: no model, no read of the topics, no write; a weekly round stops
 	}
-	set := c.kbOrganizingNow()
-	if !set.Enabled {
-		return false // off: no model, no read of the topics, no write
+	if busy, worked := pass.Step(ctx, e, &r.weekly, set); busy {
+		if _, err := c.organizeState(ctx, r); err == nil {
+			c.organizeWait(ctx, r, organizeWaitWeekly)
+		}
+		return worked
 	}
+	if c.kbOrganizeDaily(ctx, e, r, set) {
+		return true
+	}
+	return pass.Begin(ctx, e, &r.weekly, set,
+		func(local time.Time) bool { return organizeDailySettled(r.state, local) },
+		func() bool { return r.topics != nil && r.topics.settled() })
+}
+
+// kbOrganizeDaily is the daily tidy, when it is due. It reports whether it did any work.
+func (c *Component) kbOrganizeDaily(ctx context.Context, e *kb.Engine, r *kbOrganizeRuns, set weekly.Settings) bool {
 	st, err := c.organizeState(ctx, r)
 	if err != nil {
 		c.host.Logf("kb: organize: the daily state does not read, the tidy waits: %v", err)
@@ -197,7 +214,7 @@ func (c *Component) kbOrganizeLane(ctx context.Context, e *kb.Engine, r *kbOrgan
 			delete(st.Topics, slug)
 		}
 	}
-	j := &organizeJob{c: c, e: e, r: r, st: st, set: set, lang: c.organizeLanguage(), owner: c.host.Owner(ctx)}
+	j := &organizeJob{c: c, e: e, r: r, st: st, set: set, lang: weekly.Language(c.host.OwnerLanguage()), owner: c.host.Owner(ctx)}
 	return j.run(ctx, organizeCandidates(e, st, topics))
 }
 
@@ -210,7 +227,7 @@ func (c *Component) organizeBaseline(ctx context.Context, e *kb.Engine, r *kbOrg
 	topics := e.Store.Topics()
 	for _, t := range topics {
 		pts := e.Store.TopicPoints(t.Slug)
-		st.Topics[t.Slug] = organizeMark{Max: organizeMax(pts), Sum: organizeSum(t, pts), Asked: true}
+		st.Topics[t.Slug] = organizeMark{Max: weekly.MaxPoint(pts), Sum: weekly.TopicSum(t, pts), Asked: true}
 	}
 	c.organizeSave(ctx, r)
 	c.host.Logf("kb: organize: switched on: the %d topic(s) there are now are left as they are; the tidy places what comes after", len(topics))
@@ -232,7 +249,7 @@ func (c *Component) organizeState(ctx context.Context, r *kbOrganizeRuns) (*orga
 	}
 	st := c.host.Store()
 	if st == nil {
-		return nil, errKBOrganizingNoDB
+		return nil, weekly.ErrNoStore
 	}
 	var raw json.RawMessage
 	found, err := st.Setting(ctx, organizeDailyKey, &raw)
@@ -262,14 +279,6 @@ func (c *Component) organizeSave(ctx context.Context, r *kbOrganizeRuns) {
 	if err := st.PutSetting(ctx, organizeDailyKey, r.state); err != nil {
 		c.host.Logf("kb: organize: the daily state was not saved: %v", err)
 	}
-}
-
-// organizeLanguage is the owner's language as the knowledge base's prompts take it ("" is Chinese).
-func (c *Component) organizeLanguage() string {
-	if l := c.host.OwnerLanguage(); i18n.Valid(l) && l != i18n.ZhHans {
-		return l.Name()
-	}
-	return ""
 }
 
 // organizeCand is a topic the tidy looks at.
@@ -309,7 +318,7 @@ func organizeCandidates(e *kb.Engine, st *organizeDaily, topics []*kb.Topic) []*
 		}
 		pts := e.Store.TopicPoints(t.Slug)
 		mark, seen := st.Topics[t.Slug]
-		if seen && mark.Asked && organizeMax(pts) <= mark.Max && organizeSum(t, pts) == mark.Sum {
+		if seen && mark.Asked && weekly.MaxPoint(pts) <= mark.Max && weekly.TopicSum(t, pts) == mark.Sum {
 			continue
 		}
 		out = append(out, &organizeCand{slug: t.Slug, topic: t, asked: mark.Asked, max: mark.Max,
@@ -328,46 +337,12 @@ func organizeCandidates(e *kb.Engine, st *organizeDaily, topics []*kb.Topic) []*
 func organizeNewRoot(pts []kb.TopicPoint, max int) []kb.TopicPoint {
 	var out []kb.TopicPoint
 	for _, p := range pts {
-		if len(p.Path) == 0 && organizeNumber(p.ID) > max {
+		if len(p.Path) == 0 && weekly.PointNumber(p.ID) > max {
 			out = append(out, p)
 		}
 	}
-	sort.SliceStable(out, func(i, j int) bool { return organizeNumber(out[i].ID) < organizeNumber(out[j].ID) })
+	sort.SliceStable(out, func(i, j int) bool { return weekly.PointNumber(out[i].ID) < weekly.PointNumber(out[j].ID) })
 	return out
-}
-
-// organizeNumber is the number of a point id ("p12" is 12); 0 for an id of another shape.
-func organizeNumber(id string) int {
-	n, err := strconv.Atoi(strings.TrimPrefix(id, "p"))
-	if err != nil || !strings.HasPrefix(id, "p") || n < 0 {
-		return 0
-	}
-	return n
-}
-
-// organizeMax is the highest point number of a topic.
-func organizeMax(pts []kb.TopicPoint) int {
-	m := 0
-	for _, p := range pts {
-		m = max(m, organizeNumber(p.ID))
-	}
-	return m
-}
-
-// organizeSum is a short sum of what a topic holds that the tidy goes by: its points as they are, its name, its parent.
-func organizeSum(t *kb.Topic, pts []kb.TopicPoint) string {
-	h := sha256.New()
-	_ = json.NewEncoder(h).Encode([]any{t.Name, t.Parent, pts})
-	return hex.EncodeToString(h.Sum(nil)[:12])
-}
-
-// organizeLine is s on one line, at most n runes.
-func organizeLine(s string, n int) string {
-	s = strings.Join(strings.Fields(s), " ")
-	if utf8.RuneCountInString(s) <= n {
-		return s
-	}
-	return string([]rune(s)[:n]) + "…"
 }
 
 // organizeJob is one day's tidy in progress.
@@ -376,7 +351,7 @@ type organizeJob struct {
 	e     *kb.Engine
 	r     *kbOrganizeRuns
 	st    *organizeDaily
-	set   kbOrganizingDoc
+	set   weekly.Settings
 	lang  string
 	owner string
 
@@ -394,7 +369,7 @@ func (j *organizeJob) more(ctx context.Context) bool {
 	if j.stopped || ctx.Err() != nil {
 		return false
 	}
-	if !j.c.kbOrganizingNow().Enabled || !j.c.host.TopicsNow() {
+	if !j.c.kb.organizing.Bind(j.c.host).Settings().Enabled() || !j.c.host.TopicsNow() {
 		j.stopped = true
 		return false
 	}
@@ -412,8 +387,8 @@ func (j *organizeJob) more(ctx context.Context) bool {
 // there was work: a look that finds none is not a day's pass.
 func (j *organizeJob) run(ctx context.Context, cands []*organizeCand) bool {
 	d := j.day()
-	j.callsLeft = j.set.calls() - d.Calls
-	room := j.set.topics() - d.Topics
+	j.callsLeft = j.set.DailyCalls() - d.Calls
+	room := j.set.DailyTopics() - d.Topics
 	if room <= 0 { // the day's topics are used up (a run before this one was stopped): what is left waits for tomorrow
 		d.Done = true
 		j.finish()
@@ -486,9 +461,9 @@ func (j *organizeJob) prepare(cand *organizeCand, det *kb.Detail) bool {
 	}
 	cand.topic, cand.d = &t, det
 	mark := j.st.Topics[cand.slug]
-	cand.max = organizeMax(det.Points)
+	cand.max = weekly.MaxPoint(det.Points)
 	cand.shown = organizeNewRoot(det.Points, mark.Max)
-	nodes := organizeNodes(det.Points)
+	nodes := weekly.Nodes(det.Points)
 	if len(cand.shown) > 0 && len(nodes) > 0 {
 		blk, paths, shown, fits := organizeFit(j.lang, &t, nodes, cand.shown, organizeInputMax)
 		// A topic whose top-level subtopics alone do not fit one call has nothing the model could place a point in: its
@@ -497,7 +472,7 @@ func (j *organizeJob) prepare(cand *organizeCand, det *kb.Detail) bool {
 			cand.needsModel = true
 			cand.block, cand.paths, cand.shown = blk, paths, shown
 			if all := organizeNewRoot(det.Points, mark.Max); len(cand.shown) < len(all) { // some wait for tomorrow
-				cand.max = organizeNumber(cand.shown[len(cand.shown)-1].ID)
+				cand.max = weekly.PointNumber(cand.shown[len(cand.shown)-1].ID)
 			}
 		}
 	}
@@ -505,59 +480,29 @@ func (j *organizeJob) prepare(cand *organizeCand, det *kb.Detail) bool {
 	return true
 }
 
-// organizeTreeNode is a subtopic of a topic as the tidy counts it.
-type organizeTreeNode struct {
-	path   []string
-	total  int      // the points at or under it
-	direct []string // the points exactly at it, as lines
-}
-
-// organizeNodes are a topic's subtopics, parents before their children, by path.
-func organizeNodes(pts []kb.TopicPoint) []*organizeTreeNode {
-	byPath := map[string]*organizeTreeNode{}
-	var out []*organizeTreeNode
-	for _, p := range pts {
-		for i := 1; i <= len(p.Path); i++ {
-			key := strings.Join(p.Path[:i], "\x00")
-			n := byPath[key]
-			if n == nil {
-				n = &organizeTreeNode{path: slices.Clone(p.Path[:i])}
-				byPath[key] = n
-				out = append(out, n)
-			}
-			n.total++
-			if i == len(p.Path) {
-				n.direct = append(n.direct, organizeLine(p.Text, organizeSampleRunes))
-			}
-		}
-	}
-	slices.SortFunc(out, func(a, b *organizeTreeNode) int { return slices.Compare(a.path, b.path) })
-	return out
-}
-
 // organizeBlock is the topic as the placement prompt lists it: its subtopics down to depth levels, each with up to
 // samples lines, and the new points. Those below depth are counted into the subtopic at depth; they have no number.
-func organizeBlock(t *kb.Topic, nodes []*organizeTreeNode, newPts []kb.TopicPoint, samples, depth int) (prompts.KBOrganizeTopic, map[int][]string) {
-	blk := prompts.KBOrganizeTopic{Slug: t.Slug, Name: organizeLine(t.Name, organizeSampleRunes), Note: organizeLine(t.Note, organizeSampleRunes)}
+func organizeBlock(t *kb.Topic, nodes []*weekly.Node, newPts []kb.TopicPoint, samples, depth int) (prompts.KBOrganizeTopic, map[int][]string) {
+	blk := prompts.KBOrganizeTopic{Slug: t.Slug, Name: weekly.Line(t.Name, organizeSampleRunes), Note: weekly.Line(t.Note, organizeSampleRunes)}
 	paths := map[int][]string{}
 	at := map[string]int{} // a listed subtopic's place in blk.Nodes
 	for _, nd := range nodes {
-		if len(nd.path) > depth {
-			if i, ok := at[strings.Join(nd.path[:depth], "\x00")]; ok {
+		if len(nd.Path()) > depth {
+			if i, ok := at[strings.Join(nd.Path()[:depth], "\x00")]; ok {
 				blk.Nodes[i].Folded++
-				blk.Nodes[i].FoldedPoints += len(nd.direct)
+				blk.Nodes[i].FoldedPoints += len(nd.Samples())
 			}
 			continue
 		}
 		n := len(blk.Nodes) + 1
-		paths[n] = nd.path
-		at[strings.Join(nd.path, "\x00")] = len(blk.Nodes)
-		node := prompts.KBOrganizeNode{N: n, Path: strings.Join(nd.path, " › "), Points: nd.total}
-		node.Samples = nd.direct[:min(samples, len(nd.direct))]
+		paths[n] = nd.Path()
+		at[strings.Join(nd.Path(), "\x00")] = len(blk.Nodes)
+		node := prompts.KBOrganizeNode{N: n, Path: strings.Join(nd.Path(), " › "), Points: nd.Count()}
+		node.Samples = nd.Samples()[:min(samples, len(nd.Samples()))]
 		blk.Nodes = append(blk.Nodes, node)
 	}
 	for _, p := range newPts {
-		blk.New = append(blk.New, prompts.KBOrganizePoint{ID: p.ID, Kind: p.Kind, Text: organizeLine(p.Text, organizeSampleRunes)})
+		blk.New = append(blk.New, prompts.KBOrganizePoint{ID: p.ID, Kind: p.Kind, Text: weekly.Line(p.Text, organizeSampleRunes)})
 	}
 	return blk, paths
 }
@@ -565,7 +510,7 @@ func organizeBlock(t *kb.Topic, nodes []*organizeTreeNode, newPts []kb.TopicPoin
 // organizeFit is organizeBlock made to fit limit bytes alone: samples go first, then the subtopics deeper than two
 // levels and than one, and, as the last resort, the newest of the new points (which wait for the next day). fits is
 // false when even that is over limit (the top-level subtopics alone are).
-func organizeFit(lang string, t *kb.Topic, nodes []*organizeTreeNode, newPts []kb.TopicPoint, limit int) (blk prompts.KBOrganizeTopic, paths map[int][]string, shown []kb.TopicPoint, fits bool) {
+func organizeFit(lang string, t *kb.Topic, nodes []*weekly.Node, newPts []kb.TopicPoint, limit int) (blk prompts.KBOrganizeTopic, paths map[int][]string, shown []kb.TopicPoint, fits bool) {
 	size := func(b prompts.KBOrganizeTopic) int {
 		return len(prompts.RenderKBOrganizePlaceInput(prompts.KBOrganizePlaceInput{Language: lang, Topics: []prompts.KBOrganizeTopic{b}}))
 	}
@@ -711,7 +656,7 @@ func (j *organizeJob) placeGroup(ctx context.Context, group []*organizeCand, ret
 			half := cand.shown[:len(cand.shown)/2]
 			cand.block.New = cand.block.New[:len(half)]
 			cand.shown = half
-			cand.max = organizeNumber(half[len(half)-1].ID)
+			cand.max = weekly.PointNumber(half[len(half)-1].ID)
 			j.placeGroup(ctx, group, true)
 			return
 		}
@@ -791,7 +736,7 @@ func (j *organizeJob) takePlacement(group []*organizeCand, ans organizePlaceAnsw
 		for _, rn := range mine.Rename {
 			n, ok := organizeNodeNumber(rn.Node)
 			path := cand.paths[n]
-			name := organizeLine(rn.Name, 1<<10)
+			name := weekly.Line(rn.Name, 1<<10)
 			if !ok || n == 0 || len(path) == 0 { // a subtopic the topic does not have
 				tally.Dropped++
 				continue
@@ -848,9 +793,9 @@ func (j *organizeJob) hang(ctx context.Context, cands []*organizeCand) {
 	}
 	in := prompts.KBOrganizeParentInput{Language: j.lang}
 	for _, cand := range asking {
-		nt := prompts.KBOrganizeNewTopic{Slug: cand.slug, Name: organizeLine(cand.topic.Name, organizeSampleRunes), Note: organizeLine(cand.topic.Note, organizeSampleRunes)}
+		nt := prompts.KBOrganizeNewTopic{Slug: cand.slug, Name: weekly.Line(cand.topic.Name, organizeSampleRunes), Note: weekly.Line(cand.topic.Note, organizeSampleRunes)}
 		for _, p := range cand.d.Points[:min(len(cand.d.Points), 3)] {
-			nt.Points = append(nt.Points, organizeLine(p.Text, organizeSampleRunes))
+			nt.Points = append(nt.Points, weekly.Line(p.Text, organizeSampleRunes))
 		}
 		in.New = append(in.New, nt)
 	}
@@ -872,7 +817,7 @@ func (j *organizeJob) hang(ctx context.Context, cands []*organizeCand) {
 		if listedNew[t.Slug] || t.Points == 0 && kids[t.Slug] == 0 {
 			continue
 		}
-		in.Parents = append(in.Parents, prompts.KBOrganizeParentChoice{Slug: t.Slug, Name: organizeLine(t.Name, organizeSampleRunes), Note: organizeLine(t.Note, organizeSampleRunes), Children: kids[t.Slug]})
+		in.Parents = append(in.Parents, prompts.KBOrganizeParentChoice{Slug: t.Slug, Name: weekly.Line(t.Name, organizeSampleRunes), Note: weekly.Line(t.Note, organizeSampleRunes), Children: kids[t.Slug]})
 		if len(prompts.RenderKBOrganizeParentInput(in)) > organizeInputMax {
 			in.Parents = in.Parents[:len(in.Parents)-1]
 			break
@@ -950,7 +895,7 @@ func (j *organizeJob) mark(cand *organizeCand) {
 	}
 	// A topic with a parent has nothing to ask; one that was not asked yet (no call was left today) is looked at again.
 	asked := cand.asked || j.st.Topics[cand.slug].Asked || t.Parent != ""
-	j.st.Topics[cand.slug] = organizeMark{Max: cand.max, Sum: organizeSum(t, pts), Asked: asked}
+	j.st.Topics[cand.slug] = organizeMark{Max: cand.max, Sum: weekly.TopicSum(t, pts), Asked: asked}
 }
 
 // send makes one organizing call for a topic: a dry run, then the call. wrote: something was written. ok false: the
@@ -1041,20 +986,36 @@ func organizeFoldsOf(pts []kb.TopicPoint) []kb.TopicFold {
 	if len(pts) < organizeFoldFrom {
 		return nil
 	}
-	var small []*organizeTreeNode
-	nodes := organizeNodes(pts)
+	var small []*weekly.Node
+	nodes := weekly.Nodes(pts)
 	for _, nd := range nodes {
-		leaf := !slices.ContainsFunc(nodes, func(o *organizeTreeNode) bool {
-			return len(o.path) > len(nd.path) && slices.Equal(o.path[:len(nd.path)], nd.path)
+		leaf := !slices.ContainsFunc(nodes, func(o *weekly.Node) bool {
+			return len(o.Path()) > len(nd.Path()) && slices.Equal(o.Path()[:len(nd.Path())], nd.Path())
 		})
-		if leaf && nd.total < 2 {
+		if leaf && nd.Count() < 2 {
 			small = append(small, nd)
 		}
 	}
-	sort.SliceStable(small, func(i, j int) bool { return len(small[i].path) > len(small[j].path) })
+	sort.SliceStable(small, func(i, j int) bool { return len(small[i].Path()) > len(small[j].Path()) })
 	var out []kb.TopicFold
 	for _, nd := range small[:min(len(small), organizeFolds)] {
-		out = append(out, kb.TopicFold{Path: nd.path})
+		out = append(out, kb.TopicFold{Path: nd.Path()})
 	}
 	return out
+}
+
+// organizeDailySettled: the daily tidy has been through today (local's day): done, switched on today (its first look
+// is the day's), or it looked and found nothing new.
+func organizeDailySettled(st *organizeDaily, local time.Time) bool {
+	if st == nil {
+		return false
+	}
+	day, loc := local.Format(time.DateOnly), local.Location()
+	switch {
+	case st.Today.Day == day && st.Today.Done:
+		return true
+	case !st.Baseline.IsZero() && st.Baseline.In(loc).Format(time.DateOnly) == day:
+		return true
+	}
+	return st.Wait == organizeWaitContent && !st.Checked.IsZero() && st.Checked.In(loc).Format(time.DateOnly) == day
 }

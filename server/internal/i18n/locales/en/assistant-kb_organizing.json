@@ -2,5 +2,9 @@
   "no_db": "The organizing settings need the database, which is not available.",
   "invalid": "The organizing settings are not valid: {detail}",
   "forbidden": "Only the user can read or change the organizing settings, not an extension or a read-only device.",
-  "conflict": "The organizing settings changed since you read them; read them again."
+  "conflict": "The organizing settings changed since you read them; read them again.",
+  "weekly_title": "Tidy the knowledge map (weekly)",
+  "weekly_off": "The weekly tidy of the knowledge map is switched off.",
+  "run_busy": "A weekly tidy of the knowledge map is already running.",
+  "run_used": "The weekly tidy of the knowledge map was already run by hand today; you can run it again tomorrow."
 }

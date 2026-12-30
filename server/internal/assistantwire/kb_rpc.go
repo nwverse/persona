@@ -70,6 +70,12 @@ func init() {
 	Routes = append(Routes, "GET /api/v1/kb/organizing/settings", "PUT /api/v1/kb/organizing/settings")
 }
 
+// The weekly tidy's: where it stands, and a round the user asks for now (the assistant's kb_organize_weekly.go,
+// docs/assistant/knowledge.md "Weekly tidying of topics (Labs)"), appended here as the switch's are.
+func init() {
+	Routes = append(Routes, "GET /api/v1/kb/organizing/run", "POST /api/v1/kb/organizing/run")
+}
+
 var (
 	KBListMethod            = buswire.Method[KBListParams, KBListResult]{Name: MethodKBList}
 	KBRecentMethod          = buswire.Method[KBRecentParams, KBRecentResult]{Name: MethodKBRecent}

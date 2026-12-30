@@ -40,6 +40,7 @@ var visitorStarts = map[string]string{
 
 // visitorOutOfReach are the start entries through which no visitor's tree makes a new session, with why.
 var visitorOutOfReach = map[string]string{
+	"organizeWeeklyStart":       "the knowledge lane starts a fresh session on the owner's schedule or full-access request, never from a visitor session or task",
 	"resumeAndSend":             "a resume makes no new session: the resumed one is whose it was",
 	"continueTimedOut":          "a resume makes no new session: the resumed one is whose it was",
 	"deliverSessionReview":      "a message to, or a resume of, the reviewed session: no new session",

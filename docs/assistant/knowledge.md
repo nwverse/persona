@@ -470,6 +470,8 @@ the failure times and notice receipt in `assistant.kb_outage` so they survive a 
    (with `merge_batch` 1) wait for nothing, as before pacing. A synthetic busy day (`TestPacingBusyDayReplay`: 1,012 messages in 12 chats about
    4 projects) went from 200 compressions, 197 project rewrites, 81 distill calls and 79 merges to 73, 21, 52 and 11, counting what
    waited past the day until everything settled.
+3e. **Weekly tidy of topics** (`assistant/knowledge/weekly/kb_organize_weekly.go`; "Weekly tidying of topics (Labs)" below): in the same lane, on the user's Sunday after the
+   day's daily tidy, a Claude Code session with a dynamic workflow on the computer the settings name; the lane writes what it checks of the list the session leaves.
 4. **Documents / meetings / events**: every 30 minutes read Lark calendar (yesterday through 8 days ahead, busy events) and the latest 30 meetings, fill titles for 10 documents (first line of Markdown export),
    and send new or changed items to the model in batches of 40 for tags and project links, at most 3 calls per round; items left over are tagged in the next rounds without reading the sources again.
    The items of a batch whose call failed wait like a chat whose compression failed, and the next batch goes on; an item whose title, time or place changed since is tried at once (#4246; before, tagging had no per-round limit and the same failing batch was sent every half hour).
@@ -1405,21 +1407,21 @@ Grouping flat topics for the user to confirm once: the group first, in a pending
 
 A Labs trial, off by default, in the organize lane (`assistant/knowledge/kb_organize.go`), which runs beside the topics lane: once a
 day it keeps the topics' subtopics and tree in order, through the edits above and nothing else. It is the built-in pipeline's
-(`kb.PipelineWriter`) organizing pass; the weekly pass that comes after it is a later change.
+(`kb.PipelineWriter`) organizing pass; the weekly pass ("Weekly tidying of topics (Labs)" below) runs in the same lane.
 
-- **The switch** is the settings document `kb.organizing` (`kb_organizing_settings.go`), kept in the settings table as `kb.selection` is,
+- **The switch** is the settings document `kb.organizing` (`assistant/knowledge/weekly/kb_organizing_settings.go`), kept in the settings table as `kb.selection` is,
   read through a cache that is refreshed after a `PUT` and every 5 minutes. A missing document, or one that cannot be read, is off.
   The document is `{"enabled": false, "limits": {"daily_topics": 20, "daily_calls": 16}}`: `enabled` is the one switch (the Labs card
   "Organize the knowledge map regularly"); `limits` is optional, 1 to 60 topics and 1 to 48 model calls a day, and absent or 0
   means the defaults shown. `GET` and `PUT /api/v1/kb/organizing/settings` are the user's own: an extension or a read-only device
   is refused (403). The `PUT` takes the whole document (an unknown field is refused; `limits` left out keeps the saved ones)
   and an optional `expected_enabled`, the value the caller read, answered with 409 when the switch is not that any more. The weekly
-  pass will add `weekly` (a boolean; absent follows `enabled`), `machine`, `launcher` and `model` to this same document, so
-  a document saved now reads on as it is. The assistant's root package has no field for it.
+  pass's fields (`weekly`, `machine`, `launcher`, `model` and its limits) are in this same document, every one of them optional, so
+  a document saved before them reads on as it is. The assistant's root package has no field for it.
 - **Off means stopped, and nothing is lost.** With the organizing switch off, the lane returns before it
   reads a topic or calls a model, and a run in progress stops before its next model call and its next topic. Turning it off keeps
   `kb.organizing_daily` and every batch: what was applied can still be undone, and turning it on again goes on from where it was.
-- **When it runs.** All of: the switch is on; the user's local time (the saved zone) is 03:00 or later; today was not tidied
+- **When it runs.** All of: the switch is on; no weekly round is in progress; the user's local time (the saved zone) is 03:00 or later; today was not tidied
   (one run a day); the topics lane ran and left no work (its last run did not stop at its cap); the user has not changed a topic
   in the last 10 minutes (`Engine.TopicEditedByUserAt`: a `PUT` or `kb_update` on a topic, since the process started; their
   answers to an organizing batch do not count); and something is new. The first time it looks (the switch just turned on) it only records every topic
@@ -1468,6 +1470,113 @@ For example, with the switch on, a topic `greenhouse` has subtopics `Watering` a
 The lane shows the model both subtopics and the two points, the model answers the number of `Watering / Drip lines` for one and 0 for
 the other, and the lane sends `{"kind": "topics", "id": "greenhouse", "expected_fingerprint": "…", "dry_run": true, "move_points":
 [{"ids": ["p41"], "to": ["Watering", "Drip lines"]}], "why": "daily tidy"}` and then the same without `dry_run`.
+
+### Weekly tidying of topics (Labs)
+
+The weekly half of the same Labs trial, in the organize lane (`assistant/knowledge/weekly/kb_organize_weekly.go` and its `_input`, `_land`
+files): once a week a Claude Code session on the user's computer looks across all topics (groups, which topic goes under which, merge
+proposals) and inside the ones that hit a threshold, with a dynamic workflow, and the lane writes what it checks of the list the
+session leaves, through the edits above and nothing else, as the pipeline (`kb.PipelineWriter`).
+
+- **The switches** are `kb.organizing`'s: `enabled` and the weekly one, `weekly` (`true`, `false`, or absent or `null`: it follows
+  `enabled`; with `enabled` off it is off). The `PUT` takes `weekly` as `true`, `false` or `null`, and `expected_weekly` the same way
+  (`null` is "it followed the switch", which is not `false`); what a `PUT` leaves out stays as it is. Turned off (either switch, or the
+  topics), the round in progress stops at the next lane run: its session is stopped (`session.stop`, the user's), nothing of it is
+  written, and what earlier rounds wrote can still be undone.
+- **Where it runs** is `machine` and `launcher` in the same document, and `model` (the session's model; empty is the launcher's own).
+  The Labs card (a later change) is to fill in the assistant's computer and that computer's first Claude terminal launcher when the
+  switch is turned on, for the user to see and change; the server fills in none, so a document without them runs no weekly round. When a round is due the lane checks them again, and skips the week, saying
+  why in the state (`wait`, and a `skipped` line in `runs`), when: no computer or no launcher is set (`machine_unset`), the hub has no
+  such computer (`machine_unknown`), it is not online or not reachable (`machine_offline`), it has not said where its home is
+  (`machine_home`), a model is set and its node takes none (`model_unsupported`), its Claude Code says a version older than 2.1.284,
+  which has no ultracode (`claude_too_old`), the launcher is not on it (`launcher_missing`), or the launcher is not a Claude terminal
+  launcher: another agent's, Claude's desktop app or a runtime's (`launcher_not_claude`). It takes no other computer and does not run
+  the week later; the next Sunday tries again, and the daily tidy goes on.
+- **When.** On the user's Sunday from 03:00 local time, once that Sunday, at least a week after the last round ended, once the day's
+  daily tidy has been through the day (done, switched on that day, or it found nothing new), while the topics lane has no work left
+  and the user has not changed a topic for 10 minutes. `POST /api/v1/kb/organizing/run` asks for a round now, whatever the day,
+  once a day (202; 409 while a round runs, once today's was used, or with the weekly switch off); the lane takes it at its next run,
+  after the same waits but the daily tidy. A later round with nothing to look at (no topic changed and hits a threshold, no topic
+  made since) skips its week (`nothing_new`) without a session.
+- **A state machine, a step a lane run.** The state is the settings document `kb.organizing_weekly`, which only this lane writes, so
+  a round goes on where it was after the hub starts again; every step is a few seconds and never holds the lane for the session's
+  minutes. While a round is in progress the daily tidy waits (`weekly_pass`).
+  - `idle`: due, the inputs are made and written, then the session is started → `started`;
+  - `started`: the session's row is read until it is there and done starting; whether ultracode is on is what the row says
+    (`ultracode`, `ultracode_note`), not the start's answer → `running`;
+  - `running`: the row is read until the session is finished and has stayed so for a minute (the hub's `done_delay_ms` when longer) → `collecting`;
+  - `collecting`: the list is read and checked, its calls dry-run → `applying`;
+  - `applying`: the calls sent, 40 a lane run → `idle`, the round in the history (`runs`, the last 30).
+- **The session.** `session.start` on the computer (a `host.Call`, as the session review starts its reviewer), with `cwd` the round's
+  directory, the prompt, the launcher and model, `effort: "high"`, `ultracode: true` (a dynamic workflow), `permission_mode:
+  "acceptEdits"` (it writes its list in its directory without asking; reading or writing outside it would ask, and nobody answers),
+  `tab_name` `kb-organize-<round>`, a `title` in the user's language ("Tidy the knowledge map (weekly)"), the session id the lane
+  chose (the start's answer lost, the next step finds it by that id) and `async`; no attachment. A start refused for ultracode
+  (`ultracode_unsupported`, `node_outdated`: both before anything starts) goes again once without it: a round with no workflow, the
+  main session alone on the first 10 topics, and the reason kept (`serial`). Any other refusal ends the round (`start_failed`).
+  **It is a plain Agent session of the user's**: it is in the Agents list, the user can open it, press Esc, rename it, stop or close
+  it, and the assistant takes it for one of the user's Agents, in its turn triage and close-out questions (only a session review's
+  reviewer is kept out of those). Stopping it is how the user says no: the round writes nothing.
+- **Its inputs** are files in the round's directory, `~/.kb-organizing/<round>` under the computer's home (the node lets nothing write
+  into its own data directory, and a file outside the session's directory would make it ask), put there with `file.mkdir` and
+  `file.write` (each well under the node's 4 MB): `catalog.json` (every topic: slug, name, one line, aliases, parent and who holds it,
+  points, topics under it, group, in the round), `topics/<slug>.json` for each topic of the round (its subtopics, the thresholds it
+  hits, its points: all of them in the first round, later only those new since the round before, at the root, or under a subtopic
+  that hits; `left_out` counts the others), `candidates.json` (pairs found without a model: one's name or alias inside the other's,
+  or most of the smaller one's sources shared) and `proposals.json` (the batches waiting for the user, rejected or gone stale, their
+  edits across topics). The round's topics are those that hit a threshold (over 30 points directly at one level, over 12 subtopics
+  under one, a subtopic of fewer than 2 points in a topic of 20 or more, more than 3 levels), in the first round all of them, later
+  only those that changed since the round before, the most thresholds first. The lane takes every topic's fingerprint as it makes
+  them. The directories stay on the computer; the lane does not clear them away.
+- **The workflow** is the prompt's (`prompts/kb/organize_weekly.md`): the main session, on the strong model with effort high, makes
+  the decisions across topics; a drafter for each big topic, every one named `model: 'sonnet'` in the script (the cheap tier, as
+  `docs/integrations/claude-integration.md` says a named model is taken); the small topics the main session writes itself or one
+  drafter takes in turn; one reviewer, one vote, on what the script picks by a fixed rule (both topics' names and one lines and their
+  first 3 points by id, never the main session's reasons) answers `same`, `not_same` or `unsure` for each merge: `not_same` is
+  dropped, `unsure` stays a proposal marked so, for the user. The session writes `ops.json` in its directory: `{"run", "ops": [...]}`,
+  each entry `new_group`, `attach`, `move_points`, `rename_path`, `fold_path` or `merge`, with a `why`. Its answer's last line says
+  how many: `KB-ORGANIZE-OPS: <n>`.
+- **The round's end.** The session is finished when its row says it is not starting, its status is idle or done, no workflow,
+  subagent or background agent of it runs (a workflow goes on after the turn ends), and nobody is asked anything. One that waits for
+  someone (`blocked`, or a pending question) for 10 minutes is stopped (`waiting_on_user`); past its minutes it is stopped with
+  `session.stop {"stop_cause": "timeout"}` (`timeout`); one that starts more agents than its limit is stopped too
+  (`too_many_agents`); one whose turn ended in an error, that the user stopped or that quit, or whose row is gone, ends the round
+  as it is. None of these write anything. A finished round's list is read from the file, which is what counts: `file.chunk` for its
+  size and revision, then chunks under that revision (one that changes meanwhile is read again at the next run, three times at
+  most). The answer only has to say the same count: its last message is read with `session.items` (the last turn) and, when the page
+  cut it at 48 KB (`full_size`), whole with `session.item`; a count that is not the file's, or none, writes nothing (`count_mismatch`),
+  and so does a list that is not there, does not read, or is another round's.
+- **Writing what holds.** The lane refuses, counted with the reason (`runs[].tally.reasons`), what it can tell is wrong before
+  anything is sent: entries past the round's limit and merges past theirs (`over_limit`), a topic the inputs did not have, an edit
+  inside a topic that is not one of the round's (`not_in_round`), a second parent for a topic, a merge its review said is none,
+  an edit the interface has not (`unsupported`: a topic's rename, deleting a topic, moving points across topics), and any new
+  grouping while one of the pipeline's still waits for the user. The rest become calls, one topic's edits to a call (60 at most):
+  the round's topics' own edits, then the new groups, then the parents, then the merges. Every call is a dry run first, while
+  collecting and again right before it is sent, with the fingerprint taken when the inputs were made (then each call's answer for
+  the next on that topic): a topic that changed since is given up, nothing of it written, and a call every edit of which the
+  interface would refuse is not sent. **The first round** (no grouping the user confirmed, no parent the user set or kept at the top)
+  writes the edits inside topics, and keeps the new groups and every topic's parent in one pending batch, for the user to see and
+  confirm once ("Organizing topics" above: confirming makes the groups and the parents the user's); a later round writes them, the
+  parents the user holds excepted. Merges are only ever proposed (`ProposeTopicMerge`), whatever the round. A round's direct edits
+  are one batch, which the user can undo whole.
+- **Limits**, all in `kb.organizing`'s `limits` (0 or absent is the default; the first round's where they differ): `weekly_topics`
+  20 (1–40), `weekly_serial_topics` 10 (without a workflow), `weekly_agents` 12 (the reviewer counted, 1–30), `weekly_first_ops` 200 and
+  `weekly_ops` 60 entries (1–400), `weekly_merges` 10 (1–30), `weekly_first_topic_kb` 48 and `weekly_topic_kb` 9 (one topic's file),
+  `weekly_first_main_kb` 40 and `weekly_main_kb` 30 (the other three files together; 1–256 KB each), `weekly_minutes` 40 (1–120). A
+  round keeps the limits it began with. Tokens are not counted: the limits are what the lane can count itself.
+- **Where it stands**: `GET /api/v1/kb/organizing/run` is `kb.organizing_weekly` for the user: the phase, why it waits or why the week
+  was skipped, the round in progress (computer, session, round topics, first or not, without a workflow or not), and the last 30
+  rounds and skipped weeks with what each did (entries listed, refused, written, kept for the user, proposed, refused by the
+  interface, given up as changed). The user's own, as the settings: 403 for an extension or a read-only device.
+- **Not done here**: a round on the knowledge base's own models when no Claude Code can run it (the user chose to skip such weeks,
+  so it has nothing to start it); a topic's rename, deleting an empty topic and moving points across topics (the interface has
+  none of them in a batch); clearing the rounds' directories away.
+
+For example, the first round of a knowledge base with a topic `beds` (a one-point subtopic `Watering` in 22 points) and a topic `shed`
+(32 points at its root): the session's list folds `beds`'s `Watering`, moves three of `shed`'s points under `Hooks`, makes a group
+`garden`, puts `beds` and `compost` under it, and proposes merging `compost` into `beds` with `"review": "unsure"`. The lane writes the
+fold and the moves (one batch), keeps the group and the two parents in one pending batch for the user, and proposes the merge, its
+reason marked `(review: unsure)`.
 
 ## Who uses it
 
@@ -1816,8 +1925,10 @@ and a disabled knowledge base (`kb.enabled: false`) returns 503 as before.
 | `PUT /api/v1/kb/{kind}/{id}` | Edit (fields as in `kb_update`); create a project if absent. A project's `parent` / `milestone` / `milestones` change answers `undo` and `tree` too |
 | `PUT /api/v1/kb/topics/{id}/organizing` | The user's `confirm`, `reject` or `undo` of an organizing batch that names the topic (`{"action", "batch"}`, "Organizing topics"); answers the outcomes; 404 for a batch that does not name it |
 | `GET /api/v1/kb-organizing` | Every organizing batch kept, newest first (`batches`), those no topic names any more included |
-| `GET /api/v1/kb/organizing/settings` | The organizing switch and its limits (`enabled`, `limits`), the defaults filled in; off when none was saved ("Daily tidying of topics (Labs)"); the user's own: 403 for an extension or a read-only device |
-| `PUT /api/v1/kb/organizing/settings` | The whole document, validated (`enabled` is required, an unknown field and a limit out of range are 400); `expected_enabled` is compare-and-swap (409); the user's own: 403 for an extension or a read-only device |
+| `GET /api/v1/kb/organizing/settings` | The organizing switches, the weekly pass's computer and its limits (`enabled`, `weekly`, `machine`, `launcher`, `model`, `limits`), the defaults filled in; off when none was saved ("Daily tidying of topics (Labs)", "Weekly tidying of topics (Labs)"); the user's own: 403 for an extension or a read-only device |
+| `PUT /api/v1/kb/organizing/settings` | The document, validated (`enabled` is required, an unknown field, a limit out of range and a model that is no model id are 400; what is left out stays); `expected_enabled` and `expected_weekly` are compare-and-swap (409); the user's own: 403 for an extension or a read-only device |
+| `GET /api/v1/kb/organizing/run` | Where the weekly pass stands (`kb.organizing_weekly`: phase, why it waits, the round in progress, the last 30 rounds); the user's own |
+| `POST /api/v1/kb/organizing/run` | A weekly round now, once a day: 202, taken at the lane's next run; 409 while a round runs, once today's was used, or with the weekly switch off; the user's own |
 | `DELETE /api/v1/kb/projects/{id}` | Soft-delete a project ("Deleting a project" above); returns its trash entry (`id`, `kind`, `slug`, `name`, `deleted_at`, `unlinked`); 404 for unknown or merged projects |
 | `DELETE /api/v1/kb/recordings/{id}` | Delete a stored recording (files, index row, project links; a tombstone stays for `recording_audio_days`); `{"deleted": bool}`, `false` when there was none; 400 for an id that is no UUID. The knowledge base's own route: it answers with or without the recording module ("Recordings without the recording module" above) |
 | `GET /api/v1/kb-trash` | Deleted projects, newest first (`items`: trash entries) |
