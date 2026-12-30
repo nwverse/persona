@@ -468,7 +468,7 @@ The temporary folder's slug comes from ASCII words in the first message's first 
 
 ## Windows
 
-Same features as macOS, with Windows' own ways in (`codex_desktop_windows.go`, `codex_procs_windows.go`; status table and verification record in [windows.md](../operations/windows.md), "Codex"):
+Same features as macOS, with Windows' own ways in (`agentexec/codex/codexdesktop/codex_desktop_windows.go`, `codex_procs_windows.go`; status table and verification record in [windows.md](../operations/windows.md), "Codex"):
 
 - **Codex App**: the bus is one named pipe per user session, `\\.\pipe\codex-ipc`, not a socket in the Codex home (the App's `app.asar` picks it when `process.platform` is `win32`); frames, methods and versions are the macOS ones.
   The node looks for the pipe in the pipe namespace (`FindFirstFile`) and connects only to send: `os.Stat` on a pipe opens it. As the pipe is the same whatever the home, an App chat is one in a home holding the App's
@@ -836,9 +836,13 @@ Codex has no terminal hook that can answer on its behalf ("Research" below), so 
   task's cleanup), or the node leaves the question out and confirms that the session ended. The node can show an ended session
   row or report a native archive directly (#50234). Codex Desktop removes the row when it archives a thread. The node checks
   for the moved rollout, the archive flag in the Codex database or the app-server archive event before filtering the row.
-  Each of these alone keeps the card: a listing that leaves the question out, an unreadable rollout, a session missing from the session list, an
-  offline node. A question an archived session asks after the archive is new activity and stays too. "Since the question was asked"
-  is measured on the manager's own clock: the archive must be no older than the moment a listing first brought the card, so a node
+  After a full node restart (#50470), the manager sends the sessions with pending cards again. The next inventory checks
+  those sessions even when the new process never saw the question. A chat with no rollout can still have a dated archive
+  in the Codex state database. The node matches the public session ID for that Codex home and verifies the database snapshot
+  before reporting it. The manager compares a native archive bound with the question timestamp on the same node.
+  An unreadable rollout, a missing session or an offline node alone leaves the card pending. A question asked after the
+  archive stays too. For Persona's own archive ledger the manager uses its own clock. The archive must be no older than
+  the moment a listing first brought the card, so a node
   whose clock runs behind cannot make a later question look older than the archive. A card the store already holds is compared by
   the time the node stamped on the question: one restored after a manager restart, and one whose listing reaches the restarted
   manager before its stored cards do.

@@ -82,14 +82,6 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	workThread := "22222222-2222-4222-8222-222222222222"
 	ephemeralRollout, workRollout := codexapptest.SeedDirectoryScan(t, defaultCodex, ephemeral, workCodex, ephemeralThread, workThread)
 
-	origQuery := codexNativeQueueQuery
-	var sqliteQueried []string
-	codexNativeQueueQuery = func(_ context.Context, db, _ string, _ any) error {
-		sqliteQueried = append(sqliteQueried, db)
-		return nil
-	}
-	t.Cleanup(func() { codexNativeQueueQuery = origQuery })
-
 	n, err := New("test")
 	if err != nil {
 		t.Fatal(err)
@@ -164,10 +156,8 @@ func TestCodexDirsBlockedSkipsDiscoveryHooksSQLiteAndListing(t *testing.T) {
 	if len(rows) != 1 || rows[0].SessionID != workID {
 		t.Fatalf("codexSessions = %+v, want only %q", rows, workID)
 	}
-	for _, db := range sqliteQueried {
-		if filepath.Dir(db) == canonEphemeral {
-			t.Fatalf("codexNativeQueue queried sqlite inside blocked home: %s", db)
-		}
+	if codexNativeQueueCache.Has(ephemeral) || codexNativeQueueCache.Has(canonEphemeral) {
+		t.Fatal("read the queue inside a blocked home")
 	}
 
 	// 5. listCodexDirs reports default (never blocked), unblocked work home, and blocked running ephemeral home (Sessions: 0).
@@ -220,7 +210,7 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal(err)
 	}
 	n.allowTempCodexHomes = true
-	n.setKnownClaudeDirs([]string{claudeWork})
+	testSetKnown(n, []string{claudeWork})
 
 	// Initial configure with both codex_dirs_blocked and codex filters the blocked home before storing it.
 	raw, _ := json.Marshal(map[string]any{
@@ -234,8 +224,8 @@ func TestNodeConfigureCodexDirsBlockedAndListRPC(t *testing.T) {
 		t.Fatal("blocked codex home survived node.configure")
 	}
 	// Partial update with codex_dirs_blocked must preserve known Claude config dirs.
-	if !slices.Contains(n.claudeConfigDirs(), claudeWork) {
-		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeConfigDirs())
+	if !slices.Contains(n.claudeDirsOwner().ConfigDirs(), claudeWork) {
+		t.Fatalf("partial codex_dirs_blocked configure wiped claude_dirs: %v", n.claudeDirsOwner().ConfigDirs())
 	}
 	res, err := n.handle(context.Background(), "codex.dirs.list", json.RawMessage(`{}`))
 	if err != nil {
