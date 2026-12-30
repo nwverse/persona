@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -47,7 +48,7 @@ func nextInputOrder(path, launch string, sent time.Time) time.Time {
 func latestInputOrder(path string) time.Time {
 	var last time.Time
 	consider := func(in tuiPendingInput) {
-		if at := in.orderTime(); in.Status == "" && at.After(last) {
+		if at := in.orderTime(); (in.Status == "" || in.Status == tuiInputRead) && at.After(last) {
 			last = at
 		}
 	}
@@ -85,10 +86,11 @@ func heldInput(path string, line []byte) tuiPendingInput {
 // anew would give it a place behind the messages sent after it. A new attempt accepted meanwhile stays.
 func reacceptInput(path string, line []byte, held tuiPendingInput) error {
 	if held.ID == "" {
-		return AcceptInput(path, line)
-	}
-	if now, ok := readAccepted(path, held.ID); ok && !now.olderThan(held) {
-		return nil
+		var ok bool
+		if held, ok = ownedInput(line); !ok || path == "" {
+			return nil
+		}
+		held.Order = nextInputOrder(path, "", held.Sent)
 	}
 	raw, err := json.Marshal(held)
 	if err != nil {
@@ -97,7 +99,13 @@ func reacceptInput(path string, line []byte, held tuiPendingInput) error {
 	if err := os.MkdirAll(acceptedDir(path), 0o700); err != nil {
 		return err
 	}
-	return writeTUIInputFile(acceptedFile(path, held.ID), raw)
+	// A resend can arrive even while the temporary file is being synced.
+	// Publish only into an empty slot, without comparing either clock.
+	err = publishInputFile(acceptedFile(path, held.ID), raw, os.Link)
+	if errors.Is(err, os.ErrExist) {
+		return nil
+	}
+	return err
 }
 
 // Start with acceptance order. Reorder only the slots with hub times so

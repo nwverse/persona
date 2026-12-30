@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +42,21 @@ func (o *Output) String() string {
 }
 
 func (o *Output) Len() int { return len(o.String()) }
+
+func PrintCommand(t *testing.T, unavailableJournal bool) (dir, printer, journal string) {
+	t.Helper()
+	dir = t.TempDir()
+	printer = filepath.Join(dir, "print")
+	// claude -p stand-in: echoes each line back and exits 7 when stdin ends
+	if err := os.WriteFile(printer, []byte("#!/bin/sh\nwhile IFS= read -r l; do printf 'got %s\\n' \"$l\"; done\nexit 7\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	if unavailableJournal {
+		journal = filepath.Join(printer, "inputs.json") // The parent is a file.
+	}
+	return dir, printer, journal
+}
 
 func CheckPrintFallback(t *testing.T, unavailableJournal bool, tuiFallbackSubtype string, spec []byte, run func([]string, io.Reader, io.Writer, io.Writer) int) {
 	t.Helper()

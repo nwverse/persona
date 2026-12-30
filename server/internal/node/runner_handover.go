@@ -122,6 +122,7 @@ type runnerRecord struct {
 	Lifecycle       bool                          `json:"lifecycle,omitempty"`
 	TUI             bool                          `json:"tui,omitempty"`
 	InputJournal    string                        `json:"input_journal,omitempty"`
+	InputLaunch     string                        `json:"input_launch,omitempty"`
 	CacheBase       string                        `json:"cache_base,omitempty"`
 	Gate            bool                          `json:"gate,omitempty"`
 	Leases          []runnerGateLease             `json:"leases,omitempty"`

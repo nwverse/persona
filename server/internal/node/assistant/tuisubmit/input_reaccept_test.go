@@ -166,3 +166,15 @@ func TestFailedWithdrawalKeepsOrder(t *testing.T) {
 	f.wantHeld("A", "token-A", "live")
 	f.want(f.recover(true), "replay A, replay B")
 }
+
+func TestFallbackResendDuringClockStep(t *testing.T) {
+	f := newInputFixture(t)
+	now := time.Now()
+	a := f.timedFor("live", "A", now, time.Time{})
+	f.forward(&brokenPrint{broken: func() {
+		if err := AcceptBridgeInput(f.journal, resend(t, a, now.Add(-time.Hour)), "next"); err != nil {
+			t.Fatal(err)
+		}
+	}}, a)
+	f.wantHeld("A", "second", "next")
+}
