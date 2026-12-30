@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools/kbtoolstest"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
@@ -159,10 +160,50 @@ func TestMemoryExtensionCacheNoWaitAndGeneration(t *testing.T) {
 	}
 }
 
-func TestDecisionsQueryMemoryTags(t *testing.T) {
+func qaDecisionService(t *testing.T) (*Service, *infoCategoryMemStore) {
+	t.Helper()
 	s, _, st, _ := memoryAssembleService(t)
 	s.memoryEntries = &memEntrySource{}
 	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	return s, st
+}
+func qaDecisions(t *testing.T, s *Service, ctx context.Context, machine, session string, args json.RawMessage) string {
+	t.Helper()
+	raw, err := s.toolEntries(ctx, machine, session, "decisions_query", args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestConversationProviderGrant(t *testing.T) {
+	ctx := t.Context()
+	const id = "qa-leader"
+	st := &trustMemStore{infoCategoryMemStore: &infoCategoryMemStore{trackRegistryStore: &trackRegistryStore{memStore: &memStore{}}}}
+	s := newKBServiceOn(t, claudeMDHub(Device{ID: "server", Kind: "local"}), st)
+	setSettings(t, s, func(v *Settings) { v.Leaders = []string{id} })
+	setDirections(t, s, map[string]*directionowner.Direction{id: {By: directionowner.ByUser, Project: "orchard"}})
+	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "server", SessionID: id}})
+	setTestExtensionTrust(t, ctx, st, "sample", assistantwire.ExtensionTrustOwner, nil)
+	kbtoolstest.SeedLeaderRecall(t, kbEng(t, s))
+	s.infoTagWaiting.Set(id, true)
+	r := &kbtoolstest.TurnReader{Extension: "sample", Entries: []wire.MemoryEntry{{ID: "conversation-item", Text: "Orchard irrigation starts Thursday.", Status: "active", Layer: "fact", SourceRef: "conversation:" + id}}}
+	r.Configured = true
+	c := kbtools.NewWithSync(kbToolsHost{s}, r, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithWorkerCrossProjectSearch(func(context.Context) bool { return true }))
+	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "orchard" }, t.Logf)
+	if rows, status, _ := search(ctx, "When does irrigation start?"); len(rows) != 1 || status != "ok" {
+		t.Fatalf("pending: %d %s", len(rows), status)
+	}
+	if err := s.tagConversation(ctx, id, []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
+		t.Fatal(err)
+	}
+	if rows, status, _ := search(ctx, "When does irrigation start?"); len(rows) != 0 || status != "empty" {
+		t.Fatalf("sensitive: %d %s", len(rows), status)
+	}
+}
+
+func TestDecisionsQueryMemoryTags(t *testing.T) {
+	s, _ := qaDecisionService(t)
 	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
 		{ID: "qa-workflow", Text: "qa: release checks include a rollback rehearsal", Facet: "workflow", Subjects: []string{"project-alpha"}, Status: "active"},
 		{ID: "qa-unrelated", Text: "qa: prepare a weekly note", Facet: "judgement", Status: "active"},
@@ -177,10 +218,7 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 	} {
 		t.Run(tc.tag, func(t *testing.T) {
 			args, _ := json.Marshal(map[string]string{"tag": tc.tag})
-			raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", args)
-			if err != nil {
-				t.Fatal(err)
-			}
+			raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", args)
 			mem, _ := parseRecalledMemory(t, raw)
 			if tc.want == "" {
 				if len(mem) != 0 {
@@ -195,18 +233,12 @@ func TestDecisionsQueryMemoryTags(t *testing.T) {
 	if err := s.tagConversation(t.Context(), "qa-main", []string{categoryFinance}, infoTaggedByModel, ""); err != nil {
 		t.Fatal(err)
 	}
-	raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"FINANCE workflow"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", json.RawMessage(`{"tag":"FINANCE workflow"}`))
 	if mem, _ := parseRecalledMemory(t, raw); len(mem) != 2 || mem[0].ID != memoryExtensionIDPrefix+"qa-finance" || mem[1].ID != memoryExtensionIDPrefix+"qa-workflow" {
 		t.Fatalf("category recall: %s", raw)
 	}
 	for _, args := range []string{`{"tag":"workflow","by":"user"}`, `{"tag":"workflow","trust":"user_verbatim"}`, `{"tag":"workflow","status":"superseded"}`} {
-		raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(args))
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", json.RawMessage(args))
 		if mem, omitted := parseRecalledMemory(t, raw); len(mem) != 0 || omitted != "ledger_filters" {
 			t.Fatalf("filter semantics: %s", raw)
 		}
@@ -225,10 +257,7 @@ func TestDecisionsQueryMemoryField(t *testing.T) {
 	s.setStore(func() Store { return ledger })
 	memory := func(args string) string {
 		t.Helper()
-		raw, err := s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(args))
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := qaDecisions(t, s, ctx, "qa-machine", "qa-main", json.RawMessage(args))
 		var out struct {
 			Entries       []proto.AssistantEntry `json:"entries"`
 			Memory        []recalledMemory       `json:"memory"`
@@ -404,9 +433,7 @@ func TestInboxMemoryContext(t *testing.T) {
 
 // A targeted recall reaches the last page of a large source after it passes through mapping, the shared cache and the public tool handler. The output budget is applied after the tag match, not to a prefix of the source.
 func TestDecisionsQueryMemoryBeyondFirstThousand(t *testing.T) {
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, _ := qaDecisionService(t)
 	var pages []wire.MemoryEntriesResult
 	for start := 0; start < 24001; start += 200 {
 		page := wire.MemoryEntriesResult{Tagged: true}
@@ -420,10 +447,7 @@ func TestDecisionsQueryMemoryBeyondFirstThousand(t *testing.T) {
 		pages = append(pages, page)
 	}
 	s.memoryExtension = &memoryExtensionCache{r: &kbtoolstest.PoolReader{Out: []extmgr.MemorySourceRead{{Pages: pages}}}}
-	raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"qa-late-project"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", json.RawMessage(`{"tag":"qa-late-project"}`))
 	if mem, _ := parseRecalledMemory(t, raw); len(mem) != 1 || mem[0].ID != memoryExtensionIDPrefix+"qa-24000" {
 		t.Fatalf("late entry not recalled: %s", raw)
 	}
@@ -431,9 +455,7 @@ func TestDecisionsQueryMemoryBeyondFirstThousand(t *testing.T) {
 
 // decisions_query ranks full-term matches first, backfills remaining budget by multi-term hit count, subject weight and entry rank, skips entries that would exceed memoryRecallMax, and never leaks sensitive entries.
 func TestDecisionsQueryMemoryRankedFallbackAndBudget(t *testing.T) {
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, _ := qaDecisionService(t)
 	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
 		{ID: "qa-full", Text: "qa: deploy atlas rollback checklist", Subjects: []string{"atlas"}, Rank: 400, Status: "active"},
 		{ID: "qa-two-high", Text: "qa: deploy atlas notes", Subjects: []string{"atlas"}, Rank: 900, Status: "active"},
@@ -443,10 +465,7 @@ func TestDecisionsQueryMemoryRankedFallbackAndBudget(t *testing.T) {
 		{ID: "qa-sensitive", Text: "qa: deploy atlas rollback secret", Subjects: []string{"atlas"}, Categories: []string{categoryFinance}, OriginSpace: "qa-finance", Rank: 999, Status: "active"},
 	}}
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
-	raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"tag":"atlas deploy rollback"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", json.RawMessage(`{"tag":"atlas deploy rollback"}`))
 	got, _ := parseRecalledMemoryIDs(t, raw)
 	want := []string{"qa-full", "qa-two-high", "qa-two-low", "qa-one-high"}
 	if !slices.Equal(got, want) {
@@ -479,9 +498,7 @@ func parseRecalledMemoryIDs(t *testing.T, raw string) ([]string, string) {
 // End-to-end ledger and project-matching wiring: Context() turnGen/dedup, Ack/RecoveryOnly no-op, and leader project fallback.
 func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	ctx := context.Background()
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, st := qaDecisionService(t)
 	setSettings(t, s, func(v *Settings) { v.Main = "qa-main"; v.Leaders = []string{"qa-lead"} })
 	s.noteConversationSpaces(ctx, []db.ConversationSpace{{MachineID: "qa-machine", SessionID: "qa-lead", Space: ""}})
 	_ = st.AddInfoCategories(ctx, db.InfoCategoryConversation, "qa-lead", []string{infoNoneTagged}, infoTaggedByModel, "")
@@ -490,10 +507,7 @@ func TestContextTurnDedupAndLeaderFallback(t *testing.T) {
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	queryIDs := func(session, args string) []string {
 		t.Helper()
-		raw, err := s.toolEntries(ctx, "qa-machine", session, "decisions_query", json.RawMessage(args))
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := qaDecisions(t, s, ctx, "qa-machine", session, json.RawMessage(args))
 		ids, _ := parseRecalledMemoryIDs(t, raw)
 		return ids
 	}
@@ -592,9 +606,7 @@ func TestLeaderRulebooksKeyTheTurnAsTheMemorySections(t *testing.T) {
 // Project recall excludes other scope:project tags, boosts matching ones and leaves global entries unchanged.
 func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 	ctx := context.Background()
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, _ := qaDecisionService(t)
 
 	idsOf := func(tag, project string) []string {
 		var ids []string
@@ -612,9 +624,7 @@ func TestRecallExtensionMemoryProjectFilteringAndBoost(t *testing.T) {
 // End-to-end project forwarding through params, tool schema and mcpCall without weakening visibility.
 func TestDecisionsQueryProjectEndToEnd(t *testing.T) {
 	ctx := context.Background()
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, _ := qaDecisionService(t)
 	page := wire.MemoryEntriesResult{Tagged: true, Entries: []wire.MemoryEntry{
 		{ID: "qa-beta", Text: "qa: deploy beta service", Subjects: []string{"scope:project:beta"}, Rank: 950, Status: "active"},
 		{ID: "qa-global", Text: "qa: deploy global standard", Subjects: []string{"scope:global"}, Rank: 900, Status: "active"},
@@ -624,10 +634,7 @@ func TestDecisionsQueryProjectEndToEnd(t *testing.T) {
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch([]wire.MemoryEntriesResult{page})}
 	check := func(args, omission string, want ...string) {
 		t.Helper()
-		raw, err := s.toolEntries(ctx, "qa-machine", "qa-main", "decisions_query", json.RawMessage(args))
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := qaDecisions(t, s, ctx, "qa-machine", "qa-main", json.RawMessage(args))
 		if ids, omitted := parseRecalledMemoryIDs(t, raw); !slices.Equal(ids, want) || omitted != omission {
 			t.Fatalf("%s: %v omitted=%q want %v %q", args, ids, omitted, want, omission)
 		}
@@ -652,9 +659,7 @@ func TestDecisionsQueryProjectEndToEnd(t *testing.T) {
 }
 
 func TestDecisionsQuerySensitivePortraits(t *testing.T) {
-	s, _, st, _ := memoryAssembleService(t)
-	s.memoryEntries = &memEntrySource{}
-	s.setStore(func() Store { return &entriesMemStore{infoCategoryMemStore: st} })
+	s, _ := qaDecisionService(t)
 	var cards []wire.MemoryEntry
 	for _, cat := range infoCategories {
 		id := "portrait:cat:" + cat + ":example"
@@ -662,10 +667,7 @@ func TestDecisionsQuerySensitivePortraits(t *testing.T) {
 	}
 	s.memoryExtension = &memExtensionSource{batch: memoryExtensionTestBatch(qaMemoryPage(cards...))}
 	query := func() []string {
-		raw, err := s.toolEntries(t.Context(), "qa-machine", "qa-main", "decisions_query", json.RawMessage(`{"channel":"portrait"}`))
-		if err != nil {
-			t.Fatal(err)
-		}
+		raw := qaDecisions(t, s, t.Context(), "qa-machine", "qa-main", json.RawMessage(`{"channel":"portrait"}`))
 		ids, _ := parseRecalledMemoryIDs(t, raw)
 		return ids
 	}
@@ -711,10 +713,7 @@ func TestMemorySceneProviderAndTool(t *testing.T) {
 	if local := s.handOffMemory(t.Context(), task, p.MachineID); !slices.Contains(entryIDList(local.Entries), string(entryQAMain.ID)) || len(r.Asked) != 0 {
 		t.Fatalf("handoff: entries=%+v legacy scene reads=%+v", local.Entries, r.Asked)
 	}
-	got, err := s.toolEntries(t.Context(), p.MachineID, p.SessionID, "decisions_query", json.RawMessage(`{"domain":"work","layers":["stance"],"project":"demo","tag":"checkpoint"}`))
-	if err != nil {
-		t.Fatal(err)
-	}
+	got := qaDecisions(t, s, t.Context(), p.MachineID, p.SessionID, json.RawMessage(`{"domain":"work","layers":["stance"],"project":"demo","tag":"checkpoint"}`))
 	kbtoolstest.AssertExplicitMemoryQuery(t, got, r, wire.MemoryEntriesParams{Space: "qa-plain", Domain: "work", Query: "checkpoint", Projects: []string{"demo"}, Layers: []string{"stance"}}, "verify assumptions", "outside project", "private example")
 	r.Asked = nil
 	r.RecallItems = []wire.MemoryRecallItem{{ID: "unified-1", Text: "unified recall marker", Domain: wire.MemoryBriefDomainWork, Status: wire.MemoryRecallItemStatusActive, Kind: wire.MemoryRecallKindWorkflowCard}}

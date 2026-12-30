@@ -775,7 +775,7 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 			return s.rulebooks().MainWorkingText(read, p.MachineID, p.SessionID, s.canReadPersonalMemory)
 		})
 	}
-	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.extensionSessionPlaces), kbtools.WithLogger(s.logf)).MainFacts(personal, p.Query)
+	facts := kbtools.NewWithSync(kbToolsHost{s}, s.ext, kbtools.WithSessionPlaces(s.memorySessionPlaces), kbtools.WithLogger(s.logf)).MainFacts(personal, p.Query)
 	if len(facts) == 0 || pendingClear && (!infoTagOf(s).ConfirmedClear(ctx, p.SessionID) || s.sessionSpacePolicyBlocked(ctx, p.MachineID, p.SessionID)) {
 		return kbtools.DropAutoInject(ctx, kbtools.InjectAccessChanged) // an empty read keeps its own reason
 	}

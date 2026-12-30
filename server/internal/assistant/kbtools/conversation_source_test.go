@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
-func (h *fakeHost) SessionPlaces(ctx context.Context, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+func (h *fakeHost) SessionPlaces(ctx context.Context, ext string, worker bool, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
 	lookup := func(machine, id string) (*db.LogicalConversation, error) {
 		var row db.LogicalConversation
 		row.MachineID, row.SessionID = machine, "work"
@@ -136,8 +136,8 @@ type movingConversationHost struct {
 	moved bool
 }
 
-func (h *movingConversationHost) SessionPlaces(ctx context.Context, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
-	result, err := h.fakeHost.SessionPlaces(ctx, params)
+func (h *movingConversationHost) SessionPlaces(ctx context.Context, ext string, worker bool, params assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	result, err := h.fakeHost.SessionPlaces(ctx, ext, worker, params)
 	if h.moved && len(result.Items) > 0 {
 		result.Items[0].Project = "garden"
 	}
@@ -173,9 +173,9 @@ type batchConversationHost struct {
 	sizes []int
 }
 
-func (h *batchConversationHost) SessionPlaces(ctx context.Context, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+func (h *batchConversationHost) SessionPlaces(ctx context.Context, ext string, worker bool, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
 	h.sizes = append(h.sizes, len(p.IDs))
-	return h.fakeHost.SessionPlaces(ctx, p)
+	return h.fakeHost.SessionPlaces(ctx, ext, worker, p)
 }
 
 func TestConversationSourceBatch(t *testing.T) {

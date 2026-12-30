@@ -323,6 +323,7 @@ func (f *PoolReader) ReadsNow(t *testing.T, c interface{ Wait(context.Context) e
 // TurnReader counts only targeted engine calls. A legacy cache refresh
 // remains available even with no primary selected.
 type TurnReader struct {
+	Extension string
 	platformtest.GuestExt
 	SceneReader
 	Block   bool
@@ -354,7 +355,7 @@ func (r *TurnReader) PrimaryMemorySceneReads(ctx context.Context, _ extmgr.Memor
 	if len(r.Entries) == 0 {
 		return nil
 	}
-	return []extmgr.MemorySourceRead{{SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: r.Entries}}}}
+	return []extmgr.MemorySourceRead{{Extension: r.Extension, SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, AllSharedProjects: p.AllSharedProjects, Entries: r.Entries}}}}
 }
 
 func (r *TurnReader) MemorySceneReads(ctx context.Context, b extmgr.MemoryReadBounds, p wire.MemoryEntriesParams) []extmgr.MemorySourceRead {

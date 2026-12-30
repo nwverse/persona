@@ -103,6 +103,7 @@ func (s *Service) entityHidesSession(ctx context.Context, c proto.Session) bool 
 type conversationReader struct {
 	service          *Service
 	excludeSensitive bool
+	worker           bool
 }
 
 func (reader conversationReader) hides(ctx context.Context, c proto.Session) bool {
@@ -113,7 +114,7 @@ func (reader conversationReader) hides(ctx context.Context, c proto.Session) boo
 	}
 	cats, _, ok := s.categoryStateIn(ctx, c.SessionID, space, true)
 	info := infoUse{Categories: cats, Known: ok && !s.infoTagWaiting.Has(c.SessionID), SourceTrack: space, Rules: s.trackRules(ctx, space)}
-	return reader.excludeSensitive && info.Sensitive() || usage(info, sceneExtension, readerGrant(ctx)) == usageDeny
+	return reader.worker && (!ok || len(cats) != 0) || reader.excludeSensitive && info.Sensitive() || usage(info, sceneExtension, readerGrant(ctx)) == usageDeny
 }
 
 // Hides says whether the usage rules deny an extension with grant g a sensitive document of this category: the

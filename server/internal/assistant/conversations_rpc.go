@@ -182,16 +182,21 @@ func (s *Service) extensionConversations(ctx context.Context, p assistantwire.As
 		return out, err
 	}
 	// Live inventory has offline caps; conversationhistory adds the history window and owns mapping and paging.
-	return conversationhistory.Run(ctx, s.conversationHistoryOptions(ctx, p.IncludeArchived).Read(since, until, p.Limit, p.Offset, main), list), nil
+	return conversationhistory.Run(ctx, (conversationReader{service: s}).historyOptions(ctx, p.IncludeArchived).Read(since, until, p.Limit, p.Offset, main), list), nil
 }
 
 // extensionSessionPlaces uses the same logical index and placeFacts as assistant.conversations, without a history scan.
 func (s *Service) extensionSessionPlaces(ctx context.Context, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
-	return s.conversationHistoryOptions(ctx, false).SessionPlaces(ctx, p.IDs)
+	return (conversationReader{service: s}).historyOptions(ctx, false).SessionPlaces(ctx, p.IDs)
 }
 
-// conversationHistoryOptions wires the Service's live state into the history package without an import cycle.
-func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
+func (s *Service) memorySessionPlaces(ctx context.Context, ext string, worker bool, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+	reader := conversationReader{service: s, worker: worker}
+	return reader.historyOptions(ctx, false).SessionPlaces(s.withExtensionReader(ctx, ext), p.IDs)
+}
+
+func (reader conversationReader) historyOptions(ctx context.Context, includeArchived bool) conversationhistory.Options {
+	s := reader.service
 	here := s.settings(ctx)
 	machines := s.assistantMachines(ctx, here)
 	opened, _ := s.origins().All(context.Background())
@@ -202,25 +207,19 @@ func (s *Service) conversationHistoryOptions(ctx context.Context, includeArchive
 		}
 		return s.physicalLogicalIndex(logicalIndex, machine, id)
 	}
-	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, s.extensionHidesConversation, s.archive().Has, func(ctx context.Context, machine, id string) bool {
+	return conversationhistory.NewOptions(includeArchived, machines, s.canonical, s.call, time.Now).Ledgers(s.isGuest, reader.hides, s.archive().Has, func(ctx context.Context, machine, id string) bool {
 		_, ok, err := s.deletedConversation(ctx, machine, id)
 		return err == nil && ok
 	}).Logical(logical, s.physicalSameMachine).Kept(s.durableHistory()).Book(
 		func(id string) (string, bool) { o, ok := opened[id]; return o.Kind(), ok },
-		func(id string) (time.Time, bool) {
-			_, t := s.titles.Of(id)
-			return t, !t.IsZero()
-		},
+		func(id string) (time.Time, bool) { _, t := s.titles.Of(id); return t, !t.IsZero() },
 	).Places(func(ctx context.Context, ids []string) (map[string]string, map[string]string) {
 		told := s.conversationSpaces(ctx, ids)
-		spaces := make(map[string]string, len(told))
-		for id, t := range told {
-			if t.known {
+		spaces, leaders := map[string]string{}, map[string]string{}
+		for _, id := range ids {
+			if t := told[id]; t.known {
 				spaces[id] = t.space
 			}
-		}
-		leaders := map[string]string{}
-		for _, id := range ids {
 			if s.supervisionRoleOf(ctx, id).IsLeader() {
 				leaders[id], _ = s.leaderBoundProject(ctx, id)
 			}
@@ -264,7 +263,7 @@ func (s *Service) extensionMessages(ctx context.Context, p assistantwire.Assista
 		return out, err
 	}
 	// Find covers live and history rows, old and archived conversations included, and the durable copy (#28304).
-	opts := s.conversationHistoryOptions(ctx, true)
+	opts := (conversationReader{service: s}).historyOptions(ctx, true)
 	c, err := conversationhistory.Find(ctx, opts, list, p.ID)
 	if err != nil {
 		return out, &rpc.Error{Code: assistantwire.CodeConversationNotFound, Message: m + ": no conversation " + p.ID + " in the assistant's own space"}

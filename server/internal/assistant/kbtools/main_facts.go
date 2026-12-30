@@ -217,7 +217,7 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 	checks := projectChecks{}
 	var chats map[kbwire.SourceID]string
 	var out []memoryapp.Entry
-	places := lookup.conversationPlaces(ctx, merged.Entries())
+	places := lookup.conversationPlaces(ctx, merged.Entries(), false)
 	for _, entry := range merged.Entries() {
 		if ctx.Err() != nil {
 			noteInjectReason(ctx, injectTimeout)
@@ -226,14 +226,14 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 		if project == "" && !entry.AutoFact() || project != "" && !entry.WorkerFact(project) {
 			continue
 		}
-		text := entry.Assistant("").Text
-		if kb.AutomatedStatus(text) {
+		fact := entry.Assistant("")
+		if kb.AutomatedStatus(fact.Text) {
 			continue
 		}
 		shared := true
 		if entry.AllSources(func(src string) bool {
 			original := src // Resolve access by project, but keep revision checks on the original source.
-			if p := places[src]; strings.HasPrefix(src, "conversation:") {
+			if p := places[conversationSource{fact.MemoryExtension, src}]; strings.HasPrefix(src, "conversation:") {
 				if p.Project == "" || !personal || !main && !leader {
 					shared = false
 					return personal && main && p.Main
@@ -253,13 +253,13 @@ func semanticMainFacts(ctx context.Context, lookup sessionPlaceLookup, e *kb.Eng
 					return false
 				}
 			}
-			if !searchSourceMatches(src, "", "", true) || !visibleRecallEntry(ctx, e, src, text, &chats) {
+			if !searchSourceMatches(src, "", "", true) || !visibleRecallEntry(ctx, e, src, fact.Text, &chats) {
 				return false
 			}
 			// visibleRecallEntry checks the live document grant and revision
 			// for shared coordinates. Mixed evidence is never wholly shared.
 			shared = shared && known && kind == kb.KindDoc && strings.HasPrefix(src, "shared:")
-			stamp, valid := checks.verify(e, original, text)
+			stamp, valid := checks.verify(e, original, fact.Text)
 			entry = entry.AtObservation(stamp)
 			return valid
 		}) {

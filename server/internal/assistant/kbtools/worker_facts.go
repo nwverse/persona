@@ -86,31 +86,36 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 	}
 }
 
-type sessionPlaceLookup func(context.Context, assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error)
+type sessionPlaceLookup func(context.Context, string, bool, assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error)
 
 func WithSessionPlaces(lookup sessionPlaceLookup) Option {
 	return func(c *Component) { c.sessionPlaces = lookup }
 }
 
-func (lookup sessionPlaceLookup) conversationPlaces(ctx context.Context, entries []memoryapp.Entry) map[string]assistantwire.AssistantSessionPlace {
-	var ids []wireids.SessionID
+type conversationSource struct{ extension, ref string }
+
+func (lookup sessionPlaceLookup) conversationPlaces(ctx context.Context, entries []memoryapp.Entry, worker bool) map[conversationSource]assistantwire.AssistantSessionPlace {
+	ids := map[string][]wireids.SessionID{}
 	for _, entry := range entries {
 		entry.AllSources(func(ref string) bool {
 			if id, ok := strings.CutPrefix(ref, "conversation:"); ok && lookup != nil {
-				ids = append(ids, wireids.SessionID(id))
+				ext := entry.Assistant("").MemoryExtension
+				ids[ext] = append(ids[ext], wireids.SessionID(id))
 			}
 			return true
 		})
 	}
-	places := make(map[string]assistantwire.AssistantSessionPlace, len(ids))
-	for batch := range slices.Chunk(ids, assistantwire.AssistantSessionPlacesMost) {
-		result, err := lookup(ctx, assistantwire.AssistantSessionPlacesParams{IDs: batch})
-		if err != nil {
-			return nil
-		}
-		for _, p := range result.Items {
-			if p.Found && p.Space == "" {
-				places["conversation:"+string(p.ID)] = p
+	places := map[conversationSource]assistantwire.AssistantSessionPlace{}
+	for ext, refs := range ids {
+		for batch := range slices.Chunk(refs, assistantwire.AssistantSessionPlacesMost) {
+			result, err := lookup(ctx, ext, worker, assistantwire.AssistantSessionPlacesParams{IDs: batch})
+			if err != nil {
+				return nil
+			}
+			for _, p := range result.Items {
+				if p.Found && p.Space == "" {
+					places[conversationSource{ext, "conversation:" + string(p.ID)}] = p
+				}
 			}
 		}
 	}
@@ -246,12 +251,7 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 	for _, row := range rows {
 		selected[row.ID] = true
 	}
-	var selectedFacts []memoryapp.Entry
-	for _, fact := range facts {
-		if selected[fact.Assistant(lang).ID] {
-			selectedFacts = append(selectedFacts, fact)
-		}
-	}
+	selectedFacts := slices.DeleteFunc(facts, func(fact memoryapp.Entry) bool { return !selected[fact.Assistant(lang).ID] })
 	return rows, func(send context.Context) bool {
 		if send.Err() != nil || c.host.OutwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
 			return false
