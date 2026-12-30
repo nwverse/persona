@@ -246,7 +246,7 @@ export function createBoundaryRule(policy) {
       if (feature && entry === "core/module-host" && !["modules/mail/test-register.ts", "modules/recording/test-register.ts"].includes(from)) {
         const readOnly = node.type === "TSImportType" || node.importKind === "type" || node.exportKind === "type" ||
           node.type === "ImportDeclaration" && node.specifiers.every(s => s.importKind === "type" ||
-            ["moduleOn", "hubServes", "useModuleStates", "defineModule"].includes(s.imported?.name));
+            ["moduleOn", "moduleOnRuntimeId", "hubServes", "useModuleStates", "defineModule"].includes(s.imported?.name));
         if (!readOnly) context.report({ node, message: "Modules declare contributions on their descriptor. Only the shell may register or load them." });
         return;
       }

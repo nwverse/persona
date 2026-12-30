@@ -90,6 +90,8 @@ describe("the Web shell boundary", () => {
     for (const code of [
       'import type { ModuleDescriptor, ShellLivePlace } from "../../core/module-host";',
       'import { moduleOn, useModuleStates } from "../../core/module-host";',
+      'import { moduleOnRuntimeId } from "../../core/module-host";',
+      'import { defineModule } from "../../core/module-host";',
       'import { useChatStageHost } from "../../core/ui-contracts";',
       'createPortal(<VoiceStage className="wide" />, host);',
       'createRoot(pip.document.body);',
