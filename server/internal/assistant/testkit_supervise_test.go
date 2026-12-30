@@ -19,10 +19,14 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -183,15 +187,13 @@ func conclusionServiceWithHub(t *testing.T, st Store, onlyConclusions bool, wrap
 	t.Helper()
 	f = newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	var opts Options
 	if wrap != nil {
 		opts.Hub = wrap(f)
 	}
 	s, todo = newSupervisedServiceOnHub(t, f, st, opts)
-	s.reports.mu.Lock()
-	s.reports.delay = testReportDelay
-	s.reports.mu.Unlock()
+	tapReports(t, s, testReportDelay, 0, false)
 	var mu sync.Mutex
 	var cards, said []string
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
@@ -463,18 +465,6 @@ func (f *fakeHub) interrupted() []string {
 
 func (f *fakeHub) sentTo(id string) int { return len(assistantSendsTo(f, id)) }
 
-// waitReportQueue waits for the scheduled report send to finish, including batches that produce no card.
-func waitReportQueue(t *testing.T, s *Service) {
-	t.Helper()
-	waitFor(t, "the report queue", func() bool {
-		s.reports.sending.Lock()
-		defer s.reports.sending.Unlock()
-		s.reports.mu.Lock()
-		defer s.reports.mu.Unlock()
-		return !s.reports.timer.Armed() && len(s.reports.pending) == 0
-	})
-}
-
 // testReportDelay is the tests' reportDelay: short, set on each service (never the shared constant).
 const testReportDelay = 50 * time.Millisecond
 
@@ -492,9 +482,7 @@ func reportServiceWith(t *testing.T, feats FeishuFeatures, stores ...Store) (*Se
 		st = stores[0]
 	}
 	s, f := newTaskServiceOn(t, st)
-	s.reports.mu.Lock()
-	s.reports.delay = testReportDelay
-	s.reports.mu.Unlock()
+	tapReports(t, s, testReportDelay, 0, false)
 	var mu sync.Mutex
 	var posts []string
 	f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
@@ -595,19 +583,19 @@ func (s *selfCheckTestStore) SentAsUsersForArchive(_ context.Context, connector 
 	return out, nil
 }
 
-func saveDispatchAuthorizations(t *testing.T, database *db.DB, grants ...StandingAuthorization) {
+func saveDispatchAuthorizations(t *testing.T, database *db.DB, grants ...standing.StandingAuthorization) {
 	t.Helper()
-	requireSupervisionOK(t, database.PutSetting(t.Context(), standingAuthorizationsKey,
-		StandingAuthorizations{Revision: 1, Authorizations: grants}))
+	requireSupervisionOK(t, database.PutSetting(t.Context(), standing.Key,
+		standing.StandingAuthorizations{Revision: 1, Authorizations: grants}))
 }
 
-func routeStandingGrant() StandingAuthorization {
-	return StandingAuthorization{ID: "sa_route", MachineID: "mac", Directory: "/code/app", Actions: []string{"merge"},
+func routeStandingGrant() standing.StandingAuthorization {
+	return standing.StandingAuthorization{ID: "sa_route", MachineID: "mac", Directory: "/code/app", Actions: []string{"merge"},
 		Conditions: []string{}, Quote: "Merge changes in this repository without asking again.", Source: "Main conversation", GrantedAt: time.Now().UTC(), Reversible: true}
 }
 
-func standingRegistryGrant() StandingAuthorization {
-	return StandingAuthorization{MachineID: "box", Directory: "/code/example", Actions: []string{"merge"}, Conditions: []string{"ci_green", "no_conflicts"}, Quote: "Merge the example project when checks pass and there are no conflicts.", Source: "main conversation, user message", Reversible: true}
+func standingRegistryGrant() standing.StandingAuthorization {
+	return standing.StandingAuthorization{MachineID: "box", Directory: "/code/example", Actions: []string{"merge"}, Conditions: []string{"ci_green", "no_conflicts"}, Quote: "Merge the example project when checks pass and there are no conflicts.", Source: "main conversation, user message", Reversible: true}
 }
 
 func standingJSON(t *testing.T, v any) json.RawMessage {
@@ -1178,10 +1166,7 @@ func failedStartReviewService(t *testing.T, withStore bool) (*Service, *fakeHub,
 		st = todoTestDB(t)
 	}
 	s, f := newQuietServiceOn(t, st)
-	s.reports.mu.Lock()
-	s.reports.delay = time.Hour
-	s.reports.mu.Unlock()
-	t.Cleanup(func() { s.reports.timer.Cancel() })
+	tapReports(t, s, testReportDelay, testReportDelay, true)
 	return s, f, st
 }
 
@@ -1369,7 +1354,7 @@ func mechanicalFixture(t *testing.T) (*Service, *fakeHub, Todo, proto.Session, t
 	f.setSessions("box", c)
 	todo := Todo{ID: "todo-mechanical", Title: "Ship change", PRURL: "https://github.com/example/repo/pull/12",
 		Agents:      []TodoAgent{{MachineID: "box", SessionID: c.SessionID, Cwd: c.Cwd, Source: "manual"}},
-		Delivery:    &TodoDelivery{State: deliveryPR, Unblock: unblockOther, Gate: "upstream review", At: now.Add(-time.Hour)},
+		Delivery:    &stages.TodoDelivery{State: stages.DeliveryPR, Unblock: stages.UnblockOther, Gate: "upstream review", At: now.Add(-time.Hour)},
 		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"live and verified"}, UpdatedAt: now.Add(-2 * time.Hour)}}
 	s.todos.mu.Lock()
 	if s.todos.todos == nil {
@@ -1685,8 +1670,7 @@ func deliveryReviewServiceOn(t *testing.T, forge *fakeForge, hub *runningHub, of
 func setDeliveryGate(t *testing.T, s *Service, gate string) {
 	t.Helper()
 	if _, err := s.updateSettings(context.Background(), func(v *Settings) error {
-		v.DeliveryGate = &gate
-		v.DoneNeedsDelivery = nil
+		v.Delivery.SetGate(gate)
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -1993,7 +1977,7 @@ func stopSupervisionTimers(s *Service) {
 func supervisedBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
 	synctest.Test(t, func(t *testing.T) {
 		f := newFakeHub()
-		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Timezone: "Asia/Shanghai"}, true
+		f.sessions["box"], f.settings, f.ownModels = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}, true
 		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
 		// Runs ahead of the fixture's stopSuperviseTimers, which waits on digestMu: a digest still confirming its send
 		// holds it, and a mutex wait never counts as blocked, so the clock would stand still. Stopped, no timer starts one.
@@ -2223,8 +2207,7 @@ func ownerAppHeaders(r *http.Request) {
 func pendingSuperviseSignal(s *Service, todoID, kind string) (superviseSignal, bool) {
 	s.supervise.mu.Lock()
 	defer s.supervise.mu.Unlock()
-	g, ok := s.supervise.pending[todoID+"|"+kind]
-	return g, ok
+	return supervisequeue.FindPendingSlot(s.supervise.pending, todoID+"|"+kind)
 }
 
 // A supervised task waiting for review, after its agent stopped with lastText as its last reply. The done judge says it finished, so the ledger is in pending_review.

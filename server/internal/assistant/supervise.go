@@ -724,14 +724,12 @@ func (s *Service) startSupervisionRound(ctx context.Context, id string) {
 
 func (s *Service) dropPendingSignals(id string, kinds ...string) { // named in-process/durable pending keys
 	keys := make([]string, len(kinds))
-	b := &s.supervise
-	b.mu.Lock()
 	for i, kind := range kinds {
 		keys[i] = id + "|" + kind
-		delete(b.pending, keys[i])
 	}
-	b.mu.Unlock()
-	s.forgetSupervisePending(keys...)
+	s.supervise.mu.Lock()
+	forgetPendingLocked(s, keys...)
+	s.supervise.mu.Unlock()
 }
 func pendingSince(before, after string, since *time.Time, now time.Time) *time.Time {
 	return taskapp.PendingSince(before, after, since, now)
@@ -981,6 +979,7 @@ func (s *Service) updateSupervisionGuardedLockedAtEvent(ctx context.Context, id 
 	s.todos.unlockMutated(id)
 	s.todosChanged(ctx)
 	if clearedFailedStart {
+		s.resolveCard(taskFailedCardID(id))
 		s.republishTodoPlan(ctx, t)
 	}
 	after := t // a review or an owner wait opened a round (a judgment closes its own)
@@ -1104,7 +1103,7 @@ func taskHealth(t Todo, agents []proto.Session, now time.Time) (string, int) {
 		return "已交付·待看", 1 // i18n-ignore: the snapshot is the assistant's prompt
 	}
 	if b := t.stoppedRuntimeBlock(agents); b != nil {
-		return b.health(now), 2
+		return blockHealth(*b, now), 2
 	}
 	if label, rank, ok := taskapp.TaskHealthByAgents(agents, now, stallAfter(v.ExpectMinutes), taskprojection.AliveBackgroundWork, taskprojection.LastSessionProgress, v.activeTimeSince, schedule.HumanDuration); ok {
 		return label, rank

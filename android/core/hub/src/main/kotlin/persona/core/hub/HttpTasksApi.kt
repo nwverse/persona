@@ -45,6 +45,7 @@ import persona.core.contracts.TodoDecisionBatchResult
 import persona.core.contracts.TodoDecisionResponse
 import persona.core.contracts.TodoDecisionsResponse
 import persona.core.contracts.TodoDue
+import persona.core.contracts.endOfDayInstant
 import persona.core.contracts.TodoImageUpload
 import persona.core.contracts.TodoItemRead
 import persona.core.contracts.TodoImagesNotSavedException
@@ -1105,7 +1106,12 @@ class HttpTasksApi internal constructor(
                     )
                 val matchesAskedAt = clearAskAt != null && clearAskAt.isNotBlank() && rowAsk.askedAt == clearAskAt
                 if (matchesExpected || matchesAskedAt) {
-                    next = next.copy(ask = null)
+                    val sup = next.supervision
+                    next = next.copy(
+                        ask = null,
+                        askPending = false,
+                        supervision = if (sup?.state == "needs_user") sup.copy(state = "") else sup,
+                    )
                 }
             }
             if (!planId.isNullOrBlank() && next.planId == planId) {
@@ -1207,13 +1213,36 @@ class HttpTasksApi internal constructor(
         previous: CachedTodoList?,
         activeNotModifiedCount: Int = 0,
     ): List<Todo> {
+        val prevById = previous?.snapshot?.todos?.associateBy { it.id }.orEmpty()
+        // Snapshot per-row cache state once to select up to MAX_BOUNDED_DETAIL_ENRICHMENT candidates, prioritizing
+        // owner-waiting rows (NeedsYou / PendingReview / ask_pending) so user_check and decision transitions are never
+        // starved behind background working tasks.
+        val priorityCandidates = ArrayList<Int>()
+        val regularCandidates = ArrayList<Int>()
+        synchronized(todoCacheLock) {
+            for ((idx, row) in rows.withIndex()) {
+                val known = knownTodos[row.id]
+                val hasDetailRev = detailRevisions.containsKey(row.id)
+                val old = known ?: prevById[row.id]
+                if (!row.needsBoundedDetail(old, hasDetailRev)) continue
+                if (row.isOwnerWaiting()) priorityCandidates += idx else regularCandidates += idx
+            }
+        }
+        val enrichIndices = HashSet<Int>(MAX_BOUNDED_DETAIL_ENRICHMENT)
+        for (idx in priorityCandidates) {
+            if (enrichIndices.size >= MAX_BOUNDED_DETAIL_ENRICHMENT) break
+            enrichIndices += idx
+        }
+        for (idx in regularCandidates) {
+            if (enrichIndices.size >= MAX_BOUNDED_DETAIL_ENRICHMENT) break
+            enrichIndices += idx
+        }
         val merged = ArrayList<Todo>(rows.size)
-        var detailReads = 0
         for ((idx, row) in rows.withIndex()) {
             val (known, hasDetailRev, rowStartVersion) = synchronized(todoCacheLock) {
                 Triple(knownTodos[row.id], detailRevisions.containsKey(row.id), todoCacheVersions[row.id] ?: 0L)
             }
-            val old = known ?: previous?.snapshot?.todos?.firstOrNull { it.id == row.id }
+            val old = known ?: prevById[row.id]
             val owner = row.manager ?: old?.manager
             var next = row.mergeInto(old, owner)
             if (old != null && isOlderTodoRevision(next.updatedAt, old.updatedAt)) {
@@ -1227,8 +1256,7 @@ class HttpTasksApi internal constructor(
                 merged += known
                 continue
             }
-            if (detailReads < MAX_BOUNDED_DETAIL_ENRICHMENT && row.needsBoundedDetail(old, hasDetailRev)) {
-                detailReads++
+            if (idx in enrichIndices && row.needsBoundedDetail(old, hasDetailRev)) {
                 val enrichedCommit = readBoundedCoreDetail(row.id, owner, old, floorUpdatedAt = next.updatedAt)
                 if (enrichedCommit != null) {
                     val (enriched, committedVersion) = enrichedCommit
@@ -1947,6 +1975,8 @@ class HttpTasksApi internal constructor(
         preserveHydratedNotes: Boolean = true,
         submittedNotes: String? = null,
         requireHydratedBaseline: Todo? = null,
+        coreBody: JsonElement? = null,
+        coreTransform: ((Todo, Todo?) -> Todo)? = null,
         transform: (Todo, Todo?) -> Todo = { row, _ -> row },
     ): persona.core.contracts.api.TodoWriteOutcome {
         val domain = resolveWriteDomain(id)
@@ -1959,32 +1989,37 @@ class HttpTasksApi internal constructor(
             knownTodos[id] to (todoCacheVersions[id] ?: 0L)
         }
         var scheduleLegacyRoute = false
+        val taskScheduleLegacy = domain == TaskDomain.TASK &&
+            id in legacyTransitionWriteIds &&
+            (body as? JsonObject)?.hasTaskRejectedScheduleFields() == true
+        // A task-only body (e.g. due_at instead of the rejected due_date) replaces [body] only on the Core route.
+        // Personal/Legacy domains and the upgrade-window schedule-field legacy route keep the original body.
+        val sendBody = if (domain == TaskDomain.TASK && !taskScheduleLegacy) coreBody ?: body else body
+        val coreTransformActive = domain == TaskDomain.TASK && !taskScheduleLegacy && coreTransform != null
         val response = withContext(RequestManager(owner ?: "")) {
             when (domain) {
                 TaskDomain.PERSONAL -> call(
                     path("modules", PersonalTodosModule.ID, "items", id),
                     method,
-                    body,
+                    sendBody,
                     headers = managerHeaders(owner),
                 )
                 TaskDomain.LEGACY -> call(
                     path(*legacySegments.toTypedArray()),
                     method,
-                    body,
+                    sendBody,
                     headers = managerHeaders(owner),
                 )
                 TaskDomain.TASK -> {
                     // A stale legacy item re-resolved to a task after the declaration: the task boundary rejects
                     // due_date/remind_at/someday_until (even null) with a non-replayable 400. Keep such a write on
                     // the legacy route this item was read from; other task writes still use the twin.
-                    val scheduleFields = id in legacyTransitionWriteIds &&
-                        (body as? JsonObject)?.hasTaskRejectedScheduleFields() == true
-                    if (scheduleFields) {
+                    if (taskScheduleLegacy) {
                         scheduleLegacyRoute = true
                         call(
                             path(*legacySegments.toTypedArray()),
                             method,
-                            body,
+                            sendBody,
                             headers = managerHeaders(owner),
                         )
                     } else {
@@ -1992,7 +2027,10 @@ class HttpTasksApi internal constructor(
                             coreSegments,
                             legacySegments,
                             method = method,
-                            body = body,
+                            body = sendBody,
+                            // A proven pre-handler twin miss replays the legacy route with the original body;
+                            // the task-only projection must never reach /todos.
+                            legacyBody = body,
                             manager = owner,
                             beforeLegacyRetry = {
                                 synchronized(todoCacheLock) {
@@ -2015,6 +2053,11 @@ class HttpTasksApi internal constructor(
         // expected here, not a twin fallback, so it must not make the next write re-probe.
         val effectiveDomain = if (scheduleLegacyRoute) domain
             else if (legacyFallbackReceipt) TaskDomain.LEGACY else domain
+        val effectiveTransform = if (coreTransformActive && effectiveDomain == TaskDomain.TASK) {
+            coreTransform!!
+        } else {
+            transform
+        }
         val raw = when (domain) {
             TaskDomain.PERSONAL -> response["item"] ?: response["todo"]
             TaskDomain.TASK -> response["task"] ?: response["todo"]
@@ -2033,7 +2076,7 @@ class HttpTasksApi internal constructor(
         } else {
             madeRaw
         }
-        val changed = transform(made, previous)
+        val changed = effectiveTransform(made, previous)
         val remembered = rememberTodoWithStatus(
             changed,
             effectiveDomain,
@@ -2148,25 +2191,68 @@ class HttpTasksApi internal constructor(
         }
     }
 
-    override suspend fun setTodoDue(id: String, due: TodoDue): Todo =
-        setTodoDueChecked(id, due).todo
+    override suspend fun setTodoDue(id: String, due: TodoDue, zone: java.time.ZoneId): Todo =
+        setTodoDueChecked(id, due, zone).todo
 
-    override suspend fun setTodoDueChecked(id: String, due: TodoDue): persona.core.contracts.api.TodoWriteOutcome =
-        writeDomainTodoChecked(id, "PATCH", listOf("tasks", id), listOf("todos", id), buildJsonObject {
+    override suspend fun setTodoDueChecked(
+        id: String,
+        due: TodoDue,
+        zone: java.time.ZoneId,
+    ): persona.core.contracts.api.TodoWriteOutcome {
+        val legacyBody = buildJsonObject {
             when (due) {
                 is TodoDue.At -> put("due_at", due.at.toString())
                 is TodoDue.Day -> put("due_date", due.day.toString())
             }
-        }) { row, _ -> row.withDue(due) }
+        }
+        // The Core task boundary rejects due_date even as null. A day therefore becomes the last second of that
+        // calendar day in the caller's zone (not plus 24 hours, which mishandles DST); an instant stays due_at.
+        val coreBody = buildJsonObject {
+            val moment = when (due) {
+                is TodoDue.At -> due.at
+                is TodoDue.Day -> due.day.endOfDayInstant(zone)
+            }
+            put("due_at", moment.toString())
+        }
+        return writeDomainTodoChecked(
+            id,
+            "PATCH",
+            listOf("tasks", id),
+            listOf("todos", id),
+            legacyBody,
+            coreBody = coreBody,
+            transform = { row, _ -> row.withDue(due) },
+            coreTransform = { row, _ ->
+                row.copy(
+                    dueAt = (when (due) {
+                        is TodoDue.At -> due.at
+                        is TodoDue.Day -> due.day.endOfDayInstant(zone)
+                    }).toString(),
+                    dueDate = null,
+                )
+            },
+        )
+    }
 
     override suspend fun clearTodoDue(id: String): Todo =
         clearTodoDueChecked(id).todo
 
     override suspend fun clearTodoDueChecked(id: String): persona.core.contracts.api.TodoWriteOutcome =
-        writeDomainTodoChecked(id, "PATCH", listOf("tasks", id), listOf("todos", id), buildJsonObject {
-            put("due_at", JsonNull)
-            put("due_date", JsonNull)
-        }) { row, _ -> row.withoutDue() }
+        writeDomainTodoChecked(
+            id,
+            "PATCH",
+            listOf("tasks", id),
+            listOf("todos", id),
+            buildJsonObject {
+                put("due_at", JsonNull)
+                put("due_date", JsonNull)
+            },
+            // The task route accepts only due_at; due_date is a personal-only request field. The server applies a
+            // due_at write (including null) to both stored fields, so an existing legacy all-day date is cleared too.
+            coreBody = buildJsonObject { put("due_at", JsonNull) },
+            coreTransform = { row, _ -> row.withoutDue() },
+            transform = { row, _ -> row.withoutDue() },
+        )
 
     override suspend fun setTodoPriority(id: String, priority: String): Todo =
         setTodoPriorityChecked(id, priority).todo

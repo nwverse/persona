@@ -93,8 +93,8 @@ func (s *Service) renderQueuedDigest(ctx context.Context, to string, list []prom
 	if len(list) > 0 && !slices.ContainsFunc(list, func(e prompts.SuperviseEntry) bool { return e.Kind != sigParkedSummary }) {
 		level = supervisionInfo
 	}
-	list = sortEntries(coalesceAgentSendReplyEntries(joinTurnReports(list)))
-	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.promptContextDedupOn(), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
+	list = sortEntries(supervisequeue.CoalesceAgentSendReplyEntries(joinTurnReports(list)))
+	return supervisequeue.RenderSuperviseDigest(level, list, leader, background, here.Prompt.ContextDedup(here.promptAutonomous()), fresh, to != here.Main && !leader, escalatedIn(list), askedIn(list), s.quietModeOn(ctx), int(askHoldFor.Minutes()), sigEscalated, sigLeaderStuck, sigOverdue, sigParkedDue, sigParkDecided, sigRecheck, sigUndecidable, sigOwnerCannot, sigCardlessWait, sigInbox)
 }
 
 // joinTurnReports delegates to supervisequeue.JoinTurnReports.
@@ -356,6 +356,7 @@ func (s *Service) recheckQueuedDigestAtDetailed(ctx context.Context, to string, 
 	} else {
 		signals = mergeSignals(nil, signals)
 	}
+	ctx = supervisequeue.WithQueuedNoticeBatch(ctx, signals)
 	for _, g := range signals {
 		if s.externalRunFollowUpPaused(ctx, g) {
 			continue // the outbox still owns the follow-up
@@ -704,6 +705,9 @@ func (s *Service) raiseRewound(ctx context.Context, _ string, raw json.RawMessag
 	}
 	if t, _ := s.todoNow(g.Todo); s.agentAway(ctx, t, g) {
 		return false
+	}
+	if g.Machine != "" {
+		g.Machine = s.canonical(g.Machine)
 	}
 	s.restoreSupervisePending(ctx)
 	waits := false

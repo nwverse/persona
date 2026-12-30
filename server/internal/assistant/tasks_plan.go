@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentwait"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
@@ -278,7 +279,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 						extra = append(extra, scope.task.Supervision.Supervisor)
 					}
 				}
-				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == OriginInbox {
+				if origin, guest := s.taskOriginAndGuestFor(ctx, t, extra...); guest || origin == conversationhistory.OriginInbox {
 					return "", fmt.Errorf("task %d: agy_mode is not allowed in %s conversations", i+1, agyRestrictionLabel(origin, guest))
 				}
 			}
@@ -600,7 +601,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
 				targetDir = t.WorkspaceResolved.Path
 			}
-			if warn := managedworkspace.BaseDirDispatchWarning(s.settings(ctx).WorkspaceRules, fitMachine.Home, fitMachine.HomeReal, targetDir, t.Title); warn != "" {
+			if warn := managedworkspace.BaseDirDispatchWarning(s.settings(ctx).Workspaces.Rules(), fitMachine.Home, fitMachine.HomeReal, targetDir, t.Title); warn != "" {
 				policyWarnings = append(policyWarnings, warn)
 			}
 		}
@@ -1202,9 +1203,9 @@ func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err 
 func planErr(w http.ResponseWriter, err error) {
 	permconfirm.WritePlanErr(w, err,
 		func(w http.ResponseWriter, e error) bool {
-			var p *placementHTTPError
+			var p *placementrank.HTTPError
 			if errors.As(e, &p) {
-				writePlacementErr(w, p)
+				placementrank.WriteErr(w, p)
 				return true
 			}
 			return false

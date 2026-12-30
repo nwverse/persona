@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
@@ -16,7 +17,7 @@ import (
 
 // supervisorDecisionSpoke handles an owner message written in a supervisor / direction
 // conversation itself. The Agent-chat path (agentDecisionSpoke) anchors on the to-do's worker
-// session via activeTodoOf, which a supervisor conversation never is; this is the reverse
+// session via ActiveTodoOf, which a supervisor conversation never is; this is the reverse
 // lookup: the open needs_user to-dos supervised by the conversation the owner wrote in.
 //
 // An exact option label settles the single to-do it uniquely matches, but only once the hub says the message was
@@ -59,34 +60,28 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 		views = append(views, ownerwords.NewSupervisorCandidate(t.ID, t.Title, a.Headline, a.Reason, labels))
 	}
 	if len(matched) == 1 && len(candidates) == 1 && clientMsgID != "" {
-		s.holdSupervisorChoice(ctx, r, clientMsgID, matched[0].ID, at, text)
-		return
+		if a, ok := s.accept.Ask(matched[0].ID); ok && !agentdelivery.OptionGrantsExecute(a.Options, supervisorOptionLabel(text, a.Options)) {
+			s.holdSupervisorChoice(ctx, r, clientMsgID, matched[0].ID, at, text)
+			return
+		}
 	}
 	if len(matched) == 0 {
-		matched = relevantSupervisorTodos(text, candidates, views)
+		keep := ownerwords.RelevantSupervisorCardIDs(text, views)
+		for _, t := range candidates {
+			if _, ok := keep[t.ID]; ok {
+				matched = append(matched, t)
+			}
+		}
 	}
 	if len(matched) > 0 {
+		acquireSupervisorExecuteScope(ctx, s, r.SessionID, matched)
 		s.handBackSupervisorReplies(ctx, r, at, matched, text)
 	}
 }
 
-func relevantSupervisorTodos(text string, candidates []Todo, views []ownerwords.SupervisorCandidate) []Todo {
-	keep := ownerwords.RelevantSupervisorCardIDs(text, views)
-	if len(keep) == 0 {
-		return nil
-	}
-	out := make([]Todo, 0, len(keep))
-	for _, t := range candidates {
-		if _, ok := keep[t.ID]; ok {
-			out = append(out, t)
-		}
-	}
-	return out
-}
-
 // supervisedDecisionCandidates returns the open to-dos that conversation supervisorID
 // supervises and whose decide ask is still waiting, as the caller's snapshot reads them. A
-// supervisor conversation is never an active worker session, so activeTodoOf cannot find these;
+// supervisor conversation is never an active worker session, so ActiveTodoOf cannot find these;
 // the Supervision.Supervisor relationship is the reverse index.
 func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
 	s.todos.mu.RLock()
@@ -172,7 +167,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 		return
 	}
 	label := supervisorOptionLabel(p.text, a.Options)
-	if label == "" {
+	if label == "" || agentdelivery.OptionGrantsExecute(a.Options, label) {
 		return
 	}
 	// Chat-typed settlement does not display the card's outbound preview; fail closed on composite grants. This is an

@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/boardview"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -93,7 +94,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
 	}
-	facts, err := s.todoFactsOf(ctx, list, zoneOf(cfg.Timezone), now)
+	facts, err := s.todoFactsOf(ctx, list, cfg.Zone.Location(), now)
 	if err != nil {
 		return todoProjection{err: err}
 	}
@@ -145,7 +146,7 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		work := row.classifyTask(bf.HasCriteria() || len(reposByTodo[row.ID]) > 0)
 		p.tasks[i].listed = assistantwire.ListedTaskRow(row.hasChildren, work, checklist, row.isConcern(), isAskTodo(row.ID), assistantwire.OwnerRowsEnabled(ctx))
 		p.tasks[i].own = row.isConcern() || isAskTodo(row.ID)
-		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(deliveryGateOf(cfg), mode) == deliveryGateLive
+		f.RequiresDeployment = taskapp.EffectiveDeliveryGate(cfg.Delivery.Gate(), mode) == deliveryGateLive
 	}
 	manager, lang := s.taskManagerID(), string(i18n.From(ctx).Or(s.lang(ctx)))
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
@@ -262,7 +263,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			row.ActiveBlockers, row.readinessWaits, row.Prerequisites = []assistantwire.TodoActiveBlocker{}, nil, nil
-			row.blockerReadFailed = false
+			row.planningAfter, row.blockerReadFailed = row.After, false
 			if row.DoneAt != nil && row.StartError == "" {
 				continue
 			}
@@ -292,10 +293,9 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 			s.resolveBlockerTodos(ctx, targets)
 			return targets
 		}
-		active := make(map[string][]db.TodoBlockerRow)
-		for _, edge := range edges {
-			if edge.State == db.TodoBlockerStateActive {
-				active[edge.TodoID] = append(active[edge.TodoID], edge)
+		active, after := taskapp.IndexPrerequisites(edges)
+		for _, blockers := range active {
+			for _, edge := range blockers {
 				if id := taskview.BlockerTodoID(edge.Kind, edge.TargetRef); id != "" {
 					targets[id] = projection.BlockerTodo{}
 				}
@@ -314,6 +314,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 		for i := range list {
 			row := &list[i]
 			if row.DoneAt == nil || row.StartError != "" {
+				row.planningAfter = after[row.ID]
 				applyTodoReadiness(row, todoReadiness{active: active[row.ID]}, targets, true)
 				if len(prereqIDs) > i {
 					row.Prerequisites = s.projectTodoPrerequisites(ctx, row.Todo, prereqIDs[i], targets, edgeStates[row.ID], row.PrerequisiteBlockers, nil, "")
@@ -344,7 +345,7 @@ func (s *Service) populateTodoReadiness(ctx context.Context, list []listedTodo, 
 	for i := range list {
 		row := &list[i]
 		row.ActiveBlockers, row.readinessWaits, row.Prerequisites = nil, nil, nil
-		row.blockerReadFailed = false
+		row.planningAfter, row.blockerReadFailed = row.After, false
 		if row.DoneAt != nil && row.StartError == "" {
 			continue
 		}
@@ -606,8 +607,8 @@ func buildRepoGateInputs(t Todo, bound []repository.TaskRepository) []repoGateRe
 	return linkedRepoGateInputs(bound, repoGatePRObservations(t))
 }
 
-func repoGatePRObservations(t Todo) map[string]TodoPRStatus {
-	prByURL := make(map[string]TodoPRStatus, len(t.OtherPRs)+1)
+func repoGatePRObservations(t Todo) map[string]stages.TodoPRStatus {
+	prByURL := make(map[string]stages.TodoPRStatus, len(t.OtherPRs)+1)
 	for _, pr := range t.OtherPRs {
 		if key := normalizeRepoGateURL(pr.URL); key != "" {
 			prByURL[key] = pr
@@ -619,14 +620,14 @@ func repoGatePRObservations(t Todo) map[string]TodoPRStatus {
 		}
 	} else if key := normalizeRepoGateURL(t.PRURL); key != "" {
 		if _, exists := prByURL[key]; !exists {
-			prByURL[key] = TodoPRStatus{URL: strings.TrimSpace(t.PRURL), State: "open"}
+			prByURL[key] = stages.TodoPRStatus{URL: strings.TrimSpace(t.PRURL), State: "open"}
 		}
 	}
 	return prByURL
 }
 
 // linkedRepoGateInputs takes membership from repository links and status from matching observations.
-func linkedRepoGateInputs(bound []repository.TaskRepository, prByURL map[string]TodoPRStatus) []repoGateRepo {
+func linkedRepoGateInputs(bound []repository.TaskRepository, prByURL map[string]stages.TodoPRStatus) []repoGateRepo {
 	out := make([]repoGateRepo, 0, len(bound))
 	for _, repo := range bound {
 		repoKey := cmp.Or(strings.TrimSpace(repo.SourceSnapshot.Identity.CanonicalURL), strings.TrimSpace(repo.RepoID))
@@ -662,7 +663,7 @@ func linkedRepoGateInputs(bound []repository.TaskRepository, prByURL map[string]
 	return out
 }
 
-func toRepoGatePR(fallbackURL string, obs TodoPRStatus) repoGatePR {
+func toRepoGatePR(fallbackURL string, obs stages.TodoPRStatus) repoGatePR {
 	return repoGatePR{URL: cmp.Or(strings.TrimSpace(obs.URL), strings.TrimSpace(fallbackURL)), State: obs.State, Draft: obs.Draft, Review: obs.Review, Checks: obs.Checks, Conflicts: obs.Conflicts}
 }
 
@@ -1011,7 +1012,7 @@ func projectionFacts(t listedTodo, sessions map[[2]string]proto.Session, loc *ti
 			Review: p.Review, Checks: p.Checks, Conflicts: p.Conflicts, CheckedAt: p.CheckedAt})
 	}
 	if d := t.Delivery; d != nil {
-		f.Delivery = &projection.Delivery{State: d.State, At: d.At, Owner: d.waitsForOwner(), Gate: d.Gate}
+		f.Delivery = &projection.Delivery{State: d.State, At: d.At, Owner: d.WaitsForOwner(), Gate: d.Gate}
 	}
 	if a := t.Ask; a != nil {
 		f.Ask = &projection.Ask{SourceCheck: a.SourceCheck, Outcome: a.Outcome, Verdict: a.Verdict, Recommend: a.Recommend, AskedAt: a.AskedAt,
