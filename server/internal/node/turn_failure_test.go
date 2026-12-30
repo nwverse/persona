@@ -83,8 +83,10 @@ func TestClaudePaneUsageLimitRow(t *testing.T) {
 	sim := newClaudeSim(simPrompt{"run the checks", noCode})
 	n := rewindNode(t, sim, "claude", proto.StatusIdle)
 	seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-	n.paths, n.metas, n.bgScans = map[string]string{id: p}, map[string]quickMeta{}, map[string]*bgScan{}
-	n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+	n.localTranscripts.Paths().Replace(map[string]string{id: p}, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.localTranscripts.Files().Replace(map[string]*transcript.File{})
+	n.watches = map[string]*watch{}
 	row := func() proto.Session {
 		t.Helper()
 		for _, s := range n.sessionList(context.Background(), false) {
@@ -347,7 +349,7 @@ func TestUpstreamUnavailableStreakAndReported(t *testing.T) {
 
 	// Incremental bgScan carries a two-turn 503 streak across a quickTail-sized request blob between the two failed turns.
 	path := filepath.Join(t.TempDir(), "s.jsonl")
-	n := &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	n := &Node{}
 	prompt := func(id string) string {
 		return `{"type":"user","uuid":"` + id + `","timestamp":"2026-01-01T12:00:00Z","message":{"role":"user","content":"continue"}}`
 	}

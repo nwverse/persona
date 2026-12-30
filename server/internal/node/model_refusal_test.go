@@ -13,7 +13,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const (
@@ -24,16 +23,16 @@ const (
 )
 
 func refusalMetaNode() *Node {
-	return &Node{metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{}}
+	return &Node{}
 }
 
 func freshRefusalMeta(t *testing.T, n *Node, path string, lines []string) quickMeta {
 	t.Helper()
 	st := writeLines(t, path, lines)
 	n.mu.Lock()
-	m := n.metas[path]
+	m := n.transcriptMetaCache.Metas().Value(path)
 	m.readAt = time.Time{}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	return n.meta(path, st)
 }
@@ -212,8 +211,9 @@ func TestModelRefusalSessionRow(t *testing.T) {
 	writeLines(t, path, lines)
 	n := rewindNode(t, newClaudeSim(simPrompt{"run the checks", noCode}), "claude", proto.StatusIdle)
 	seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-	n.paths, n.metas, n.bgScans = map[string]string{id: path}, map[string]quickMeta{}, map[string]*bgScan{}
-	n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.watches = map[string]*watch{}
 	row := func() proto.Session {
 		t.Helper()
 		for _, s := range n.sessionList(context.Background(), false) {
@@ -277,8 +277,9 @@ func TestModelRefusalNodeOutputsLeaveNothingHidden(t *testing.T) {
 	writeLines(t, path, []string{nodeRefusalPrompt, refusal, nodeRefusalError})
 	n := rewindNode(t, newClaudeSim(simPrompt{"run the checks", noCode}), "claude", proto.StatusIdle)
 	seedLiveAgents(n, map[string]host.Agent{id: n.panes.View().Agent("s1")})
-	n.paths, n.metas, n.bgScans = map[string]string{id: path}, map[string]quickMeta{}, map[string]*bgScan{}
-	n.files, n.watches = map[string]*transcript.File{}, map[string]*watch{}
+	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.watches = map[string]*watch{}
 	clean := func(what string, v any) []byte {
 		t.Helper()
 		b, err := json.Marshal(v)

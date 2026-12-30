@@ -186,15 +186,11 @@ func (n *Node) rewindCodexAssistant(ctx context.Context, id string, o rewindOpts
 			}
 		}
 		n.mu.Lock()
-		oldPath := n.paths[id]
-		n.paths[id] = newPath
-		if n.pathsAt == nil {
-			n.pathsAt = map[string]time.Time{}
-		}
-		n.pathsAt[id] = time.Now()
+		oldPath := n.localTranscripts.Paths().Path(id)
+		n.localTranscripts.Paths().Set(id, newPath, time.Now())
 		if oldPath != newPath {
-			delete(n.files, id)
-			delete(n.metas, oldPath)
+			n.localTranscripts.Files().Delete(id)
+			n.transcriptMetaCache.Metas().Delete(oldPath)
 		}
 		n.mu.Unlock()
 	}

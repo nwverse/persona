@@ -440,8 +440,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		if _, exists := n.state.get("agy-escalated-1"); exists {
 			t.Fatal("aborted attested guest session state must be removed so room retries start fresh")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after aborted start", roomID, got)
+		if got, _, _ := n.state.byGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after aborted start", roomID, got)
 		}
 		reloaded := newState()
 		reloaded.merge(persisted)
@@ -495,8 +495,8 @@ func TestGuestRuntimeUnattestedOrEscalatedModeRefused(t *testing.T) {
 		if _, exists := n.state.get("agy-attested-a"); exists {
 			t.Fatal("attested guest state must be removed on session-id mismatch")
 		}
-		if got := n.findGuestRoomSession(roomID); got != "" {
-			t.Fatalf("findGuestRoomSession(%q) = %q, want empty after mismatch", roomID, got)
+		if got, _, _ := n.state.byGuestRoom(roomID); got != "" {
+			t.Fatalf("byGuestRoom(%q) = %q, want empty after mismatch", roomID, got)
 		}
 	})
 
@@ -1163,6 +1163,7 @@ func detachedNilStateNode(t *testing.T, live *Node) *Node {
 	t.Helper()
 	n, _ := testNode(t)
 	n.state, n.runtimes, n.runtimeHost, n.peer, n.hosts, n.claudeDirs = nil, live.runtimes, live.runtimeHost, live.peer, live.hosts, live.claudeDirs
-	n.metas, n.bgScans, n.modes = map[string]quickMeta{}, map[string]*bgScan{}, map[string]sessionModes{}
+	n.transcriptMetaCache.ClearMetaAndScans()
+	n.modes = map[string]sessionModes{}
 	return n
 }

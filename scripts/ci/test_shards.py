@@ -742,7 +742,7 @@ class ShardTests(unittest.TestCase):
         suites = list(ROOT.joinpath("scripts").rglob("test_*.py"))
         suites = [suite for suite in suites if "node_modules" not in suite.parts]
         suites.append(ROOT / "scripts/test/test_new_suite.py")
-        for count in (1, 2, 3, 4):
+        for count in (1, 2, 3, 4, 8):
             selected = [suite for index in range(count) for suite in python.select_suites(suites, index, count)]
             self.assertCountEqual(selected, suites)
             self.assertEqual(len(selected), len(set(selected)))
@@ -783,8 +783,8 @@ class ShardTests(unittest.TestCase):
         shards = [*server.SHARDS, *("core-" + shard for shard in server.SHARDS)]
         self.assertIn(f"shard: [{', '.join(shards)}]", workflow)
         self.assertIn(
-            """fromJSON(inputs.tests && '["build-compile", "build-windows", "build-modules", "build-smoke", "build-samples", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
-            """'["build-compile", "build-windows", "build-modules", "build-smoke", "build-samples", "build-n1", "core-other"]')""",
+            """fromJSON(inputs.tests && '["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "node", "managers", "other", "core-node", "core-other"]' || """
+            """'["build-compile", "build-windows", "build-tags", "build-modules-1", "build-modules-2", "build-modules-3", "build-modules-4", "build-modules-5", "build-archguard", "build-smoke", "build-core-sample", "build-schedule-sample", "build-n1", "core-other"]')""",
             workflow,
         )
         self.assertIn("      CI_SERVER_TESTS: only\n      PERSONA_CI_SERVER_VETTED: '1'\n", workflow)
@@ -885,14 +885,15 @@ class ShardTests(unittest.TestCase):
         # Whatever the checks said: saved after a pass only, a cold build lane that outlasts a limit never left a cache,
         # so every later run was as cold (four daily runs in a row, 28 of 28 jobs).
         self.assertIn(
-            "if: always() && (matrix.shard == 'build-compile' || matrix.shard == 'build-windows' || matrix.shard == 'core-other') "
+            "if: always() && (steps.server-checks.outcome == 'success' || steps.server-checks.outcome == 'failure') "
+            "&& (matrix.shard == 'build-compile' || matrix.shard == 'build-windows' || matrix.shard == 'build-tags' || matrix.shard == 'core-other') "
             "&& (github.event_name == 'workflow_dispatch' || github.event_name == 'push') "
             "&& github.ref == 'refs/heads/main'",
             save,
         )
         self.assertIn("key: ${{ steps.go-cache.outputs.cache-primary-key }}", save)
         self.assertIn(
-            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (matrix.shard == 'build-windows' && 'build-windows' || 'build') }}\n",
+            "CI_GO_CACHE: ${{ matrix.shard == 'core-other' && 'core-other' || (matrix.shard == 'build-windows' && 'build-windows' || (matrix.shard == 'build-tags' && 'build-tags' || 'build')) }}\n",
             checks,
         )
 

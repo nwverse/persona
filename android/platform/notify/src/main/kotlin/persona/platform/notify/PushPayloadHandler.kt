@@ -83,12 +83,14 @@ class PushPayloadHandler(
 
         val (channel, tag) = when {
             interactionId != null -> Notifier.CH_INPUT to "interaction:$interactionId"
-            (category == CATEGORY_SESSION_DONE || kind == "done") && session != null ->
-                Notifier.CH_DONE to "done:${session.path}"
+            todoId != null -> Notifier.CH_ALERT to "alert:todo:$todoId"
+            kind == "done" && session != null -> Notifier.CH_DONE to "done:${session.path}"
             kind == "reply" && session != null -> Notifier.CH_DONE to "reply:${session.path}"
             kind == "assistant" && session != null -> Notifier.CH_ALERT to "assistant:${session.path}"
+            // Rolling-upgrade compatibility: older hubs emit aps.category=SESSION_DONE without an explicit kind.
+            kind.isEmpty() && category == CATEGORY_SESSION_DONE && session != null ->
+                Notifier.CH_DONE to "done:${session.path}"
             alertId != null -> Notifier.CH_ALERT to "alert:id:$alertId"
-            todoId != null -> Notifier.CH_ALERT to "alert:todo:$todoId"
             else -> Notifier.CH_ALERT to "alert:sealed:${UUID.randomUUID()}"
         }
         notifier.postSealedPush(

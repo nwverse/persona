@@ -16,7 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Against a real claude pane: PERSONA_LIVE_PANE=<pane> PERSONA_LIVE_WANT=<code or ""> [PERSONA_LIVE_CLEAR=<draft>]
@@ -27,7 +26,7 @@ func TestLiveCheckPane(t *testing.T) {
 		t.Skip("PERSONA_LIVE_PANE not set")
 	}
 	n := &Node{hosts: herdrHosts(herdr.New())}
-	err := n.checkPane(context.Background(), pane, "claude", os.Getenv("PERSONA_LIVE_CLEAR"))
+	err := n.checkPaneFor(context.Background(), pane, "claude", sendOpts{ClearDraft: os.Getenv("PERSONA_LIVE_CLEAR")})
 	code := ""
 	if err != nil {
 		code, _ = refusalOf(t, err)
@@ -195,9 +194,9 @@ func TestLiveTerminalRewind(t *testing.T) {
 	t.Cleanup(func() { paneDialogEvery = old })
 	ctx := context.Background()
 	n := &Node{hosts: herdrHosts(herdr.New()), state: newState(),
-		panes: panes.SeededForTest(nil, map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}}, nil),
-		paths: map[string]string{id: path}, metas: map[string]quickMeta{}, bgScans: map[string]*bgScan{},
-		files: map[string]*transcript.File{}, watches: map[string]*watch{}}
+		panes:   panes.SeededForTest(nil, map[string]host.Agent{id: {PaneID: pane, Agent: "claude", AgentStatus: "done"}}, nil),
+		watches: map[string]*watch{}}
+	n.localTranscripts.Paths().Replace(map[string]string{id: path}, nil)
 	row := func() proto.Session {
 		for _, s := range n.sessionList(ctx, false) {
 			if s.SessionID == id {
@@ -311,9 +310,9 @@ func TestLiveTerminalRewind(t *testing.T) {
 		}
 	}
 	n.mu.Lock()
-	m := n.metas[path]
+	m := n.transcriptMetaCache.Metas().Value(path)
 	m.readAt = time.Time{}
-	n.metas[path] = m
+	n.transcriptMetaCache.Metas().Put(path, m)
 	n.mu.Unlock()
 	again := row()
 	items, _, span2 := f.Page(0, 1000)
