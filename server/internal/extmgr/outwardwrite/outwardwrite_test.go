@@ -34,12 +34,17 @@ func TestCanAutoApproveAndAuthorizeApply(t *testing.T) {
 	yes := true
 	autoRes := proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"}
 	userRes := proto.Resolution{Allow: &yes}
+	preview, complete := outwardwrite.Preview("exampleim_send", "Example IM", json.RawMessage(`{"to":"design","text":"hi"}`), []string{"text"}, "text")
+	if !complete || preview == nil {
+		t.Fatalf("Preview = %+v, complete=%v", preview, complete)
+	}
 	card := proto.Interaction{
 		ID:             "ix_1",
 		Kind:           proto.IxPermission,
 		ToolName:       "exampleim_send",
 		OutwardWrite:   true,
-		MessagePreview: outwardwrite.Preview("exampleim_send", "Example IM", "Send hi", "Send hi", "text", "hi"),
+		RequiresReview: true,
+		MessagePreview: preview,
 		ExpiresAt:      now.Add(5 * time.Minute),
 	}
 
@@ -81,9 +86,15 @@ func TestCanAutoApproveAndAuthorizeApply(t *testing.T) {
 }
 
 func TestPreviewFlagsEveryoneAndBuildAuditRowDistinguishesAutonomous(t *testing.T) {
-	p := outwardwrite.Preview("mcptest_mail", "MCP Test", "Quick sync", "Quick sync", "subject", "Quick sync\n@所有人 请确认")
-	if !proto.MessagePreviewMentionsEveryone(p) {
-		t.Fatalf("expected Preview to flag everyone mention from non-editable field, got %+v", p)
+	p, complete := outwardwrite.Preview("mcptest_mail", "MCP Test", json.RawMessage(`{"subject":"Quick sync","body":"@所有人 请确认"}`), []string{"subject", "body"}, "subject")
+	if !complete || !proto.MessagePreviewMentionsEveryone(p) {
+		t.Fatalf("expected Preview to flag everyone mention from non-editable field, got %+v complete=%v", p, complete)
+	}
+	if pEmpty, ok := outwardwrite.Preview("mcptest_send", "MCP Test", json.RawMessage(`{"to":"design"}`), []string{"text"}, ""); !ok || pEmpty != nil {
+		t.Fatalf("empty text Preview = %+v complete=%v, want nil/true", pEmpty, ok)
+	}
+	if pIncomp, ok := outwardwrite.Preview("mcptest_send", "MCP Test", json.RawMessage(`{"body":{"nested":"x"}}`), []string{"body"}, ""); ok || pIncomp == nil || !pIncomp.Truncated {
+		t.Fatalf("incomplete Preview = %+v complete=%v, want truncated/false", pIncomp, ok)
 	}
 	if !outwardwrite.MentionsEveryone("ping @all") || outwardwrite.MentionsEveryone("ops@all.example.com") {
 		t.Fatal("MentionsEveryone boundary check failed")

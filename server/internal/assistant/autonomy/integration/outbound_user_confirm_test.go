@@ -358,6 +358,7 @@ func TestOutwardExtensionWriteFollowsOutboundUserConfirmE2E(t *testing.T) {
 			Kind:           proto.IxPermission,
 			ToolName:       tool,
 			OutwardWrite:   true,
+			RequiresReview: true,
 			DecisionClass:  proto.DecisionOutward,
 			Summary:        "Example IM: send to design: " + body,
 			EditableText:   body,

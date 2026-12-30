@@ -761,8 +761,12 @@ func (h *Manager) waitPrepared(ctx context.Context, ix proto.Interaction, op app
 		return approval.Outcome{Text: op.Unanswered}, nil
 	}
 	ownerOnly := op.OwnerOnly && !(op.OutwardUserConfirmable && ix.OutwardWrite && outwardwrite.CanAutoApprove(ctx, h.store))
+	autoIx := ix
+	if !ownerOnly && op.OutwardUserConfirmable {
+		autoIx = outwardwrite.AutonomousCard(ix)
+	}
 	switch {
-	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(ix, r, time.Now()): // an OwnerOnly write takes the owner's own answer
+	case r.UserAllowed() || !ownerOnly && proto.AutonomousAllowed(autoIx, r, time.Now()): // an OwnerOnly write takes the owner's own answer
 		text, err := op.Apply(ctx, r)
 		return approval.Outcome{Text: text}, err
 	case r.UserDenied():

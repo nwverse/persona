@@ -466,9 +466,9 @@ func mcpOutwardCard(ix *proto.Interaction, item wire.MCPToolItem, args json.RawM
 	return field
 }
 
-// mcpOutwardPreview delegates to outwardwrite.Preview.
-func mcpOutwardPreview(name, extName, fullSummary, summary, textField, sentText string) *proto.ApprovalMessagePreview {
-	return outwardwrite.Preview(name, extName, fullSummary, summary, textField, sentText)
+// mcpOutwardPreview builds the preview from frozen approved args via outwardwrite.Preview.
+func mcpOutwardPreview(name, extName string, item wire.MCPToolItem, args json.RawMessage, textField string) (*proto.ApprovalMessagePreview, bool) {
+	return outwardwrite.Preview(name, extName, args, mcpOutwardFields(item), textField)
 }
 
 // OutwardWrite reports whether name is an outward write offered to assistant conversations (mcpOutward) and, when it

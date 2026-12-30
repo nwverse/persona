@@ -7,6 +7,7 @@
 package outwardwrite
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/visiblewrite"
 )
 
 // SettingStore is the minimal read surface for assistant settings checked before autonomous outward apply.
@@ -30,10 +32,22 @@ func CanAutoApprove(ctx context.Context, st SettingStore) bool {
 	return !settings.OutboundUserConfirm(ctx, st) && settings.ApprovalInlinePreviewEnabled(ctx, st)
 }
 
+// AutonomousCard returns a copy of card cleared of the mandatory mcp_outward UI RequiresReview marker
+// only when the card carries a complete, non-empty, non-truncated mcp_outward preview, matching
+// message_send's MessageSendAutonomousInteraction pattern. Cards with missing, empty, or truncated
+// previews keep RequiresReview=true and stay blocked.
+func AutonomousCard(card proto.Interaction) proto.Interaction {
+	if card.OutwardWrite && card.MessagePreview != nil && card.MessagePreview.Channel == "mcp_outward" &&
+		!card.MessagePreview.Truncated && strings.TrimSpace(card.MessagePreview.Body) != "" {
+		card.RequiresReview = false
+	}
+	return card
+}
+
 // AuthorizeApply verifies that res authorizes executing an outward extension write: either a direct
 // owner approval (res.UserAllowed) or an eligible autonomous approval when CanAutoApprove is true.
 func AuthorizeApply(ctx context.Context, st SettingStore, card proto.Interaction, res proto.Resolution, now time.Time) (autonomous bool, err error) {
-	autonomous = proto.AutonomousAllowed(card, res, now)
+	autonomous = proto.AutonomousAllowed(AutonomousCard(card), res, now)
 	if res.UserAllowed() {
 		return autonomous, nil
 	}
@@ -48,34 +62,36 @@ func MentionsEveryone(sent string) bool {
 	return strings.TrimSpace(sent) != "" && proto.MessagePreviewMentionsEveryone(&proto.ApprovalMessagePreview{Body: sent})
 }
 
-// Preview builds the canonical additive message preview for an outward MCP write: the describe
-// summary is the card's outgoing body, cut at the 500-rune summary cap with explicit metadata.
-// When any visible text field mentions everyone (even a non-editable field omitted from the summary),
-// Mentions carries the canonical everyone marker so autonomous gates refuse before Apply.
-func Preview(name, extName, fullSummary, summary, textField, sentText string) *proto.ApprovalMessagePreview {
+// Preview builds the canonical additive message preview from frozen approved args using the same
+// visible-field extraction as sent-text and audit rows; complete=false means extraction was incomplete.
+func Preview(name, extName string, args json.RawMessage, fields []string, textField string) (*proto.ApprovalMessagePreview, bool) {
+	values, complete := visiblewrite.ExtractFieldValuesWithCompleteness(args, fields)
+	body := strings.Join(values, "\n")
+	if body == "" && complete {
+		return nil, true
+	}
+	reason := ""
+	if !complete {
+		reason = proto.MessagePreviewTruncationPreview
+	}
 	p := &proto.ApprovalMessagePreview{
-		Channel:        "mcp_outward",
-		Operation:      "write",
-		TargetName:     extName,
-		TargetID:       proto.ApprovalMessageTargetID(name),
-		SenderIdentity: "user",
-		BodyFormat:     "plain",
-		Body:           summary,
-		BodySHA256:     proto.DraftSHA256(summary),
-		Editable:       textField != "",
-		OriginalRunes:  len([]rune(fullSummary)),
+		Channel:          "mcp_outward",
+		Operation:        "write",
+		TargetName:       cmp.Or(extName, name),
+		TargetID:         proto.ApprovalMessageTargetID(name),
+		SenderIdentity:   "user",
+		BodyFormat:       "plain",
+		Body:             body,
+		BodySHA256:       proto.DraftSHA256(body),
+		Editable:         textField != "",
+		OriginalRunes:    len([]rune(body)),
+		Truncated:        !complete,
+		TruncationReason: reason,
 	}
-	if p.TargetName == "" {
-		p.TargetName = name
-	}
-	if len([]rune(fullSummary)) > len([]rune(summary)) {
-		p.Truncated = true
-		p.TruncationReason = proto.MessagePreviewTruncationSummary
-	}
-	if MentionsEveryone(sentText) {
+	if MentionsEveryone(body) {
 		p.Mentions = []string{"@all"}
 	}
-	return p
+	return p, complete
 }
 
 // BuildAuditRow builds the sent-as-user row of an approved outward write: the extension (connector) and

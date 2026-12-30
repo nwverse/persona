@@ -209,6 +209,7 @@ func TestOutwardExtensionWriteFollowsOutboundUserConfirm(t *testing.T) {
 			ToolName:       "exampleim_send",
 			Summary:        "Example IM: send to design channel: " + secretBody,
 			OutwardWrite:   true,
+			RequiresReview: true,
 			DecisionClass:  proto.DecisionOutward,
 			EditableText:   secretBody,
 			ToolInput:      json.RawMessage(`{"to":"design","text":"` + secretBody + `"}`),
@@ -333,9 +334,12 @@ func TestOutwardExtensionWriteFollowsOutboundUserConfirm(t *testing.T) {
 			st: confirmStore(t, `false`), caller: mainCaller,
 			ix: makeCard(func(ix *proto.Interaction) { ix.MessagePreview.Body = "  " }),
 		},
-		"requires_review": {
+		"requires_review_non_mcp": {
 			st: confirmStore(t, `false`), caller: mainCaller,
-			ix: makeCard(func(ix *proto.Interaction) { ix.RequiresReview = true }),
+			ix: makeCard(func(ix *proto.Interaction) {
+				ix.RequiresReview = true
+				ix.MessagePreview.Channel = "other_channel"
+			}),
 		},
 		"preview_mentions_all_label": {
 			st: confirmStore(t, `false`), caller: mainCaller,
