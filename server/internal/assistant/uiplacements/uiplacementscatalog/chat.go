@@ -191,7 +191,7 @@ func chatRegionDecls() []regionDecl {
 				webEntry("core/conversation.rewind-list", hidden),
 				webEntry("core/conversation.extension-panels", hidden),
 				scopedOnlyEntry("core/conversation.chat-width", "web:regular", hidden, "web"),
-				hostedEntry(ConversationBotChats, hidden, "web"),
+				hostedEntry(ConversationBotChats, hidden, "web", "android"),
 			},
 		},
 		{
