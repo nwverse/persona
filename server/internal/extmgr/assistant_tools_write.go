@@ -134,8 +134,8 @@ func (h *Manager) callMCPWrite(ctx context.Context, by asker, t offeredTool, arg
 	outward, textField := mcpOutward(t.item), mcpOutwardCard(&ix, t.item, approvedArgs)
 	if outward {
 		preview, complete := mcpOutwardPreview(name, extName, t.item, approvedArgs, textField)
-		if !complete {
-			return proto.TextResult(name+": "+i18n.T(h.userLang(), "extmgr-assistant_tools.text_fields_too_many"), true)
+		if !complete && len(t.item.VisibleTextFields) > 0 {
+			return proto.TextResult(name+": "+i18n.T(h.userLang(), "extmgr-assistant_tools.text_fields_unreadable"), true)
 		}
 		ix.MessagePreview, ix.RequiresReview = preview, true
 	}

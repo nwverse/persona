@@ -301,7 +301,8 @@ func (ix *Interaction) EnforceMessagePreviewReviewFloor() {
 	}
 	p := ix.MessagePreview
 	if (p != nil && p.Truncated) ||
-		((p == nil || strings.TrimSpace(p.Body) == "") && strings.TrimSpace(ix.EditableText) == "") {
+		((p == nil || strings.TrimSpace(p.Body) == "") &&
+			(strings.TrimSpace(ix.EditableText) == "" || ix.GatedCommand != nil)) {
 		ix.RequiresReview = true
 	}
 }

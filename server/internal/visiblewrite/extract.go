@@ -51,6 +51,7 @@ func ExtractFieldValuesWithCompleteness(argsJSON []byte, fieldPaths []string) ([
 type extractedFieldSet struct {
 	entries  []extractedField
 	complete bool
+	stopped  bool
 }
 
 func extractFieldEntries(argsJSON []byte, fieldPaths []string) extractedFieldSet {
@@ -68,7 +69,7 @@ func extractFieldEntries(argsJSON []byte, fieldPaths []string) extractedFieldSet
 	}
 	set := extractedFieldSet{complete: true}
 	for _, rawPath := range fieldPaths {
-		if !set.complete {
+		if set.stopped {
 			break
 		}
 		steps, ok := parseFieldPath(rawPath)
@@ -105,7 +106,7 @@ func parseFieldPath(raw string) ([]pathStep, bool) {
 }
 
 func walkFieldPath(node any, steps []pathStep, fullPath string, set *extractedFieldSet) {
-	if !set.complete {
+	if set.stopped {
 		return
 	}
 	if len(steps) == 0 {
@@ -125,11 +126,14 @@ func walkFieldPath(node any, steps []pathStep, fullPath string, set *extractedFi
 	if step.isArray {
 		arr, ok := next.([]any)
 		if !ok {
+			if _, isObject := next.(map[string]any); isObject {
+				set.complete = false
+			}
 			return
 		}
 		for _, elem := range arr {
 			walkFieldPath(elem, rest, fullPath, set)
-			if !set.complete {
+			if set.stopped {
 				return
 			}
 		}
@@ -139,7 +143,7 @@ func walkFieldPath(node any, steps []pathStep, fullPath string, set *extractedFi
 }
 
 func collectStringLeaves(node any, fullPath string, depth int, set *extractedFieldSet) {
-	if !set.complete || node == nil {
+	if set.stopped || node == nil {
 		return
 	}
 	switch v := node.(type) {
@@ -149,6 +153,7 @@ func collectStringLeaves(node any, fullPath string, depth int, set *extractedFie
 		}
 		if len(set.entries) >= maxExtractedValues {
 			set.complete = false
+			set.stopped = true
 			return
 		}
 		set.entries = append(set.entries, extractedField{path: fullPath, value: v})
@@ -159,10 +164,12 @@ func collectStringLeaves(node any, fullPath string, depth int, set *extractedFie
 		}
 		for _, elem := range v {
 			collectStringLeaves(elem, fullPath, depth+1, set)
-			if !set.complete {
+			if set.stopped {
 				return
 			}
 		}
+	case map[string]any:
+		set.complete = false
 	}
 }
 

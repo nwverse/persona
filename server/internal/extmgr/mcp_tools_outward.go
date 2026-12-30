@@ -485,21 +485,18 @@ func mcpOutwardCard(ix *proto.Interaction, item wire.MCPToolItem, args json.RawM
 func mcpOutwardPreview(name, extName string, item wire.MCPToolItem, args json.RawMessage, textField string) (*proto.ApprovalMessagePreview, bool) {
 	values, complete := visiblewrite.ExtractFieldValuesWithCompleteness(args, mcpOutwardFields(item))
 	body := strings.Join(values, "\n")
-	if !complete || body == "" {
-		return nil, complete
+	if body == "" && complete {
+		return nil, true
+	}
+	reason := ""
+	if !complete {
+		reason = proto.MessagePreviewTruncationPreview
 	}
 	return &proto.ApprovalMessagePreview{
-		Channel:        "mcp_outward",
-		Operation:      "write",
-		TargetName:     cmp.Or(extName, name),
-		TargetID:       proto.ApprovalMessageTargetID(name),
-		SenderIdentity: "user",
-		BodyFormat:     "plain",
-		Body:           body,
-		BodySHA256:     proto.DraftSHA256(body),
-		Editable:       textField != "",
-		OriginalRunes:  len([]rune(body)),
-	}, true
+		Channel: "mcp_outward", Operation: "write", TargetName: cmp.Or(extName, name), TargetID: proto.ApprovalMessageTargetID(name),
+		SenderIdentity: "user", BodyFormat: "plain", Body: body, BodySHA256: proto.DraftSHA256(body),
+		Editable: textField != "", OriginalRunes: len([]rune(body)), Truncated: !complete, TruncationReason: reason,
+	}, complete
 }
 
 // OutwardWrite reports whether name is an outward write offered to assistant conversations (mcpOutward) and, when it
