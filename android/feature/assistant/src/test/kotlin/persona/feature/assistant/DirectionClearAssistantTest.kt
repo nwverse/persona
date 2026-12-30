@@ -134,13 +134,14 @@ class DirectionClearAssistantTest {
             assertTrue(hub.directionClear!!.offered)
             assertNull(hub.mainClear)
         }
+        val refreshesBefore = hub.refreshes
         openTitleMenu("Growth")
         rule.onNodeWithText("Clear context").assertExists().performClick()
         rule.waitForIdle()
         rule.runOnIdle {
             assertEquals(1, hub.clearRequests.size)
             assertEquals(4L, hub.clearRequests.single().expectedEpoch)
-            assertEquals(1, hub.refreshes)
+            assertEquals(refreshesBefore + 1, hub.refreshes)
             assertEquals(listOf("Direction chat cleared" to null), notices)
         }
     }
