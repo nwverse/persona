@@ -18,8 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/links"
-	"github.com/nwverse/persona/server/internal/assistant/task/records"
-	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -531,33 +529,6 @@ type todoForwardDelivery struct {
 	// coalesced means the PR-status channel already announced this same head within the window: the ledger is
 	// committed but no relay, audit row or wake is emitted (#34981).
 	coalesced bool
-}
-
-// A shared PR can have newer observations on another task.
-func (s *Service) stalePRWake(ctx context.Context, it *record.InboxItem) bool {
-	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
-		return false
-	}
-	url := normalizePRKey(it.Connector.URL)
-	matches := func(p stages.TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
-	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
-		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
-	})
-	if err != nil {
-		return false
-	}
-	var latest inboxcontext.LatestPR
-	for _, t := range tasks {
-		if p := t.PRStatus; p != nil && matches(*p) {
-			latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
-		}
-		for _, p := range t.OtherPRs {
-			if matches(p) {
-				latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
-			}
-		}
-	}
-	return latest.Stale(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt)
 }
 
 func (s *Service) forwardOneInboxItemToTodo(ctx context.Context, f inboxlink.Forward, m todoForwardMatch) {

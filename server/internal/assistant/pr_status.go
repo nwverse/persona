@@ -12,10 +12,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
 	"github.com/nwverse/persona/server/internal/assistant/prfacts"
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 )
@@ -867,4 +869,31 @@ func otherPRStatus(ctx context.Context, h codeHost, url string) (stages.TodoPRSt
 		Own: st.ViewerIsAuthor != nil && *st.ViewerIsAuthor, Conflicts: strings.EqualFold(st.Mergeable, "conflicting"),
 		Review: cmp.Or(string(st.ReviewState), "pending"), Checks: cmp.Or(string(st.CIState), "none"), TerminalAt: st.TerminalAt, MergeProof: st.MergeProof,
 	}, nil
+}
+
+// A shared PR can have newer observations on another task.
+func (s *Service) stalePRWake(ctx context.Context, it *record.InboxItem) bool {
+	if it.Connector == nil || it.Kind != "review_conflict" && it.Kind != inboxcontext.DeploymentSkipKind {
+		return false
+	}
+	url := normalizePRKey(it.Connector.URL)
+	matches := func(p stages.TodoPRStatus) bool { return normalizePRKey(p.URL) == url }
+	tasks, err := s.todos.read(records.WithHeaderOnly(records.ForLiveWork(ctx)), nil, func(t *Todo) bool {
+		return t.PRStatus != nil && matches(*t.PRStatus) || slices.ContainsFunc(t.OtherPRs, matches)
+	})
+	if err != nil {
+		return false
+	}
+	var latest inboxcontext.LatestPR
+	for _, t := range tasks {
+		if p := t.PRStatus; p != nil && matches(*p) {
+			latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+		}
+		for _, p := range t.OtherPRs {
+			if matches(p) {
+				latest.Observe(p.State, p.HeadOID, p.Mergeable, p.Conflicts, p.CheckedAt)
+			}
+		}
+	}
+	return latest.Stale(ctx, s.store(), it.Kind, it.Connector.URL, string(it.Connector.HeadOID), it.UpdatedAt)
 }
