@@ -575,7 +575,7 @@ func (s *Service) directionTreeWake(ctx context.Context, now time.Time) (directi
 	if err != nil {
 		// Keep last-known direction sessions when placement could not be read, minus current task followers.
 		s.logf("direction sessions: %v", err)
-		groups = tb.directionLastSessions(s.taskFollowers())
+		groups = tb.directionLastSessions(s.todos.taskFollowers(s.canonical))
 		tb.result.partial = true
 	}
 	tb.directionTreeSessionRows(groups, out)

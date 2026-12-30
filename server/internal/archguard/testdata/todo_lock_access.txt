@@ -23,6 +23,7 @@
 
 (*Service).CommitInboxTask: mu
 (*Service).TodoSpaceRenamed: mu
+(*Service).ViewWake: mu
 (*Service).activeAutoReviewDeadlines: mu
 (*Service).activeConversationLineIDs: mu
 (*Service).activeReuseHints: mu
@@ -97,7 +98,6 @@
 (*Service).isLeaderSession: mu
 (*Service).knownTodoSessionIDs: mu
 (*Service).leaderAbove: mu
-(*Service).leaderProjects: mu
 (*Service).leaderReportsSync: mu
 (*Service).leaderSupervisor: mu
 (*Service).lineageStep: mu
@@ -119,7 +119,6 @@
 (*Service).observeCriterionInboxPR: mu
 (*Service).observeTodoWrite: mu
 (*Service).openSpawnedAgents: mu
-(*Service).openSupervisedTaskID: mu
 (*Service).openTaskOf: mu
 (*Service).openTodoLike: mu
 (*Service).openTodoOfAgent: mu
@@ -182,7 +181,6 @@
 (*Service).sessionPool: mu
 (*Service).sessionReleasedFromTasks: mu
 (*Service).sessionRunsOf: mu
-(*Service).sessionTaskSpaceRoot: mu
 (*Service).sessionTodoProtection: mu
 (*Service).setProgressLine: mu
 (*Service).setTodoRow: mu
@@ -217,15 +215,11 @@
 (*Service).syncLinkedTodoTokens: mu
 (*Service).syncTaskRuntimeWork: mu
 (*Service).taskCards: mu
-(*Service).taskFollowers: mu
 (*Service).taskOfAny: mu
 (*Service).taskPlanApproval: mu
-(*Service).taskSpaceBusy: mu
-(*Service).taskSpaceMachines: mu
 (*Service).taskTerminalOwned: mu
 (*Service).taskWaitsAfter: mu
 (*Service).todo: mu
-(*Service).todoAfterCycleReachable: mu
 (*Service).todoDecisionEvent: mu
 (*Service).todoDetailNeighborhood: mu
 (*Service).todoEvidenceNow: mu
@@ -239,7 +233,6 @@
 (*Service).todoSupersededFor: mu
 (*Service).todoTakeRefused: mu
 (*Service).todoViewRoutes: mu
-(*Service).ViewWake: mu
 (*Service).todosLoaded: mu
 (*Service).todosSaid: mu
 (*Service).touchCriterionObservationMemory: mu
@@ -268,18 +261,25 @@
 (*entrySourcesHost).CardTodoScope: mu
 (*supervisionPolicyHost).SideEligible: mu
 (*todoBook).activeTodoForSession: mu
+(*todoBook).afterCycleReachable: mu
 (*todoBook).closedWakeIDs: mu
 (*todoBook).followUpsHeld: mu
+(*todoBook).leaderProjects: mu
 (*todoBook).memoryReclaimTasks: mu
 (*todoBook).noteResumeCheck: mu
 (*todoBook).observeResumedSessions: mu
 (*todoBook).openSessionTask: mu
+(*todoBook).openSupervisedTaskID: mu
 (*todoBook).parkedSession: mu
 (*todoBook).resident: mu
 (*todoBook).resourceLockCount: mu
 (*todoBook).sessionTodoBinding: mu
 (*todoBook).setDispatchIsolation: mu
+(*todoBook).spaceActivity: mu
+(*todoBook).spaceMachines: mu
+(*todoBook).spaceRoots: mu
 (*todoBook).takeResumeTerminal: mu
+(*todoBook).taskFollowers: mu
 (*todoBook).unlockMutated: mu
 (*todoBook).warm: mu
 (*todoBook).withActiveRunsRead: mu
