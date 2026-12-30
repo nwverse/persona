@@ -799,6 +799,9 @@ func refreshClaimEvidenceTx(ctx context.Context, tx pgx.Tx, epoch int64, target 
 	next.Source, next.AuthorizationDigest = current.Source, current.AuthorizationDigest
 	// A missing trigger or a different attachment must roll the entire restore back.
 	var installed int64
+	// Set only claim_evidence. PostgreSQL runs BEFORE UPDATE triggers in alphabetical order,
+	// so health_authority_row_guard sees the unchanged installation_generation before
+	// health_reconnect_installation derives it from the locked space on reconnect.
 	if err := tx.QueryRow(ctx, `UPDATE health_authority SET claim_evidence=$1 WHERE singleton=1
 		RETURNING installation_generation`, next).Scan(&installed); err != nil {
 		return err
