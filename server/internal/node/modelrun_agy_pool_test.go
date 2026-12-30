@@ -5,7 +5,10 @@ import (
 	"bufio"
 	"cmp"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -224,6 +227,7 @@ func runFakeAgyHelper(args []string) int {
 	onceFile := os.Getenv("FAKE_ACP_ONCE_FILE")
 	dynCmds := strings.Split(os.Getenv("FAKE_ACP_DYNAMIC_CMDS"), ",")
 	gateAddr := os.Getenv("FAKE_ACP_GATE_ADDR")
+	gateToken := os.Getenv("FAKE_ACP_GATE_TOKEN")
 
 	claimOnce := func() bool {
 		if onceFile == "" {
@@ -470,7 +474,7 @@ func runFakeAgyHelper(args []string) int {
 			})
 			if mode == "block_stdin_after_session_new" {
 				if gateAddr != "" {
-					if conn, err := net.Dial("tcp", gateAddr); err == nil {
+					if conn, err := dialFakeAgyGate(gateAddr, gateToken); err == nil {
 						_ = conn.Close()
 					}
 				}
@@ -721,7 +725,7 @@ func runFakeAgyHelper(args []string) int {
 			case strings.HasPrefix(promptText, "BLOCK_GATE") && gateAddr != "":
 				// Handle asynchronously so session/cancel notification can still be read on stdin.
 				go func(rid json.RawMessage, sid, pt string) {
-					conn, err := net.Dial("tcp", gateAddr)
+					conn, err := dialFakeAgyGate(gateAddr, gateToken)
 					if err == nil {
 						var b [1]byte
 						_, _ = conn.Read(b[:])
@@ -1259,16 +1263,207 @@ func TestModelRunAgyWarmSecurityInterceptionDestroysWorker(t *testing.T) {
 	})
 }
 
-// Scenario 5: 2-way concurrent requests — 1st holds warm worker, 2nd immediately falls back to
-// modelRunAgyCold without blocking or spawning a 2nd warm worker, clean under -race.
-func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+const (
+	fakeAgyGateTimeout           = 10 * time.Second
+	fakeAgyGateReadTimeout       = 250 * time.Millisecond
+	fakeAgyGateMaxHandshakeBytes = 256
+)
+
+type fakeAgyGate struct {
+	ln    *net.TCPListener
+	token string
+}
+
+func newFakeAgyGate(t *testing.T) *fakeAgyGate {
+	t.Helper()
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { _ = ln.Close() })
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		t.Fatal(err)
+	}
+	return &fakeAgyGate{
+		ln:    ln,
+		token: hex.EncodeToString(raw[:]),
+	}
+}
 
-	fx := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": ln.Addr().String()})
+func (g *fakeAgyGate) addr() string { return g.ln.Addr().String() }
+
+func (g *fakeAgyGate) env() map[string]string {
+	return map[string]string{
+		"FAKE_ACP_GATE_ADDR":  g.addr(),
+		"FAKE_ACP_GATE_TOKEN": g.token,
+	}
+}
+
+func (g *fakeAgyGate) acceptConn(timeout time.Duration) (net.Conn, error) {
+	deadline := time.Now().Add(timeout)
+	rejected := 0
+	var lastErr error
+	for {
+		if time.Until(deadline) <= 0 {
+			return nil, fmt.Errorf("fake ACP gate timed out after %s waiting for matching token (rejected %d stray connections; last err: %v)", timeout, rejected, lastErr)
+		}
+		if err := g.ln.SetDeadline(deadline); err != nil {
+			return nil, err
+		}
+		conn, err := g.ln.Accept()
+		if err != nil {
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				return nil, fmt.Errorf("fake ACP gate timed out after %s waiting for matching token (rejected %d stray connections; last err: %v)", timeout, rejected, lastErr)
+			}
+			return nil, err
+		}
+		readTimeout := fakeAgyGateReadTimeout
+		if r := time.Until(deadline); r < readTimeout {
+			readTimeout = r
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(readTimeout))
+		line, err := readBoundedGateLine(conn, fakeAgyGateMaxHandshakeBytes)
+		if err == nil && line == g.token {
+			_ = conn.SetReadDeadline(time.Time{})
+			return conn, nil
+		}
+		rejected++
+		if err != nil {
+			lastErr = err
+		} else {
+			lastErr = fmt.Errorf("unexpected token (%d bytes)", len(line))
+		}
+		_ = conn.Close()
+	}
+}
+
+func (g *fakeAgyGate) accept(t *testing.T, timeout time.Duration) net.Conn {
+	t.Helper()
+	conn, err := g.acceptConn(timeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return conn
+}
+
+func readBoundedGateLine(r io.Reader, maxBytes int) (string, error) {
+	buf := make([]byte, 0, 64)
+	var b [1]byte
+	for len(buf) < maxBytes {
+		n, err := r.Read(b[:])
+		if n > 0 {
+			if b[0] == '\n' {
+				return strings.TrimSuffix(string(buf), "\r"), nil
+			}
+			buf = append(buf, b[0])
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("handshake exceeded %d bytes", maxBytes)
+}
+
+func dialFakeAgyGate(addr, token string) (net.Conn, error) {
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		return nil, err
+	}
+	if token != "" {
+		if _, err := io.WriteString(conn, token+"\n"); err != nil {
+			_ = conn.Close()
+			return nil, err
+		}
+	}
+	return conn, nil
+}
+
+// Regression test (#25522): stray local connections hitting the ephemeral gate listener before the
+// fake ACP helper dials in must be rejected rather than hijacking accept and stranding the helper.
+func TestFakeAgyGateRejectsStrayConnections(t *testing.T) {
+	t.Run("rejects wrong token silent and overlong strays before accepting helper", func(t *testing.T) {
+		gate := newFakeAgyGate(t)
+
+		accepted := make(chan net.Conn, 1)
+		errCh := make(chan error, 1)
+		go func() {
+			c, err := gate.acceptConn(5 * time.Second)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			accepted <- c
+		}()
+
+		wrong, err := net.Dial("tcp", gate.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer wrong.Close()
+		_, _ = io.WriteString(wrong, "not-the-token\n")
+
+		silent, err := net.Dial("tcp", gate.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer silent.Close()
+
+		overlong, err := net.Dial("tcp", gate.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer overlong.Close()
+		_, _ = io.WriteString(overlong, strings.Repeat("x", fakeAgyGateMaxHandshakeBytes+16))
+
+		realConn, err := dialFakeAgyGate(gate.addr(), gate.token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer realConn.Close()
+
+		select {
+		case err := <-errCh:
+			t.Fatalf("acceptConn failed despite authentic helper connecting: %v", err)
+		case srvConn := <-accepted:
+			// Verify the accepted connection is the authentic helper by releasing it and observing EOF.
+			_ = srvConn.Close()
+			_ = realConn.SetReadDeadline(time.Now().Add(time.Second))
+			var b [1]byte
+			if _, readErr := realConn.Read(b[:]); !errors.Is(readErr, io.EOF) {
+				t.Fatalf("expected authentic helper connection to close with EOF after gate release, got %v", readErr)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for gate to accept authentic helper")
+		}
+	})
+
+	t.Run("timeout reports rejected stray connection count", func(t *testing.T) {
+		gate := newFakeAgyGate(t)
+		stray, err := net.Dial("tcp", gate.addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer stray.Close()
+		_, _ = io.WriteString(stray, "bad\n")
+
+		_, err = gate.acceptConn(200 * time.Millisecond)
+		if err == nil {
+			t.Fatal("expected timeout error when only a stray connection dialed")
+		}
+		if !strings.Contains(err.Error(), "rejected 1 stray") {
+			t.Fatalf("expected rejected stray count in error, got: %v", err)
+		}
+	})
+}
+
+// Scenario 5: 2-way concurrent requests — 1st holds warm worker, 2nd immediately falls back to
+// modelRunAgyCold without blocking or spawning a 2nd warm worker, clean under -race.
+func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
+	gate := newFakeAgyGate(t)
+
+	fx := setupFakeAgyWarm(t, gate.env())
 
 	type res struct {
 		got any
@@ -1281,10 +1476,7 @@ func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
 	}()
 
 	// Wait deterministically until Request 1 is inside warm session/prompt.
-	conn, err := ln.Accept()
-	if err != nil {
-		t.Fatal(err)
-	}
+	conn := gate.accept(t, fakeAgyGateTimeout)
 
 	// Launch Request 2 while Request 1 is still holding the warm worker.
 	got2, err2 := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "concurrent-2"})
@@ -1319,20 +1511,16 @@ func TestModelRunAgyWarmConcurrentFallbackNoBlock(t *testing.T) {
 // model+effort conflict fallback, and mid-turn crash all destroy cleanly with 0 directory residue and rebuild.
 func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 	t.Run("timeout sends cancel destroys worker and rebuilds", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
+		gate := newFakeAgyGate(t)
 		go func() {
-			if c, e := ln.Accept(); e == nil {
+			if c, e := gate.acceptConn(fakeAgyGateTimeout); e == nil {
 				defer c.Close()
 				var b [1]byte
 				_, _ = c.Read(b[:])
 			}
 		}()
 
-		fx := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": ln.Addr().String()})
+		fx := setupFakeAgyWarm(t, gate.env())
 		// Warm up first so we know workerDir before the timeout.
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warm-init"}); err != nil {
 			t.Fatal(err)
@@ -1343,7 +1531,7 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 		pid1 := pool.soleWorkerLocked().PID()
 		pool.Unlock()
 
-		_, err = runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "BLOCK_GATE_TIMEOUT", TimeoutMS: 250})
+		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "BLOCK_GATE_TIMEOUT", TimeoutMS: 250})
 		if refusalCode(err) != proto.CodeModelRunTimeout {
 			t.Fatalf("expected CodeModelRunTimeout, got %v", err)
 		}
@@ -1376,13 +1564,9 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 	})
 
 	t.Run("ctx cancel destroys worker", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
+		gate := newFakeAgyGate(t)
 
-		fx := setupFakeAgyWarm(t, map[string]string{"FAKE_ACP_GATE_ADDR": ln.Addr().String()})
+		fx := setupFakeAgyWarm(t, gate.env())
 		if _, err := runModelWithNode(t, fx.node, proto.ModelRunParams{Launcher: "agy", Prompt: "warm-init"}); err != nil {
 			t.Fatal(err)
 		}
@@ -1399,10 +1583,7 @@ func TestModelRunAgyWarmAnomaliesDestroyAndRebuild(t *testing.T) {
 			errCh <- e
 		}()
 
-		conn, err := ln.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
+		conn := gate.accept(t, fakeAgyGateTimeout)
 		defer conn.Close()
 		cancel()
 
@@ -2041,24 +2222,19 @@ func TestModelRunAgyWarmTransientVsPermanentInitFailures(t *testing.T) {
 // and never deadlocks with destroy() / pool.close(), leaving zero leaked goroutines or temp directories.
 func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	t.Run("request_timeout_unblocks_stalled_prompt_write_and_cleans_up", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
+		gate := newFakeAgyGate(t)
 		go func() {
-			if c, e := ln.Accept(); e == nil {
+			if c, e := gate.acceptConn(fakeAgyGateTimeout); e == nil {
 				_ = c.Close()
 			}
 		}()
 
-		fx := setupFakeAgyWarm(t, map[string]string{
-			"FAKE_ACP_MODE":      "block_stdin_after_session_new",
-			"FAKE_ACP_GATE_ADDR": ln.Addr().String(),
-		})
+		env := gate.env()
+		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
+		fx := setupFakeAgyWarm(t, env)
 		bigPrompt := strings.Repeat("Z", 512*1024)
 		start := time.Now()
-		_, err = runModelWithNode(t, fx.node, proto.ModelRunParams{
+		_, err := runModelWithNode(t, fx.node, proto.ModelRunParams{
 			Launcher:  "agy",
 			Prompt:    bigPrompt,
 			TimeoutMS: 300,
@@ -2083,16 +2259,11 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 	})
 
 	t.Run("concurrent_pool_close_unblocks_stalled_prompt_write", func(t *testing.T) {
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
+		gate := newFakeAgyGate(t)
 
-		fx := setupFakeAgyWarm(t, map[string]string{
-			"FAKE_ACP_MODE":      "block_stdin_after_session_new",
-			"FAKE_ACP_GATE_ADDR": ln.Addr().String(),
-		})
+		env := gate.env()
+		env["FAKE_ACP_MODE"] = "block_stdin_after_session_new"
+		fx := setupFakeAgyWarm(t, env)
 		doneCh := make(chan error, 1)
 		go func() {
 			_, e := runModelWithNode(t, fx.node, proto.ModelRunParams{
@@ -2104,10 +2275,7 @@ func TestModelRunAgyWarmWriteBlockedNoDeadlock(t *testing.T) {
 		}()
 
 		// Wait deterministically until fake ACP finished session/new and stopped reading stdin.
-		conn, err := ln.Accept()
-		if err != nil {
-			t.Fatal(err)
-		}
+		conn := gate.accept(t, fakeAgyGateTimeout)
 		_ = conn.Close()
 
 		closeDone := make(chan struct{})
