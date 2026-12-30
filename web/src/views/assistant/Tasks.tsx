@@ -70,7 +70,7 @@ export const NeedsYouPart = lazy(() => import("./TaskDecision"));
 const ruleLine = (of: RuleCard) => (of.suggestion || underCard.made?.has(of.id!)) && <Suspense fallback={null}><NeedsYouPart rule={of} /></Suspense>;
 underCard.line = ruleLine;
 import { SentLine } from "./Sent";
-import { HandoffCard, HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
+import { HandoffFeedRun, InboxForwardFeedLine, isInboxAutoForward } from "./Handoff";
 import { isLegacyCodexRouteFeed } from "../../lib/compatibility";
 import { useShownManager } from "../../lib/manager-choice";
 import { underCard } from "../chat/under-card";
@@ -88,6 +88,7 @@ import { lazyPage } from "../../lib/lazy-page";
 import type { RootOverlay } from "../shell/root-overlays";
 const AssistantPlanCard = lazyPage(() => import("./AssistantPlanCard").then((m) => m.PlanCardView));
 const PlanHandoffs = lazyPage(() => import("./HandoffGroup").then((m) => m.PlanHandoffs));
+const AgentHandoff = lazyPage(() => import("./HandoffGroup").then((m) => m.HandoffCard));
 const LoadedTodayCard = lazyPage(() => import("./TodayCard").then((m) => m.TodayCardView));
 import { hasDeferredPlanTasks, type TaskWorkspace } from "../../lib/feed";
 import {} from "../chat/Ultracode";
@@ -491,7 +492,7 @@ function SummaryLine({ conversation, card }: { conversation: string; card: Assis
 /** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
  *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
 function NewAgentHandoff({ sid, mid, title, todo }: { sid: string; mid?: string; title: string; todo?: string }) {
-  return <HandoffCard handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />;
+  return <Suspense fallback={rowLoading}><AgentHandoff handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} /></Suspense>;
 }
 
 /** A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
