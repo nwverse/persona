@@ -228,6 +228,7 @@
 (*todoBook).receivedFindings: mu
 (*todoBook).recoveredStarts: mu
 (*todoBook).recoveryTasks: mu
+(*todoBook).relatedToSession: mu
 (*todoBook).releasedFromTasks: mu
 (*todoBook).repoTaskIDs: mu
 (*todoBook).rerouted: mu
