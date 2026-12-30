@@ -392,7 +392,7 @@ func (n *Node) startClaude(goos, id, cwd, launcher string, resume, spare bool, r
 	if !isolated && !proto.IsExternalLauncher(launcher) {
 		fixedEffort = n.fixedAssistantEffort(cwd, configPath, settings, compaction)
 		_, wanted := n.tuiStartModes(id, "", execution)
-		if err := checkFixedAssistantEffort(fixedEffort, wanted); err != nil {
+		if err := nodeassistant.CheckFixedAssistantEffort(fixedEffort, wanted); err != nil {
 			return nil, err
 		}
 	}
@@ -696,10 +696,6 @@ func (n *Node) fixedAssistantEffort(cwd, configPath, settings string, c assistan
 		}
 	}
 	return ""
-}
-
-func checkFixedAssistantEffort(fixed, want string) error {
-	return nodeassistant.CheckFixedAssistantEffort(fixed, want)
 }
 
 // A local launcher (proto.ManagedLauncher.Local) is registered as Claude Code, but what it runs is the computer's own
