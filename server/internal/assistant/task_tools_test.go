@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
@@ -62,7 +63,7 @@ func answerTaskMCPCard(ctx context.Context, s *Service, allow bool) <-chan error
 
 func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
+		setSettings(t, e.s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", false) })
 		attachTaskMCPNode(t, e.s, e.f)
 		ctx := t.Context()
 		call := func(args string) proto.ToolResult {
@@ -80,7 +81,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 		e.must(http.MethodPatch, "/api/v1/todos/"+closed.String(), `{"done":true}`)
 
 		id := notesMatch.String()
-		now := e.s.todoViewNow()
+		now := e.s.viewBook.Now()
 		ask := &acceptance.Ask{Conclusion: true, Outcome: acceptance.OutcomeDecide, AskedAt: now, Reason: "Choose a layout"}
 		if _, _, err := e.s.updateSupervision(ctx, id, func(v *Supervision) bool {
 			v.State = reviewNeedsUser
@@ -165,7 +166,7 @@ func TestCoreTaskMCPListMatchesTaskPages(t *testing.T) {
 
 func TestCoreTaskMCPWritesShareTheTodoLedger(t *testing.T) {
 	e, st := topologyPostgres(t)
-	setSettings(t, e.s, func(v *Settings) { v.TasksKernel.state = labsOff })
+	setSettings(t, e.s, func(v *Settings) { v.Retired = savedtest.Retired("tasks_kernel", false) })
 	attachTaskMCPNode(t, e.s, e.f)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

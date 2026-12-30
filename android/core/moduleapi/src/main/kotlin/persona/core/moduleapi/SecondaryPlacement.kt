@@ -17,6 +17,8 @@ import persona.core.designsystem.LocalWindowLayout
 
 enum class SecondaryPlacementRegion(private val surface: String) {
     SidebarConversations("navigation.sidebar-conversations"),
+    SidebarHeader("navigation.sidebar-header"),
+    SidebarConversationMenu("navigation.sidebar-conversation-menu"),
     InboxList("inbox.list-toolbar"),
     InboxDetail("inbox.detail-toolbar"),
     Messages("messages.workspace-toolbar"),
@@ -61,6 +63,8 @@ enum class SecondaryAction(
     override val defaultVisibility: UIPlacementVisibility = Hidden,
 ) : PlacementAction {
     ConversationDirectionMark(SecondaryPlacementRegion.SidebarConversations, "conversation-row-direction-badge", Hidden),
+    SidebarSearch(SecondaryPlacementRegion.SidebarHeader, "search-chats", Hidden),
+    MainEditTags(SecondaryPlacementRegion.SidebarConversationMenu, "main-edit-tags", Hidden),
     InboxFilters(SecondaryPlacementRegion.InboxList, "filters", Pinned),
     InboxSearch(SecondaryPlacementRegion.InboxList, "search", Pinned),
     InboxSources(SecondaryPlacementRegion.InboxList, "source-scopes", Pinned),
@@ -157,8 +161,8 @@ enum class SecondaryAction(
     FilePreviewShare(SecondaryPlacementRegion.FilePreview, "preview-share", Hidden),
     LinkOpenApp(SecondaryPlacementRegion.LinkPreview, "open-app", Hidden),
     LinkShare(SecondaryPlacementRegion.LinkPreview, "share", Hidden),
-    // Previously shipped conversation header / spaces actions (#45619). Hidden in the catalog with an
-    // Android pre_adoption mount; nativeVisibility keeps their existing position until the binding is accepted.
+    // Previously shipped conversation header and spaces actions (#45619). The catalog releases them hidden with an
+    // Android pre_adoption mount. Until the binding is accepted nativeVisibility keeps their existing position.
     OverflowTodo(SecondaryPlacementRegion.HeaderOverflow, "todo-detail", Hidden),
     TakeOver(SecondaryPlacementRegion.HeaderOverflow, "take-over", Hidden),
     ContinueTakeover(SecondaryPlacementRegion.HeaderOverflow, "continue-takeover", Hidden),
@@ -180,7 +184,8 @@ enum class SecondaryAction(
         AgentShare, AgentFork, FileTerminalHere, FileFolderZip, FileCompress, FileBrowserShare,
         FilePreviewShare, LinkOpenApp, LinkShare,
         OverflowTodo, TakeOver, ContinueTakeover, ReviewSession, ReviewSessionWith, AttachLive,
-        SideSessionsMenu, ResumeTerminal, Peers, ForkSession, SpaceEditReadme, SpaceArchive -> More
+        SideSessionsMenu, ResumeTerminal, Peers, ForkSession, SpaceEditReadme, SpaceArchive,
+        MainEditTags, SidebarSearch -> More
         else -> defaultVisibility
     }
 }

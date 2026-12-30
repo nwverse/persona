@@ -70,20 +70,7 @@ export interface Manifest {
    */
   tools?: ToolSpec[];
   auth?: AuthSpec;
-  /**
-   * Configured host CLI integrations the program may use through a bounded, read-only typed RPC. IDs never name an
-   * executable; writes and arbitrary command lines are not part of this contract.
-   */
-  host_integrations?: HostIntegrationSpec[];
   upgrade?: UpgradeSpec;
-}
-
-/**
- * A configured CLI integration, selected by a closed ID rather than by an extension-provided executable.
- */
-export interface HostIntegrationSpec {
-  id: string;
-  version: string;
 }
 
 /**
@@ -1111,6 +1098,29 @@ export interface OutboundItem {
    * in outbound.schema.json.
    */
   surfaces: string[];
+  /**
+   * Optional binding of this provider's stable annotation codes (the codes it returns in outbound.prepare) to the
+   * neutral card hint categories Core renders. The hint is only attached when a prepare result for a declared surface
+   * returns that code; Core never derives it from the provider response. A code omitted here carries no card
+   * suggestion. The message categories require the message surface and the document category requires the document
+   * surface.
+   */
+  annotation_hints?: OutboundAnnotationHint[];
+}
+
+/**
+ * One provider annotation code bound to a neutral card hint category for one outbound surface. Codes are
+ * provider-owned machine identifiers; the category is Core's fixed presentation vocabulary. The hub rejects a hint
+ * whose surface mismatch with the declaring item and duplicate codes for the same surface.
+ */
+export interface OutboundAnnotationHint {
+  /** The annotation code this extension returns in outbound.prepare results. */
+  code: string;
+  /**
+   * Neutral card category: missing_decision_ask and dialect_residual bind to the message surface,
+   * referenced_doc_stale to the document surface.
+   */
+  hint: string;
 }
 
 /**
@@ -7131,6 +7141,8 @@ export interface ConnectorAction {
    * Empty or any other value: the text as written.
    */
   format?: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
 }
 
 /**
@@ -7140,11 +7152,74 @@ export interface ConnectorAction {
 export interface ConnectorDescribeResult {
   action: ConnectorAction;
   summary: string;
+  /** Optional canonical outbound message preview for the approval card. */
+  preview?: ApprovalMessagePreview;
   /**
    * Optional short-lived single-use credential returned only when approval_protocol was negotiated and the
    * extension's own guard checks passed. Ignored unless the hub also authorizes guarded auto-confirm for this call.
    */
   auto_confirm?: ConnectorAutoConfirm;
+}
+
+/**
+ * Canonical preview of the message an outward write sends; all fields are optional and an older hub ignores them.
+ */
+export interface ApprovalMessagePreview {
+  channel?: string;
+  operation?: string;
+  /** Resolved chat, group or DM name when available. */
+  target_name?: string;
+  target_id?: ApprovalMessageTargetID;
+  target_kind?: ApprovalMessageTargetKind;
+  subject?: string;
+  reply_to?: string;
+  reply_preview?: string;
+  mentions?: string[];
+  /** Attachment names when present. */
+  attachments?: string[];
+  sender_key?: string;
+  sender_label?: string;
+  sender_identity?: string;
+  body_format?: string;
+  /** Message body preserving newlines. */
+  body?: string;
+  body_sha256?: string;
+  editable?: boolean;
+  /** True only if body exceeded the transport cap. */
+  truncated?: boolean;
+  truncation_reason?: string;
+  original_runes?: number;
+}
+
+/**
+ * The chat an outward approval message goes to: a conversation_id or a receive_id.
+ */
+export type ApprovalMessageTargetID = string & { readonly __brand: "ApprovalMessageTargetID" };
+/** A ApprovalMessageTargetID from its raw string. */
+export function approvalMessageTargetID(raw: string): ApprovalMessageTargetID {
+  return raw as ApprovalMessageTargetID;
+}
+
+/**
+ * What kind of chat an outward approval message goes to. Empty or unrecognized values decode as unknown and never
+ * reject the whole preview.
+ */
+export type ApprovalMessageTargetKind = "group" | "dm" | "topic";
+export const APPROVAL_MESSAGE_TARGET_KINDS: readonly ApprovalMessageTargetKind[] = ["group", "dm", "topic"];
+
+/** A ApprovalMessageTargetKind this app does not know, kept as it came. */
+export interface UnknownApprovalMessageTargetKind {
+  unknown: string;
+}
+
+/** A raw ApprovalMessageTargetKind: one this app knows, or UnknownApprovalMessageTargetKind with the raw value. */
+export function parseApprovalMessageTargetKind(raw: string): ApprovalMessageTargetKind | UnknownApprovalMessageTargetKind {
+  const known = APPROVAL_MESSAGE_TARGET_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownApprovalMessageTargetKind = { unknown: raw };
+  return unknown;
 }
 
 /**
@@ -9162,6 +9237,8 @@ export interface ChannelSendParams {
   kind: ChannelSendKind;
   /** The owner's message it answers (ChannelMessage.id). */
   reply_to?: string;
+  /** Experimental. This answer reports progress while the conversation still supervises open work. */
+  work_pending?: boolean;
   /**
    * Pictures to send after text, in order, to a channel with capabilities.images_out only: JPEG or PNG of at most 3
    * MB each. text may then be empty. They belong to this ref: sent once with it, like the text.
@@ -9190,6 +9267,11 @@ export interface ChannelAsk {
  */
 export interface ChannelSendResult {
   message_id?: string;
+  /**
+   * Experimental. Return this opaque, account-scoped receipt for a pending answer to opt into a receipt-only
+   * channel.edit. Reuse it for retries and split pieces of the same reply.
+   */
+  work_receipt?: string;
 }
 
 /**
@@ -9263,14 +9345,16 @@ export interface ChannelTypingParams {
 }
 
 /**
- * channel.edit (capabilities.progress, or capabilities.asks buttons): replace the text of a message sent before. On a
- * message sent with ask it also removes the buttons: the question is over and text says how it ended.
+ * channel.edit replaces the text of a previous message (progress or asks buttons) and removes any question buttons. A
+ * program that issued a work receipt also accepts a receipt-only edit to finish the original indicator without
+ * changing message content.
  */
-export interface ChannelEditParams {
+export type ChannelEditParams = {
   contribution: string;
-  message_id: string;
-  text: string;
-}
+} & (
+  | { message_id: string; text: string; work_receipt?: never }
+  | { message_id?: never; text?: never; work_receipt: string }
+);
 
 /**
  * The host selects the provider, source, account and chat for this import.
@@ -9648,6 +9732,8 @@ export interface KBDetail {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+  /** How project summaries update; omitted when they update automatically. */
+  summary_policy?: string;
 }
 
 /**
@@ -12633,6 +12719,32 @@ export interface MachinesExecResult {
   duration_ms: number;
   timed_out?: boolean;
   cancelled?: boolean;
+}
+
+/**
+ * error.code the hub or computer node answers for nodes.call besides the base ErrorCode (permission_denied,
+ * unsupported): offline (the target computer is not connected) and not_running (the extension's program is not
+ * running on that computer).
+ */
+export type NodesErrorCode = "offline" | "not_running" | (string & {});
+export const NODES_ERROR_CODES = ["offline", "not_running"] as const;
+
+/**
+ * Opaque JSON parameters forwarded verbatim by the hub to the extension's program on the target computer. Opaque
+ * JSON: Node program call parameters are defined by each extension's own node protocol and forwarded verbatim by the
+ * hub.
+ */
+export type NodesCallPayload = unknown;
+
+/**
+ * nodes.call (requires a node section in the manifest, no extra permissions.hub scope): call one extension-protocol
+ * method on this extension's program running on an enabled computer.
+ */
+export interface NodesCallParams {
+  machine: HubMachineID;
+  /** The extension-protocol method answered by the computer's program. */
+  method: string;
+  params?: NodesCallPayload;
 }
 
 /**
@@ -17241,6 +17353,7 @@ export const CALLS: Record<string, Call> = {
   "machines.status": { from: "program", params: "MachinesStatusParams", result: "MachinesStatusResult" },
   "machines.usage_snapshot": { from: "program", params: "MachineUsageParams", result: "MachineUsageSnapshot" },
   "machines.exec": { from: "program", params: "MachinesExecParams", result: "MachinesExecResult" },
+  "nodes.call": { from: "program", params: "NodesCallParams" },
   "browser.machines": { from: "program", params: "BrowserMachinesParams", result: "BrowserMachinesResult" },
   "browser.run": { from: "program", params: "BrowserRunParams", result: "BrowserRunResult" },
   "device.relay.devices": { from: "program", params: "DeviceRelayDevicesParams", result: "DeviceRelayDevicesResult" },

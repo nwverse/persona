@@ -67,10 +67,9 @@ func (h *Manager) builtinMarketUpgradePolicy(rec extension.MarketRecord, entry *
 		if !githubHandoffUpgrade(old.Full, m) || !githubGrantAllows(old, m) {
 			return false
 		}
-	case recordingExtensionID:
-		if !recordingSlot.Complete(m) || !old.Record.Granted.Covers(m.Permissions) {
-			return false
-		}
+	}
+	if c := h.packageContract(m.ID); c != nil && (!c.Complete(m) || !old.Record.Granted.Covers(m.Permissions)) {
+		return false
 	}
 	if m.ID == imessagewire.ID && !archivedReaderHandoff(m, old.Record.Config) {
 		return false
@@ -124,7 +123,7 @@ func localReaderPermissions(manifest *extension.Manifest) bool {
 	node := manifest.Node
 	return allowed.Covers(manifest.Permissions) && !manifest.Permissions.HubAPI && slices.Equal(manifest.Permissions.Hub, allowed.Hub) &&
 		node.Permissions.Files && node.Permissions.MacOSPrivacy && len(node.Permissions.Network) == 0 && len(node.Secrets) == 0 &&
-		len(manifest.Secrets) == 0 && len(manifest.Tools) == 0 && len(manifest.HostIntegrations) == 0 && manifest.Auth == nil
+		len(manifest.Secrets) == 0 && len(manifest.Tools) == 0 && manifest.Auth == nil
 }
 
 // imessageTriageRulesExempt is the Registry.TriageRulesExempt policy for the Messages hand-off (#16271): only the

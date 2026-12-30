@@ -67,9 +67,9 @@ func (s *Service) Methods() ext.Handler {
 			raw, ok, err := s.CallJSON(ctx, p.Name, p.Args)
 			return mailwire.JSONResult{Data: raw, Available: ok}, err
 		}),
-		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (mailwire.Approval, error) {
+		"actions.describe": strictMethod(false, true, func(ctx context.Context, p mailwire.Call) (describeApproval, error) {
 			ctx = i18n.With(ctx, i18n.Lang(p.Language))
-			out := mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}
+			out := describeApproval{Approval: mailwire.Approval{Action: wire.ConnectorAction{Name: p.Name}}}
 			switch p.Name {
 			case ToolMove:
 				summary, apply, err := s.PrepareMove(ctx, p.Args)
@@ -83,6 +83,7 @@ func (s *Service) Methods() ext.Handler {
 					return out, err
 				}
 				out.Summary = portable.SendSummary(d)
+				out.Preview = sendPreviewFor(d)
 				if len(d.Attachments) > 0 {
 					out.Files = attachmentSummary(ctx, d)
 				}
@@ -158,7 +159,16 @@ func (s *Service) Methods() ext.Handler {
 		"mail.folders": strictMethod(false, true, func(ctx context.Context, p mailwire.MessageRef) ([]string, error) {
 			return s.IntakeMailboxes(ctx, p.Account.String())
 		}),
-		"mail.list": strictMethod(false, true, s.ListMessages),
+		"mail.list": strictMethod(false, true, func(ctx context.Context, p ListOptions) (*ListResult, error) {
+			res, err := s.ListMessages(ctx, p)
+			if err != nil {
+				return nil, err
+			}
+			if err := listResponseBudgetError(res, true); err != nil {
+				return nil, err
+			}
+			return res, nil
+		}),
 		"mail.message": strictMethod(false, true, func(ctx context.Context, p messageRefParams) (mailwire.Body, error) {
 			validity, err := p.validity()
 			if err != nil {
@@ -174,6 +184,9 @@ func (s *Service) Methods() ext.Handler {
 			validity, err := p.validity()
 			if err != nil {
 				return mailwire.File{}, err
+			}
+			if p.Max < 0 {
+				return mailwire.File{}, &ext.Error{Code: "invalid_params", Message: "invalid attachment limit"}
 			}
 			a, data, err := s.FetchAttachmentWithValidity(ctx, p.Account.String(), p.UID, p.Mailbox, validity, p.Attachment.String(), min(p.Max, MaxSavedAttachment))
 			return mailwire.File{Metadata: a, Data: data}, err
@@ -331,9 +344,11 @@ func moveRPCError(ctx context.Context, err error) error {
 // folder generation. Never re-resolve a move after the user has approved it.
 type moves struct {
 	mu      sync.Mutex
+	seq     uint64
 	pending map[string]pendingMove
 }
 type pendingMove struct {
+	seq     uint64
 	args    string
 	expires time.Time
 	apply   mailwire.PreparedMove
@@ -345,6 +360,10 @@ func canonicalPendingArgs(args json.RawMessage) string {
 	}
 	return string(args)
 }
+
+// maxPendingMoves bounds in-memory pending move approvals across repeated
+// actions.describe calls within the approval TTL window.
+const maxPendingMoves = 256
 
 func (m *moves) add(args json.RawMessage, apply mailwire.PreparedMove) string {
 	m.mu.Lock()
@@ -358,8 +377,27 @@ func (m *moves) add(args json.RawMessage, apply mailwire.PreparedMove) string {
 			delete(m.pending, token)
 		}
 	}
+	for len(m.pending) >= maxPendingMoves {
+		var (
+			oldestToken string
+			oldestAt    time.Time
+			oldestSeq   uint64
+		)
+		for token, p := range m.pending {
+			if oldestToken == "" || p.expires.Before(oldestAt) || (p.expires.Equal(oldestAt) && p.seq < oldestSeq) {
+				oldestToken = token
+				oldestAt = p.expires
+				oldestSeq = p.seq
+			}
+		}
+		if oldestToken == "" {
+			break
+		}
+		delete(m.pending, oldestToken)
+	}
+	m.seq++
 	token := rand.Text()
-	m.pending[token] = pendingMove{canonicalPendingArgs(args), now.Add(15 * time.Minute), apply}
+	m.pending[token] = pendingMove{seq: m.seq, args: canonicalPendingArgs(args), expires: now.Add(15 * time.Minute), apply: apply}
 	return token
 }
 

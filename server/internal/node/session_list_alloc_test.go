@@ -15,6 +15,7 @@ import (
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -106,7 +107,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	}
 	at := func(m int) time.Time { return listT0.Add(time.Duration(m) * time.Minute) }
 	for i := 3; i >= 1; i-- { // live panes with no transcript yet: tied at zero
-		seedLiveAgentLocked(n, listID(i), host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo", PaneID: fmt.Sprintf("p%d", i)})
+		seedLiveAgent(n, listID(i), host.Agent{Agent: "claude", AgentStatus: proto.StatusWorking, Cwd: "/work/repo", PaneID: fmt.Sprintf("p%d", i)})
 	}
 	n.runtimes.setSessions(h, []proto.Session{
 		{SessionID: listID(10), Agent: "pi", Status: proto.StatusIdle, Title: "tied a", Cwd: "/work/app", UpdatedAt: at(5), Rev: 10},
@@ -127,7 +128,7 @@ func keepFixture(t *testing.T, scoped bool) *Node {
 	n.runtimes.setSessions(other, []proto.Session{
 		{SessionID: listID(19), Agent: "pi", Status: proto.StatusWorking, Title: "listed twice, running here", Cwd: "/work/app", UpdatedAt: at(6)},
 	})
-	n.processes.Register(listID(20), "", &assistantProc{id: listID(20), cwd: "/work/blocked/assistant", lastActive: at(8)})
+	n.processes.Register(listID(20), "", testProc(agentexec.ProcessStart{ID: agentexec.SessionID(listID(20)), Cwd: "/work/blocked/assistant", LastActive: at(8)}))
 	writeTranscript(t, n.home, "/work/app", listID(30), at(5), `{"type":"custom-title","customTitle":"transcript, tied"}`)
 	n.setKept([]string{listID(13), listID(30)})
 	return n

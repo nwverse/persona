@@ -133,14 +133,14 @@ func (s *Service) followedItems(machine string, params json.RawMessage) {
 		return
 	}
 	s.observeInboxTiming(machine, p.SessionID, p.Items)
-	items := p.Items
+	items := proto.WithoutMemoryInjections(p.Items)
 	if !s.followed(machine, p.SessionID) {
 		m, ok := s.fleetMachine(machine)
 		if !ok {
 			return
 		}
 		conversation, known := s.nodeSession(machine, p.SessionID)
-		if !known || !m.isAssistant(conversation) {
+		if !known || !fleetIsAssistant(m, conversation) {
 			return
 		}
 		var cards []proto.Item

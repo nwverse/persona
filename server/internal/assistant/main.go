@@ -454,8 +454,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		ModulesOff: modulesOff,
 		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
 		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
-		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
-		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
 	// Bind document delivery before exposing the service to requests or reconnects.
 	svc.initSpaceDocs(ctx)
 	_ = stopLossCtrl(svc)
@@ -485,7 +484,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		TracksChanged:        svc.tracksChanged,
 		MCPToolsChanged:      svc.extensionToolsChanged,
 		AssistantTools:       svc.toolsNow,
-		AnswerableCalls:      urgentcall.AnswerableCalls(svc.urgentcall(), database, time.Now),
+		AnswerableCalls:      urgentcall.AnswerableCalls(svc.urgentcall(), database, time.Now, svc.extensionReadableSpaces),
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
 		LauncherReferences: svc.models().LauncherReferences,
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
@@ -499,8 +498,9 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
 		Timezone:     svc.userTZ,
 		OnSendFact:   svc.approvalDurable().NotifySentRow,
-		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
-		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+		DRQuarantine: bh.drQuarantined,
+		Pages:        pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+	svc.backgroundComponents.prepareOutbound = extmgr.OutboundPreparer(ext)
 	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
 	if ext != nil {
 		svc.SetExtensions(ext)
@@ -695,7 +695,7 @@ func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string)
 		return nil, err
 	}
 	for key := range special {
-		if d := s.directionOf(key[1]); d != nil && d.Outside != nil {
+		if d := s.directions().Of(key[1]); d != nil && d.Outside != nil {
 			delete(special, key) // registered for workers, no leader conversation
 		}
 	}

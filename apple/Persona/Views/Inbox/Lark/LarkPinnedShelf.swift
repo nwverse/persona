@@ -22,7 +22,7 @@ struct LarkPinnedShelf: View {
             if canExpand {
                 Button { withAnimation(Theme.Motion.expand) { interaction.toggle() } } label: {
                     VStack(spacing: Theme.Space.xs) {
-                        Image(systemName: interaction.isExpanded ? Theme.Icon.collapse : Theme.Icon.expand)
+                        ThemedIcon(interaction.isExpanded ? Theme.Icon.collapse : Theme.Icon.expand)
                             .font(Theme.Font.heading).foregroundStyle(.secondary)
                             .scaledFrame(width: Theme.Size.avatarXL, height: Theme.Size.avatarXL)
                             .background(Theme.Fill.well, in: Circle())
@@ -108,7 +108,7 @@ struct LarkPinnedShelf: View {
 
 /// Offset compensation belongs to the scroll view, not every frame of the page's state.
 @MainActor final class LarkConversationScroll {
-    let reader = ReaderAnchor()
+    lazy var reader = ReaderAnchor()
     weak var list: UIScrollView?
     var shelfHeight: CGFloat = 0
     var compensateCollapse = false

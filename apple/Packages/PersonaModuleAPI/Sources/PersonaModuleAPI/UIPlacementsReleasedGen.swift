@@ -52,6 +52,8 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/conversation.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/conversation.knowledge", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.find", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.context-details", visibility: .more),
                 ]
             ),
             "ios:regular": UIPlacementReleasedRegion(
@@ -75,6 +77,62 @@ public enum UIPlacementsReleasedGen {
                 countRule: .overflow,
                 entries: [
                     UIPlacementReleasedEntry(id: "core/conversation.terminal", visibility: .pinned),
+                ]
+            ),
+        ],
+        "core/conversation.header-actions": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/conversation.header-actions",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.screen", visibility: .more),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/conversation.header-actions",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.screen", visibility: .more),
+                ]
+            ),
+        ],
+        "core/conversation.header-overflow": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/conversation.header-overflow",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.panel-remove-task", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.botmux-display-mode", visibility: .more),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/conversation.header-overflow",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.panel-remove-task", visibility: .more),
+                    UIPlacementReleasedEntry(id: "core/conversation.botmux-display-mode", visibility: .more),
+                ]
+            ),
+        ],
+        "core/conversation.chrome": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/conversation.chrome",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.goal-bar", visibility: .pinned),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/conversation.chrome",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/conversation.goal-bar", visibility: .pinned),
                 ]
             ),
         ],
@@ -306,6 +364,24 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-archive", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/navigation.conversation-delete", visibility: .more),
+                ]
+            ),
+        ],
+        "core/navigation.sidebar-footer": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/navigation.sidebar-footer",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/navigation.sidebar-new-space", visibility: .pinned),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/navigation.sidebar-footer",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/navigation.sidebar-new-space", visibility: .pinned),
                 ]
             ),
         ],
@@ -685,6 +761,24 @@ public enum UIPlacementsReleasedGen {
                     UIPlacementReleasedEntry(id: "core/tasks.add-gate", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.rename", visibility: .more),
                     UIPlacementReleasedEntry(id: "core/tasks.link-agent", visibility: .more),
+                ]
+            ),
+        ],
+        "core/settings.assistant-migration": [
+            "ios:compact": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:compact",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
+                ]
+            ),
+            "ios:regular": UIPlacementReleasedRegion(
+                regionId: "core/settings.assistant-migration",
+                scope: "ios:regular",
+                countRule: .none,
+                entries: [
+                    UIPlacementReleasedEntry(id: "core/assistant-migration", visibility: .hidden),
                 ]
             ),
         ],

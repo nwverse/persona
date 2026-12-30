@@ -44,7 +44,8 @@ type Assembly struct {
 	memoryRole        string
 	memoryNow         time.Time
 	memoryLang        string
-	memoryTodoClosed  func(string) bool
+	memoryTodoState   func(string) int
+	deferTodo         bool
 	renderStanding    bool
 }
 
@@ -55,19 +56,31 @@ func (f Assembly) WithSource(space string, known bool, topic []string, topicKnow
 	f.space, f.spaceKnown, f.topic, f.topicKnown = space, known, topic, topicKnown
 	return f
 }
-func (f Assembly) WithMemory(check bool, place [4]string, main bool, role string, now time.Time, lang string, closed func(string) bool) Assembly {
-	f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryLang, f.memoryTodoClosed = check, place, main, role, now, lang, closed
+func (f Assembly) WithMemory(check bool, place [4]string, main bool, role string, now time.Time, lang string, todoState func(string) int) Assembly {
+	f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryLang, f.memoryTodoState = check, place, main, role, now, lang, todoState
 	return f
 }
 func (f Assembly) WithBudget(budget int, rendered bool) Assembly {
 	f.extensionStanding, f.renderStanding = budget, rendered
 	return f
 }
+
+// WithDeferredTodoState keeps non-empty todo_closed candidates across initial
+// assembly so delivery or queue replay evaluates live to-do state before send.
+// Where, who, date, usage and empty-ref fail-closed checks still run here.
+func (f Assembly) WithDeferredTodoState() Assembly {
+	f.deferTodo = true
+	return f
+}
+
+func deferTodoState(string) int { return TodoStateOpen }
+
 func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) ([]proto.AssistantEntry, []string) {
 	var selected []proto.AssistantEntry
 	var sensitive []string
 	spaceLeft, personalLeft, handOffLeft := StandingSpaceMax, StandingPersonalMax, HandoffFactMax
 	extStandingLeft, extHandOffLeft := cmp.Or(min(f.extensionStanding, StandingCeiling), StandingDefault), HandoffFactMax
+	deferredTodoLeft := HandoffFactMax
 	for i := len(entries) - 1; i >= 0; i-- {
 		e := entries[i]
 		u := info(e)
@@ -86,14 +99,16 @@ func SelectEntries(entries []proto.AssistantEntry, f Assembly, info func(proto.A
 		size := len(e.Text)
 		var left *int
 		switch {
-		case ext && f.role == RoleStanding && f.renderStanding:
-			// Rendered selection charges heading and row IDs in one pass below.
-		case ext && (f.role == RoleStanding || f.role == RoleHandOffRules):
+		case ext && ((f.role == RoleStanding && f.renderStanding) || f.role == RoleHandOffRules):
+			// Full-delivery channels report size after selection; bytes never remove an eligible entry.
+		case ext && f.role == RoleStanding:
 			left = &extStandingLeft
 		case f.role == RoleStanding && EntryScene(u, f) == sceneuse.SceneSourceTrack:
 			left = &spaceLeft
 		case f.role == RoleStanding:
 			left = &personalLeft
+		case f.role == RoleHandOff && ext && f.deferTodo && f.memoryCheck && hasTodoClosedEntry(e):
+			left = &deferredTodoLeft
 		case f.role == RoleHandOff && ext:
 			left = &extHandOffLeft
 		case f.role == RoleHandOff || f.role == RoleHandOffRules:
@@ -131,7 +146,11 @@ func EntryScene(info sceneuse.InfoUse, f Assembly) sceneuse.Scene {
 
 // entryCarried: entry e, of info, goes where f says, by usage's rule for its scene.
 func entryCarried(e proto.AssistantEntry, info sceneuse.InfoUse, f Assembly, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule) bool {
-	if !f.scene.Applicable(e, f.role == RoleStanding, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoClosed) {
+	todoState := f.memoryTodoState
+	if f.deferTodo && f.memoryCheck && hasTodoClosedEntry(e) {
+		todoState = deferTodoState
+	}
+	if !f.scene.Applicable(e, f.role == RoleStanding, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, todoState) {
 		return false
 	}
 	if f.role == RoleStanding && strings.HasPrefix(string(e.ID), ExtensionEntryIDPrefix) {
@@ -182,7 +201,7 @@ func SelectEntities(entries []Entry, f Assembly, info func(proto.AssistantEntry)
 		ae := e.Assistant(f.memoryLang)
 
 		ae.Scope.Executor = MemoryExecutor(ae, f.memoryCheck, f.memoryRole)
-		if !f.scene.Applicable(ae, false, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoClosed) {
+		if !f.scene.Applicable(ae, false, f.memoryCheck, f.memoryPlace, f.memoryMain, f.memoryRole, f.memoryNow, f.memoryTodoState) {
 			continue
 		}
 		u := info(ae)
@@ -287,12 +306,7 @@ func ClassifyEntry(e proto.AssistantEntry, toldSpace string, toldKnown, tagging,
 
 // SelectHandoff budgets standing rules and matched facts independently.
 func SelectHandoff(all []proto.AssistantEntry, f Assembly, info func(proto.AssistantEntry) sceneuse.InfoUse, rule func(sceneuse.InfoUse, sceneuse.Scene) sceneuse.UsageRule, ext []Entry) ([]proto.AssistantEntry, []string) {
-	var ids []string
-	for _, e := range ext {
-		if e.IsStanding() {
-			ids = append(ids, ExtensionEntryIDPrefix+e.ID())
-		}
-	}
+	ids := HandoffRuleIDs(ext)
 	rules, facts := PartitionHandoff(all, ids)
 	rf := f
 	rf.role = RoleHandOffRules

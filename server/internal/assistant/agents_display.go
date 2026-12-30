@@ -16,7 +16,7 @@ func (s *Service) agentPrefs() *agentprefs.Component {
 	if c := s.fleet.prefs.Load(); c != nil {
 		return c
 	}
-	s.fleet.prefs.CompareAndSwap(nil, agentprefs.New(agentPrefsHost{s, s, s}, agentprefs.WithCanonicalMachine(s.canonical), agentprefs.WithLiveSession(s.decoratedSession)))
+	s.fleet.prefs.CompareAndSwap(nil, agentprefs.New(agentPrefsHost{s, s, s}, agentprefs.WithCanonicalMachine(s.canonical), agentprefs.WithLiveSession(s.decoratedSession), agentprefs.WithHiddenChanged(s.HiddenAgentDirsChanged)))
 	return s.fleet.prefs.Load()
 }
 
@@ -32,7 +32,7 @@ func (h agentPrefsHost) BotmuxOwner() agentprefs.Owner { return h.s.botmuxOwner(
 
 func (h agentPrefsHost) UnreadChanged(list bool) {
 	if list {
-		for _, machine := range h.s.fleetMachines() {
+		for _, machine := range h.s.listFleetMachines(true) {
 			h.s.publishSessions(machine.ID)
 		}
 	}

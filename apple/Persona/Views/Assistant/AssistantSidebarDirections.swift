@@ -8,11 +8,11 @@ extension View {
     }
 }
 
-// The sidebar's Directions group (the leader directions), opened up (#4352, docs/apple/sidebar.md "Pinned directions"):
-// each lead's row (#4331's, with its "N working · N need you") gets a chevron that folds open its to-dos, each with
-// its state; a to-do folds open to its Agents, an Agent to its sub-Agents. All of it is the hub's direction tree
-// (`AppModel.directionTree`, the one the counts come from too). Kept apart from AssistantSidebar.swift, which only
-// places these rows. The secretary group has no row here: the main conversation's row stands for it.
+// Direction rows (#4331, #4352, docs/apple/sidebar.md "Directions, pinned chats, and sidebar tag groups").
+// A direction’s conversation row gets a chevron for open to-dos or visible filed sessions.
+// It expands to show open to-dos and their states. Each to-do expands to Agents, and each Agent to sub-Agents.
+// The hub supplies the tree and counts (`AppModel.directionTree`). AssistantSidebar.swift places these rows.
+// Main Chat represents the secretary group.
 // Ordinary pinned conversations (#31269) are not directions: when the sidebar conversation tree is enabled, they use
 // `home == .conversation` like other ordinary chats and never enter `DirectionFiledRows`.
 // With the hub's `direction_sessions` (#11516) the open row also lists the live sessions filed there, then All ›,
@@ -48,6 +48,7 @@ struct AssistantSidebarDirection<Head: View>: View {
     /// leading fold chevron, `[☑] title + [💬] chat shortcut + state word` on single-agent pinned tasks, and
     /// main-canvas navigation (no modal `.sheet`). Strictly false on compact / outer cover screens.
     var regularTreeStyle = false
+    var alignedColumn: Bool
     var activeTodoID: String? = nil
     var activeAgentKey: SessionKey? = nil
     var onOpenTodo: ((String, String?) -> Void)? = nil
@@ -62,7 +63,8 @@ struct AssistantSidebarDirection<Head: View>: View {
     init(direction: DirectionTree.Direction?, id: String, name: String, isShell: Bool, openAgent: @escaping (SessionKey) -> Void,
          selected: Bool = false, selectedFill: Color = .clear, lead: SessionKey? = nil, canMove: Bool = false,
          home: Home = .pinned, openChat: ((SessionKey) -> Void)? = nil, fixedHeader: Bool = false,
-         regularTreeStyle: Bool = false, activeTodoID: String? = nil, activeAgentKey: SessionKey? = nil,
+         regularTreeStyle: Bool = false, alignedColumn: Bool = false,
+         activeTodoID: String? = nil, activeAgentKey: SessionKey? = nil,
          openTodo: ((String, String?) -> Void)? = nil,
          openTaskAgent: ((SessionKey, String, String, String?) -> Void)? = nil,
          @ViewBuilder head: @escaping (_ drawsShade: Bool) -> Head) {
@@ -78,6 +80,7 @@ struct AssistantSidebarDirection<Head: View>: View {
         self.home = home
         self.fixedHeader = fixedHeader
         self.regularTreeStyle = regularTreeStyle
+        self.alignedColumn = alignedColumn
         self.activeTodoID = activeTodoID
         self.activeAgentKey = activeAgentKey
         self.onOpenTodo = openTodo
@@ -340,7 +343,8 @@ struct AssistantSidebarDirection<Head: View>: View {
         } label: {
             DisclosureChevron(open: expanded)
                 .font(Theme.Font.labelStrong).foregroundStyle(.secondary)
-                .scaledFrame(width: Theme.Size.wellXS, height: Theme.Sidebar.row)
+                .scaledFrame(width: Theme.Size.wellXS, height: Theme.Sidebar.row,
+                             alignment: alignedColumn ? .leading : .center)
                 .contentShape(.rect)
         }
         .buttonStyle(.plain)

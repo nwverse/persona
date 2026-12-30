@@ -33,19 +33,13 @@ nonisolated enum LarkMeetingJoinRules {
 
     private static let allowedHosts = ["feishu.cn", "larksuite.com", "larkoffice.com"]
 
-    private static let pathSegmentAllowed: CharacterSet = {
-        var set = CharacterSet.urlPathAllowed
-        set.remove(charactersIn: "/?#%")
-        return set
-    }()
-
     static func cacheKey(for hubGroup: String) -> String {
         hubGroup.isEmpty ? cachePrefix : "\(cachePrefix)-\(hubGroup)"
     }
 
     /// Percent-encodes an opaque identifier as a single URL path segment.
     static func encodePathSegment(_ raw: String) -> String {
-        raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) ?? raw
+        HubPath.segment(raw)
     }
 
     static func isAllowedMeetingHost(_ host: String) -> Bool {
@@ -232,8 +226,7 @@ nonisolated enum LarkMeetingJoinRules {
 
     static func parseISO8601(_ raw: String?) -> Date? {
         guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-        if let date = try? Date(raw, strategy: .iso8601) { return date }
-        return try? Date(raw, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true))
+        return JSON.parseDate(raw)
     }
 
     /// Formats an ISO 8601 timestamp using the locale clock (adding abbreviated date when not today).

@@ -131,11 +131,11 @@ func (s *Service) sessionReleasedFromTasks(machine string, c proto.Session) bool
 // closeIdleAgents retires the agents on reachable machines that have been idle for too long (idleclose.Closeable).
 func (s *Service) closeIdleAgents(ctx context.Context, refused taskCloseRefused, completed doneSeen, seen idleSeen) {
 	cfg := s.settings(ctx)
-	idle, done := idleclose.IdleAfter(cfg.IdleCloseHours), idleclose.DoneAfter(cfg.DoneCloseMinutes)
+	idle, done := cfg.Closing.IdleAfter(), cfg.Closing.DoneAfter()
 	if (idle <= 0 && done <= 0) || !s.todosLoaded() {
 		return
 	}
-	fleetPins, convPins := s.pinsNow().Sessions, cfg.PinnedConversations
+	fleetPins, convPins := s.pinsNow().Sessions, cfg.Lists.Pins()
 	now := s.taskActivityNow()
 	running := map[[2]string]bool{}
 	closedTasks := map[[2]string]bool{}
@@ -223,11 +223,11 @@ func (s *Service) sessionMemoryReclaimEligible(ctx context.Context, machineID st
 		return false
 	}
 	cfg := s.settings(ctx)
-	if idleclose.SessionOrAliasPinned(machineID, c, s.pinsNow().Sessions, cfg.PinnedConversations, s.sameMachine) {
+	if idleclose.SessionOrAliasPinned(machineID, c, s.pinsNow().Sessions, cfg.Lists.Pins(), s.sameMachine) {
 		return false
 	}
 	if idleclose.AnySessionID(c, func(sid string) bool {
-		return len(s.fleet.sessionCardViews(sid)) > 0 || s.sessionActivityReason(ctx, machineID, sid, now) != ""
+		return len(s.fleet.cards.ViewsOf(sid)) > 0 || s.sessionActivityReason(ctx, machineID, sid, now) != ""
 	}) {
 		return false
 	}

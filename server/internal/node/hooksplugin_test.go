@@ -7,12 +7,12 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantskills"
+	"github.com/nwverse/persona/server/internal/node/localext/program"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,8 +24,8 @@ func withClaudeVersion(t *testing.T, v string) {
 	t.Cleanup(func() { claudeVersionOf = func(context.Context) string { return "" } })
 }
 
-// The node writes each set of hooks twice: in its settings file and as a plugin, the same hooks in both. The Agents'
-// MessageDisplay is a plugin of its own (TestLiveRepliesPlugin).
+// The node writes settings files in shell form and hooks plugins in native command+args form with matching events,
+// matchers and timeouts. The Agents' MessageDisplay is a plugin of its own (TestLiveRepliesPlugin).
 func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 	home := t.TempDir()
 	n := &Node{home: home, dir: mkdir(t, filepath.Join(home, ".persona")), bin: "/x/personad"}
@@ -41,9 +41,9 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 		}
 		v, _ := manifest["version"].(string)
 		inPlugin, _ := readSettings(t, filepath.Join(plugin, "hooks", "hooks.json"))["hooks"].(map[string]any)
-		inSettings := readSettings(t, filepath.Join(n.dir, kind+"-settings.json"))["hooks"]
-		if inPlugin == nil || !reflect.DeepEqual(inPlugin, inSettings) {
-			t.Errorf("%s: the plugin's hooks %v, the settings' %v", kind, inPlugin, inSettings)
+		inSettings, _ := readSettings(t, filepath.Join(n.dir, kind+"-settings.json"))["hooks"].(map[string]any)
+		if inPlugin == nil || len(inPlugin) != len(inSettings) {
+			t.Fatalf("%s: plugin events %d, settings %d", kind, len(inPlugin), len(inSettings))
 		}
 		raw, err := json.Marshal(inPlugin)
 		if err != nil {
@@ -58,9 +58,9 @@ func TestHooksPluginsCarryTheSettingsHooks(t *testing.T) {
 			if matcher := m.(map[string]any)["matcher"]; matcher != "Bash" && matcher != "Bash|PowerShell" {
 				continue
 			}
-			cmd, _ := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)["command"].(string)
-			gated = gated || strings.Contains(cmd, " "+nodeclient.GateWordsFlag+" ")
-			all = all || !strings.Contains(cmd, " "+nodeclient.GateWordsFlag+" ")
+			h := m.(map[string]any)["hooks"].([]any)[0].(map[string]any)
+			hasGate := strings.Contains(h["command"].(string), " "+nodeclient.GateWordsFlag+" ") || slices.Contains(h["args"].([]any), any(nodeclient.GateWordsFlag))
+			gated, all = gated || hasGate, all || !hasGate
 		}
 		return all, gated
 	}
@@ -139,7 +139,7 @@ func TestClaudePluginWorktreeStartSettingsWithHooksPlugin(t *testing.T) {
 	})
 	withLauncherSettings(t, map[string]string{"work": "project-settings.json"})
 	ctx := context.Background()
-	cwd := mkdir(t, filepath.Join(n.dir, nodePluginsDir, "plugin", "worktree"))
+	cwd := mkdir(t, filepath.Join(n.dir, program.DirName, "plugin", "worktree"))
 	writeFile(t, filepath.Join(cwd, "project-settings.json"), `{"model":"custom-model"}`)
 	repo := mkdir(t, filepath.Join(home, "project"))
 	wantExcludes := pluginWorktreeHomeExcludes(t, home)

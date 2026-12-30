@@ -16,9 +16,9 @@ import { setTheme, useTheme, type Theme } from "../theme";
 import {
   AgentIconStyleRows,
   ChatWidthRows,
+  ComposerQuotaWindowRow,
   ConversationTopicsBarRow,
   MessageReactionsRow,
-  DirectionsCountRow,
   DirectionsOrderRow,
   FontRows,
   NavRailSideRow,
@@ -105,13 +105,13 @@ export function AppearancePage({ onOpenInterfaceLayout }: { onOpenInterfaceLayou
       <Group title={t("ui-look.icons_and_nav")} anchor="icons-nav" collapsible>
         <AgentIconStyleRows />
         <SidebarIconsRow />
-        <DirectionsCountRow />
         <DirectionsOrderRow />
         <RecentChatsRow />
         <SidebarTimeSortRow />
         <SidebarConversationTreeRow />
         <SettledFeatureSetting target="appearance.sidebar-keep-place" />
         <SidebarUsageRow />
+        <ComposerQuotaWindowRow />
         <UsageSettingsRow />
         <PhoneNavRow />
         <div>

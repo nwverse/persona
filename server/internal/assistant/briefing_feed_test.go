@@ -12,8 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -61,8 +63,8 @@ func TestBriefRowsNameTheChatTheyCameFrom(t *testing.T) {
 	e := newBriefRunEnvWith(t, true, func(e *briefRunEnv) {
 		e.later("1", "todo_a", "新接口用 snake_case 还是 camelCase？", time.Hour)
 		e.s.fleet.mu.Lock()
-		e.s.fleet.interactions["ix_bare"] = &pending{ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
-			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}}
+		pendCard(e.s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix_bare", Kind: proto.IxQuestion,
+			Questions: []proto.Question{{Question: "不在哪个会话里的问题"}}, CreatedAt: time.Now().Add(-time.Minute)}})
 		e.s.fleet.mu.Unlock()
 	})
 	items := e.briefItems()
@@ -225,10 +227,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 	rows := []round{{"closed", old, "kept"}, {"again", old, "kept"}, {"again", fresh, "kept"},
 		{"reopened", old, "kept"}, {"accepted", old, "kept"}, {"automatic", old, "kept"},
 		{"retry", old, "kept"}, {"deleted", old, "kept"}}
-	saved, err := s.appendFeedAt(ctx, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
-	if err != nil {
-		t.Fatal(err)
-	}
+	saved := keepFeed(t, s, "brief-chat", feedBrief, "routine", map[string]any{"accept": rows, "future": true}, closed)
 	for _, query := range []string{"", "?paginate=1"} {
 		code, response := inboxCall(t, s, "GET", "/api/v1/assistant/conversations/brief-chat/feed"+query, "")
 		items := pageItems(t, response)
@@ -263,7 +262,7 @@ func TestBriefFeedReadsCurrentAcceptanceRounds(t *testing.T) {
 func TestBriefFeedUnreadableAcceptanceIsRetryable(t *testing.T) {
 	s, _, st := modelService(t)
 	st.failing(true)
-	item := FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
+	item := assistantwire.FeedItem{Kind: feedBrief, Body: json.RawMessage(`{"accept":[{"id":"example","asked_at":"2026-01-01T08:00:00Z"}]}`)}
 	if got := s.presentFeedItem(t.Context(), item, nil); string(got.Body) != string(item.Body) {
 		t.Fatalf("unreadable book settled a row: %s", got.Body)
 	}

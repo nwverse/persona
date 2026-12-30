@@ -1,3 +1,4 @@
+import { compareIsoNano } from '../core/BackgroundActivity';
 import type { SessionModelFacts } from '../core/ModelDisplay';
 import { sessionModelFacts } from '../core/ModelDisplay';
 import { WorkspacePlacementTabs } from './WorkspacePlacementTabs';
@@ -588,12 +589,54 @@ export struct FoldInspectorPanel {
     return row ? row.readData() : {};
   }
 
+  private rowAuthoritativeView(row: ResourceRow, data: Record<string, Object>): Record<string, Object> | undefined {
+    const fields = typeof row.badgeFields === 'function' ? row.badgeFields() : undefined;
+    if (fields && fields.view) return fields.view;
+    const rawView = Wire.object(data, 'view');
+    return Wire.text(rawView, 'phase') ? rawView : undefined;
+  }
+
   private normalizedRowState(row: ResourceRow): string {
     const data = row.readData();
+    const view = this.rowAuthoritativeView(row, data);
+    if (view) {
+      const phase = Wire.text(view, 'phase');
+      const reason = Wire.object(view, 'reason');
+      const kind = Wire.text(reason, 'kind');
+      if (phase === 'needs_you') {
+        if (kind === 'cards' && Wire.bool(reason, 'held') && !Wire.bool(view, 'counted')) {
+          return 'idle';
+        }
+        return 'needs_you';
+      }
+      if (phase === 'working') return 'working';
+      if (phase === 'error') return 'error';
+      if (phase === 'done') {
+        if (kind === 'unseen' || (kind === 'asks' && Wire.bool(reason, 'unseen'))) {
+          return 'unread';
+        }
+        return 'idle';
+      }
+      return 'idle';
+    }
     const raw = row.state || Wire.text(data, 'status');
     if (Wire.bool(data, 'needs_you') || raw === 'needs_you' || raw === 'blocked') return 'needs_you';
     if (Wire.bool(data, 'working') || raw === 'working' || raw === 'running') return 'working';
-    if (raw === 'done' || raw === 'unread' || Wire.bool(data, 'unread')) return 'unread';
+    if (raw === 'error' || raw === 'failed') return 'error';
+    if (Wire.has(data, 'unread')) return Wire.bool(data, 'unread') ? 'unread' : 'idle';
+    if (raw === 'unread') return 'unread';
+    if (raw === 'done') {
+      // Completed assistant conversations (e.g., main Persona chat) are not fleet-unread items;
+      // legacy sessions with status 'done' are unread only when not yet seen.
+      if (row.kind === 'conversation' || Wire.bool(data, 'assistant')) return 'idle';
+      const seenAt = Wire.text(data, 'seen_at');
+      const updatedAt = Wire.text(data, 'updated_at');
+      if (seenAt && Number.isFinite(Date.parse(seenAt)) && Date.parse(seenAt) > 0 &&
+        (!updatedAt || compareIsoNano(seenAt, updatedAt) >= 0)) {
+        return 'idle';
+      }
+      return 'unread';
+    }
     return 'idle';
   }
 
@@ -610,6 +653,7 @@ export struct FoldInspectorPanel {
 
   private stateLabelKey(state: string): string {
     if (state === 'needs_you') return 'needs_you';
+    if (state === 'error') return 'phone_session_error';
     if (state === 'working') return 'working';
     if (state === 'unread') return 'agent_group_unread';
     return 'idle';
@@ -617,6 +661,7 @@ export struct FoldInspectorPanel {
 
   private stateTint(state: string): ResourceColor {
     if (state === 'needs_you') return Colors.needs;
+    if (state === 'error') return Colors.danger;
     if (state === 'working') return Colors.working;
     if (state === 'unread') return Colors.unread;
     return Colors.secondary;
@@ -624,6 +669,7 @@ export struct FoldInspectorPanel {
 
   private stateTone(state: string): PersonaStatusTone {
     if (state === 'needs_you') return 'needs';
+    if (state === 'error') return 'danger';
     if (state === 'working') return 'working';
     if (state === 'unread') return 'unread';
     return 'neutral';
@@ -638,6 +684,20 @@ export struct FoldInspectorPanel {
       const data = row.data();
       return !Wire.bool(data, 'archived') && !Wire.bool(data, 'assistant') && !Wire.bool(data, 'hidden_by_directory');
     });
+  }
+
+  @Computed private get cachedFleetCounts(): FleetPulseCounts {
+    return this.fleetCounts();
+  }
+
+  @Computed private get relayActionableCount(): number {
+    const counts = this.cachedFleetCounts;
+    return counts.needsYou + counts.unread;
+  }
+
+  @Computed private get relayHasPending(): boolean {
+    const counts = this.cachedFleetCounts;
+    return (counts.needsYou + counts.unread + counts.working) > 0;
   }
 
   private fleetCounts(): FleetPulseCounts {
@@ -666,9 +726,10 @@ export struct FoldInspectorPanel {
     const rank = (row: ResourceRow): number => {
       const state = this.normalizedRowState(row);
       if (state === 'needs_you') return 0;
-      if (state === 'unread') return 1;
-      if (state === 'working') return 2;
-      return 3;
+      if (state === 'error') return 1;
+      if (state === 'unread') return 2;
+      if (state === 'working') return 3;
+      return 4;
     };
     return this.activeFleetSessions()
       .slice()
@@ -926,6 +987,8 @@ export struct FoldInspectorPanel {
       WorkingArcSpinner({ diameter: 14, tint: Colors.working, surface: Color.Transparent, showCoreDot: true })
     } else if (state === 'needs_you') {
       NeedsYouPulseDot({ dotSize: 8, tint: Colors.needs, surface: Colors.surface, bordered: false })
+    } else if (state === 'error') {
+      Circle().width(8).height(8).fill(Colors.danger)
     } else if (state === 'unread') {
       Circle().width(8).height(8).fill(Colors.unread)
     } else {
@@ -1056,20 +1119,25 @@ export struct FoldInspectorPanel {
           .fontColor(count > 0 ? Colors.ink : Colors.secondary)
           .maxLines(1)
       }
+      .alignItems(VerticalAlign.Center)
       Text(tr(labelKey))
         .fontSize(Tokens.typeSize('label', this.isCompactPane))
         .minFontScale(Tokens.typeMinScale('label'))
         .maxFontScale(Tokens.typeMaxScale('label'))
+        .minFontSize('9.5vp')
+        .maxFontSize(Tokens.cappedFontVp('label', this.env.fontScale, this.isCompactPane))
         .fontColor(Colors.secondary)
         .textAlign(TextAlign.Center)
-        .maxLines(2)
+        .maxLines(1)
+        .lineHeight(Tokens.typeLineHeightVp('label', this.env.fontScale, this.isCompactPane))
         .textOverflow({ overflow: TextOverflow.Ellipsis })
     }
     .layoutWeight(1)
-    .constraintSize({ minHeight: 58 })
-    .justifyContent(FlexAlign.Center)
+    .align(Alignment.Top)
+    .constraintSize(this.env.fontScale >= 1.25 ? { minHeight: 74 } : { minHeight: 58 })
+    .justifyContent(FlexAlign.Start)
     .alignItems(HorizontalAlign.Center)
-    .padding({ left: 2, right: 2, top: Tokens.spaceS, bottom: Tokens.spaceS })
+    .padding({ left: 4, right: 4, top: 10, bottom: 10 })
     .backgroundColor(count > 0 && tint === Colors.needs ? Colors.needsWash : Colors.control)
     .borderRadius(Tokens.radiusControl)
     .accessibilityGroup(true)
@@ -1184,10 +1252,10 @@ export struct FoldInspectorPanel {
         Circle()
           .width(7)
           .height(7)
-          .fill(this.fleetCounts().needsYou > 0 ? Colors.needs : this.fleetCounts().unread > 0 ? Colors.unread : this.fleetCounts().working > 0 ? Colors.working : Colors.positive)
+          .fill(this.cachedFleetCounts.needsYou > 0 ? Colors.needs : this.cachedFleetCounts.unread > 0 ? Colors.unread : this.cachedFleetCounts.working > 0 ? Colors.working : Colors.positive)
         Text(
-          (this.fleetCounts().needsYou + this.fleetCounts().unread) > 0
-            ? tr('fold_relay_queue').replace('{count}', String(this.fleetCounts().needsYou + this.fleetCounts().unread))
+          this.relayActionableCount > 0
+            ? tr('fold_relay_queue').replace('{count}', String(this.relayActionableCount))
             : tr('fold_relay_clear')
         )
           .fontSize(Tokens.typeSize('label', this.isCompactPane))
@@ -1195,30 +1263,41 @@ export struct FoldInspectorPanel {
           .maxFontScale(Tokens.typeMaxScale('label'))
           .fontFeature(Tokens.tabularNumerals)
           .fontWeight(600)
-          .fontColor((this.fleetCounts().needsYou + this.fleetCounts().unread) > 0 ? Colors.ink : Colors.secondary)
+          .fontColor(this.relayActionableCount > 0 ? Colors.ink : Colors.secondary)
           .maxLines(1)
           .textOverflow({ overflow: TextOverflow.Ellipsis })
       }.layoutWeight(1).alignItems(VerticalAlign.Center)
 
       Button({ type: ButtonType.Capsule }) {
-        SymbolGlyph(Symbols.collapse).fontSize('12vp').fontColor([Colors.ink])
+        SymbolGlyph(Symbols.collapse)
+          .fontSize('12vp')
+          .fontColor([this.relayHasPending ? Colors.link : Colors.secondarySymbol(this.env.dark)])
       }
       .width(32)
       .height(28)
       .padding(0)
       .responseRegion(ButtonStyles.touchRegion(32))
-      .backgroundColor(Colors.control)
-      .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
-      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.prev'))
+      .backgroundColor(this.relayHasPending ? Colors.selection : Colors.control)
+      .border({ width: 0.75, color: Colors.divider, radius: Tokens.radiusCapsule })
+      .focusable(this.relayHasPending)
+      .stateEffect(this.relayHasPending)
+      .scale(ButtonStyles.springScale(this.relayHasPending && this.pressedActionId === 'fold.relay.prev'))
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          if (this.pressedActionId === 'fold.relay.prev') this.pressedActionId = '';
+          return;
+        }
+        if (!this.relayHasPending) return;
         ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
           this.pressedActionId = pressed ? 'fold.relay.prev' : '';
         });
       })
       .accessibilityText(tr('fold_relay_prev'))
+      .accessibilityStateDescription(this.relayHasPending ? '' : tr('fold_relay_clear'))
       .bindTips(tr('fold_relay_prev'))
       .onClick(() => {
+        if (!this.relayHasPending) return;
         Haptics.selection();
         this.onStepRelay(-1);
       })
@@ -1230,30 +1309,39 @@ export struct FoldInspectorPanel {
             .fontSize(Tokens.typeSize('label', this.isCompactPane))
             .minFontScale(Tokens.typeMinScale('label'))
             .maxFontScale(Tokens.typeMaxScale('label'))
-            .fontWeight(FontWeight.Medium)
-            .fontColor((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0 ? Colors.link : Colors.secondary)
+            .fontWeight(this.relayHasPending ? FontWeight.Bold : FontWeight.Medium)
+            .fontColor(this.relayHasPending ? Colors.link : Colors.secondary)
             .maxLines(1)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
           SymbolGlyph(Symbols.expand)
             .fontSize('11vp')
-            .fontColor([(this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0 ? Colors.link : Colors.secondary])
+            .fontColor([this.relayHasPending ? Colors.link : Colors.secondarySymbol(this.env.dark)])
         }
       }
       .constraintSize({ minHeight: 28 })
       .padding({ left: 10, right: 9, top: 5, bottom: 5 })
       .responseRegion({ x: 0, y: -8, width: '100%', height: Tokens.controlBar })
-      .backgroundColor((this.fleetCounts().needsYou + this.fleetCounts().unread) > 0 ? Colors.needsWash : Colors.control)
-      .enabled((this.fleetCounts().needsYou + this.fleetCounts().unread + this.fleetCounts().working) > 0)
-      .scale(ButtonStyles.springScale(this.pressedActionId === 'fold.relay.next'))
+      .backgroundColor(this.relayActionableCount > 0 ? Colors.needsWash : this.relayHasPending ? Colors.selection : Colors.control)
+      .border({ width: 0.75, color: Colors.divider, radius: Tokens.radiusCapsule })
+      .focusable(this.relayHasPending)
+      .stateEffect(this.relayHasPending)
+      .scale(ButtonStyles.springScale(this.relayHasPending && this.pressedActionId === 'fold.relay.next'))
       .animation(Motion.release(this.env.reduceMotion))
       .onTouch((event: TouchEvent) => {
+        if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+          if (this.pressedActionId === 'fold.relay.next') this.pressedActionId = '';
+          return;
+        }
+        if (!this.relayHasPending) return;
         ButtonStyles.handlePressTouch(event, (pressed: boolean) => {
           this.pressedActionId = pressed ? 'fold.relay.next' : '';
         });
       })
       .accessibilityText(tr('fold_relay_next'))
+      .accessibilityStateDescription(this.relayHasPending ? '' : tr('fold_relay_clear'))
       .bindTips(tr('fold_relay_next'))
       .onClick(() => {
+        if (!this.relayHasPending) return;
         Haptics.selection();
         this.onStepRelay(1);
       })
@@ -1308,18 +1396,22 @@ export struct FoldInspectorPanel {
           })
           .id('fold.inspector.float_pulse')
         }
-        if (this.fleetCounts().total > 0) {
-          PersonaStatusPill({ tone: 'neutral', label: String(this.fleetCounts().total) })
+        if (this.cachedFleetCounts.total > 0) {
+          PersonaStatusPill({ tone: 'neutral', label: String(this.cachedFleetCounts.total) })
         }
       }.width('100%')
 
-      Row({ space: Tokens.spaceSm }) {
-        this.pulseCounterTile(this.fleetCounts().needsYou, 'needs_you', Colors.needs, 'fold.inspector.count.needs')
-        this.pulseCounterTile(this.fleetCounts().working, 'working', Colors.working, 'fold.inspector.count.working')
-        this.pulseCounterTile(this.fleetCounts().unread, 'agent_group_unread', Colors.unread, 'fold.inspector.count.unread')
+      Flex({
+        direction: FlexDirection.Row,
+        alignItems: ItemAlign.Stretch,
+        space: { main: LengthMetrics.vp(Tokens.spaceSm) }
+      }) {
+        this.pulseCounterTile(this.cachedFleetCounts.needsYou, 'needs_you', Colors.needs, 'fold.inspector.count.needs')
+        this.pulseCounterTile(this.cachedFleetCounts.working, 'working', Colors.working, 'fold.inspector.count.working')
+        this.pulseCounterTile(this.cachedFleetCounts.unread, 'agent_group_unread', Colors.unread, 'fold.inspector.count.unread')
       }.width('100%')
 
-      if (this.fleetCounts().needsYou === 0 && this.fleetCounts().working === 0 && this.fleetCounts().unread === 0) {
+      if (!this.relayHasPending) {
         Row({ space: Tokens.spaceSm }) {
           SymbolGlyph(Symbols.check).fontSize('12vp').fontColor([Colors.positive])
           Text(tr('live_view_all_caught_up'))
@@ -1370,18 +1462,28 @@ export struct FoldInspectorPanel {
                       .fontColor(Colors.ink)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text([
-                      this.model.machineName(row.machine) || row.machine,
-                      tr(this.stateLabelKey(this.normalizedRowState(row)))
-                    ].filter((part: string) => !!part).join(' · '))
-                      .fontSize(Tokens.typeSize('label', this.isCompactPane))
-                      .minFontScale(Tokens.typeMinScale('label'))
-                      .maxFontScale(Tokens.typeMaxScale('label'))
-                      .fontColor(Colors.secondary)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    Row({ space: Tokens.spaceXs }) {
+                      Text(tr(this.stateLabelKey(this.normalizedRowState(row))))
+                        .fontSize(Tokens.typeSize('label', this.isCompactPane))
+                        .minFontScale(Tokens.typeMinScale('label'))
+                        .maxFontScale(Tokens.typeMaxScale('label'))
+                        .fontWeight(this.normalizedRowState(row) === 'idle' ? FontWeight.Normal : FontWeight.Medium)
+                        .fontColor(Colors.secondary)
+                        .maxLines(1)
+                        .flexShrink(0)
+                      if (this.model.machineName(row.machine) || row.machine) {
+                        Text('· ' + (this.model.machineName(row.machine) || row.machine))
+                          .fontSize(Tokens.typeSize('label', this.isCompactPane))
+                          .minFontScale(Tokens.typeMinScale('label'))
+                          .maxFontScale(Tokens.typeMaxScale('label'))
+                          .fontColor(Colors.secondary)
+                          .maxLines(1)
+                          .textOverflow({ overflow: TextOverflow.Ellipsis })
+                          .layoutWeight(1)
+                      }
+                    }.width('100%').alignItems(VerticalAlign.Center)
                   }.layoutWeight(1).alignItems(HorizontalAlign.Start)
-                  SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary])
+                  SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.secondarySymbol(this.env.dark)])
                 }.width('100%').padding({ left: 10, right: 10, top: Tokens.spaceS, bottom: Tokens.spaceS })
               }
               .layoutWeight(1)
@@ -1503,7 +1605,7 @@ export struct FoldInspectorPanel {
 
         SymbolGlyph(Symbols.expand)
           .fontSize('12vp')
-          .fontColor([Colors.tertiary])
+          .fontColor([Colors.secondarySymbol(this.env.dark)])
       }
       .width('100%')
       .padding(14)
@@ -2106,8 +2208,24 @@ export struct FoldInspectorPanel {
 
   @Builder splitterHandle() {
     Stack({ alignContent: Alignment.Center }) {
+      Row() {
+        Row()
+          .layoutWeight(1)
+          .height('100%')
+          .backgroundColor(this.splitterDragging ? Colors.selection : Color.Transparent)
+        Row()
+          .layoutWeight(1)
+          .height('100%')
+          .backgroundColor(this.splitterDragging ? Colors.selection : Colors.grouped)
+      }
+      .width('100%')
+      .height('100%')
+      .hitTestBehavior(HitTestMode.None)
+      .accessibilityLevel('no')
+
       Divider()
         .vertical(true)
+        .width(this.splitterDragging ? 2 : Tokens.divider)
         .strokeWidth(this.splitterDragging ? 2 : Tokens.divider)
         .color(this.splitterDragging ? Colors.link : Colors.divider)
         .height('100%')
@@ -2123,7 +2241,7 @@ export struct FoldInspectorPanel {
     }
     .width(INSPECTOR_SPLITTER_HIT_VP)
     .height('100%')
-    .backgroundColor(this.splitterDragging ? Colors.selection : Color.Transparent)
+    .backgroundColor(Color.Transparent)
     .accessibilityText(tr('workstation_splitter_label'))
     .accessibilityDescription(tr(this.isMaximized ? 'workstation_restore_pane' : 'workstation_maximize_pane'))
     .gesture(
@@ -2300,7 +2418,7 @@ export struct FoldInspectorPanel {
             .id('fold.inspector.shortcuts')
           }
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.secondary])
+            SymbolGlyph($r('sys.symbol.xmark')).fontSize('14vp').fontColor([Colors.secondarySymbol(this.env.dark)])
           }
           .width(Tokens.controlCompact)
           .height(Tokens.controlCompact)

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	light "github.com/nwverse/persona/server/internal/node/agentexec/light"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -114,9 +115,10 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		_ = n.refreshHosts(ctx)
 	}
 	n.mu.Lock()
-	agents := make(map[string]host.Agent, n.panes.AgentCount())
+	v := n.panes.View()
+	agents := make(map[string]host.Agent, v.AgentCount())
 	curTraexLive := map[string]bool{}
-	for id, agent := range n.panes.Agents() {
+	for id, agent := range v.Agents() {
 		agents[id] = agent
 		if agent.Agent == traexAgent {
 			curTraexLive[id] = true
@@ -129,7 +131,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 	}
 	n.traexLive = curTraexLive
-	onList := n.panes.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
+	onList := v.OnAgentsListSnapshot() // replaced whole on every scan commit, never changed in place
 	n.mu.Unlock()
 	n.missingTranscripts.keepOnly(func(id string) bool { _, live := agents[id]; return live })
 
@@ -212,7 +214,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		if a.Agent == "codex" && isCodexWaitID(id) { // opened with no first message: no thread, no transcript yet (codex_waiting.go)
 			n.placeIn(&s, a)
 			codexWaitRow(&s, a)
-			if w := n.codexWaitByID(id); w != nil {
+			if w := n.panes.View().WaitByID(id); w != nil {
 				s.UpdatedAt = w.Began().UTC()
 				if w.Manual() && s.HerdrTabName() != "" {
 					s.Title = s.HerdrTabName()
@@ -318,6 +320,12 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *code
 		}
 		if !onList[id] { // the list's prompt is no suggestion of its
 			s.Suggestion = n.noteStatus(id, a.Agent, a.PaneID, s.Status) // suggestion.go
+			if nodeassistant.CodexAppServerSuggestionEligible(s.Suggestion, a.Agent, s.CodexRoute, codexRouteAppServer, s.Status) {
+				s.Suggestion = n.suggests.Text(id)
+				if s.Suggestion == "" && n.suggests.Pending(id) {
+					s.SetNativeSuggestionPending(true)
+				}
+			}
 			if a.Agent == "claude" {
 				n.atRest(id, s.Status)
 			}
@@ -1395,7 +1403,7 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 	id := s.SessionID
 	owner, ownerThread, ownerErr := n.codexOwner(id)
 	if ownerErr == nil {
-		ownerThread.checklist.apply(s, rollout.codexPlanAt)
+		ownerThread.checklist.Apply(s, rollout.codexPlanAt)
 		if ownerThread.model != "" {
 			s.Model = ownerThread.model
 		}

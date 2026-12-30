@@ -12,6 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func (s *Service) foldPlacement(machine, sid string) (underMachine, under, as, side string, via []string) {
+	s.fleet.foldMu.Lock()
+	defer s.fleet.foldMu.Unlock()
+	underMachine, under, as, side = s.fleet.folds[machine].Placement(sid)
+	return underMachine, under, as, side, s.fleet.folds[machine].Via(sid)
+}
+
 func (s *Service) reviewerHiddenFor(machine string) map[string]bool {
 	rev, keys := s.sessionReviewComp().ReviewerKeys(context.Background())
 	return s.todos.indexCache.ReviewersForMachine(s.todos.gen.Load(), rev, machine, keys, s.withTodoIndexSnapshot)
@@ -36,6 +43,7 @@ func (s *Service) foldSeedMachine(machine string, opts ...inventoryOption) []fle
 	for i := range rows {
 		rows[i].SetHiddenByDirectory(s.hiddenByDirectory(machine, rows[i]))
 	}
+	s.agentPrefs().ApplyHiddenSessions(machine, rows)
 	return fleetinventory.Entries(rows, s.reviewerHiddenFor(machine))
 }
 
@@ -114,7 +122,7 @@ func (s *Service) hasPendingCardOn(machines map[string]bool) bool {
 	if len(machines) == 0 {
 		return false
 	}
-	return slices.ContainsFunc(s.fleet.activeCardViews(), func(v fleetstate.ActiveCardView) bool {
+	return slices.ContainsFunc(s.fleet.cards.Views(), func(v fleetstate.ActiveCardView) bool {
 		return !v.Claimed() && machines[v.MachineID()]
 	})
 }
@@ -152,6 +160,7 @@ func (s *Service) foldInventoryWithRetained(machine string, list []proto.Session
 	for i := range list {
 		list[i].SetHiddenByDirectory(s.hiddenByDirectory(machine, list[i]))
 	}
+	s.agentPrefs().ApplyHiddenSessions(machine, list)
 	hidden := s.reviewerHiddenFor(machine)
 	crossRefs := fleetinventory.CrossParentMachines(machine, list)
 	todoOrigins := s.todoOriginsByID()

@@ -12,10 +12,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -346,7 +349,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			}
 		}
 
-		// briefLogMax: >40 allowed in model_led up to 100, refused in guided.
+		// briefs.LogMax: >40 allowed in model_led up to 100, refused in guided.
 		for _, policy := range []string{orchestrationGuided, orchestrationAutonomous} {
 			s, _, todo := newSupervisedService(t)
 			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
@@ -354,14 +357,8 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, _, err = s.changeBrief(ctx, brief.ID, func(tb *taskBrief) bool {
-				for i := 0; i < briefLogMax; i++ {
-					tb.st.Log = append(tb.st.Log, BriefEvent{At: time.Now().UTC(), Kind: briefEventScope, Todo: todo.ID, By: "conv1", Change: "step"})
-				}
-				return true
-			})
-			if err != nil {
-				t.Fatal(err)
+			for i := 0; i < briefs.LogMax; i++ {
+				briefstest.AppendEvent(t, &s.tbriefs, s, brief.ID, briefs.BriefEvent{At: time.Now().UTC(), Kind: briefs.EventScope, Todo: todo.ID, By: "conv1", Change: "step"})
 			}
 			scopeArgs, _ := json.Marshal(map[string]any{
 				"todo_id":        todo.ID,
@@ -372,7 +369,7 @@ func TestOrchestrationPolicyClassBCeremonySoftening(t *testing.T) {
 			res, err := s.toolTaskScope(ctx, "server", "conv1", scopeArgs)
 			if policy == orchestrationGuided {
 				if err == nil {
-					t.Fatalf("guided allowed scope > briefLogMax: %s", res)
+					t.Fatalf("guided allowed scope > briefs.LogMax: %s", res)
 				}
 			} else {
 				if err != nil {
@@ -608,8 +605,7 @@ func TestOrchestrationPolicyClassAHardGuardrailsMatrix(t *testing.T) {
 		s, _, todo := newSupervisedService(t)
 		setSettings(t, s, func(v *Settings) {
 			v.OrchestrationPolicy = orchestrationAutonomous
-			gate := deliveryGateMerged
-			v.DeliveryGate = &gate
+			v.Delivery.SetGate(deliveryGateMerged)
 		})
 		s.deploy.forge = &fakeForge{merged: false}
 		s.deploy.listPaths = []string{}
@@ -1025,15 +1021,13 @@ func patrolFixture(t *testing.T, now time.Time) (*Service, *fakeHub) {
 		}
 	}
 	setSettings(t, s, func(v *Settings) { v.Leaders = append(v.Leaders, "dir_outside") })
-	s.directions.mu.Lock()
-	s.directions.loaded = true
-	s.directions.m = map[string]*direction{
-		"dir_outside": {By: directionByUser, Name: "Outside", At: now, Outside: &directionOutside{MachineID: "server", SessionID: "agent-1"}},
-	}
-	for _, id := range patrolLeads {
-		s.directions.m[id] = &direction{By: directionByUser, Name: "Direction " + id, At: now}
-	}
-	s.directions.mu.Unlock()
+	editDirections(t, s, func(m map[string]*directionowner.Direction) {
+		clear(m)
+		m["dir_outside"] = &directionowner.Direction{By: directionowner.ByUser, Name: "Outside", At: now, Outside: &directionowner.DirectionOutside{MachineID: "server", SessionID: "agent-1"}}
+		for _, id := range patrolLeads {
+			m[id] = &directionowner.Direction{By: directionowner.ByUser, Name: "Direction " + id, At: now}
+		}
+	})
 	old := func(i int) time.Time { return now.Add(-time.Duration(30-i) * 24 * time.Hour) }
 	for i := range 5 {
 		putTestTodo(s, &Todo{ID: fmt.Sprintf("own%d", i), Title: fmt.Sprintf("Ownerless %d", i), Origin: "gone-conv", CreatedAt: old(i)})

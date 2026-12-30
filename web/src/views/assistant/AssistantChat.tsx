@@ -7,6 +7,7 @@ import { useConversationProjectBinding } from "../../lib/conversation-project";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { assistantInfoText, conversationKey, effectiveLauncher, shortModel, usePickedLauncher } from "../../lib/assistant-chat";
 import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../lib/background-supervisor";
+import { passedUpCards } from "../../lib/main-chat-cards";
 import { canStartFreshSession, COMPACT_FEATURE, COMPACT_REQUESTED_EVENT, DONE_RECENT_MS, FAILED_RECENT_MS, NEW_MAIN_FEATURE } from "../../lib/compaction";
 import { runtimeFallbackText } from "../../lib/runtime-fallback";
 import { personaState } from "../../lib/persona";
@@ -22,7 +23,7 @@ import type { HeaderMenuItem } from "../chat/fixed-chat-placements";
 import { copyText, Spinner, type MenuItem } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { assistantContextItems, conversationArchiveItem } from "../ConversationMenu";
-import { lazyDialog } from "../LazyOverlay";
+import { lazyDialog, OverlayBoundary } from "../LazyOverlay";
 import { PageBoundary } from "../PageBoundary";
 import { PersonaDot, usePersona } from "./Persona";
 import { t } from "../../i18n";
@@ -42,7 +43,7 @@ export function AssistantFace({ session, last }: { session?: Session; last?: Pic
     return s.interactions.filter((i) =>
       (i.machine_id === session.machine_id && i.session_id === session.session_id) ||
       (isMainSession && isBackgroundSupervisorInteraction(s.assistant, i, session.manager)),
-    ).length;
+    ).length + (isMainSession ? passedUpCards(s.assistant, s.interactions, session.manager).length : 0);
   });
   if (!persona.info && !persona.mochi) return null;
   const state = personaState({ online: conn === "online", machineOnline, state: session?.state, interactions: waiting, last });
@@ -148,9 +149,11 @@ function PersistentAgentNoticeHost({ session }: { session: Session }) {
   if (!isMain && !direction) return null;
   return (
     <>
-      <Suspense fallback={null}>
-        <MainChatAgentNotice session={session} isMain={isMain} onNewMain={isMain && canNewMain ? () => setOpen(true) : undefined} />
-      </Suspense>
+      <OverlayBoundary open onClose={() => {}} ownNotice>
+        <Suspense fallback={null}>
+          <MainChatAgentNotice session={session} isMain={isMain} onNewMain={isMain && canNewMain ? () => setOpen(true) : undefined} />
+        </Suspense>
+      </OverlayBoundary>
       {isMain && canNewMain && <NewMainDialog open={open} onClose={() => setOpen(false)} session={session} />}
     </>
   );

@@ -877,7 +877,12 @@ func TestDistBudget(t *testing.T) {
 	// (f2929cdffa) through 565da74d71 (26 commits: #47676–#48407, including #47738)
 	// bring the packed archive to 497,786 B (+1,072 B over 496,714 B, measured identically on Linux and macOS Go 1.27.1; #48642).
 	// Exact measured ceiling, zero extra slack.
-	const budget = 497_786
+	// The Antigravity shutdown receipt and completed-prompt guard in #45678 add 229 B to that archive on main at
+	// c20b376f52 (497,786 B -> 498,015 B, exact measured size, zero extra slack).
+	// Cumulative runtime fixes across integrations/ merged on main after #45691 (8e3a3a73f9) through 423740aa2f
+	// (#48699, #48700, #48863, #48875, #48946, #48880, #49182, #49155, #49260)
+	// bring the packed archive to 499,797 B (+1,782 B over 498,015 B, exact measured size, zero extra slack; #49369).
+	const budget = 499_797
 	_, out := generateIntegrations(t)
 	entries, err := os.ReadDir(out)
 	if err != nil {

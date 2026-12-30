@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -36,7 +37,7 @@ func (s *Service) healthTell() *healthtell.Component {
 		},
 		HealthDisabled: func() bool { return !s.healthOn() },
 		MachineID:      func(ctx context.Context) string { return s.settings(ctx).MachineID },
-		NoteReportTurn: s.noteReportTurn,
+		NoteReportTurn: func(session string) { s.fleet.done.NoteReportTurn(session, time.Now()) },
 		SendText: func(ctx context.Context, ref SessionRef, text, clientMsgID string) error {
 			params, err := s.SendParams(ctx, SendParams{MachineID: ref.MachineID, SessionID: ref.SessionID,
 				Params: map[string]any{"session_id": ref.SessionID, "text": text, "client_msg_id": clientMsgID}})
@@ -73,7 +74,7 @@ func (s *Service) workouts() *workouts.Component {
 func (s *Service) healthBridge() *healthtell.Bridge {
 	return healthtell.NewBridge(s.healthTell(), s.workouts(), func(ctx context.Context) assistantwire.HealthStateResult {
 		hello := s.hello(ctx)
-		return assistantwire.HealthStateResult{Enabled: s.healthOn(), Claimed: s.healthClaimed(ctx), Standby: hello.Assistant.Standby, Quiet: hello.QuietPush, Timezone: s.settings(ctx).Timezone}
+		return assistantwire.HealthStateResult{Enabled: s.healthOn(), Claimed: s.healthClaimed(ctx), Standby: hello.Assistant.Standby, Quiet: hello.QuietPush, Timezone: s.settings(ctx).Zone.Name()}
 	})
 }
 

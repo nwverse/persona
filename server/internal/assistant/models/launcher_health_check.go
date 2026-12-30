@@ -363,17 +363,38 @@ func installedRuntimesOn(d assistantwire.Device, list []proto.Launcher) map[stri
 	return out
 }
 
+// A named recovery check may revisit a hidden launcher whose configured start failed.
+// Ordinary checks and automatic repair still use the visible list. Opt-in applies to both.
+func (c *Component) withStartRecovery(ctx context.Context, machine, target string) context.Context {
+	if target != "" && len(c.HiddenLaunchers(ctx)) > 0 {
+		if rec, ok := c.LauncherHealth(ctx, machine, target); ok && rec.Source == HealthSourceStart && rec.Failing() {
+			return withAddedUnhidden(ctx, rec.Launcher)
+		}
+	}
+	return ctx
+}
+
 // CheckMachine checks machine d's launchers that are due (only: one by that name, at once); the records of launchers
 // it no longer has go. It returns the results and the launchers in scope for this check.
 func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cfg HealthConfig, cameOnline bool, only string) ([]LauncherHealth, []string) {
 	// The lists leave out what the settings do not allow. One memo for them and for whether the settings were read: a
 	// launcher that is missing because they were not is not gone.
 	read := WithSettingsMemo(ctx)
-	rules, settingsKnown := c.readDiscoveredRules(read)
-	list, hostRuntime, known, partial, err := c.machineLaunchersOn(read, d.ID, "")
+	// Cleanup needs the full inventory. Hiding a launcher must not erase a start failure
+	// or make the launcher eligible for additional probes and automatic repairs.
+	hidden := c.HiddenLaunchers(read)
+	inventory, hostRuntime, known, partial, err := c.machineLaunchersOn(WithUnhidden(read, hidden...), d.ID, "")
 	if err != nil {
 		c.host.Logf("launcher health: %s: launchers: %v", d.ID, err)
 		return nil, nil
+	}
+	read = c.withStartRecovery(read, d.ID, only)
+	rules, settingsKnown := c.readDiscoveredRules(read)
+	list := inventory
+	if len(rules.hidden) > 0 {
+		list = slices.DeleteFunc(slices.Clone(inventory), func(l proto.Launcher) bool {
+			return l.Source != "persona" && slices.Contains(rules.hidden, l.Name)
+		})
 	}
 	installed := installedRuntimesOn(d, list)
 	names, whileFailing, runtimes := c.HealthLaunchersOf(read, d.ID, list, known)
@@ -403,7 +424,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 	// list (login-shell discovery did not complete), missing launchers are not gone and keep their health records.
 	if settingsKnown && !partial {
 		listed := slices.Clone(names)
-		for _, l := range list {
+		for _, l := range inventory {
 			listed = append(listed, l.Name)
 		}
 		b := &c.health
@@ -504,7 +525,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
 		since := now.Sub(r.CheckedAt)
-		if only == "" && recoverQuota && r.AgyQuota() {
+		if only == "" && cfg.Interval > 0 && recoverQuota && r.AgyQuota() {
 			if _, due := r.AgyQuotaProbe(now); !due && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
 			}
@@ -527,7 +548,7 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 			case ok && since < interval && !retryDue(now, r.quotaResetRetryAt()) && !(cameOnline && since >= HealthOnlineRecheck):
 				continue
 			}
-			if ok && r.Kind == ErrKindNotInTerminal && r.Failing() {
+			if ok && (r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview) && r.Failing() {
 				continue // the login shell's check cannot tell (recordHealth): it waits for a start, or goes stale
 			}
 		}
@@ -547,7 +568,7 @@ func (c *Component) checkMachineChannel(ctx context.Context, d assistantwire.Dev
 		records, _ := c.CheckMachine(ctx, d, cfg, false, "")
 		return dedupeHealthRecords(records)
 	}
-	read := WithSettingsMemo(ctx)
+	read := c.withStartRecovery(WithSettingsMemo(ctx), d.ID, channel)
 	rules, _ := c.readDiscoveredRules(read)
 	list, hostRuntime, known, partial, err := c.machineLaunchersOn(read, d.ID, "")
 	if err != nil {
@@ -707,7 +728,7 @@ func (c *Component) HealthyMachine(ctx context.Context, launcher, except string,
 		r, ok := c.LauncherHealth(ctx, d.ID, launcher)
 		n := 1
 		switch {
-		case ok && r.Unusable():
+		case ok && r.Unusable() && !r.AgyQuota():
 			c.host.PlacementHit(ctx, d.ID, "launcher_unhealthy", i18n.Args{"kind": r.Kind})
 			continue
 		case ok && r.State == HealthOK:
@@ -919,7 +940,7 @@ func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, 
 // terminal-shell failure cannot be settled by the probe's login shell; only a real start clears it.
 func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, bad := c.LauncherUnusable(ctx, machine, launcher)
-	if !bad || r.Kind == ErrKindNotInTerminal {
+	if !bad || r.Kind == ErrKindNotInTerminal || r.Kind == ErrKindTerminalReview {
 		return r, bad
 	}
 	if r.Kind == ErrKindUsageLimit && time.Since(r.CheckedAt) < HealthRecheckThrottle {
@@ -1108,7 +1129,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
-		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {
+		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() && (!r.AgyQuota() || c.AgyDefaultModelExhausted(ctx, machine, l.Name, r.Agent)) {
 			continue
 		}
 		return l.Name
@@ -1176,14 +1197,15 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 const unhealthyLineMax = 160
 
 var unhealthyReasonKeys = map[string]string{
-	ErrKindAuth:        "assistant-model_pick.unhealthy_auth",
-	ErrKindModelRoute:  "assistant-model_pick.unhealthy_model_route",
-	ErrKindCLIOutdated: "assistant-model_pick.unhealthy_cli_outdated",
-	ErrKindTimeout:     "assistant-model_pick.unhealthy_timeout",
-	ErrKindUsageLimit:  "assistant-model_pick.unhealthy_usage_limit",
-	ErrKindUpstream:    "assistant-model_pick.unhealthy_upstream",
-	ErrKindOnboarding:  "assistant-model_pick.unhealthy_onboarding",
-	ErrKindNotLoggedIn: "assistant-model_pick.unhealthy_not_logged_in",
+	ErrKindAuth:           "assistant-model_pick.unhealthy_auth",
+	ErrKindModelRoute:     "assistant-model_pick.unhealthy_model_route",
+	ErrKindCLIOutdated:    "assistant-model_pick.unhealthy_cli_outdated",
+	ErrKindTimeout:        "assistant-model_pick.unhealthy_timeout",
+	ErrKindUsageLimit:     "assistant-model_pick.unhealthy_usage_limit",
+	ErrKindUpstream:       "assistant-model_pick.unhealthy_upstream",
+	ErrKindOnboarding:     "assistant-model_pick.unhealthy_onboarding",
+	ErrKindTerminalReview: "assistant-model_pick.unhealthy_terminal_review",
+	ErrKindNotLoggedIn:    "assistant-model_pick.unhealthy_not_logged_in",
 }
 
 // UnhealthyReasonKey is the catalog key that words a failure class in a picker row; an unknown class is "other".

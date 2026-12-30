@@ -18,10 +18,10 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
-	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
@@ -168,6 +168,7 @@ type sessionState struct {
 	PlanThen                 string `json:"plan_then"`
 	PlanSelfEntered          bool   `json:"plan_self_entered,omitempty"`
 	DispatchReadonly         bool   `json:"dispatch_readonly,omitempty"` // hub-resolved readonly capability; survives resume/switch
+	SkipLiveReplies          bool   `json:"skip_live_replies,omitempty"`
 	EnforceReadonlyRuntime   string `json:"enforce_readonly_runtime,omitempty"`
 	EnforceReadonlyOSSandbox bool   `json:"enforce_readonly_os_sandbox,omitempty"`
 	AppMode                  string `json:"app_mode,omitempty"`
@@ -522,8 +523,8 @@ func (s *stateFile) adoptPending(newest *atomic.Pointer[stateFile]) {
 
 // acceptedStart is what a runtime's accepted start says of its session; runtime is the one that enforces read-only, if any.
 type acceptedStart struct {
-	launcher, cwd, model, effort, runtime string
-	dispatch, sandbox, remote             bool
+	launcher, cwd, model, effort, insteadModel, runtime string
+	dispatch, sandbox, remote, keepDefaultModel         bool
 }
 
 // admit tightens v by what an accepted start proves and fills in the launcher and directory v lacks. The accept
@@ -542,7 +543,9 @@ func (s *stateFile) acceptStart(id string, st acceptedStart, transcript, engine 
 		if first {
 			s.indexStartAlias(id, transcript)
 		}
-		return cmp.Or(v.admit(st), record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
+		clearModel := st.model == "" && (st.keepDefaultModel || st.insteadModel != "")
+		modelChanged := record.SetIf(&v.Model, st.model, st.model != "" || clearModel)
+		return cmp.Or(v.admit(st), modelChanged, record.SetIf(&v.ModelFingerprint, "", modelChanged), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""), record.SetIf(&v.LaunchTranscript, transcript, first))
 	}) {
 		return
 	}
@@ -560,7 +563,8 @@ func (s *stateFile) acceptRemote(id string) {
 func (s *stateFile) acceptAgyStart(id string, st acceptedStart, mode string, asked, degraded bool, src modelhttp.Source, managed bool) {
 	if s.update(id, func(v *sessionState) bool {
 		changed := v.admit(st)
-		return cmp.Or(changed, record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
+		return cmp.Or(changed, record.SetIf(&v.Model, st.model, st.model != ""), record.SetIf(&v.ModelEffort, st.effort, st.effort != ""),
+			record.SetIf(&v.AppMode, mode, mode != ""), record.SetIf(&v.AutoDegraded, degraded, asked),
 			record.SetIf(&v.Launcher, st.launcher, managed && v.EnforceReadonlyRuntime == ""), record.SetIf(&v.ModelSource, src, src.Role != ""))
 	}) {
 		return
@@ -608,8 +612,12 @@ type startPlace struct {
 	cleared          *sessionClearLaunch // the conversation Clear Context replaces, nil for none
 }
 
-// startTerminal records v, a start that has its pane, and returns the id the session has by then (current).
+// startTerminal records v, a start that has its pane, under the id its session has now (current), which it returns. The
+// record before, of which at keeps what stays, and the write are of that one id, with no move between them (handOverStart).
 func (s *stateFile) startTerminal(ctx context.Context, id string, current func(string) string, at startPlace, v sessionState) string {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	id = current(id)
 	previous, had := s.get(id)
 	v.Pane, v.OrcaTerminal, v.OrcaBackendWorkspace = at.pane, at.owner, at.backend
 	if ts := at.task; ts != nil {
@@ -624,7 +632,8 @@ func (s *stateFile) startTerminal(ctx context.Context, id string, current func(s
 		v.PersonaTab = !at.adopted || previous.PersonaTab && previous.Pane == v.Pane
 	}
 	v.inheritCleared(at.cleared)
-	return panes.WriteCurrent(id, current, func(id string) { s.put(id, v) })
+	s.putPersistLocked(id, v)
+	return id
 }
 
 // inheritCleared keeps the Agent's identity in Persona without copying conversational state or history.
@@ -633,7 +642,7 @@ func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
 		return
 	}
 	old := p.previous
-	v.InheritedTitle, v.PersonaTab, v.DispatchReadonly = p.title, old.PersonaTab, v.DispatchReadonly || old.DispatchReadonly
+	v.InheritedTitle, v.PersonaTab, v.DispatchReadonly, v.SkipLiveReplies = p.title, old.PersonaTab, v.DispatchReadonly || old.DispatchReadonly, v.SkipLiveReplies || old.SkipLiveReplies
 	v.BoundaryConstraints = proto.MergeBoundaryConstraints(v.BoundaryConstraints, old.BoundaryConstraints)
 	v.TaskID, v.WorkspaceID, v.WorkspaceHost, v.WorkspaceLabel = old.TaskID, old.WorkspaceID, old.WorkspaceHost, old.WorkspaceLabel
 	v.SideOf, v.IsSubagent = old.SideOf, old.IsSubagent
@@ -644,7 +653,7 @@ func (v *sessionState) inheritCleared(p *sessionClearLaunch) {
 // queued is the model pick the stop ended.
 type claudeStartFacts struct {
 	effort, mode, planThen, instructionFile, instructionChannel string
-	explicitMode, readonly, visitor, resumed                    bool
+	explicitMode, readonly, visitor, resumed, skipLiveReplies   bool
 	policy                                                      *recordwire.MCPPolicy
 	queued                                                      *recordwire.QueuedModel
 	prev                                                        sessionState
@@ -652,7 +661,7 @@ type claudeStartFacts struct {
 
 func (s *stateFile) startClaude(ctx context.Context, id string, current func(string) string, at startPlace, launcher, cwd string, e modelExecution, c claudeStartFacts) {
 	v := sessionState{ModelSource: e.Source, Launcher: launcher, ConfigDir: e.ConfigDir, Cwd: cwd, MCPPolicy: recordwire.CloneMCPPolicy(c.policy), StartedAt: time.Now().UTC(), Model: e.Model, ModelEffort: c.effort, ModelFingerprint: e.Fingerprint,
-		PlanThen: c.planThen, DispatchReadonly: c.readonly, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
+		PlanThen: c.planThen, DispatchReadonly: c.readonly, SkipLiveReplies: c.skipLiveReplies, Visitor: c.visitor, AppMode: c.mode, AppModeExplicit: c.explicitMode, TaskInstructions: e.TaskInstructions, TaskInstructionFile: c.instructionFile, TaskInstructionChannel: c.instructionChannel}
 	if prev := c.prev; c.resumed {
 		v.ExternalResume = !s.ownsLaunch(id)
 		if !prev.StartedAt.IsZero() { // a branch (fork.go) has none: it starts now
@@ -912,11 +921,11 @@ func (s *stateFile) claimTerminalModel(id, model string) bool {
 	})
 }
 
-// recordCursorModelEffort applies a Cursor runtime model/effort readback: model-only clears effort, effort-only keeps model.
-func (s *stateFile) recordCursorModelEffort(id, model, effort string) bool {
+// recordRuntimeModelEffort records a confirmed runtime session.modes model/effort change on the session record.
+func (s *stateFile) recordRuntimeModelEffort(id, agent, reqModel, reqEffort, resModel, resEffort string) bool {
 	return s.update(id, func(st *sessionState) bool {
-		nextModel, nextEffort, changed := runtimeextras.CursorModelEffortPatch(st.Model, st.ModelEffort, model, effort)
-		st.Model, st.ModelEffort = nextModel, nextEffort
+		nextModel, nextEffort, nextFP, changed := modelswitch.RuntimeModeSwitchPatch(agent, st.Model, st.ModelEffort, st.ModelFingerprint, reqModel, reqEffort, resModel, resEffort)
+		st.Model, st.ModelEffort, st.ModelFingerprint = nextModel, nextEffort, nextFP
 		return changed
 	})
 }
@@ -1083,14 +1092,14 @@ func (s *stateFile) forgetToldTasks(id string, told []string) {
 // commitAssistantTasks is the only way a process's list reaches its record: commit applies once, on the connection p is on
 // (n while none is bound). persistMu comes before every lock the commit takes and is the only one held as the record is
 // written, so lists reach the hub in the order they were committed.
-func (n *Node) commitAssistantTasks(p *assistantProc, commit taskCommit) {
+func (n *Node) commitAssistantTasks(p *nodeassistant.Process, commit taskCommit) {
 	for here := false; !here; {
-		o := p.ownerOr(n)
+		o := ownerOf(p, n)
 		o.state.persistMu.Lock()
-		_, recorded := o.state.get(p.id)
+		_, recorded := o.state.get(p.ID())
 		tasks, save, applied := o.applyTaskCommit(p, n, commit, recorded)
 		if here = applied; save {
-			o.state.setAssistantTasksPersistLocked(p.launch(p.id), tasks)
+			o.state.setAssistantTasksPersistLocked(launchOf(p, p.ID()), tasks)
 		}
 		o.state.persistMu.Unlock()
 	}
@@ -1696,13 +1705,30 @@ func (s *stateFile) bindPane(id, pane string, bindings sync.Locker, bind func() 
 	}
 }
 
-// movePane writes what a scan found: pane is id's and not left's any more. A start record st goes over from left to id
-// whatever became of the pane since: what it restricts goes with it. Only the pane follows the bindings, as bound tells them
-// under their lock: who holds pane now, where id is ("" for nowhere) and when it was seen there. Without a record to hand
-// over nothing is written once pane is another's. It keeps bindPane's order.
-func (s *stateFile) movePane(id, pane string, st *sessionState, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
+// movePane writes what a scan found: pane is id's and not left's any more. Only the pane follows the bindings, as bound
+// tells them under their lock: who holds pane now, where id is ("" for nowhere) and when it was seen there. Nothing is
+// written once pane is another's. A record made for id starts from initial (nil: empty). It keeps bindPane's order.
+func (s *stateFile) movePane(id, pane string, initial *sessionState, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	s.movePanePersistLocked(id, pane, initial, false, left, bindings, bound)
+}
+
+// handOverStart is movePane with the record a start wrote under the placeholder from, as it is now: it goes over to id
+// whatever became of the pane since, and what it restricts with it. A start writes under the id its session has as it
+// writes (startTerminal), and the scan has named the session before this: one written before is found here, and one after goes
+// to id itself, so none stays behind under from with the pane. It returns false, and writes nothing, when there is none.
+func (s *stateFile) handOverStart(id, pane, from string, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) bool {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+	start, ok := s.get(from)
+	if ok {
+		s.movePanePersistLocked(id, pane, &start, true, left, bindings, bound)
+	}
+	return ok
+}
+
+func (s *stateFile) movePanePersistLocked(id, pane string, st *sessionState, handOver bool, left []string, bindings sync.Locker, bound func() (holder, at string, seen time.Time)) {
 	var writes []func()
 	stage := func(id string, initial *sessionState, change func(v *sessionState) bool) {
 		if v, persist, _ := s.updateRecordLocked(id, initial, change); persist != nil {
@@ -1710,7 +1736,7 @@ func (s *stateFile) movePane(id, pane string, st *sessionState, left []string, b
 		}
 	}
 	bindings.Lock()
-	if holder, at, seen := bound(); holder == id || st != nil && len(left) > 0 {
+	if holder, at, seen := bound(); holder == id || handOver {
 		stage(id, &sessionState{}, func(v *sessionState) bool {
 			if st != nil {
 				next := *st
@@ -1826,6 +1852,10 @@ func (v *sessionState) mergeExisting(old sessionState) {
 func (s *stateFile) put(id string, v sessionState) bool {
 	s.persistMu.Lock()
 	defer s.persistMu.Unlock()
+	return s.putPersistLocked(id, v)
+}
+
+func (s *stateFile) putPersistLocked(id string, v sessionState) bool {
 	s.mu.Lock()
 	v, ok := s.preserveLocked(id, v)
 	if !ok {

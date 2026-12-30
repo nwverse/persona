@@ -456,20 +456,16 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 	}
 	drain := owner(func(w http.ResponseWriter, r *http.Request) {
 		var req ExtensionDrainRequest
-		if !readExtensionJSON(w, r, &req) {
+		// A field this version does not know asks for something it cannot do: draining instead would be a surprise.
+		dec := json.NewDecoder(io.LimitReader(r.Body, extensionRequestMost))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil {
+			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", err)
 			return
 		}
 		if req.Action != "" && !req.Action.Valid() || req.TimeoutMS < 0 || req.TimeoutMS > int(maxDrainTimeout.Milliseconds()) {
 			writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid drain action or timeout"))
 			return
-		}
-		if req.RecordingWriter != "" {
-			manager := r.URL.Query().Get("manager")
-			if manager == "" || manager != h.opts.ManagerID || len(req.ExtensionIDs) != 1 ||
-				string(req.ExtensionIDs[0]) != recordingExtensionID || req.Action == extension.DrainActionResume {
-				writeExtensionResponseError(w, r, http.StatusBadRequest, "bad_request", errors.New("invalid recording writer trial request"))
-				return
-			}
 		}
 		req.Reason = "manager_roll"
 		writeJSON(w, h.DrainExtensions(r.Context(), req))
@@ -924,7 +920,7 @@ func (h *Manager) extensionRoutes(api *http.ServeMux) {
 		if provider && leaf == "ws" && r.Method == http.MethodGet && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
 			httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade") &&
 			p.Role == roleFull && !p.Paired && p.Extension == "" && h.opts.AnswerableCalls != nil {
-			if calls := h.opts.AnswerableCalls(r.Context()); calls != "" {
+			if calls := h.opts.AnswerableCalls(r.Context(), hp.id, h.usesHubCredential(hp.started)); calls != "" {
 				r.Header.Set("X-Persona-Answerable-Calls", calls)
 			}
 		}

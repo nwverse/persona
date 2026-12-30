@@ -24,6 +24,7 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
     case avatar
     case defaultPermissions
     case computers
+    case assistantMigration
     case channels
     case mail
     case preferences
@@ -72,43 +73,63 @@ enum AssistantProfileRoute: String, Hashable, CaseIterable, Sendable {
         }
     }
 
-    /// Type-erased destination keeps the navigation stack frame independent of its subpages.
-    @MainActor var destination: AnyView {
-        #if os(iOS)
-        if let navigationPage { return AnyView(page.dismissedWhenHidden(navigationPage)) }
-        #endif
-        return page
+    /// Destination view for pushing a profile subpage; wrapping in a concrete `View` keeps hosting
+    /// navigation stacks independent of the subpage switch type without `AnyView`.
+    @MainActor var destination: some View {
+        AssistantProfileDestinationView(route: self)
     }
 
-    @MainActor private var page: AnyView {
+    @MainActor @ViewBuilder var page: some View {
         switch self {
-        case .routines: AnyView(AssistantRoutinesView())
-        case .runs: AnyView(AssistantRunsView())
-        case .taskTrust: AnyView(TaskTrustView())
-        case .standing: AnyView(StandingAuthorizationsView())
-        case .watches: AnyView(AssistantWatchesView())
-        case .agentFollowUp: AnyView(AgentFollowUpView())
-        case .notes: AnyView(AssistantNotesView())
-        case .memory: AnyView(AssistantMemoryView())
-        case .places: AnyView(SavedPlacesView())
-        case .prompts: AnyView(SavedPromptsView())
+        case .routines: AssistantRoutinesView()
+        case .runs: AssistantRunsView()
+        case .taskTrust: TaskTrustView()
+        case .standing: StandingAuthorizationsView()
+        case .watches: AssistantWatchesView()
+        case .agentFollowUp: AgentFollowUpView()
+        case .notes: AssistantNotesView()
+        case .memory: AssistantMemoryView()
+        case .places: SavedPlacesView()
+        case .prompts: SavedPromptsView()
         case .replySpeech:
             #if os(iOS)
-            AnyView(ReplySpeechSettings())
+            ReplySpeechSettings()
             #else
-            AnyView(EmptyView())
+            EmptyView()
             #endif
-        case .ownerApproval: AnyView(OwnerApprovalSettingsView())
-        case .skills: AnyView(SkillsPage())
+        case .ownerApproval: OwnerApprovalSettingsView()
+        case .skills: SkillsPage()
         #if os(iOS)
-        case .avatar: AnyView(PersonaSettingsPage())
-        case .defaultPermissions: AnyView(DefaultPermissionsView())
-        case .computers: AnyView(MachinesView(settingsScope: true))
-        case .channels: AnyView(ChannelsView())
-        case .mail: AnyView(MailSettingsGate { MailAccountsView(inSheet: false) })
-        case .preferences: AnyView(AssistantProfilePreferences())
+        case .avatar: PersonaSettingsPage()
+        case .defaultPermissions: DefaultPermissionsView()
+        case .computers: MachinesView(settingsScope: true)
+        case .assistantMigration: AssistantMigrationSheet()
+        case .channels: ChannelsView()
+        case .mail: MailSettingsGate { MailAccountsView(inSheet: false) }
+        case .preferences: AssistantProfilePreferences()
         #endif
         }
+    }
+}
+
+private struct AssistantProfileDestinationView: View {
+    let route: AssistantProfileRoute
+
+    var body: some View {
+        #if os(iOS)
+        AssistantProfilePageBody(route: route)
+            .dismissedWhenHidden(route.navigationPage)
+        #else
+        AssistantProfilePageBody(route: route)
+        #endif
+    }
+}
+
+private struct AssistantProfilePageBody: View {
+    let route: AssistantProfileRoute
+
+    var body: some View {
+        route.page
     }
 }
 
@@ -151,7 +172,7 @@ struct AssistantProfileView: View {
     }
 
     var body: some View {
-        Group { if AppStyle.current.usesBeautifulUI { cards } else { list } }
+        StyleAdaptiveView { cards } plain: { list }
         // Keep both style trees out of every page modifier's opaque type (`MainPagesStackTests`, #10288).
         .stackSegment()
         .pageTitle("Persona")
@@ -528,12 +549,11 @@ struct AssistantProfileView: View {
 
     /// The header's room: in the BeautifulUI style on the token grid, in every other style what it always had.
     private struct HeaderRoom: ViewModifier {
-        @ViewBuilder func body(content: Content) -> some View {
-            if AppStyle.current.usesBeautifulUI {
-                content.padding(.top, Theme.Space.xl)
-            } else {
-                content.padding(.top, 28).padding(.bottom, Theme.Space.m)
-            }
+        func body(content: Content) -> some View {
+            content.stylePadding(
+                beautiful: EdgeInsets(top: Theme.Space.xl, leading: 0, bottom: 0, trailing: 0),
+                plain: EdgeInsets(top: 28, leading: 0, bottom: Theme.Space.m, trailing: 0)
+            )
         }
     }
 
@@ -733,7 +753,7 @@ struct AssistantUpcomingRow: View {
     var item: AssistantUpcoming
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { beautiful } else { plain }
+        StyleAdaptiveView { beautiful } plain: { plain }
     }
 
     /// The BeautifulUI style: its list row, the kind's mark, what and when, the time on the right.
@@ -931,7 +951,7 @@ struct AssistantRunRow: View {
     }
 
     var body: some View {
-        if AppStyle.current.usesBeautifulUI { beautiful } else { plain }
+        StyleAdaptiveView { beautiful } plain: { plain }
     }
 
     /// BeautifulUI's task row: only confirmed `.succeeded` earns the green check; receipt, running, unconfirmed/unknown,

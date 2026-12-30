@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	dc "github.com/nwverse/persona/server/internal/assistant/dispatch/dispatchcontrol"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -20,12 +21,16 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/settings/savedtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -256,9 +261,9 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 	return d
 }
 
-func (d *dispatchPolicyHarness) putPolicy(t *testing.T, p *DispatchPolicy) {
+func (d *dispatchPolicyHarness) putPolicy(t *testing.T, policy string) {
 	t.Helper()
-	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy = p })
+	setSettings(t, d.s, func(v *Settings) { v.DispatchPolicy.Save(savedtest.From[dc.Policy](policy)) })
 }
 
 func (d *dispatchPolicyHarness) tool(t *testing.T, session, name string, args string) proto.ToolResult {
@@ -277,7 +282,7 @@ func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
 	f := newFakeHub()
 	f.sessions["mac"] = []proto.Session{{SessionID: "caller-0001", Title: "fix the build", Status: proto.StatusWorking, Cwd: "/code/app"}}
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "UTC"}
+	f.settings = &Settings{Zone: timezone.Named("UTC")}
 	if on {
 		f.hello.Agents.Dispatch.Enabled = &on
 	}
@@ -467,7 +472,7 @@ func newSpawnHarness(t *testing.T) *spawnHarness {
 func newSpawnHarnessOn(t *testing.T, st Store) *spawnHarness {
 	t.Helper()
 	h := &spawnHarness{f: newFakeHub().withMachine()}
-	h.f.settings = &Settings{MachineID: "server", Timezone: "Asia/Shanghai"}
+	h.f.settings = &Settings{MachineID: "server", Zone: timezone.Named("Asia/Shanghai")}
 	h.s = withSettings(t, h.f, New(Options{Hub: h.f, Store: func() Store { return st }, Logf: func(format string, args ...any) {
 		h.mu.Lock()
 		h.logs = append(h.logs, fmt.Sprintf(format, args...))
@@ -627,7 +632,7 @@ func snapshotStatesForTest(s *Service, ctx context.Context) map[string]struct{ S
 	return out
 }
 
-func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, TaskBrief) {
+func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *fakeHub, Todo, briefs.TaskBrief) {
 	t.Helper()
 	s, f, _ := briefServiceOn(t, st, "please fix the login crash before Friday")
 	if got, isErr := tool(t, s, "task_plan", briefTask(over)); isErr {
@@ -635,7 +640,7 @@ func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *
 	}
 	waitFor(t, "the agent", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
-	brief, ok := s.briefOfTodo(todo.ID)
+	brief, ok := s.tbriefs.OfTodo(s, todo.ID)
 	if !ok {
 		t.Fatal("the started task has no brief")
 	}
@@ -1038,7 +1043,7 @@ func queuedCard(t *testing.T, s *Service, planID string) TaskCard {
 	if err != nil {
 		t.Fatal(err)
 	}
-	items := []FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
+	items := []assistantwire.FeedItem{{ID: "plan", Kind: feedPlan, Ref: planID, At: time.Now()}}
 	cards, err := s.taskCards(context.Background(), items, map[string]*TaskPlan{planID: loaded})
 	if err != nil || len(cards) != 1 {
 		t.Fatalf("cards %+v, %v", cards, err)
@@ -1236,7 +1241,7 @@ func agePendingReview(t *testing.T, s *Service, id string) {
 }
 
 func briefLogLen(s *Service, id string) int {
-	brief, ok := s.briefOfTodo(id)
+	brief, ok := s.tbriefs.OfTodo(s, id)
 	if !ok {
 		return 0
 	}
@@ -1456,7 +1461,7 @@ func stillTurns(t *testing.T, what string, want turnCounts, s *Service, todo str
 // in it. The fake model's server starts outside (its accept loop would hold the clock); each call closes its connection.
 func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
 	f := newFakeHub()
-	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.sessions["box"], f.settings = nil, &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	f.fakeModel(t)
 	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"} // a custom header: model errors here read "close" as "***"
 	synctest.Test(t, func(t *testing.T) {
@@ -2244,7 +2249,7 @@ func statRequestPath(t *testing.T, raw json.RawMessage) string {
 	return in.Paths[0]
 }
 
-func dispatchedCardPlan(t *testing.T, item FeedItem) *TaskPlan {
+func dispatchedCardPlan(t *testing.T, item assistantwire.FeedItem) *TaskPlan {
 	t.Helper()
 	var body struct{ Plan *TaskPlan }
 	if err := json.Unmarshal(item.Body, &body); err != nil || body.Plan == nil {
@@ -2276,7 +2281,7 @@ func existingInboxCall(t *testing.T, s *Service, name string, args map[string]an
 func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	t.Helper()
 	raw, ok := s.InboxItemJSON(t.Context(), id)
-	var item InboxItem
+	var item record.InboxItem
 	if !ok || json.Unmarshal(raw, &item) != nil {
 		t.Fatal("Inbox detail is unavailable", string(raw))
 	}
@@ -2285,7 +2290,7 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 	agentLinks := 0
 	for _, entry := range item.Chain {
-		if entry.Kind == ChainAgent && inboxChainSession(entry, todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
+		if entry.Kind == ChainAgent && entry.LinksTo(todo.Agents[0].MachineID, todo.Agents[0].SessionID) {
 			agentLinks++
 		}
 	}
@@ -2294,18 +2299,18 @@ func assertExistingInboxLink(t *testing.T, s *Service, id string, todo Todo) {
 	}
 }
 
-func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *InboxItem {
+func taskInboxItem(t *testing.T, s *Service, id, machine, conversation string) *record.InboxItem {
 	t.Helper()
 	ctx := context.Background()
 	if err := s.inboxReady(ctx); err != nil {
 		t.Fatal(err)
 	}
-	it := &InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: TierAction, Last: "1"}
+	it := &record.InboxItem{ID: id, Source: "example", Kind: KindDM, Title: "Investigate a report", Tier: record.TierAction, Last: "1"}
 	s.inbox.Hold()
 	s.inbox.look().Items()[id] = it
 	s.inbox.noteHandoff(it, SessionRef{MachineID: machine, SessionID: conversation}, namedClientID(id), time.Now())
 	s.inbox.Release()
-	if s.saveInbox(ctx, []*InboxItem{it})[id] {
+	if s.inbox.Save(ctx, []*record.InboxItem{it})[id] {
 		t.Fatal("save handed item")
 	}
 	return it
@@ -2535,7 +2540,7 @@ type receiptHooks struct {
 	beforeCall func(DeviceCall) // only a test that must distinguish the node from the main conversation's relay reads
 	after      func(read int)
 	afterCall  func(DeviceCall)
-	receipt    func(FeedItem)
+	receipt    func(assistantwire.FeedItem)
 }
 
 func (f *fakeHub) hookReads(h receiptHooks) {
@@ -2587,7 +2592,7 @@ func fleetTaskTest(t *testing.T, ft *fleetTest) *fleetTest {
 	ft.d.add("box", "box")
 	ft.d.add("server", "server")
 	ft.f.sessions["box"], ft.f.sessions["server"] = nil, nil
-	ft.f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	ft.f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	withSettings(t, ft.f, ft.s)
 	shortSupervise(t, ft.s)
 	ft.f.hello.Assistant.MachineID = "server"
@@ -2735,7 +2740,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	t.Cleanup(func() { quietNoticeDelay = old })
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	// No fake model server: its listener would never count as durably blocked in the test's bubble, and nothing here
 	// asks a model.
 	f.ownModels = true
@@ -2842,7 +2847,7 @@ func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, sessio
 	f.mu.Lock()
 	f.sentItems[session][0].ID = msgID
 	f.mu.Unlock()
-	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, "", "", "") // the user's own
 	s.humanSent.note(session, msgID, words)
 }
 
@@ -2863,7 +2868,7 @@ func newTaskServiceWithOpts(t testing.TB, st Store, opts Options) (*Service, *fa
 	t.Helper()
 	f := newFakeHub()
 	f.sessions["box"] = nil
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
+	f.settings = &Settings{Zone: timezone.Named("Asia/Shanghai")}
 	return newServiceOnOpts(t, f, st, opts), f
 }
 

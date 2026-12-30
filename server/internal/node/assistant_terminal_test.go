@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 )
 
 // A directory is only a fallback signal: a real host pane can run from the same directory as a headless assistant.
@@ -31,7 +32,7 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			n, home := testNode(t)
 			id := "11111111-2222-4333-8444-555555555555"
-			seedLiveAgentLocked(n, id, host.Agent{PaneID: tc.pane})
+			seedLiveAgent(n, id, host.Agent{PaneID: tc.pane})
 			if tc.transcript {
 				p := filepath.Join(home, ".claude", "projects", projectName(filepath.Join(home, ".persona", "assistant")), id+".jsonl")
 				if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
@@ -45,7 +46,7 @@ func TestAssistantClassificationRespectsHostPane(t *testing.T) {
 				n.state.put(id, sessionState{Cwd: filepath.Join(home, ".persona", "assistant")})
 			}
 			if tc.process {
-				n.processes.Register(id, "", &assistantProc{})
+				n.processes.Register(id, "", testProc(agentexec.ProcessStart{}))
 			}
 			if got := n.isAssistantSession(id); got != tc.want {
 				t.Fatalf("isAssistantSession = %v, want %v", got, tc.want)

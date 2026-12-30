@@ -168,20 +168,10 @@ struct FeishuAppIcon: View {
     var size: CGFloat = 44
 
     var body: some View {
-        Image(systemName: symbol)
+        ThemedIcon(symbol)
             .font(.system(size: size * 0.45, weight: .semibold))
             .foregroundStyle(.white)
             .frame(width: size, height: size)
             .background(LarkColor.hue(hue).gradient, in: .rect(cornerRadius: size * 0.26, style: .continuous))
-    }
-}
-
-nonisolated enum FeishuTime {
-    /// Milliseconds (number or numeric string) or ISO text → Date.
-    static func date(_ v: JSONValue?) -> Date? {
-        guard let v else { return nil }
-        if let s = v.string, s.contains("-") || s.contains("T") { return JSON.parseDate(s) }
-        guard let n = v.double, n > 0 else { return nil }
-        return Date(timeIntervalSince1970: n > 1e11 ? n / 1000 : n)
     }
 }

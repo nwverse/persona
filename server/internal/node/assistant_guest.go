@@ -101,7 +101,7 @@ func newIDFrom(ctx context.Context) string { id, _ := ctx.Value(newIDKey{}).(str
 func (n *Node) knowsConversation(id string) bool {
 	return n.localSessionProc(id) != nil || n.transcriptPath(id) != ""
 }
-func (n *Node) localSessionProc(id string) *assistantProc {
+func (n *Node) localSessionProc(id string) *nodeassistant.Process {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	return n.processes.Session(id)
@@ -254,12 +254,8 @@ func (n *Node) guestCaller(c net.Conn) bool {
 func (n *Node) guestOrUnloadedAssistantSockCaller(ctx context.Context, c net.Conn) bool {
 	return nodeassistant.W122GuestOrUnloadedCaller(w122GuestDeps{n: n}, ctx, c)
 }
-func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*assistantProc, bool) {
-	p, ok := nodeassistant.W122GuestLauncherBootstrap(w122GuestDeps{n: n}, ctx, c, launcherName)
-	if !ok {
-		return nil, false
-	}
-	return p.Raw().(*assistantProc), true
+func (n *Node) localGuestLauncherBootstrap(ctx context.Context, c net.Conn, launcherName string) (*nodeassistant.Process, bool) {
+	return nodeassistant.W122GuestLauncherBootstrap(w122GuestDeps{n: n}, ctx, c, launcherName)
 }
 func (n *Node) isMeetingRoomTranscriptPath(src string) bool {
 	return n.isMeetingRoomTranscriptPathIn(src, nil)
@@ -614,7 +610,7 @@ func (d w122GuestDeps) RevokeRuntimeGuestStart(ctx context.Context, id string) {
 	d.n.closeUnattestedRuntimeSession(ctx, h, id)
 }
 func (d w122GuestDeps) StopRoomProcess(id string) bool {
-	if p := d.n.takeAssistant(id); p != nil && stopAndWait([]*assistantProc{p}) > 0 {
+	if p := d.n.takeAssistant(id); p != nil && stopAndWait([]*nodeassistant.Process{p}) > 0 {
 		return true
 	}
 	return false
@@ -734,7 +730,7 @@ func (d w122GuestDeps) ClosedRuntimeWorkerCaller(c net.Conn) bool {
 func (d w122GuestDeps) RecordsLoaded() bool { return d.n.recordsLoaded() }
 func (d w122GuestDeps) SessionProcReady(id string) bool {
 	p := d.n.localSessionProc(id)
-	return p == nil || p.hasStarted()
+	return p == nil || p.HasStarted()
 }
 func (d w122GuestDeps) VisitorsNow() (nodekit.VisitorProcesses, bool) {
 	return nodeassistant.W122GuestVisitorsNow(d)
@@ -744,9 +740,7 @@ func (d w122GuestDeps) RuntimeRunsAlone(id string) (alone bool) {
 	return alone
 }
 func (d w122GuestDeps) TerminalsStarted() bool {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	return d.n.panes.LastPanesKnown() == false
+	return d.n.panes.View().LastPanesKnown() == false
 }
 func (d w122GuestDeps) RefreshHosts(ctx context.Context) error { return d.n.refreshHosts(ctx) }
 func (d w122GuestDeps) LocalLineRoots(line []int) ([]int, map[int]string) {
@@ -780,13 +774,8 @@ func (d w122GuestDeps) MatchingVisitorAgent(line []int) string {
 	}
 	return ""
 }
-func (d w122GuestDeps) BootstrapProc(id string) nodeassistant.W122GuestBootstrapProc {
-	p := d.n.localSessionProc(id)
-	if p == nil {
-		return nodeassistant.NewW122GuestBootstrapProc(false, false, "", "", "", false, false, false, nil)
-	}
-	return nodeassistant.NewW122GuestBootstrapProc(
-		true, p.guest, p.agent, p.launcher, p.cwd, p.attributable(), p.hasStarted(), p.guestLaunchDone.Load(), p)
+func (d w122GuestDeps) BootstrapProc(id string) *nodeassistant.Process {
+	return d.n.localSessionProc(id)
 }
 func (d w122GuestDeps) ManagedLauncher(name string) bool {
 	_, managed := d.n.managedLauncher(name)
@@ -802,14 +791,14 @@ func (d w122GuestDeps) StateFlagView(id string) (nodeassistant.W122GuestFlagView
 func (d w122GuestDeps) ProcFlagView(id string) (direct, provisional nodeassistant.W122GuestFlagView, directOK, provisionalOK, visitorListed bool) {
 	d.n.mu.Lock()
 	defer d.n.mu.Unlock()
-	view := func(p *assistantProc) nodeassistant.W122GuestFlagView {
-		return nodeassistant.NewW122GuestFlagView(p.visitor, p.model.SessionProfile != assistantwire.SessionProfileDefault)
+	view := func(p *nodeassistant.Process) nodeassistant.W122GuestFlagView {
+		return nodeassistant.NewW122GuestFlagView(p.StartedWith().Visitor, p.Profile() != assistantwire.SessionProfileDefault)
 	}
 	if p := d.n.processes.Session(id); p != nil {
 		direct, directOK = view(p), true
 	}
 	for _, p := range d.n.processes.Keys() {
-		if p.cx != nil && p.cx.visitorID == id {
+		if p.Codex() != nil && string(p.Codex().StartedWith().VisitorID) == id {
 			visitorListed = true
 		}
 	}
@@ -857,12 +846,11 @@ func (d w122GuestDeps) StateSessionIDs() []string {
 	return d.n.state.sessionIDs()
 }
 func (d w122GuestDeps) NodeSessionIDs() (agents, codexWaiting []string) {
-	d.n.mu.Lock()
-	defer d.n.mu.Unlock()
-	for id := range d.n.panes.Agents() {
+	v := d.n.panes.View()
+	for id := range v.Agents() {
 		agents = append(agents, id)
 	}
-	for _, w := range d.n.panes.Waits() {
+	for _, w := range v.Waits() {
 		codexWaiting = append(codexWaiting, w.ID())
 	}
 	return agents, codexWaiting

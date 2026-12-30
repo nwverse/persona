@@ -60,15 +60,9 @@ struct CoreTaskDetailView: View {
         let titleText = detailState.value?.task.summary.title.rawValue ?? String(localized: "Task [Tasks Kernel]")
         content
             .themedGroupedPage()
-            .safeAreaPadding(.top, inSplitDetail ? Theme.Size.tapTarget + Theme.Space.s : 0)
-            .overlay(alignment: .top) {
-                if inSplitDetail {
-                    DuoSplitFloatingActions(surfaceColor: Theme.groupedPage) {
-                        splitDetailHeaderActions
-                    }
-                }
+            .duoSplitDetailChrome(active: inSplitDetail, title: titleText, surfaceColor: Theme.groupedPage) {
+                splitDetailHeaderActions
             }
-            .duoDetailTitle(titleText, suppressed: inSplitDetail)
             .toolbar {
                 if !inSplitDetail {
                     toolbarContent
@@ -795,26 +789,34 @@ struct CoreTaskDetailView: View {
             HStack(spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 HStack(spacing: Theme.Space.s) {
                     toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                    editButton(detail)
+                    editQuickAction(detail)
                 }
             }
             VStack(alignment: .leading, spacing: Theme.Space.s) {
                 if handOff { handOffButton }
                 toggleDoneButton(detail, isDone: isDone, prominent: completeProminent)
-                editButton(detail)
+                editQuickAction(detail)
             }
         }
         .padding(.top, Theme.Space.xs)
     }
 
+    @ViewBuilder
+    private func editQuickAction(_ detail: CoreTaskDetail) -> some View {
+        if layout.isVisible(.edit) {
+            editButton(detail)
+        }
+    }
+
     /// A quick action's label: the icon beside its title, as the hand-over sheet's button draws it. In this list a
     /// `Label`'s icon took the tint, invisible on the filled button.
+
     private func actionLabel(_ title: String, icon: String) -> some View {
         HStack(spacing: Theme.Space.xs) {
             ThemedIcon(icon).accessibilityHidden(true)

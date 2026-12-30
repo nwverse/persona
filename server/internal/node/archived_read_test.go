@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -27,7 +28,7 @@ func TestCodexRemoteThreadArchivedClearsUnreadAndHidesSession(t *testing.T) {
 
 	// Downstream app-server archives the thread: status settles to idle and thread leaves active codexSessions.
 	params, _ := json.Marshal(map[string]any{"threadId": remoteRaw})
-	c.message(codexMessage{Method: "thread/archived", Params: params})
+	c.message(agentexec.CodexMessage{Method: "thread/archived", Params: params})
 	c.mu.Lock()
 	th := c.threads[remoteRaw]
 	c.mu.Unlock()
@@ -39,7 +40,7 @@ func TestCodexRemoteThreadArchivedClearsUnreadAndHidesSession(t *testing.T) {
 	}
 
 	// Unarchiving clears the archived marker and restores listing.
-	c.message(codexMessage{Method: "thread/unarchived", Params: params})
+	c.message(agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
 	if rows := n.codexSessions(map[string]bool{}); len(rows) != 1 || rows[0].SourceThreadID != remoteRaw {
 		t.Fatalf("after thread/unarchived: %+v", rows)
 	}
@@ -73,8 +74,7 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 
 	// Even when a live terminal pane still holds that thread with StatusDone and a closing question,
 	// sessionList settles it to StatusIdle with Archived=true and cleared Asks.
-	n.mu.Lock()
-	seedLiveAgentsLocked(n, map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		appArchived: {
 			PaneID:      "p-codex",
 			Agent:       "codex",
@@ -83,13 +83,10 @@ func TestCodexSQLiteArchivedHidesSessionAndMarksLivePaneIdle(t *testing.T) {
 			Cwd:         project,
 		},
 	})
-	n.mu.Unlock()
 	for _, status := range []string{proto.StatusDone, proto.StatusIdle} {
-		n.mu.Lock()
-		ag := n.panes.Agent(appArchived)
+		ag := n.panes.View().Agent(appArchived)
 		ag.AgentStatus = status
-		seedLiveAgentLocked(n, appArchived, ag)
-		n.mu.Unlock()
+		seedLiveAgent(n, appArchived, ag)
 		list := n.sessionList(context.Background(), false)
 		var found *proto.Session
 		for i := range list {
@@ -119,8 +116,7 @@ func TestTraexSQLiteArchivedMarksLivePaneArchivedAndIdle(t *testing.T) {
 		codexAppRow(appArchived, "", project, "Archived TRAE", now, 1))
 	codexAppThreads(traexHome)
 
-	n.mu.Lock()
-	seedLiveAgentsLocked(n, map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		appArchived: {
 			PaneID:      "p-traex",
 			Agent:       traexAgent,
@@ -129,7 +125,6 @@ func TestTraexSQLiteArchivedMarksLivePaneArchivedAndIdle(t *testing.T) {
 			Cwd:         project,
 		},
 	})
-	n.mu.Unlock()
 	list := n.sessionList(context.Background(), false)
 	var found *proto.Session
 	for i := range list {
@@ -162,8 +157,7 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 	}
 	expireRollouts(home, true)
 
-	n.mu.Lock()
-	seedLiveAgentsLocked(n, map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		remoteRaw: {
 			PaneID:      "p-codex-arch",
 			Agent:       "codex",
@@ -172,7 +166,6 @@ func TestCodexLivePaneArchivedInArchivedSessionsBecomesIdle(t *testing.T) {
 			Cwd:         cwd,
 		},
 	})
-	n.mu.Unlock()
 	list := n.sessionList(context.Background(), false)
 	var found *proto.Session
 	for i := range list {
@@ -223,8 +216,7 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 	}
 
 	// 2. A live terminal pane carrying that desktop-surface session (StatusDone or StatusIdle) settles to StatusIdle + Archived + cleared asks.
-	n.mu.Lock()
-	seedLiveAgentsLocked(n, map[string]host.Agent{
+	seedLiveAgents(n, map[string]host.Agent{
 		sidA: {
 			PaneID:      "p-claude-desk",
 			Agent:       "claude",
@@ -233,13 +225,10 @@ func TestClaudeDesktopArchivedLiveProcessAndPaneStayIdle(t *testing.T) {
 			Cwd:         home,
 		},
 	})
-	n.mu.Unlock()
 	for _, status := range []string{proto.StatusDone, proto.StatusIdle} {
-		n.mu.Lock()
-		ag := n.panes.Agent(sidA)
+		ag := n.panes.View().Agent(sidA)
 		ag.AgentStatus = status
-		seedLiveAgentLocked(n, sidA, ag)
-		n.mu.Unlock()
+		seedLiveAgent(n, sidA, ag)
 		list := n.sessionList(context.Background(), false)
 		var found *proto.Session
 		for i := range list {
@@ -303,7 +292,7 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 	}
 
 	params, _ := json.Marshal(map[string]any{"threadId": remoteRaw})
-	c.message(codexMessage{Method: "thread/archived", Params: params})
+	c.message(agentexec.CodexMessage{Method: "thread/archived", Params: params})
 	if rows := unreadable(); len(rows) != 0 {
 		t.Fatalf("an archived thread came back from the last listing: %+v", rows)
 	}
@@ -311,7 +300,7 @@ func TestCodexOwnerThreadsWhileTheHomeCannotBeRead(t *testing.T) {
 		t.Fatalf("archived thread listed: %+v", rows)
 	}
 
-	c.message(codexMessage{Method: "thread/unarchived", Params: params})
+	c.message(agentexec.CodexMessage{Method: "thread/unarchived", Params: params})
 	rows = unreadable()
 	if len(rows) != 1 || rows[0].SessionID != id || rows[0].SourceKind != "codex_app_server" || rows[0].SourceThreadID != remoteRaw ||
 		rows[0].Status != proto.StatusIdle || rows[0].Title == "" {

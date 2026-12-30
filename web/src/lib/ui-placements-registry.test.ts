@@ -15,9 +15,11 @@ import { composerActionsPlacementBinding } from "../views/chat/composer-actions-
 import { composerDraftPlacementBinding } from "../views/chat/composer-draft-placements";
 import { composerStatusBarPlacementBinding } from "../views/chat/composer-status-bar-placements";
 import { checkpointForkPlacementBinding } from "../views/chat/checkpoint-fork-placements";
+import { queueWaitPlacementBinding } from "../views/chat/queue-wait-placements";
 import { rewindPlacementBinding } from "../views/chat/rewind-placements";
 import { compactWindowPlacementBinding } from "../views/chat/compact-window-placements";
 import { conversationChromePlacementBinding } from "../views/chat/conversation-chrome-placements";
+import { navRailBucketPlacementBinding } from "../views/chat/nav-rail-bucket-placements";
 import { conversationHeaderPlacementBinding } from "../views/chat/conversation-header-placements";
 import { messageFooterPlacementBinding, messageMorePlacementBinding } from "../views/chat/message-footer-placements";
 import { messageProcessBlocksPlacementBinding } from "../views/chat/message-process-blocks-placements";
@@ -32,6 +34,7 @@ import { devicesActionsPlacementBinding } from "../views/machines/devices-action
 import { messagesWorkspaceToolbarPlacementBinding } from "../views/messages/messages-workspace-placements";
 import { meetingAutoJoinPlacementBinding } from "../views/settings/integrations/meeting-auto-join-placements";
 import { overviewHeaderPlacementBinding } from "../views/overview-header-placements";
+import { pagePinPlacementBinding } from "../views/page-pin-placements";
 import { mobileTabBarPlacementBinding } from "../views/phone-tab-bar-placements";
 import { fileBrowserToolbarPlacementBinding } from "../views/session/files/file-browser-toolbar-placements";
 import { filePreviewToolbarPlacementBinding } from "../views/session/files/file-preview-toolbar-placements";
@@ -109,7 +112,9 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   },
   "core/conversation.background-drawer:web/src/views/chat/BackgroundActivity.tsx": backgroundActivityPlacementBinding,
   "core/conversation.chrome:web/src/views/shell/chat/ChatView.tsx": conversationChromePlacementBinding,
+  "core/conversation.nav-rail-bucket:web/src/views/chat/NavRail.tsx": navRailBucketPlacementBinding,
   "core/conversation.checkpoint-fork:web/src/views/chat/CheckpointForkBar.tsx": checkpointForkPlacementBinding,
+  "core/conversation.queue-wait:web/src/views/chat/QueueBackgroundWait.tsx": queueWaitPlacementBinding,
   "core/conversation.rewind:web/src/views/chat/RewindHere.tsx": rewindPlacementBinding,
   "core/conversation.compact-window:web/src/views/chat/SessionInsightsPopover.tsx": compactWindowPlacementBinding,
   "core/conversation.header:web/src/views/shell/chat/ChatHeaderActions.tsx": conversationHeaderPlacementBinding,
@@ -176,6 +181,12 @@ const boundHosts: Readonly<Record<string, { region: string; entries: Readonly<Re
   "core/navigation.sidebar-header:web/src/views/shell/navigation/SidebarDerived.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/SidebarFullscreenButton.tsx": sidebarHeaderPlacementBinding,
   "core/navigation.sidebar-header:web/src/views/shell/navigation/SidebarRail.tsx": sidebarHeaderPlacementBinding,
+  "core/navigation.page-pin:web/src/views/PinPageButton.tsx": pagePinPlacementBinding,
+  "core/navigation.page-pin:web/src/views/assistant/Routines.tsx": pagePinPlacementBinding,
+  "core/navigation.page-pin:web/src/views/knowledge/KBList.tsx": pagePinPlacementBinding,
+  "core/navigation.page-pin:web/src/views/inbox/Inbox.tsx": pagePinPlacementBinding,
+  "core/navigation.page-pin:web/src/views/tasks/TasksBasicPage.tsx": pagePinPlacementBinding,
+  "core/navigation.page-pin:web/src/views/Machines.tsx": pagePinPlacementBinding,
   "core/overview.header:web/src/views/Home.tsx": overviewHeaderPlacementBinding,
   "core/overview.header:web/src/views/extensions/OverviewArrange.tsx": overviewHeaderPlacementBinding,
   "core/projects.spaces-actions:web/src/views/SpaceMenu.tsx": projectsSpacesActionsPlacementBinding,

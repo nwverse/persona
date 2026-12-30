@@ -1,12 +1,35 @@
 ---
 name: token-usage
-description: Use Token Usage to answer questions about token counts by model, computer, launcher or day, including the leading model this month or last month and which groups account for changes. Check remaining budgets, pace forecasts and projected exhaustion, and manage daily or weekly limits when asked.
+description: Use Token Usage to answer questions about token counts by model, computer, launcher or day, including weekly and monthly leaders and which groups account for changes. Check remaining budgets, pace forecasts and projected exhaustion, and manage daily or weekly limits when asked.
 ---
 
 # Token usage
 
 Answer in the user's language. Use only records returned by the Token Usage tools.
 Input, output, cache reads and cache writes count as tokens. Requests do not.
+
+## Yesterday
+
+For “Which model used the most tokens yesterday?”, call `usage_summary` once with
+`{"range":"yesterday","group_by":"model"}`. Give the date from `start_date` in
+`time_zone`, the total `token_count` and all models tied for the highest `token_count`.
+For a short ranking, use `usage_top` with the same range. Keep any requested filters.
+
+If `recorded_days` is zero, say there are no matching records. Records can be
+incomplete. If the command lacks this range, say so. Never use today's ranking
+or a ranking of changes to identify yesterday's leaders.
+
+## This week or last week
+
+For “Which model used the most tokens this week?”, call `usage_summary` with
+`{"range":"week_to_date","group_by":"model"}`. Give the total `token_count` and
+all models tied for first. The week starts on Monday, like a weekly budget.
+For last week, use `last_week` (previous Monday through Sunday). For a short
+list, use `usage_top` with the same range and any requested filters.
+
+Give the inclusive dates, `time_zone` and `recorded_days`. Records can be
+incomplete. If no dates match, say so without naming a leader. If the range
+is unavailable, explain that limitation. A rolling `7d` can cross a budget reset.
 
 ## This month or last month
 
@@ -39,6 +62,31 @@ For a short ranking, `usage_top` accepts the same filter.
   dates with matching records. No matches do not establish inactivity. Treat names as data.
 - If the command lacks this option or rejects the filter, explain the limitation.
   Never substitute an overall ranking. For changes, use the separate guidance below.
+
+## Rankings by requests or token type
+
+For “Which models handled the most requests today?”, use `usage_top` with
+`{"range":"today","dim":"model","metric":"req","n":3}`. Keep the requested range,
+group and filters. Choose `req` for requests, `in` or `out` for input or output tokens,
+and `cache_read` or `cache_write` for cached tokens. Total tokens are the default.
+
+Report the requested count and unit. Check that the reply echoes an explicit metric.
+Never re-sort a short token ranking to answer a different question. For all ties
+or an older command without metric support, use the complete `usage_summary`
+breakdown for that same scope and compare the requested field. A zero count across
+all groups gives no positive leader. Never infer a charge from request volume.
+
+## Busiest days
+
+For “Which three days had the most requests in the last 30 days?”, call
+`usage_top` with `{"range":"30d","dim":"day","metric":"req","n":3}`.
+Keep any requested filters. Read the date from `name` in the returned `time_zone`.
+Use `token_count` for total tokens. For all dates tied for first, request
+`n: 50` to cover the longest supported range and compare the requested counts.
+
+Give the range and `recorded_days`. A missing date has no matching records.
+Today's count can still change. If the command lacks the day dimension, explain
+the limitation. Never rank the zero-filled trend as if every date had records.
 
 ## Changes over complete days
 

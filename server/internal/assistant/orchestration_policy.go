@@ -13,11 +13,12 @@ import (
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
-	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -63,12 +64,18 @@ func orchestrationPolicyOf(v Settings) string {
 func (v Settings) modelLedOn() bool {
 	return settings.UsesModelLedOrchestration(orchestrationPolicyOf(v))
 }
+
+// promptAutonomous is the tier the prompt switches follow: the saved policy itself, without what the permission tier makes
+// of it (autonomousOn).
+func (v Settings) promptAutonomous() bool {
+	return settings.IsAutonomousOrchestration(v.OrchestrationPolicy)
+}
 func (v Settings) autonomousOn() bool {
 	return settings.IsAutonomousOrchestration(orchestrationPolicyOf(v))
 }
 
 // retireModelLedPolicy moves a stored model_led to guided once on start (settings.RetireStoredModelLed, audited when
-// the store keeps the decision history), and records the feature stages it sees (settings.SeeFeatureStages), under the
+// the store keeps the decision history), and records the feature stages it sees (featurechoice.SeeStages), under the
 // settings write lock so no change is lost. Reads never depend on it: a model_led it could not rewrite reads as guided.
 func (s *Service) retireModelLedPolicy(ctx context.Context) {
 	st := s.store()
@@ -77,7 +84,7 @@ func (s *Service) retireModelLedPolicy(ctx context.Context) {
 	}
 	s.prefs.change.Lock()
 	defer s.prefs.change.Unlock()
-	settings.SeeFeatureStages(ctx, st, settingsKey, func() { s.prefs.profile.Invalidate(nil) }, s.logf)
+	featurechoice.SeeStages(ctx, st, settingsKey, func() { s.prefs.profile.Invalidate(nil) }, s.logf)
 	moved, err := settings.RetireStoredModelLed(ctx, st, settingsKey, func() string { return "ix_" + randomHex(6) }, s.logf)
 	if err != nil {
 		s.logf("assistant: settings: retiring model_led: %v", err)
@@ -176,7 +183,7 @@ func (s *Service) callerRestrictions(ctx context.Context, canon, session string,
 	inboxAgent, inboxErr := s.inboxHasAgentSession(ctx, session)
 	outward := isOutwardReader(ctx) || s.outwardReader(ctx, canon, session)
 	if outward && len(ownerChannel) > 0 && ownerChannel[0] {
-		if o, known := s.originOf(ctx, session); known && o != nil && autonomy.OwnerChannelTaskPlanEligible(o.By, o.Origin, o.Visitor, o.DM, s.visitor(ctx, canon, session), o.MachineID == "" || s.sameMachine(canon, o.MachineID), s.sessionSpacePolicyBlocked(ctx, canon, session)) {
+		if o, _ := s.origins().Of(ctx, session); o.Noted() && autonomy.OwnerChannelTaskPlanEligible(o.NotedBy(), o.Kind(), o.Visitor(), o.VisitorTree(), s.visitor(ctx, canon, session), o.OnMachine(canon, s.sameMachine), s.sessionSpacePolicyBlocked(ctx, canon, session)) {
 			outward = false
 		}
 	}
@@ -192,25 +199,25 @@ func (s *Service) ownerTurnCaller(ctx context.Context, machine, session string) 
 }
 
 func (s *Service) autonomyOriginRole(ctx context.Context, machine, session string, allowChannel bool) (owner, sched, failed bool) {
-	o, loaded := s.originOf(ctx, session)
-	if !loaded || o == nil || o.By != originByStart || (o.MachineID != "" && !s.sameMachine(machine, o.MachineID)) || s.sessionSpacePolicyBlocked(ctx, machine, session) {
+	o, loaded := s.origins().Of(ctx, session)
+	if !o.ByStart() || !o.OnMachine(machine, s.sameMachine) || s.sessionSpacePolicyBlocked(ctx, machine, session) {
 		return false, false, !loaded
 	}
-	if o.Origin == OriginUser && o.Ext == "" {
+	if o.Is(conversationhistory.OriginUser) && o.Extension() == "" {
 		return true, false, false
 	}
-	if allowChannel && autonomy.OwnerChannelTaskPlanEligible(o.By, o.Origin, o.Visitor, o.DM, s.visitor(ctx, machine, session), true, false) {
+	if allowChannel && autonomy.OwnerChannelTaskPlanEligible(o.NotedBy(), o.Kind(), o.Visitor(), o.VisitorTree(), s.visitor(ctx, machine, session), true, false) {
 		return true, false, false
 	}
-	if o.Origin != OriginTask || o.Ext != "" {
+	if !o.Is(conversationhistory.OriginTask) || o.Extension() != "" {
 		return false, false, false
 	}
-	sched, err := s.schedule().OwnerRunConversation(ctx, o.Ref, session, func(m string) bool { return m == "" || s.sameMachine(machine, m) })
+	sched, err := s.schedule().OwnerRunConversation(ctx, o.Ref(), session, func(m string) bool { return m == "" || s.sameMachine(machine, m) })
 	return false, sched && err == nil, err != nil
 }
 
 func (s *Service) isTrustedSupervisorID(ctx context.Context, eff Settings, sid string) bool {
-	if sid == "" || sid == OriginInbox || s.isRoom(sid) {
+	if sid == "" || sid == conversationhistory.OriginInbox || s.isRoom(sid) {
 		return false
 	}
 	return sid == eff.Main || sid == eff.BackgroundSupervisor || s.runtimeLeadEligible(ctx, sid)
@@ -221,7 +228,7 @@ func (s *Service) trustedSupervisedTaskChain(ctx context.Context, eff Settings, 
 		return false, true
 	}
 	if t, ok := s.taskOf(ctx, machine, session); ok {
-		if t.DoneAt != nil || t.Cancelled() || t.InboxItem != "" || t.Origin == "" || t.Origin == OriginInbox {
+		if t.DoneAt != nil || t.Cancelled() || t.InboxItem != "" || t.Origin == "" || t.Origin == conversationhistory.OriginInbox {
 			return false, false
 		}
 		if s.outwardReader(ctx, machine, t.Origin) {
@@ -231,14 +238,14 @@ func (s *Service) trustedSupervisedTaskChain(ctx context.Context, eff Settings, 
 			return true, false
 		}
 		if s.agentSupervised(t) {
-			if lead, _, ok := s.leaderAbove(t); ok && lead.InboxItem == "" && lead.Origin != OriginInbox && !s.outwardReader(ctx, machine, lead.Origin) {
+			if lead, _, ok := s.leaderAbove(t); ok && lead.InboxItem == "" && lead.Origin != conversationhistory.OriginInbox && !s.outwardReader(ctx, machine, lead.Origin) {
 				return s.isTrustedSupervisorID(ctx, eff, lead.Origin), false
 			}
 		}
 		return false, false
 	}
 	for _, row := range s.custodyRows(ctx, machine, session) {
-		if row.Origin == OriginInbox {
+		if row.Origin == conversationhistory.OriginInbox {
 			return false, false
 		}
 		if row.ParentSession != "" && !s.outwardReader(ctx, row.ParentMachine, row.ParentSession) && s.isTrustedSupervisorID(ctx, eff, row.ParentSession) {
@@ -508,10 +515,6 @@ func (s *Service) setReworkEscalation(ctx context.Context, raw json.RawMessage) 
 	}, nil
 }
 
-// coveredByTaskOn reports whether the opt-in covered-by relation (#31238) is enabled. Nil/false keeps the historical
-// follow-up and internal-date-park behavior exactly.
-func coveredByTaskOn(v Settings) bool { return v.on(featurechannel.FeatureCoveredByTask()) }
-
 func (s *Service) verifiedOwnerRequestTurn(ctx context.Context, machine, session string) bool {
 	if machine == "" || session == "" || ctx.Value(asideCallerKey{}) != nil || isOutwardReader(ctx) ||
 		s.handedOver(session) || s.autopullReplenishTurnActive(machine, session) {
@@ -563,11 +566,8 @@ func (s *Service) collectSupervisorBacklog(ctx context.Context, self, excludeTod
 		taskDir, taskProject = strings.TrimSpace(cur.DirectionID), strings.TrimSpace(cur.Project)
 	}
 	if seat, _ := s.activeSupervisor(ctx, self); taskProject == "" && seat.IsDirection() {
-		s.directions.mu.Lock()
-		if s.directionsLocked(ctx) && s.directions.m[self] != nil {
-			taskProject = strings.TrimSpace(s.directions.m[self].Project)
-		}
-		s.directions.mu.Unlock()
+		d, _, _ := s.directions().Snapshot(ctx, self)
+		taskProject = strings.TrimSpace(d.Project)
 	}
 	leaders := s.settings(ctx).Leaders
 	s.todos.mu.RLock()
@@ -734,7 +734,7 @@ func (s *Service) patrolWorkQueueLines(ctx context.Context, now time.Time) []str
 		if dir, sup := t.DirectionID, supervisorOf(t); dir != "" && dir != cfg.Main && slices.Contains(cfg.Leaders, dir) && sup != "" && sup != dir && !todoHasActiveAgent(t) {
 			to, seen := targets[dir]
 			if !seen {
-				d, known, loaded := s.directionSnapshot(ctx, dir)
+				d, known, loaded := s.directions().Snapshot(ctx, dir)
 				to = target{ok: loaded && !(known && (d.Outside != nil || d.EndedAt != nil)), name: cmp.Or(strings.TrimSpace(names[dir]), strings.TrimSpace(d.Name), short(dir))}
 				targets[dir] = to
 			}

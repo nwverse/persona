@@ -308,6 +308,7 @@ func (req LaunchResolveReq) WithPlacementHealth() LaunchResolveReq {
 
 type LaunchResolveReq struct {
 	placementHealth bool
+	successor       bool
 	// compatibilityCheck limits target-specific health annotation to automatic placement's read-only check.
 	compatibilityCheck bool
 	Draft              assistantwire.LaunchDraftInput
@@ -782,13 +783,13 @@ func WithDeferUnhealthyWhen(ctx context.Context, deferCheck bool) context.Contex
 }
 
 // WithRetryDeferUnhealthy enables UnhealthyPolicyPrefer for the exact failure kind(s) a manual or automatic retry
-// may re-attempt (not_in_terminal for manual retry, timeout for automatic retry).
+// may re-attempt (not_in_terminal and terminal_review for manual retry, timeout for automatic retry).
 func WithRetryDeferUnhealthy(ctx context.Context, retry, autoRetrying bool) context.Context {
 	switch {
 	case retry && autoRetrying:
 		return WithDeferUnhealthyKinds(ctx, ErrKindNotInTerminal, ErrKindTimeout)
 	case retry:
-		return WithDeferUnhealthyKinds(ctx, ErrKindNotInTerminal)
+		return WithDeferUnhealthyKinds(ctx, ErrKindNotInTerminal, ErrKindTerminalReview)
 	case autoRetrying:
 		return WithDeferUnhealthyKinds(ctx, ErrKindTimeout)
 	default:
@@ -1403,6 +1404,12 @@ func (c *Component) resolveLaunch(ctx context.Context, req LaunchResolveReq, all
 				}
 			}
 		}
+		if req.successor {
+			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && refusal.Code == assistantwire.LaunchFailChannelUnavailable {
+				selected := cmp.Or(draftIn.Launcher, presetLauncher, spaceDefs.Launcher, modelDefs.Launcher)
+				refusal.RecheckLaunchers = successorRechecks(d, launchadapt.InspectFailure(rf), selected, draftIn.Runtime, pick)
+			}
+		}
 		if req.compatibilityCheck && hasTargetDev {
 			detail := launchadapt.InspectFailure(rf)
 			if refusal, ok := errors.AsType[*assistantwire.LaunchRefusalError](err); ok && refusal.Launcher == "" &&
@@ -1924,13 +1931,15 @@ func IsTerminalLauncherSource(source, agent string) bool {
 	return source == "" || source == "zshrc" || source == "path" || source == "persona" || source == "builtin" && agent == "claude"
 }
 
-// ResolveTimeoutContinue checks the retained session even when the current launcher defaults are unavailable.
+// ResolveTimeoutContinue checks the retained session, launched as prior (zero: nothing recorded), even when the current
+// launcher defaults are unavailable.
 // A missing default permits a node-side resume. A quota refusal must survive that fallback.
-func (c *Component) ResolveTimeoutContinue(ctx context.Context, machine, todo string, last proto.Session, prev *assistantwire.LaunchDefaultsInput) (assistantwire.ResolvedLaunchWire, error) {
+func (c *Component) ResolveTimeoutContinue(ctx context.Context, machine, todo string, last proto.Session, prior assistantwire.ResolvedLaunchWire) (assistantwire.ResolvedLaunchWire, error) {
 	launcher, model := last.Launcher, sessionObservedModel(&last)
-	if prev != nil {
-		launcher = cmp.Or(launcher, prev.Launcher, prev.Runtime)
-		model = cmp.Or(model, prev.Model)
+	var defaults *assistantwire.LaunchDefaultsInput
+	if prior.Runtime != "" {
+		prev := prior.DefaultsInput()
+		defaults, launcher, model = &prev, cmp.Or(launcher, prev.Launcher, prev.Runtime), cmp.Or(model, prev.Model)
 	}
 	if launcher != "" {
 		if block := c.TaskGuardrailBlock(withEntryPoint(ctx, "timeout_continue"), machine, launcher, model); block != nil {
@@ -1940,7 +1949,7 @@ func (c *Component) ResolveTimeoutContinue(ctx context.Context, machine, todo st
 	wire, pick, err := c.ResolveLaunch(ctx, LaunchResolveReq{
 		Draft:              assistantwire.LaunchDraftInput{Machine: machine, Todo: todo, Launcher: launcher, Model: model},
 		DraftFn:            launchadapt.DraftFromTimeoutContinue,
-		SpaceDefaults:      prev,
+		SpaceDefaults:      defaults,
 		KeepLegacyDefaults: true,
 		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
 	})
@@ -1960,6 +1969,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 			Machine: m.ID, Workdir: last.Cwd, Launcher: last.Launcher,
 			LegacyPermissionMode: last.PermissionMode, Todo: todoID,
 		},
+		successor:          true,
 		DraftFn:            launchadapt.DraftFromTaskSuccessor,
 		KeepLegacyDefaults: true,
 		Caller:             assistantwire.LaunchCallerInput{Ceiling: "full", Outbound: "allowed"},
@@ -2006,7 +2016,7 @@ func (c *Component) ResolveTaskSuccessor(sctx context.Context, m assistantwire.D
 	}
 	resolved, pick, err := c.ResolveLaunch(sctx, req)
 	if err != nil {
-		resolved, pick, err = c.successorAfterRefusal(sctx, m, req.Draft.Launcher, err,
+		resolved, pick, err = c.successorAfterRefusal(sctx, m, err,
 			func() (assistantwire.ResolvedLaunchWire, *TierPick, error) { return c.ResolveLaunch(sctx, req) })
 	}
 	if err != nil {

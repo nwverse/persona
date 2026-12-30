@@ -12,7 +12,9 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/panes"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record/recordwire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -67,7 +69,7 @@ func TestSessionClearClaude(t *testing.T) {
 		if c.Method == "pane.process_info" && token == "" && len(drove(f)) > 0 { // it quit, and another session's hook took the pane
 			token = bindReadonlyReport(t, n, clearPaneID, sidC)
 		} else if c.Method == "pane.send_input" && token != "" && bound == "" {
-			bound, ended = boundTo(n, clearPaneID), !n.readonlyRegistry().Has(token)
+			bound, ended = boundTo(n, clearPaneID), !n.readonlyReports.Make().Has(token)
 		}
 	})
 
@@ -138,7 +140,7 @@ func TestSessionClearCodexCanBeRenamed(t *testing.T) {
 		}
 		entry, _ := json.Marshal(map[string]any{"id": params["threadId"], "thread_name": params["name"]})
 		if err := os.WriteFile(index, append(append([]byte(oldNames), entry...), '\n'), 0o600); err != nil {
-			return &codexError{Code: -32603, Message: err.Error()}, true
+			return &nodekit.CodexError{Code: -32603, Message: err.Error()}, true
 		}
 		return map[string]any{}, true
 	}
@@ -167,7 +169,7 @@ func TestSessionClearCodexLazyThread(t *testing.T) {
 		}
 	})
 	id := checkClearResult(t, n, f, sidB, cwd, "")
-	w := n.codexWaitByID(id)
+	w := n.panes.View().WaitByID(id)
 	if !isCodexWaitID(id) || w == nil {
 		t.Fatalf("expected a waiting row, got %q", id)
 	}
@@ -292,10 +294,10 @@ func TestSessionClearRollback(t *testing.T) {
 		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
 		n.forgetPane(clearPaneID)
 		id := n.openCodexWait(t.Context(), clearPaneID, cwd, "codex", "", modelExecution{}, time.Now(), "").SessionID
-		old := n.codexWaitByID(id)
+		old := n.panes.View().WaitByID(id)
 		secondStart(f, waiting)
 		checkClearRollback(t, n, f, id)
-		again, token := n.codexWaitByID(id), bindReadonlyReport(t, n, clearPaneID, id)
+		again, token := n.panes.View().WaitByID(id), bindReadonlyReport(t, n, clearPaneID, id)
 		f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
 		f.reply("pane.get", map[string]any{"pane": map[string]any{"pane_id": clearPaneID, "agent": nil}})
 		_ = n.refreshHosts(t.Context())
@@ -303,15 +305,15 @@ func TestSessionClearRollback(t *testing.T) {
 			n.lookForCodexThreadsOnce(t.Context(), []*panes.Wait{old}, false)
 		}
 		st, _ := n.state.get(id)
-		if again == nil || again == old || n.codexWaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyRegistry().Has(token) || st.Pane != clearPaneID {
-			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyRegistry().Has(token), st.Pane)
+		if again == nil || again == old || n.panes.View().WaitByID(id) != again || boundTo(n, clearPaneID) != id || !n.readonlyReports.Make().Has(token) || st.Pane != clearPaneID {
+			t.Errorf("row %p, the one before %p: pane bound to %q, granted %v, saved as %q", again, old, boundTo(n, clearPaneID), n.readonlyReports.Make().Has(token), st.Pane)
 		}
 		n.mu.Lock()
 		n.panes = boundPanes(n.state.panes()) // a restart
 		n.mu.Unlock()
 		f.reply("session.snapshot", snapshot(nil, nil, []any{waiting}, nil))
 		listSessions(t, n)
-		if a, ok := n.agent(id); !ok || a.PaneID != clearPaneID || n.codexWaitByID(id) == nil {
+		if a, ok := n.agent(id); !ok || a.PaneID != clearPaneID || n.panes.View().WaitByID(id) == nil {
 			t.Errorf("the row is not known again after a restart: %+v", a)
 		}
 	})
@@ -337,7 +339,7 @@ func TestSessionClearRollback(t *testing.T) {
 
 func TestSessionClearAssistantRefused(t *testing.T) {
 	n, f, _, _, _ := switchNode(t, proto.StatusIdle, nil)
-	n.processes.Register(sidA, "", &assistantProc{})
+	n.processes.Register(sidA, "", testProc(agentexec.ProcessStart{}))
 	_, err := n.handle(t.Context(), nodeproto.MethodSessionClear, json.RawMessage(`{"session_id":"`+sidA+`"}`))
 	if refusalCode(err) != proto.CodeClearUnsupported || len(drove(f)) != 0 {
 		t.Fatalf("clear Assistant = %v, inputs %v", err, drove(f))

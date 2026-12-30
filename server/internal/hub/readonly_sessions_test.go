@@ -647,15 +647,13 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	h.machines = []*Machine{m}
 	h.byID["m1"] = m
 
-	h.reported.mu.Lock()
-	h.reported.interactions = map[string]proto.Interaction{
-		"ix_ok":      {ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
-		"ix_private": {ID: "ix_private", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
-		"ix_secret":  {ID: "ix_secret", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "SECRET-CARD"},
-		"ix_space":   {ID: "ix_space", MachineID: "m1", SessionID: "sh", Cwd: "/home/me/.persona/health", Kind: proto.IxQuestion, Summary: "SPACE-CARD"},
-		"ix_elicit":  {ID: "ix_elicit", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxElicitation, Summary: "ELICIT-CARD"},
-	}
-	h.reported.mu.Unlock()
+	replacePending(h, "", []proto.Interaction{
+		{ID: "ix_ok", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Summary: "OK-CARD"},
+		{ID: "ix_private", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxQuestion, Private: true, Summary: "PRIVATE-CARD"},
+		{ID: "ix_secret", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool, Summary: "SECRET-CARD"},
+		{ID: "ix_space", MachineID: "m1", SessionID: "sh", Cwd: "/home/me/.persona/health", Kind: proto.IxQuestion, Summary: "SPACE-CARD"},
+		{ID: "ix_elicit", MachineID: "m1", SessionID: "s1", Cwd: "/work/project", Kind: proto.IxElicitation, Summary: "ELICIT-CARD"},
+	})
 
 	mux := h.routes()
 	srv := httptest.NewServer(mux)
@@ -1029,15 +1027,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 	// Issue a very short-lived (220ms) read-only session well inside the 30s token cache window.
 	ro := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"short-ttl","ttl":"220ms"}`)
 
-	// Warm the 30s h.devtok.cache via HTTP.
+	// Warm the 30s device-token cache via HTTP (its entry assertions live in
+	// httpauth TestDeviceCacheChecksExpiryOnHit).
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusOK {
 		t.Fatalf("initial HTTP before expiry: %d %s", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, cached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if !cached {
-		t.Fatal("expected readonly token to populate 30s token cache")
 	}
 
 	// Connect a live WebSocket before expiry.
@@ -1088,15 +1081,10 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 		t.Fatal("trackRelayed context did not cancel at ExpiresAt")
 	}
 
-	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401 and evict the cache entry.
+	// Immediately after expiry (still well within 30s cache TTL), HTTP must return 401;
+	// the cache eviction itself is asserted in TestDeviceCacheChecksExpiryOnHit.
 	if rec := doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/machines", ro.Token, "", "127.0.0.1:43000", nil, nil); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("HTTP right after expiry within 30s cache window: got %d %s, want 401", rec.Code, rec.Body.String())
-	}
-	h.devtok.mu.Lock()
-	_, stillCached := h.devtok.cache[hashToken(ro.Token)]
-	h.devtok.mu.Unlock()
-	if stillCached {
-		t.Fatal("expired readonly token remained in h.devtok.cache")
 	}
 }
 

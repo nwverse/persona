@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
@@ -83,7 +84,7 @@ func (s *Service) sessionReviewInteractions(ctx context.Context) ([]proto.Intera
 		// Keep the cards already published rather than withdrawing a finished result during a store outage.
 		var kept []proto.Interaction
 		seen := map[string]bool{}
-		for _, v := range s.fleet.activeCardViews() {
+		for _, v := range s.fleet.cards.Views() {
 			if ix := v.Ix(); ix.ToolName == sessionReviewTool {
 				kept = append(kept, ix)
 				seen[ix.ID] = true
@@ -130,10 +131,10 @@ var _ sessionreview.Host = sessionReviewHost{}
 // AnswerRefusal: fleet_ix.go's own errors, which the card routes answer with 400 (fleet_routes.go).
 func (h sessionReviewHost) AnswerRefusal(r proto.Resolution) error {
 	if r.EditedText != "" {
-		return errInvalidEditedAnswer
+		return cardanswer.ErrInvalidEditedAnswer
 	}
 	if r.SelectedSender != "" {
-		return errInvalidSenderSelection
+		return cardanswer.ErrInvalidSenderSelection
 	}
 	return nil
 }
@@ -176,7 +177,7 @@ func (h sessionReviewHost) PublishSoon() { h.s.publishSoon() }
 
 func (h sessionReviewHost) ResolveAnswer(ctx context.Context, id string, r proto.Resolution,
 	approver *assistantwire.HandoffApprover) error {
-	return h.s.resolveAnswer(ctx, id, r, true, nil, approver)
+	return h.s.resolveAnswerAt(ctx, id, r, true, nil, approver, nil)
 }
 
 func (h sessionReviewHost) ReviewChange(ctx context.Context, machine string, cwd string) (*proto.GitReview, string, error) {

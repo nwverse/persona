@@ -12478,7 +12478,7 @@
     },
     {
       "name": "browser_qr_scan",
-      "value": "Scan browser sign-in code"
+      "value": "Scan to sign in on the web"
     },
     {
       "name": "browser_qr_scan_web",
@@ -14999,6 +14999,10 @@
     {
       "name": "chat_standard_width",
       "value": "Standard Width"
+    },
+    {
+      "name": "mail_detail_unavailable",
+      "value": "Email details are unavailable."
     }
   ]
 }

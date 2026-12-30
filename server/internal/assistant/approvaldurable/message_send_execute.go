@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"slices"
 	"time"
+	"unicode/utf8"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
@@ -237,17 +239,6 @@ type outboundApprovalKey struct{}
 // OutboundApprovalKey is the context key the root's send path and tests use.
 type OutboundApprovalKey = outboundApprovalKey
 
-// WithOutboundApproval attaches the approved send's audit identity to a transport ctx.
-func WithOutboundApproval(ctx context.Context, a OutboundApproval) context.Context {
-	return context.WithValue(ctx, outboundApprovalKey{}, a)
-}
-
-// OutboundApprovalFromContext returns the approved send audit identity on ctx.
-func OutboundApprovalFromContext(ctx context.Context) (OutboundApproval, bool) {
-	a, ok := ctx.Value(outboundApprovalKey{}).(OutboundApproval)
-	return a, ok
-}
-
 // MessageSendPort is what the approved message-send execution takes from the root:
 // fresh configuration, the transport and the audit sender, and the conversation
 // policy/rule side effects. It is a local seam, not the capped Host interface.
@@ -256,13 +247,11 @@ type MessageSendPort interface {
 
 	OutboundSendBlocked(ctx context.Context, machine, session string) bool
 	InboxConfigFresh(ctx context.Context) (assistantwire.InboxConfig, error)
-	OutboundIdentity(ctx context.Context) (string, error)
 	OutboundPreTransportError(err error) bool
 	ToneCardFor(text string, card proto.ToneCardRef) proto.ToneCardRef
 	OwnerMessageSendDecided(ctx context.Context, machine, session, channel, target, scenario, identity string, approved bool, interactionID string)
-	StandingLock()
-	StandingUnlock()
-	ConnectorReply(ctx context.Context, source string, reply connector.InboxReply, sendID string) (bool, error)
+	SendApprovedReply(ctx context.Context, source string, reply connector.InboxReply, sendID string, approval OutboundApproval) (bool, error)
+	ApprovalIdentity(ctx context.Context) (string, error)
 	SendPreparedOutbound(ctx context.Context, chosen *assistantwire.InboxOutboundOption, channel, dispatchTarget, sendText, auditText, sendID string, mentions []connectorwire.OutboundMention, replyTo string, replyInThread bool, approval OutboundApproval) (bool, error)
 }
 
@@ -293,8 +282,18 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 	}
 	allowUserAutonomous := !settings.OutboundUserConfirm(applyCtx, p.Store()) && !prepared.HasAllMention()
 	identityAllowed := meta.Identity == "bot" || (allowUserAutonomous && meta.Identity == "user")
+	preview := proto.ApprovalMessagePreview{
+		Channel: "message_send", Operation: "send",
+		Body: prepared.EditableText, OriginalRunes: utf8.RuneCountInString(prepared.EditableText),
+	}
+	if len(prepared.MentionLabels) > 0 {
+		preview.Mentions = append([]string(nil), prepared.MentionLabels...)
+	}
+	if prepared.HasAllMention() {
+		preview.Mentions = append(preview.Mentions, "\u6240\u6709\u4eba") // i18n-ignore: canonical everyone label
+	}
 	autonomousSend := !meta.NeedsPrivacyReview && identityAllowed &&
-		proto.AutonomousAllowedWithUserSender(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender), res, time.Now(), allowUserAutonomous)
+		proto.AutonomousAllowedWithUserSender(outboundvoice.MessageSendAutonomousInteraction(meta.NeedsPrivacyReview, meta.PrepOptions, meta.DefaultSender, preview), res, time.Now(), allowUserAutonomous)
 	if (!res.UserAllowed() && !autonomousSend) || (meta.NeedsPrivacyReview && res.Remembered) {
 		err := errors.New("the owner did not approve: nothing was sent.")
 		fail(err)
@@ -313,7 +312,7 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		fail(vErr)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, vErr)
 	}
-	chosen, optErr := outboundvoice.ResolveMessageSendOptionForApprovalWithUserSender(meta.PrepOptions, res.SelectedSender, meta.DefaultSender, autonomousSend, allowUserAutonomous, ErrInvalidSenderSelection)
+	chosen, optErr := outboundvoice.ResolveMessageSendOptionForApprovalWithUserSender(meta.PrepOptions, res.SelectedSender, meta.DefaultSender, autonomousSend, allowUserAutonomous, cardanswer.ErrInvalidSenderSelection)
 	if optErr != nil {
 		fail(optErr)
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, optErr)
@@ -333,9 +332,21 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 	if !legacyNoHash {
 		initialMentions = slices.Clone(meta.FrozenDraftMentions)
 	}
+	// Version 1 did not record how to render an owner edit. Unedited
+	// approvals always use the verified snapshot, including pre-upgrade data.
+	inline := chosen == nil
+	if chosen != nil {
+		if meta.PayloadHashVersion < 2 {
+			inline = chosen.Connector == "larkcli"
+		} else {
+			inline = slices.ContainsFunc(meta.ApprovedOptions, func(opt outboundvoice.FrozenOptionPayload) bool {
+				return opt.OptionKey() == string(chosen.Key) && opt.RendererVersion() == connectorwire.InlineAtVersion
+			})
+		}
+	}
 	finalEditableText, finalWireText, survivingMentions, edited, editErr := outboundvoice.ApplyMessageSendEdit(
-		prepared, baselineEditable, initialMentions, chosen, res.EditedText,
-		res.Remembered, res.PlainAllowWithEditedText(), ErrInvalidEditedAnswer,
+		prepared, baselineEditable, initialMentions, inline, res.EditedText,
+		res.Remembered, res.PlainAllowWithEditedText(), cardanswer.ErrInvalidEditedAnswer,
 	)
 	if editErr != nil {
 		fail(editErr)
@@ -391,15 +402,11 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 			}
 		}
 		msg := outboundConnectorMessage(in.Target, sendText)
-		p.StandingLock()
 		sendCtx := context.WithValue(applyCtx, outboundApprovalKey{}, sendApproval)
-		already, sendErr = p.ConnectorReply(sendCtx, in.Channel, msg, meta.SendID)
-		p.StandingUnlock()
+		already, sendErr = p.SendApprovedReply(sendCtx, in.Channel, msg, meta.SendID, sendApproval)
 	} else {
 		if res.SelectedSender == "" {
-			p.StandingLock()
-			curIdentity, idErr := p.OutboundIdentity(applyCtx)
-			p.StandingUnlock()
+			curIdentity, idErr := p.ApprovalIdentity(applyCtx)
 			if idErr != nil {
 				if edited {
 					idErr = commandgate.WrapEditedExecutionError(idErr, finalEditableText)
@@ -416,9 +423,13 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 				return "", fmt.Errorf("%w: %w", approvalops.ErrStale, staleErr)
 			}
 		}
+		original, body := baselineEditable, finalEditableText
+		if inline {
+			original, body = prepared.WireText, finalWireText
+		}
 		sendReplyTo, sendReplyInThread, dispatchTarget, sendText, auditText, editedFrom, sendMentions, rendererVer, approvedHash, editedUnresolved, dErr := outboundvoice.ResolvePreparedMessageSendDelivery(
 			legacyNoHash, in.Channel, in.Target, in.ReplyTo, in.ReplyInThread, meta.Identity, in.SourceAccount,
-			chosen, prepared, baselineEditable, finalEditableText, finalWireText, survivingMentions, edited, meta.ApprovedOptions,
+			chosen, original, body, survivingMentions, edited, meta.ApprovedOptions,
 		)
 		if dErr != nil {
 			fail(dErr)
@@ -461,8 +472,8 @@ func (f messageSendFlow) Apply(p MessageSendPort,
 		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, dupErr)
 	}
 	if res.UserAllowed() && meta.PlainBotGroupRequest && !meta.PrepErr && !meta.NeedsPrivacyReview && !edited && res.EditedText == "" &&
-		actualChannel == "larkcli" && actualIdentity == "bot" && actualTarget == in.Target &&
-		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && !outboundvoice.IsBotInviteOption(*chosen) && chosen.ChatScope == connectorwire.OutboundChatScopeGroup)) {
+		outboundvoice.AuthorizedBotGroup(actualChannel, actualTarget, actualIdentity) && actualTarget == in.Target &&
+		((!meta.PrepHasCapOutbound && chosen == nil) || (chosen != nil && outboundvoice.StandingBotOption([]assistantwire.InboxOutboundOption{*chosen}, actualTarget, actualTarget) != nil)) {
 		p.OwnerMessageSendDecided(applyCtx, machine, session, actualChannel, actualTarget, meta.Scenario, actualIdentity, true, cardID)
 	}
 	if edited {
@@ -517,6 +528,11 @@ func (f messageSendFlow) ExecuteDurable(p MessageSendPort, ctx context.Context, 
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", approvalops.ErrNotApplied, err)
 	}
+	// Older descriptors may have been prepared by a different renderer.
+	// Version 2 binds the reviewed draft as well as its selected representation.
+	if meta.PayloadHashVersion >= 2 && (prepared.EditableText != meta.FrozenEditableText || !slices.Equal(outboundtext.PreparedMentions(prepared.Bindings), meta.FrozenDraftMentions)) {
+		return "", fmt.Errorf("%w: %w", approvalops.ErrNotApplied, outboundvoice.ErrApprovedTextMismatch)
+	}
 	return f.Apply(p, ctx, d.MachineID(), d.SessionID(), d.InteractionID(), in, meta, prepared, r, false, nil)
 }
 
@@ -537,7 +553,7 @@ func DiscardDurableMessageSend(p MessageSendPort, ctx context.Context, d approva
 // denied; invalid descriptors simply record nothing.
 func RecordMessageSendDecline(p MessageSendPort, ctx context.Context, machine, session, cardID string,
 	in MessageSendInput, meta MessageSendDurableMeta) {
-	for _, target := range MessageSendDeclineTargets(meta.PlainBotGroupRequest, meta.NeedsPrivacyReview, in.Target, meta.PrepOptions, outboundvoice.ValidMessageChat) {
-		p.OwnerMessageSendDecided(ctx, machine, session, "larkcli", target, meta.Scenario, "bot", false, cardID)
+	if meta.PlainBotGroupRequest && !meta.NeedsPrivacyReview && outboundvoice.AuthorizedBotGroup(in.Channel, in.Target, "bot") {
+		p.OwnerMessageSendDecided(ctx, machine, session, in.Channel, in.Target, meta.Scenario, "bot", false, cardID)
 	}
 }

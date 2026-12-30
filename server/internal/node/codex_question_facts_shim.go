@@ -22,8 +22,12 @@ func (n *Node) nativeQuestionVisible(row proto.Session, own func() ownPersona) b
 
 func (n *Node) nativeQuestionRow(ctx context.Context, id string) (proto.Session, bool) {
 	n.mu.Lock()
-	a, ok := n.panes.AgentOK(id)
+	c := n.processes.Session(id).MainCodexQuestions()
 	n.mu.Unlock()
+	if c != nil {
+		return proto.Session{SessionID: id, Cwd: c.Process().StartedWith().Cwd}, true
+	}
+	a, ok := n.panes.View().AgentOK(id)
 	if ok && a.Agent == "codex" && a.PaneID != "" {
 		cwd := n.reportedAgentCwd(ctx, id, a)
 		return proto.Session{SessionID: id, Cwd: cwd, PaneID: a.PaneID}, true

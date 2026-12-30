@@ -18,6 +18,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance/acceptancetest"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs/briefstest"
 	"github.com/nwverse/persona/server/internal/assistant/task/workspace"
 	"github.com/nwverse/persona/server/internal/assistant/todo/journey"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -49,10 +51,10 @@ func storyFieldsOf(t *testing.T, notice *workspace.StoryNotice) storyFields {
 
 func relinkStoryBrief(t *testing.T, s *Service, todoID, goal, reason string) {
 	t.Helper()
-	if err := s.unlinkTaskBrief(t.Context(), todoID, ""); err != nil {
+	if err := s.tbriefs.Unlink(t.Context(), s, todoID, ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.putTaskBrief(t.Context(), briefRecord{Goal: goal, Reason: reason}, todoID); err != nil {
+	if _, err := s.tbriefs.Create(t.Context(), s, briefs.BriefRecord{Goal: goal, Reason: reason}, todoID); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -128,12 +130,10 @@ func TestDecisionCardM2WorstCaseFirstScreenAndCollapsible(t *testing.T) {
 
 			// Inject historical and active context; neither may dump inline onto the first screen.
 			askedAt := time.Date(2026, 11, 28, 9, 0, 0, 0, time.UTC)
-			s.tbriefs.mu.Lock()
-			if tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]; tb != nil {
-				tb.rec.StartedBy, tb.rec.Goal, tb.rec.Reason = briefByOwner, "story-note-head "+strings.Repeat("Long goal context. ", 12), "story-tail-sentinel "+strings.Repeat("Why now context. ", 12)
-				tb.rec.Request = &BriefRequest{Text: historicalDump, At: askedAt}
-			}
-			s.tbriefs.mu.Unlock()
+			briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+				rec.StartedBy, rec.Goal, rec.Reason = briefs.ByOwner, "story-note-head "+strings.Repeat("Long goal context. ", 12), "story-tail-sentinel "+strings.Repeat("Why now context. ", 12)
+				rec.Request = &briefs.BriefRequest{Text: historicalDump, At: askedAt}
+			})
 			s.putWork(ctx, dbWorkBlocked("box", "s1", "MR !102 ready, cluster-b suspended pending owner confirmation"))
 
 			waitsForReview(t, s, f, todo.ID, "Ready for owner decision.")
@@ -691,7 +691,7 @@ func TestDecisionStoryPreparedRoundMatchesPersistedProjectionWithoutDatabase(t *
 	at := time.Now().UTC()
 	s.todos.mu.Lock()
 	cur := s.todos.todos[todo.ID]
-	cur.Brief = &TaskBrief{briefRecord: briefRecord{Goal: "Keep the rollout safe", Reason: "The release window is open"}}
+	cur.Brief = &briefs.TaskBrief{BriefRecord: briefs.BriefRecord{Goal: "Keep the rollout safe", Reason: "The release window is open"}}
 	cur.StateRevision = 42
 	cur.Supervision.State = reviewNeedsUser
 	s.todos.todos[todo.ID] = cur
@@ -1356,7 +1356,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 	if err := json.Unmarshal([]byte(js), &card); err != nil {
 		t.Fatal(err)
 	}
-	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+	wantDeadline := askDeadlineText(&ask, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 	if wantDeadline == "" {
 		t.Fatal("expected non-empty auto-take deadline text")
 	}
@@ -1414,7 +1414,7 @@ func TestDecisionM2ThreeOptionAutoTakeDeadlineVisibleOutsideCollapsible(t *testi
 			},
 			CostOfWaiting: "Delays tomorrow's 13:17 slot.", AskedAt: time.Now().UTC(),
 		}
-		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents)
+		wantLongDeadline := askDeadlineText(&longAsk, i18n.En, s.location(context.Background()), time.Now(), todo.Agents, false)
 		if n := utf8.RuneCountInString(wantLongDeadline); n <= decisionCardMetaMaxRunes {
 			t.Fatalf("expected deadline len > %d to exercise Meta overflow fallback, got %d (%q)", decisionCardMetaMaxRunes, n, wantLongDeadline)
 		}
@@ -1864,15 +1864,13 @@ func TestDecisionCardDecoupledBudgetRealisticChineseAndMixedOptions(t *testing.T
 			f.mu.Lock()
 			f.hello.Locale = string(tc.lang)
 			f.mu.Unlock()
-			s.tbriefs.mu.Lock()
-			if tb := s.tbriefs.briefs[s.tbriefs.links[todo.ID].Brief]; tb != nil {
-				tb.rec.StartedBy = briefByOwner
-				tb.rec.Request = &BriefRequest{Text: historicalDump, At: time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)}
-			}
-			s.tbriefs.mu.Unlock()
+			briefstest.ReplaceRecord(t, &s.tbriefs, s, todo.ID, func(rec *briefs.BriefRecord) {
+				rec.StartedBy = briefs.ByOwner
+				rec.Request = &briefs.BriefRequest{Text: historicalDump, At: time.Date(2026, 11, 29, 8, 0, 0, 0, time.UTC)}
+			})
 
 			waitsForReview(t, s, f, todo.ID, "Ready for decision.")
-			s.sendReports() // the turn's own progress report is not one of the decision's cards
+			waitReportQueue(t, s) // the turn's own progress report is not one of the decision's cards
 			before := len(posts())
 			reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict": "needs_user", "why_owner": whyVisible, "headline": tc.headline, "evidence_detail": metricsDetail,

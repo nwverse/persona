@@ -3,11 +3,10 @@ package node
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sort"
 	"strconv"
 	"time"
 
+	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/machineops/doctor"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -27,7 +26,7 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	n.mu.Lock()
-	machine, epoch := n.machineID, n.hostBook.Epoch()
+	machine, epoch := n.machineID, n.panes.View().Epoch()
 	n.mu.Unlock()
 	if target.Manager == "" || target.Manager == "assistant" || !validID(target.Main) ||
 		target.Machine == "" || machine != target.Machine || n.uid == "" || target.MachineUID != n.uid || !doctor.ValidUpdateRevision(target.AuthorityRevision) {
@@ -50,17 +49,21 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		return out, err
 	}
 	out.Sources["retained-state"] = retained
-	processes, structure := n.updateAssistantSet()
+	processes, structure := n.Assistants().UpdateSet()
 	if err := n.updateSourceCoverage(ctx, processes); err != nil {
 		return out, err
 	}
-	for _, p := range processes {
-		rows, revision, err := n.observeUpdateAssistant(ctx, p)
+	for _, ref := range processes {
+		rows, revision, err := n.ObserveUpdate(ctx, ref)
 		if err != nil {
 			return out, err
 		}
 		out.Rows = append(out.Rows, rows...)
-		out.Sources["assistant:"+strconv.Itoa(p.cmd.Process.Pid)] = revision
+		pid := 0
+		if idn, ok := n.Assistants().Read(ref); ok {
+			pid = idn.PID
+		}
+		out.Sources["assistant:"+strconv.Itoa(pid)] = revision
 	}
 	r := n.codices
 	if r == nil {
@@ -107,8 +110,10 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 		out.Sources[key] = revision
 	}
 	owned := map[int]bool{}
-	for _, p := range processes {
-		owned[p.cmd.Process.Pid] = true
+	for _, ref := range processes {
+		if idn, ok := n.Assistants().Read(ref); ok && idn.PID > 0 {
+			owned[idn.PID] = true
+		}
 	}
 	if err := doctor.CheckUnobservedAgentProcesses(before, owned, terminalPIDs, coveredEndpoints); err != nil {
 		return out, err
@@ -153,9 +158,9 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	if err != nil {
 		return out, err
 	}
-	_, finalStructure := n.updateAssistantSet()
+	_, finalStructure := n.Assistants().UpdateSet()
 	n.mu.Lock()
-	unchanged := n.machineID == machine && n.hostBook.Epoch() == epoch
+	unchanged := n.machineID == machine && n.panes.View().Epoch() == epoch
 	n.mu.Unlock()
 	r.mu.Lock()
 	finalConfig := cloneCodexConfig(r.config)
@@ -177,48 +182,15 @@ func (n *Node) collectUpdateInventory(ctx context.Context, target nodeclient.Upd
 	return out, nil
 }
 
-// Include processes not yet entered in procs, and residents kept across a Hub
-// reconnect, not one there for its runner's cleanup alone. A detached/foreign owner is a coverage conflict, never omitted.
-func (n *Node) updateAssistantSet() ([]*assistantProc, string) {
-	set := map[*assistantProc]bool{}
-	n.mu.Lock()
-	for _, p := range n.processes.Active() {
-		set[p] = true
-	}
-	for _, p := range n.processes.Keys() {
-		set[p] = true
-	}
-	if n.spare != nil {
-		set[n.spare] = true
-	}
-	n.mu.Unlock()
-	liveAssistants.Range(func(k, _ any) bool { p := k.(*assistantProc); set[p] = set[p] || p.alive(); return true })
-	out := []*assistantProc{}
-	keys := []string{}
-	for p, counts := range set {
-		if p == nil || !counts {
-			continue
-		}
-		out = append(out, p)
-		pid := 0
-		if p.cmd != nil && p.cmd.Process != nil {
-			pid = p.cmd.Process.Pid
-		}
-		keys = append(keys, fmt.Sprintf("%p:%d:%t:%p", p, pid, p.alive(), p.owner.Load()))
-	}
-	sort.Strings(keys)
-	sort.Slice(out, func(i, j int) bool { return fmt.Sprintf("%p", out[i]) < fmt.Sprintf("%p", out[j]) })
-	return out, doctor.UpdateDigest(keys)
-}
-
 // Check the source owners before and after collecting their activity. Fresh
 // host snapshots are read separately, after their runtime authorities answer.
-func (n *Node) updateSourceCoverage(ctx context.Context, processes []*assistantProc) error {
-	for _, p := range processes {
-		if p.cmd == nil || p.cmd.Process == nil || !p.alive() {
+func (n *Node) updateSourceCoverage(ctx context.Context, processes []nodeassistant.Ref) error {
+	for _, ref := range processes {
+		idn, ok := n.Assistants().Read(ref)
+		if !ok || idn.PID == 0 || !idn.Alive {
 			return errors.New("assistant process identity is incomplete")
 		}
-		if owner := p.owner.Load(); owner != nil && owner != n {
+		if idn.ForeignOwner {
 			return errors.New("resident assistant owner is changing")
 		}
 	}
@@ -228,9 +200,7 @@ func (n *Node) updateSourceCoverage(ctx context.Context, processes []*assistantP
 		starting = starting || rec.ended.IsZero()
 	}
 	n.starts.mu.Unlock()
-	n.mu.Lock()
-	_, codexStarting := n.panes.Counts()
-	n.mu.Unlock()
+	_, codexStarting := n.panes.View().Counts()
 	if starting || codexStarting > 0 {
 		return errors.New("session launch is pending or unresolved")
 	}

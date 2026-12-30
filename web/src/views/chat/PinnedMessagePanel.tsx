@@ -14,6 +14,7 @@ import {
   jumpToConversationMessage,
   makePinExcerpt,
   toggleMessagePin,
+  unpinMessage,
   useHasPinJumper,
   useMessagePins,
   type MessagePin,
@@ -101,6 +102,7 @@ function switchToPin(panel: MessagePanel, pin: MessagePin): void {
       mid: panel.mid,
       sid: panel.sid,
       id: pin.id,
+      generation: pin.generation,
       lineId: pin.lineId,
       role: pin.role,
       text: pin.text,
@@ -113,8 +115,9 @@ function switchToPin(panel: MessagePanel, pin: MessagePin): void {
 }
 
 export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePanelProps) {
-  const { mid, sid, id } = panel;
+  const { mid, sid } = panel;
   const pins = useMessagePins(mid, sid);
+  const id = pins.find((p) => p.previousId === panel.id && p.ts && p.ts === panel.ts)?.id ?? panel.id;
   const canLocate = useHasPinJumper(mid, sid);
   const live = useLiveChatActions(mid, sid);
   const session = useStore(() => getSession(mid, sid));
@@ -173,9 +176,11 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
       item: id,
       seq: sourceItem?.seq,
       fingerprint: sourceItem?.source_fingerprint,
+      generation: livePin ? livePin.generation : panel.generation,
+      ts: role === "user" ? ts : undefined,
     };
     return starrable(candidate) ? candidate : undefined;
-  }, [mid, sid, id, sourceItem?.seq, sourceItem?.source_fingerprint]);
+  }, [mid, sid, id, sourceItem?.seq, sourceItem?.source_fingerprint, livePin, panel.generation, role, ts]);
 
   const fallbackForwardChat = useCallback((): ForwardChat => {
     const liveSession = getSession(mid, sid);
@@ -417,11 +422,15 @@ export default function PinnedMessagePanel({ panel, onClose }: PinnedMessagePane
 
   const handleTogglePin = useCallback(() => {
     if (!text.trim()) return;
-    const result = toggleMessagePin({ mid, sid, id, lineId, role, ts }, text);
+    if (livePin) {
+      unpinMessage(mid, sid, id);
+      return;
+    }
+    const result = toggleMessagePin({ mid, sid, id, lineId, role, ts, generation: panel.generation }, text);
     if (result.action === "limit") {
       toast(t("chat-messagepins.limit_reached", { max: result.max }), "info");
     }
-  }, [mid, sid, id, lineId, role, ts, text]);
+  }, [mid, sid, id, lineId, role, ts, text, livePin, panel.generation]);
 
   const switcherItems = useMemo<MenuItem[]>(() => {
     if (pins.length === 0) return [];

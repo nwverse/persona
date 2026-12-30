@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -107,7 +108,7 @@ func TestForkRefusals(t *testing.T) {
 	if _, err := n.fork(context.Background(), "../x", ""); err == nil {
 		t.Fatal("a bad id forked")
 	}
-	seedLiveAgentLocked(n, id, host.Agent{Agent: "codex"})
+	seedLiveAgent(n, id, host.Agent{Agent: "codex"})
 	if _, err := n.fork(context.Background(), id, ""); err == nil {
 		t.Fatal("a Codex session forked")
 	}
@@ -174,7 +175,7 @@ func TestForkShortIsListed(t *testing.T) {
 // Forking at the end of a turn still being written is refused: the copy could end on a tool call without a result.
 func TestForkRefusesARunningTurn(t *testing.T) {
 	n, dir, id := forkFixture(t)
-	n.processes.Register(id, "", &assistantProc{id: id, agent: "claude", busy: true, exited: make(chan struct{})})
+	n.processes.Register(id, "", testProcAt(agentexec.ProcessStart{ID: agentexec.SessionID(id), Agent: "claude"}, agentexec.ProcessRun{Busy: true}, modelExecution{}))
 	before, _ := os.ReadDir(dir)
 	if _, err := n.fork(context.Background(), id, "a4#0"); err == nil || !strings.Contains(err.Error(), "还没做完") {
 		t.Fatalf("a running turn forked: %v", err)

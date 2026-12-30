@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
+	"github.com/nwverse/persona/server/internal/assistant/settings/timezone"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -55,9 +57,9 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	if sess := listed(t, s, "mac", "s2"); sess.Work == nil || sess.Work.InteractionID != "" || sess.Work.Line != "等你选方案" {
 		t.Fatalf("no card: %+v", sess.Work)
 	}
-	putPending(s, &pending{ix: proto.Interaction{ID: "work_1", MachineID: "mac", SessionID: "s2", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "work_1", MachineID: "mac", SessionID: "s2", Kind: proto.IxQuestion,
 		ToolName: assistantwire.WorkCardTool}})
-	putPending(s, &pending{ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "s1", Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	if sess := listed(t, s, "mac", "s2"); sess.State != proto.StateNeedsYou || sess.Work.InteractionID != "work_1" {
 		t.Fatalf("the card: %s %+v", sess.State, sess.Work)
@@ -65,7 +67,7 @@ func TestWorkOnTheListsIsTheReport(t *testing.T) {
 	if sess := listed(t, s, "mac", "s1"); sess.Work.Phase != proto.WorkBlocked || sess.Work.Line != "删掉这个分支吗？" {
 		t.Fatalf("the agent's own question first: %+v", sess.Work)
 	}
-	s.finishInteraction("own")
+	s.FinishInteraction("own")
 
 	s1 := stopped("s1", "又改了一点")
 	s1.UpdatedAt = turnEnd.Add(time.Hour)
@@ -248,7 +250,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	s := ft.s
 	ft.f.devices = []Device{{ID: "server", Name: "服务器", Online: true, Reachable: true}, {ID: "laptop", Name: "笔记本"}, {ID: "desk", Name: "台式机"}}
 	ft.d.add("server", "服务器")
-	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
+	setSettings(t, s, func(v *Settings) { v.Zone = timezone.Named("Asia/Shanghai") })
 	at := time.Now().Add(-10 * time.Minute).UTC()
 	ft.d.setSessions("server", []proto.Session{
 		{SessionID: "aaaaaaaa-1", Cwd: "/code/demo", Title: "修登录", Status: proto.StatusDone, UpdatedAt: at},
@@ -261,7 +263,7 @@ func TestGoldenAssistantSnapshotWork(t *testing.T) {
 	})
 	setMutes(s, Pins{Sessions: []string{"server/ffffffff-6"}})
 	for _, sid := range []string{"eeeeeeee-5", "ffffffff-6"} {
-		putPending(s, &pending{ix: proto.Interaction{ID: "own-" + sid, MachineID: "server", SessionID: sid, Kind: proto.IxQuestion,
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own-" + sid, MachineID: "server", SessionID: sid, Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	}
 	wake := time.Now().Add(5 * time.Minute).UTC()
@@ -304,7 +306,7 @@ func TestSnapshotNeedsYouIsTheState(t *testing.T) {
 	})
 	user := proto.WorkState{Phase: proto.WorkBlocked, On: proto.WaitUser, Line: "你说先不管", TurnAt: at}
 	s.fleetTakeSnapshot(Snapshot{Work: workReport(true, map[string]proto.WorkState{"aaaaaaaa-1": user, "bbbbbbbb-2": user})})
-	putPending(s, &pending{ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "cccccccc-3", Kind: proto.IxQuestion,
+	pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "own", MachineID: "mac", SessionID: "cccccccc-3", Kind: proto.IxQuestion,
 		Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 
 	needs, unread, awaiting, waiting, _, _, _ := s.snapshotAgents(context.Background(), ft.f.devices, "")
@@ -341,7 +343,7 @@ func TestSnapshotLeavesMutedAgentsOut(t *testing.T) {
 	setMutes(s, Pins{Spaces: []string{"mac/side"}, Sessions: []string{"mac/bbbbbbbb-2", "mac/dddddddd-4"},
 		Allowed: []string{"mac/eeeeeeee-5"}})
 	for _, sid := range []string{"aaaaaaaa-1", "bbbbbbbb-2"} {
-		putPending(s, &pending{ix: proto.Interaction{ID: "ix-" + sid, MachineID: "mac", SessionID: sid, Kind: proto.IxQuestion,
+		pendCard(s, cardbooktest.Card{Ix: proto.Interaction{ID: "ix-" + sid, MachineID: "mac", SessionID: sid, Kind: proto.IxQuestion,
 			Questions: []proto.Question{{Question: "删掉这个分支吗？"}}}})
 	}
 

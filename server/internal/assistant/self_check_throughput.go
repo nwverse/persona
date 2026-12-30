@@ -728,7 +728,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 		if id == "" || id == cfg.Main || id == cfg.BackgroundSupervisor || inactiveSet[id] {
 			continue
 		}
-		d, exists, loaded := s.directionSnapshot(ctx, id)
+		d, exists, loaded := s.directions().Snapshot(ctx, id)
 		if !loaded {
 			directionsUnknown = true
 			continue
@@ -882,7 +882,7 @@ func collectSelfCheckInstructionBloat(ctx context.Context, s *Service) *assistan
 		if err := s.appCall(ctx, AppPlugins, PluginsAssistant, struct {
 			Machine string `json:"machine_id"`
 		}{Machine: cfg.MachineID}, &extPlugins); err == nil {
-			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.ExtensionInstructionsMode, extPlugins.Instructions, extPlugins.InstructionBlocks))
+			selfcheck.AppendExtensionInstructionsBloat(out, instprep.EffectiveExtensionInstructionsText(cfg.Instructions.Mode(), extPlugins.Instructions, extPlugins.InstructionBlocks))
 		}
 	}
 	return out

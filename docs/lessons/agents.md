@@ -1,5 +1,51 @@
 # Lessons: Claude Code, Codex, and herdr
 
+## A new CLI in a chat bridge needs its senders read back, not only its name listed
+
+In a botmux topic other people and bots write too, and each of their lines is a `user` line of the transcript.
+Listing another CLI makes those lines live conversation. Decorate every way the CLI's items are read (pages, one item,
+navigation, pushes) with `transcript.DecorateBotmux` in the same change, or they read as the owner's words.
+A route of the CLI's own can also return before the common `session.send` checks (visitor, guest). Take the
+conversation from what the bridge reports, never from text in the transcript, which the topic's people write.
+A watch can begin on stored history before the bridge takes the conversation up. Ask at each look, not once when it starts.
+
+## Check both sides of an enforced read-only launch (#48865)
+
+A runtime can enforce a sandbox and still treat `default` as writable. Check the launcher's advertised modes,
+the exact start and follow-up requests, and the mode the node accepts back. Exercise a resume with only
+`resume` on the wire. Supplying a fresh `session_id` in the fixture can hide a second worker and lost history.
+
+An effort-only `session.modes` reply can echo that same lock. Exercise both the direct and Assistant routes,
+including a mismatched reply and a stale acknowledgement, before treating the update as successful (#49020).
+
+## A meeting update can finish silently (#48850)
+
+Antigravity can return a successful `end_turn` with only whitespace when a room update asks for silence.
+Replaying the input can turn that success into a model error. Check the attested guest kind, the first
+message source and the delivery ID together. A question heard in the room also has a meeting source,
+and an ordinary photo still requires a tool call. Count prompt sends in the regression test.
+
+## A Codex startup review can precede the first user message (#48770)
+
+In isolated Codex 0.177.4 terminals, both eight and thirteen sample hooks stopped the CLI before it wrote a turn.
+After the owner chose to continue without trust, the CLI submitted its original argument once. Pasting it again
+would duplicate the task. A prepared thread follows a different path and still needs its first turn after review.
+Test both paths with the owner acting in the terminal while an app answer is in flight.
+
+## A history refresh cannot update a saved address (#48658)
+
+Test a changed item ID against both the browser's reading anchors and the manager's saved snapshots.
+Open the original by its old position and verify the block and timestamp before rebinding. An unavailable
+original keeps its saved text. Replaying an answer or saving another with the same words cannot prove identity.
+An exact numeric ID can belong to Cursor or a light transcript. A reparse can change the fallback time on
+the same record (#48734). Save the input generation before a rewrite. A changed time and identical words
+cannot distinguish another prompt from an append. The 4,000-code-point snapshot and omitted count check
+the displayed content only. Keep an unverified snapshot and never use a missing time as the epoch (#48781).
+Test a cached preview against a newer full read in both directions. An existing token must match, while
+an older compact star needs its own original time before the client can mark a numeric block (#48859).
+When an undated item has no generation, the loaded object can still own its pending Star feedback.
+Replace it with an identical row while the request is open and check that the spinner stays behind (#48930).
+
 ## A submitted Orca row can move after handover (#48621)
 
 A single quoted answer had one accepted send and one delivered prompt, yet its journal row changed position twice.
@@ -63,11 +109,21 @@ The CLI can still refuse access and paint its usual footer. Look for the current
 confirming an unacknowledged submission. A refused start and an uncertain paste need different recovery text.
 Never include the account diagnostic in that text.
 
+## A runtime launcher can have no shell command (#48874)
+
+Without `caps.check`, a health probe uses the login shell even when the runtime owns starts. A missing
+command can then exclude a working launcher from retries. Exercise the registered name with an authenticated
+model turn and check that the probe leaves no conversation, worker or active provider request behind.
+
 ## Run companion fixtures with and without the runtime package (#34520)
 
 An empty package hash can pass in a source checkout and fail during the handshake after packaging.
 For an origin or availability check, give the simulated companion the current package hash. Keep a different
 instance when checking external access, and exercise outdated companions in their own refusal tests.
+
+Run `bash scripts/ci/dist_budget_check.sh` for companion changes, including small fixes (#48870).
+The release check measures all packed runtimes together. Moving self-contained helpers from the runtime
+entry point into the existing source build can save space while keeping their implementation readable.
 
 ## Reconnect a fresh node when testing the first message (#34460)
 
@@ -1111,7 +1167,7 @@ Measured in `-p --input-format stream-json` against a local mock of the model AP
 - **Not busy is not idle**: before replacing a headless claude for a reason of the node's own, check everything a new process would lose, not just the turn flag and background tasks. The user's `/compact` runs with no busy flag (`assistantCompact`), and a turn's `result` clears busy while a message Claude Code queued behind that turn (`command_lifecycle` `queued`) has not started yet: a restart in that gap ends the compaction unfinished or drops a message Claude Code already accepted, which only the old process's input list knew about. Silence is not idle either: Claude Code says `queued` within a millisecond of a write, so remember a message before writing it (a lifecycle line for an id the node does not know yet is dropped), and count it until a lifecycle line says what became of it; and while the line reader handles a slow line (a `result`'s transcript refresh), the lines behind it, a turn's `init` among them, wait unread, so measure the quiet from when the reader is back at the pipe. Whatever cancels and rewrites a process's input (the queue edit) holds the same lock as whatever lets the process go (`assistantLife`), or the process is let go between the cancel and the rewrite. The round's checks share one definition (`workingLocked`).
 - **A turn starts before anything streams**: in `-p` stream-json, Claude Code says `command_lifecycle` `started` 3 ms after the previous turn's `result`, prints a `system/init` as every turn begins, and its first `message_start` comes only once the model answers, seconds later. A turn it starts by itself for a finished background task's notification has no lifecycle line at all: its `init` comes 7 ms after a `result`, or 26 ms after `background_tasks_changed` emptied the list. A node that counts a turn only from `message_start` sees an idle process for seconds while a turn runs, and a restart then cuts it. So `started` and every `init` after the first mark the process busy. Since nothing announces Claude Code's own turn before its `init`, the three stops a supervision round brings about wait until the process is not working and printed nothing for a second (`assistantSettle`), then take the last look and stop it in one step under the lock the line reader marks turns with (`stopSettled`): a fresh round stopping the conversation's process, a message that needs every tool replacing a round's process, and a retired round's process being let go (`roundSettled`); a round's process also reports itself working until then. No other node action waits for the settle: the idle reaper and idle compaction keep their own checks after minutes without activity, and a restart for a model, mode or instructions change still goes by the busy flag and background tasks (measured on 2.1.322 against a local mock of the model API; `TestAStartedTurnIsNotCut`, `TestLaterInitIsATurn`).
 - **One field of another type fails the whole stream line** (2026-11-25, #14351): `json.Unmarshal` returns an `UnmarshalTypeError` for a field it cannot convert (a gateway's token count sent as a string) but still decodes the rest; `readAssistant` used to drop such a line, and a dropped `result` left the turn working, so a `result` with a mismatched field is now applied (`TestAssistantResultWithAnUnreadableFieldStillEndsTheTurn`).
-- **Resume cost grows with the file**: the first request came 0.24 s after the process started with a 0.4 MB transcript, 0.47 s at 32 MiB and about 0.8 s at 128 MiB (synthetic lines of about 4 KiB; real transcripts that large were not measured and may parse slower; the node's anchor scan 0.09 s and 0.35 s). The file only grows (a compaction appends to it too) and every round now restarts the process, which reads all of it, so the background supervisor is replaced past 32 MiB (`backgroundTranscriptLimit`).
+- **Resume cost grows with the file**: the first request came 0.24 s after the process started with a 0.4 MB transcript, 0.47 s at 32 MiB and about 0.8 s at 128 MiB (synthetic lines of about 4 KiB; real transcripts that large were not measured and may parse slower; the node's anchor scan 0.09 s and 0.35 s). The file only grows (a compaction appends to it too) and every round now restarts the process, which reads all of it, so the background supervisor is replaced past 32 MiB (`background.TranscriptLimit`).
 
 ## `ANTHROPIC_BASE_URL` is the gateway root: Claude Code adds `/v1/messages` (2026-11-12, #4886)
 

@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -89,7 +90,7 @@ func (s *Service) postTodoAskAnswer(w http.ResponseWriter, r *http.Request) {
 		ctx = context.WithValue(withOwnerFindingDrop(ctx), ownerDecisionCardKey{}, true)
 	}
 	if strings.TrimSpace(r.Header.Get(ExtensionHeader)) != "" {
-		ctx = withoutCompositeOneShot(ctx)
+		ctx = approvaldurable.WithoutCompositeOneShot(ctx)
 	}
 	var in assistantwire.TodoAskAnswer
 	var ok bool
@@ -346,7 +347,7 @@ func (s *Service) answerRetry(ctx context.Context, ask ownAsk, in assistantwire.
 	}
 	at, _ := time.Parse(timeKeyLayout, ask.round) // ownAskOf checked it
 	t, ok := s.todoNow(ask.todo)
-	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) {
+	if !ok || !t.failedStart() || !t.DoneAt.Equal(at) || s.todoSuperseded(t) {
 		return acceptance.ErrRoundOver
 	}
 	if in.Outcome == answerLater {

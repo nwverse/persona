@@ -9,12 +9,14 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	directionowner "github.com/nwverse/persona/server/internal/assistant/conversation/direction"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/maincompact"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -398,6 +400,7 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 		return nil, err
 	}
 	params = pc.fenceParams(method, params)
+	ctx, params = memoryapp.DeferDispatchOrResolve(ctx, params, devicewire.DefersNodeParams(s.logicalHistory().PhysicalDevices(), s.hub))
 	raw, err := json.Marshal(params)
 	if err != nil {
 		return nil, err
@@ -612,14 +615,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				return err
 			}
 		}
-		var activeCarry *notesCarry
+		var activeCarry *directionowner.NotesCarry
 		if method == assistantwire.DeviceAssistantAnswerAgain || logicalSendMethod(method) {
-			if c, _ := ctx.Value(notesCarryKey{}).(*notesCarry); c != nil {
-				activeCarry = c
-			} else if found := s.notesInFlightCarry(ctx, id, notesCarryMsg(p)); found != nil {
-				activeCarry = found
-				ctx = context.WithValue(ctx, notesCarryKey{}, found)
-			}
+			ctx, activeCarry = s.directions().ResumeNotes(ctx, id, directionowner.NotesMessage(p))
 		}
 		if method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn {
 			if current.Switch != nil && (method != assistantwire.DeviceAssistantResumeTurn || current.Switch.Phase != "active") {
@@ -688,7 +686,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 							return logicalhistory.InputReceiptError("", e)
 						}
 					}
-					s.notesSendOutcome(ctx, activeCarry, false)
+					s.directions().SettleNotes(ctx, activeCarry, false)
 					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected", Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						reply.QueuedDurable = true // EnqueueConversationInput succeeded or the store found the pending receipt.
@@ -719,10 +717,10 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 				return logicalRefusal(ctx, "explicit_switch_required")
 			}
 		}
-		physical := cloneLogicalParams(p, active)
+		physical := logicalhistory.CloneLogicalParams(p, active)
 		if withDiagnostic && active.MachineID == machine && active.SessionID == id {
 			// This delivery neither queues nor changes the verified recipient, under the same execution lease.
-			physical["text"] = diagnostic.block + diagnostic.plain
+			physical["text"] = diagnostic.block + p["text"].(string)
 		}
 		for _, key := range []string{"at_item_id", "answer_again_after"} {
 			if ref, _ := physical[key].(string); ref != "" {
@@ -778,7 +776,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return err
 				}
 				if applied {
-					s.notesSendOutcome(ctx, activeCarry, false)
+					s.directions().SettleNotes(ctx, activeCarry, false)
 					directPolicyStore = switches
 				}
 			}
@@ -888,21 +886,12 @@ func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (
 }
 
 func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
-	queued := logicalInput{Method: method, Params: params}
+	params, mem := memoryapp.PrepareQueuedDispatch(ctx, params, forReceipt)
+	queued := logicalInput{Method: method, Params: params, Memory: mem, Transport: logicalhistory.InputTransport(ctx, forReceipt)}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
-	queued.Transport = logicalhistory.InputTransport(ctx, forReceipt)
 	return json.Marshal(queued)
-}
-
-func cloneLogicalParams(p map[string]any, active logwire.Segment) map[string]any {
-	out := make(map[string]any, len(p))
-	for k, v := range p {
-		out[k] = v
-	}
-	out["session_id"] = active.SessionID
-	return out
 }
 
 func publicLogicalReply(raw json.RawMessage, c *db.LogicalConversation) json.RawMessage {

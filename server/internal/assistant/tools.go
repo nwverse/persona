@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"os"
 	"slices"
 	"sort"
@@ -30,6 +31,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/checkpointfork"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
 	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
@@ -37,6 +39,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
 	"github.com/nwverse/persona/server/internal/assistant/fleetcount/fleetcountadapt"
 	"github.com/nwverse/persona/server/internal/assistant/kbtools"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
@@ -51,6 +54,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/outboundscan"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
@@ -66,8 +70,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
+	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/recovery"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistant/toolnodewait"
@@ -115,9 +122,9 @@ func (s *Service) Tools(ctx context.Context) []proto.Tool {
 		cfg = s.settings(ctx)
 	}
 	tools := prompts.WireAssistantTools(assembly.ToolNames(toolNames), prompts.AssistantWireToolOptions{
-		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.collaborationRolesOn(),
-		WorkspaceFork: cfg.workspaceCheckpointRewindOn(), ExecutionPools: s.poolsOn(),
-		CoveredByTask: coveredByTaskOn(cfg), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
+		Lang: s.toolLanguage(ctx), CollaborationRoles: cfg.Features.On(featurechannel.FeatureCollaborationRoles()),
+		WorkspaceFork: cfg.Features.On(featurechannel.FeatureWorkspaceCheckpointRewind()), ExecutionPools: s.poolsOn(),
+		CoveredByTask: cfg.Features.On(featurechannel.FeatureCoveredByTask()), ActiveMemoryRecall: memrecall.ActiveRecallEnabled(os.Getenv),
 	})
 	if s.knowledge.MemoryRetainConfigured() {
 		tools = append(tools, toolsNamed([]string{"memory_remember"})...)
@@ -219,8 +226,9 @@ func (s *Service) tool(ctx context.Context, call ToolCall) (ret proto.ToolResult
 			return proto.TextResult(err.Error(), true)
 		}
 	}
-	// A model's call says which conversation asked (task_brief.go callerOrigin); the hub's own runTool calls do not.
-	ctx = kbtools.WithMemoryPersonal(withToolCaller(ctx, call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
+	// A model's call says which conversation asked (task_brief.go callerOrigin), and its cards follow the message its turn
+	// answers; the hub's own runTool calls do neither.
+	ctx = kbtools.WithMemoryPersonal(s.schedule().WithTurnAnchor(withToolCaller(ctx, call.MachineID, call.SessionID), call.MachineID, call.SessionID), s.canReadPersonalMemory(ctx, call.MachineID, call.SessionID))
 	outward := s.outwardReader(ctx, call.MachineID, call.SessionID)
 	if outward {
 		ctx = requestrole.WithVisitor(withOutwardReader(ctx), s.visitor(ctx, call.MachineID, call.SessionID)) // and a visitor's, whose tree
@@ -245,10 +253,7 @@ func (s *Service) runWithBackgroundProgress(ctx context.Context, call ToolCall, 
 	if !supervisepure.IsBackgroundProgressTool(call.Name) || !s.isBackgroundCallerOn(ctx, call.MachineID, call.SessionID) {
 		return run()
 	}
-	r := &s.background.rounds
-	r.mu.Lock()
-	ref := backgroundRoundRef{active: r.breaker.active, seq: r.breaker.seq, authSeq: r.breaker.authSeq}
-	r.mu.Unlock()
+	ref := s.background.RoundRef()
 	res, err := run()
 	if err == nil && supervisepure.BackgroundToolProgress(call.Name, res) {
 		s.noteBackgroundToolProgress(ctx, ref, call)
@@ -295,7 +300,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	}
 	if requestrole.MarksNotOwner(name) { // what a conversation not the owner's asks of these is not the owner's either
 		notOwner, known := s.notOwnerSession(ctx, machine, self)
-		if !known && name != "kb_update" && name != "kb_get" { // KB reads and updates can enforce non-owner limits themselves.
+		if !known && name != "kb_update" && name != "kb_get" && name != "direction_get" { // These tools enforce non-owner limits themselves.
 			return "", i18n.Err("assistant-aside.source_unverified")
 		}
 		ctx = requestrole.WithNotOwner(ctx, notOwner || !known)
@@ -333,6 +338,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 	case "task_start_keys":
 		return s.toolTaskStartKeys(ctx, self, args)
 	case "task_retry":
+		if s.isBackgroundSession(ctx, self) && !s.isBackgroundCallerOn(ctx, machine, self) {
+			return "", errors.New("unverified background reviewer")
+		}
 		return s.toolTaskRetry(ctx, self, args)
 	case "task_scope":
 		return s.toolTaskScope(ctx, machine, self, args) // task_brief_scope.go
@@ -371,8 +379,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolTodoRepositories(ctx, machine, self, name, args)
 	case "todo_list", "todo_get", "todo_create", "todo_update", "todo_complete", "todo_reopen", "todo_delete", "todo_split", "todo_merge", "todo_external_run":
 		return s.toolTodo(ctx, machine, self, name, args) // todo_tools.go
-	case "direction_get":
-		return s.toolDirectionGet(ctx, self, args)
 	case "direction_name":
 		return s.toolDirectionName(ctx, self, args) // direction_progress.go
 	case "leader_progress":
@@ -385,7 +391,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", errors.New("remote knowledge folders are only available in private sessions")
 		}
 		return s.knowledge.FolderTool(ctx, name, args)
-	case "kb_search", "kb_list", "kb_get", "kb_update", "memory_remember", "kb_graph", "kb_relations":
+	case "direction_get", "kb_search", "kb_list", "kb_get", "kb_update", "memory_remember", "kb_graph", "kb_relations":
 		space, spaceKnown := s.selfSpace(ctx, self)
 		_, guest, guestErr := s.guestOf(ctx, machine, self)
 		policy := s.trackPolicy(ctx, space)
@@ -399,6 +405,9 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		ctx = kbrel.WithCaller(ctx, kbrel.Caller{Space: space, Known: spaceKnown && guestErr == nil, Guest: guest || guestErr != nil, NoKBWrite: policy.DeniesKBWrite(),
 			SpaceDenyMainRead: func(target string) bool { return s.trackPolicy(ctx, target).DeniesMainRead() }})
+		if name == "direction_get" {
+			return s.toolDirectionGet(ctx, self, args, kbtools.CanReadProjectWorkspaces(ctx))
+		}
 		// What kb_update writes is checked for plaintext credentials and track kb_write rules; known sensitive topic
 		// categories are allowed and returned so kb_update marks the stored entry for use-side gating. On tagging
 		// timeout or failure, mark info unknown so EvaluateKBWrite fails closed rather than storing untagged text.
@@ -572,7 +581,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", waitErr
 		}
 		var a struct {
-			CommunicationScope *MessageAuthorization `json:"communication_scope"`
+			CommunicationScope *standing.MessageAuthorization `json:"communication_scope"`
 			assistantwire.AgentSendInput
 			ReplyWake json.RawMessage     `json:"reply_wake"`
 			Message   json.RawMessage     `json:"message"`
@@ -612,11 +621,11 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			if d == nil || d.MachineID != am.ID || d.SessionID != c.SessionID {
 				return "", errors.New("communication scope must bind this exact Agent")
 			}
-			before, err := s.standingAuthorizations(ctx)
+			before, err := standing.Read(ctx, s)
 			if err != nil {
 				return "", err
 			}
-			ix, err := s.createOutboundSettingsCard(ctx, outboundSettingsProposal{Revision: before.Revision, Scope: a.CommunicationScope})
+			ix, err := s.standing.CreateCard(ctx, s, s, outboundPrivacyKey, nil, "", "", before.Revision, a.CommunicationScope)
 			if err != nil {
 				return "", err
 			}
@@ -625,9 +634,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return string(b), err
 		}
 		if a.CommunicationAuthorizationID != "" {
-			s.standingMu.Lock()
-			_, err := s.agentCommunicationGrant(ctx, am.ID, c.SessionID, string(a.CommunicationAuthorizationID), "", time.Now())
-			s.standingMu.Unlock()
+			_, err := messageSendPortFor(s).Sender.LookupDelegated(ctx, am.ID, c.SessionID, string(a.CommunicationAuthorizationID), "")
 			if err != nil {
 				return "", err
 			}
@@ -903,7 +910,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				agentTodo = handoff.Target.TodoID
 			}
 			if err := s.linkExistingTaskInbox(sctx, self, source, id, agentTodo, []SessionRef{{MachineID: am.ID, SessionID: c.SessionID}}); err != nil {
-				if task != nil && task.made && errors.Is(err, errInboxTaskClaimed) {
+				if task != nil && task.made && errors.Is(err, inboxlink.ErrClaimed) {
 					// Delivery cannot be undone, but a refused claim must not leave a duplicate task.
 					if undoErr := s.removeTodo(sctx, task.todo.ID); undoErr != nil {
 						return "", fmt.Errorf("message delivered to the Agent, but its Inbox link was not saved: %w; newly created task %s remains because rollback failed: %v; do not resend the message", err, task.todo.ID, undoErr)
@@ -1047,7 +1054,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		sentAt := time.Now()
 		sendOrigin := ""
 		if s.isInboxOrigin(ctx, machine, self, false) {
-			sendOrigin = OriginInbox
+			sendOrigin = conversationhistory.OriginInbox
 		}
 		sendTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, source.InboxItem, sendOrigin, sending, params, sentAt)
 		finish := func(sendCtx context.Context, receipt string) (string, error) {
@@ -1127,7 +1134,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				err = s.call(lctx, am.ID, DeviceSessionSend, params, &sent)
 			}
 			note.sent(lctx, err) // an unknown answer counts for the agent's next turn: it may still arrive
-			if err == nil {
+			if err == nil && !sent.deferred() {
 				s.progressMade(am.ID, c.SessionID, time.Now()) // the supervisor told it something: a new stretch (supervise_progress.go)
 			}
 			if err != nil {
@@ -1137,8 +1144,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 				return "", task.sendFailed(ctx, s, compensateEffort(err, sendUnknown(err)))
 			}
 			if handoff != nil {
-				return finish(lctx, fmt.Sprintf("Handoff %s confirmed for %s. It is waiting for %s to report the result.",
-					handoff.ID, handoff.origin, handoff.Target.Title)+handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
+				return finish(lctx, agentdelivery.HandoffSendReceipt(handoff.ID, handoff.origin, handoff.Target.Title, agentLabel(c), sent.Queued, sent.CompactAfterTurn)+
+					handed.said()+s.supervisorBacklogHintOnWait(lctx, self, handoff.origin, reviewParked))
 			}
 			if sent.CompactAfterTurn {
 				return finish(lctx, fmt.Sprintf("Queued for %s on %s: it is in the middle of a turn and its context is nearly full, so once "+
@@ -1201,7 +1208,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		var a struct {
 			assistantwire.AgentStartInput
-			DistinctFrom []TaskDistinctFrom `json:"distinct_from"`
+			DistinctFrom []briefs.TaskDistinctFrom `json:"distinct_from"`
 		}
 		if err := checkSecretEnvArg(args); err != nil {
 			return "", fmt.Errorf("%w; no agent was started", err)
@@ -1223,7 +1230,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 			return "", fmt.Errorf("invalid agy_mode %q; must be empty, %q, %q or %q; no agent was started", a.AgyMode, agentprompt.AgyModeBoost, agentprompt.AgyModeGoal, agentprompt.AgyModeTeamwork)
 		}
 		if a.AgyMode != "" {
-			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == OriginInbox {
+			if orig, guest := s.conversationAgyRestriction(ctx, self); guest || orig == conversationhistory.OriginInbox {
 				return "", fmt.Errorf("agy_mode is not allowed in %s conversations; no agent was started", agyRestrictionLabel(orig, guest))
 			}
 		}
@@ -1643,9 +1650,8 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		// fixed when the Agent starts, and linking it to the to-do afterwards does not reach them.
 		params["model_source"] = models.PlanModelSource(task.ID, "")
 		if startRun != nil {
-			if _, err := s.updateTaskRuntime(sctx, task.ID, func(_ Todo, st *todoStage) (bool, error) {
-				st.CreationRun = startRun
-				return true, nil
+			if _, err := s.changeTaskRuntime(sctx, task.ID, func(_ *Todo, f stages.Follower) (bool, error) {
+				return s.stages().StartSent(sctx, task.ID, startRun, f)
 			}); err != nil {
 				failBeforeStart(err.Error())
 				return "", fmt.Errorf("the task start could not be recorded: %w", err)
@@ -1679,7 +1685,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		startOrigin := ""
 		if s.isInboxOrigin(ctx, machine, self, false) {
-			startOrigin = OriginInbox
+			startOrigin = conversationhistory.OriginInbox
 		}
 		startTaint := s.autonomyEngine().PropagateAndAttachTaskTaint(ctx, s.canonical(machine), []string{self}, task.InboxItem, startOrigin, a.Prompt, params, time.Now())
 		sctx = context.WithValue(sctx, placementBindKey{}, decision)
@@ -2059,13 +2065,13 @@ type questions struct {
 	cards    decisionbrief.Book
 }
 
-// OwnQuestionOut: a card the conversation raised through the manager's own tools (ask_user, a confirmation) is out.
-// The snapshot puts it among the fleet's cards a moment later; one listed there already reads busy all the same.
+// OwnQuestionOut includes blocking questions even before they reach the fleet.
 func (b *questions) OwnQuestionOut(machine, id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for _, q := range b.m {
-		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) {
+		if q != nil && q.ix.SessionID == id && (q.ix.MachineID == "" || q.ix.MachineID == machine) &&
+			(!q.later || !q.ix.AskedWithoutWaiting() || q.telling || q.releasing || q.withdrawn || q.answered) {
 			return true
 		}
 	}
@@ -2223,7 +2229,7 @@ func (s *Service) ask(ctx context.Context, ix proto.Interaction) (proto.Resoluti
 	}
 	resume := mcpwaitreport.PushInteraction(ctx, ix)
 	defer resume()
-	ix = s.ownCard(ctx, ix)
+	ix = s.OwnCard(ctx, ix)
 	s.cardAsks.Store(ix.ID, cmp.Or(cardSourceOf(ctx), ownCardSource(ix))) // what its push is counted as (card_layers.go)
 	defer s.cardAsks.Delete(ix.ID)
 	q := &question{ix: ix, answer: make(chan proto.Resolution, 1), sourceFacts: outboundvoice.SourceFactsFromContext(ctx)}
@@ -2324,7 +2330,7 @@ func (s *Service) pendingQuestions() []proto.Interaction {
 	s.questions.mu.Unlock()
 	// Prepared assistant approvals use the interaction queue so clarification
 	// can release the original tool without resolving the card.
-	for _, v := range s.fleet.activeCardViews() {
+	for _, v := range s.fleet.cards.Views() {
 		if v.HasPrepared() {
 			out = append(out, v.Ix())
 		}
@@ -2355,11 +2361,11 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if mine, err := s.workAnswer(ctx, a.InteractionID, r); mine {
 		return ActionResult{OK: err == nil}, err
 	}
-	if card, ok := s.fleet.cardView(a.InteractionID); ok && card.HasPrepared() {
+	if card, ok := s.fleet.cards.View(a.InteractionID); ok && card.HasPrepared() {
 		if !r.Cancel {
 			s.ownerHeard(card.SessionID())
 		}
-		err := s.resolveAnswer(ctx, a.InteractionID, r, true, nil, nil)
+		err := s.resolveAnswerAt(ctx, a.InteractionID, r, true, nil, nil, nil)
 		return ActionResult{OK: err == nil}, err
 	}
 	s.questions.mu.Lock()
@@ -2373,10 +2379,10 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	if r.Cancel && (ix.Kind != proto.IxQuestion || !ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, cardanswer.ErrInvalidQuestionCancel
 	}
-	if !editedAnswerAllowed(ix, r) {
-		return ActionResult{}, errInvalidEditedAnswer
+	if !cardanswer.EditedAnswerAllowed(ix, r, outboundtext.MaxMessageBytes) {
+		return ActionResult{}, cardanswer.ErrInvalidEditedAnswer
 	}
-	if err := validateSenderSelection(ix, r); err != nil {
+	if err := cardanswer.ValidateSenderSelection(ix, r); err != nil {
 		return ActionResult{}, err
 	}
 	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
@@ -2467,7 +2473,7 @@ func (s *Service) noticePrivate(ctx context.Context, slug, lead string) bool {
 		return s.privateSupervisor(ctx, slug)
 	}
 	machine, id := s.directionMachineNow(ctx, lead), lead
-	if d := s.directionOf(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
+	if d := s.directions().Of(lead); d != nil && d.Outside != nil { // no conversation: its outside session's, main with none
 		if machine, id = d.Outside.MachineID, d.Outside.SessionID; id == "" {
 			return false
 		}

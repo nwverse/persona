@@ -1,6 +1,26 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
+
+/// Precomputed Role Pipeline dock state derived off the main actor inside `ActionBarModel`.
+nonisolated struct ActionBarPipelineSnapshot: Equatable, Sendable {
+    struct StageSnapshot: Equatable, Sendable {
+        var id: String
+        var current: Int
+        var kind: RolePipelineStageKind
+    }
+
+    var items: [RolePipelineDockItem] = []
+    var activeCount: Int = 0
+    var needsCount: Int = 0
+    /// Completed pipelines eligible to linger briefly when previously observed active.
+    var completedCandidates: [RolePipelineDockItem] = []
+    /// Open pipeline stage indices and kinds for handoff transition tracking without scanning in `body`.
+    var stageSnapshots: [StageSnapshot] = []
+
+    static let empty = ActionBarPipelineSnapshot()
+}
 
 /// Everything the action bar's lists and counts are worked out from (`AssistantActionBar.inputs`), as values, so the work
 /// can run off the main thread (#40471).
@@ -32,6 +52,16 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     var summary: ExtensionAssistantView?
     /// The manager the bar shows on a multi-manager hub; nil with one manager.
     var shown: AssistantLists.Shown? = nil
+    /// Whether collaboration role pipelines are enabled for this hub/manager.
+    var rolesEnabled: Bool = false
+    /// Selected manager for role-pipeline scoping, when set.
+    var pipelineManager: String? = nil
+    /// Conversation task cards used to derive handed-out pipeline IDs when `rolesEnabled` is true.
+    var taskCards: [FeedTaskCard] = []
+    /// Role-pipeline to-dos whose decision was deferred/dismissed on this device (populated only when `rolesEnabled`).
+    var pipelineDeferredDecisions: Set<String> = []
+    /// Whether the main conversation currently has any open Inbox wrap-up handoffs.
+    var hasWrapUp: Bool = false
 
     /// The same data, the clock apart: worked out again only on the minute's tick.
     func sameData(as other: ActionBarInputs) -> Bool {
@@ -66,9 +96,12 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
 
     /// Bumped when a result differs from the last: the closed bar redraws for it, and for nothing else here.
     private(set) var revision = 0
+    /// Brief stage-handoff flash label for the pipeline dock capsule, managed outside view `body`.
+    private(set) var pipelineHandoffFlash: String?
     @ObservationIgnored private(set) var content: ActionTrayContent?
     @ObservationIgnored private let gather: @MainActor () -> ActionBarInputs
     @ObservationIgnored private let work: @Sendable (ActionBarInputs) async -> ActionTrayContent
+    @ObservationIgnored private let syncWork: @Sendable (ActionBarInputs) -> ActionTrayContent
     @ObservationIgnored private var state = State.idle
     /// The data changed while a result was being worked out: one more afterwards.
     @ObservationIgnored private var again = false
@@ -86,11 +119,26 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     /// The clock of the inputs the content was last worked out from: a tick within a second of it (the first draw, then
     /// its appearance and its loop starting) has nothing to work out for the clock.
     @ObservationIgnored private var contentClock: Date?
+    /// Last minute tick observed while a tray is open, and cached verification batch keyed to `stamp`.
+    @ObservationIgnored private var cachedOpenClockTick: Int?
+    @ObservationIgnored private var cachedOpenVerificationStamp: Int?
+    @ObservationIgnored private var cachedOpenVerificationBatch: AcceptAllVerifications.Request?
+    @ObservationIgnored private var cachedOpenVerificationAPIConnected = false
+    /// Pipeline transition tracking owned by the model so `AssistantActionBar.body` never scans todos or writes `@State`.
+    @ObservationIgnored private var pipelineLingerDeadlines: [String: Date] = [:]
+    @ObservationIgnored private var pipelineSeenActive: Set<String> = []
+    @ObservationIgnored private var pipelinePrevStages: [String: (index: Int, kind: RolePipelineStageKind)] = [:]
+    @ObservationIgnored private var pipelineFlashTask: Task<Void, Never>?
+    @ObservationIgnored private var pipelineLingerTask: Task<Void, Never>?
+    @ObservationIgnored var pipelineLingerDuration: TimeInterval = 3
+    @ObservationIgnored var pipelineFlashDuration: Duration = .milliseconds(1500)
     #if DEBUG
     /// Each result taken, with the inputs it was worked out from (tests).
     @ObservationIgnored var taken: ((ActionBarInputs, ActionTrayContent) -> Void)?
     /// How many times the work ran in the background (tests).
     @ObservationIgnored private(set) var worked = 0
+    /// How many times an open-tray read missed cache and ran synchronous `work` (tests).
+    @ObservationIgnored private(set) var openWorked = 0
     /// How many times the inputs were read again (tests).
     @ObservationIgnored private(set) var refreshed = 0
     /// Nothing queued or under way (tests).
@@ -100,9 +148,11 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
     private enum State { case idle, queued, working }
 
     init(gather: @escaping @MainActor () -> ActionBarInputs,
-         work: @escaping @Sendable (ActionBarInputs) async -> ActionTrayContent = { AssistantActionBar.work($0) }) {
+         work: @escaping @Sendable (ActionBarInputs) async -> ActionTrayContent = { AssistantActionBar.work($0) },
+         syncWork: @escaping @Sendable (ActionBarInputs) -> ActionTrayContent = { AssistantActionBar.work($0) }) {
         self.gather = gather
         self.work = work
+        self.syncWork = syncWork
     }
 
     /// What the closed bar draws: the last result, newer ones following. Nothing worked out yet, or the data changed while
@@ -111,15 +161,90 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         _ = revision
         if let content, !changedWhileAway { return content }
         let inputs = gather()
-        let made = AssistantActionBar.work(inputs)
+        var made = syncWork(inputs)
+        let pendingFlash = reconcilePipelineTransitions(on: &made, scheduleTimers: false)
         content = made
         contentClock = inputs.now
         lastInputs = inputs
         stamp &+= 1
+        cachedOpenVerificationStamp = nil
+        cachedOpenVerificationBatch = nil
         changedWhileAway = false
         // Watched from the next turn, not from inside a draw: the bar's body would follow every input itself.
-        Task { @MainActor [weak self] in self?.schedule() }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            if let pendingFlash { self.triggerPipelineFlash(pendingFlash) }
+            self.schedulePipelineLingerCleanupIfNeeded()
+            self.schedule()
+        }
         return made
+    }
+
+    /// What an open tray draws: reads live store inputs so SwiftUI observes updates while the tray is open, while
+    /// reusing the last computed `ActionTrayContent` whenever the inputs (ignoring sub-second `now` drift) and minute
+    /// tick are unchanged. Eliminates repeated O(T log T) sorting on row expand, height measurement, and typing redraws.
+    func openContent(
+        includeVerificationBatch: Bool,
+        clockTick: Int,
+        apiConnected: Bool? = nil
+    ) -> ActionTrayContent {
+        let inputs = gather()
+        let tickMoved = cachedOpenClockTick != nil && cachedOpenClockTick != clockTick
+        let clockMovedEnough = contentClock.map { abs(inputs.now.timeIntervalSince($0)) >= 1 } ?? true
+        let cacheHit = content != nil
+            && !changedWhileAway
+            && (lastInputs.map { inputs.sameData(as: $0) } ?? false)
+            && !(tickMoved && clockMovedEnough)
+            && !(clockMoved && clockMovedEnough)
+
+        var result: ActionTrayContent
+        if cacheHit, let existing = content {
+            result = existing
+        } else {
+            var made = syncWork(inputs)
+            let pendingFlash = reconcilePipelineTransitions(on: &made, scheduleTimers: false)
+            content = made
+            contentClock = inputs.now
+            lastInputs = inputs
+            clockMoved = false
+            changedWhileAway = false
+            stamp &+= 1
+            cachedOpenVerificationStamp = nil
+            cachedOpenVerificationBatch = nil
+            #if DEBUG
+            openWorked += 1
+            #endif
+            if pendingFlash != nil || !pipelineLingerDeadlines.isEmpty {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if let pendingFlash { self.triggerPipelineFlash(pendingFlash) }
+                    self.schedulePipelineLingerCleanupIfNeeded()
+                }
+            }
+            result = made
+        }
+        cachedOpenClockTick = clockTick
+
+        let hasAPI = apiConnected ?? (AppModel.shared.api != nil)
+        if includeVerificationBatch, hasAPI {
+            if cachedOpenVerificationStamp != stamp || cachedOpenVerificationAPIConnected != hasAPI {
+                cachedOpenVerificationBatch = AcceptAllVerifications.request(
+                    conversation: inputs.conversation,
+                    main: inputs.main,
+                    group: inputs.group,
+                    rows: result.verify,
+                    todos: inputs.todos,
+                    interactions: inputs.interactions,
+                    shown: inputs.shown
+                )
+                cachedOpenVerificationStamp = stamp
+                cachedOpenVerificationAPIConnected = hasAPI
+            }
+            result.verificationBatch = cachedOpenVerificationBatch
+        } else {
+            result.verificationBatch = nil
+        }
+        return result
     }
 
     func appeared() {
@@ -179,14 +304,17 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         let clockWork = clock && !(contentClock.map { abs(inputs.now.timeIntervalSince($0)) < 1 } ?? false)
         if clockWork || !(previous.map { inputs.sameData(as: $0) } ?? false) {
             let work = work
-            let result = await Task.detached(priority: .userInitiated) { await work(inputs) }.value
+            var result = await Task.detached(priority: .userInitiated) { await work(inputs) }.value
             #if DEBUG
             worked += 1
             #endif
             if mine == stamp {
+                _ = reconcilePipelineTransitions(on: &result, scheduleTimers: true)
                 contentClock = inputs.now
                 if result != content {
                     content = result
+                    cachedOpenVerificationStamp = nil
+                    cachedOpenVerificationBatch = nil
                     revision &+= 1
                 }
             }
@@ -198,6 +326,102 @@ nonisolated struct ActionBarInputs: Equatable, Sendable {
         if again {
             again = false
             schedule()
+        }
+    }
+
+    /// Updates active/completed stage transition tracking and merges any still-lingering completed pipelines into `result`.
+    /// Returns a newly triggered stage-handoff flash string when `scheduleTimers` is false (so `current()` defers writing
+    /// observed state off the `body` pass).
+    @discardableResult
+    private func reconcilePipelineTransitions(
+        on result: inout ActionTrayContent,
+        scheduleTimers: Bool
+    ) -> String? {
+        let now = Date()
+        let snapshot = result.pipeline
+        var flashText: String?
+        for stage in snapshot.stageSnapshots {
+            pipelineSeenActive.insert(stage.id)
+            if let prev = pipelinePrevStages[stage.id], prev.index != stage.current {
+                flashText = String(localized: "\(prev.kind.displayName) → \(stage.kind.displayName)")
+            }
+            pipelinePrevStages[stage.id] = (stage.current, stage.kind)
+        }
+        if !pipelineLingerDeadlines.isEmpty {
+            pipelineLingerDeadlines = pipelineLingerDeadlines.filter { $0.value > now }
+        }
+        if !snapshot.completedCandidates.isEmpty {
+            var existingIDs = Set(result.pipeline.items.map(\.id))
+            var addedLingering = false
+            for candidate in snapshot.completedCandidates {
+                if pipelineSeenActive.contains(candidate.id), pipelineLingerDeadlines[candidate.id] == nil {
+                    pipelineSeenActive.remove(candidate.id)
+                    pipelineLingerDeadlines[candidate.id] = now.addingTimeInterval(pipelineLingerDuration)
+                }
+                if pipelineLingerDeadlines[candidate.id] != nil, !existingIDs.contains(candidate.id) {
+                    result.pipeline.items.append(candidate)
+                    existingIDs.insert(candidate.id)
+                    addedLingering = true
+                }
+            }
+            if addedLingering {
+                result.pipeline.items.sort { lhs, rhs in
+                    let lr = RolePipelineDockLogic.urgencyRank(todo: lhs.todo, stopped: lhs.stopped, canWait: lhs.canWait)
+                    let rr = RolePipelineDockLogic.urgencyRank(todo: rhs.todo, stopped: rhs.stopped, canWait: rhs.canWait)
+                    if lr != rr { return lr < rr }
+                    if lhs.summary.updatedAt != rhs.summary.updatedAt {
+                        return lhs.summary.updatedAt > rhs.summary.updatedAt
+                    }
+                    return lhs.id < rhs.id
+                }
+            }
+        }
+        if scheduleTimers {
+            if let flashText { triggerPipelineFlash(flashText) }
+            schedulePipelineLingerCleanupIfNeeded()
+        }
+        return flashText
+    }
+
+    private func triggerPipelineFlash(_ text: String) {
+        pipelineHandoffFlash = text
+        pipelineFlashTask?.cancel()
+        let duration = pipelineFlashDuration
+        pipelineFlashTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: duration) } catch { return }
+            guard let self, !Task.isCancelled, self.pipelineHandoffFlash == text else { return }
+            self.pipelineHandoffFlash = nil
+        }
+    }
+
+    private func schedulePipelineLingerCleanupIfNeeded() {
+        pipelineLingerTask?.cancel()
+        pipelineLingerTask = nil
+        guard let earliest = pipelineLingerDeadlines.values.min() else { return }
+        pipelineLingerTask = Task { @MainActor [weak self] in
+            let remaining = earliest.timeIntervalSinceNow
+            if remaining > 0 {
+                do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+            }
+            guard let self, !Task.isCancelled else { return }
+            let now = Date()
+            let expired = Set(self.pipelineLingerDeadlines.filter { $0.value <= now }.keys)
+            guard !expired.isEmpty else {
+                self.schedulePipelineLingerCleanupIfNeeded()
+                return
+            }
+            self.pipelineLingerDeadlines = self.pipelineLingerDeadlines.filter { $0.value > now }
+            if var current = self.content {
+                let before = current.pipeline.items.count
+                current.pipeline.items.removeAll { item in
+                    expired.contains(item.id) && RolePipelineDockLogic.effectiveState(item.summary) == .completed
+                }
+                if current.pipeline.items.count != before {
+                    self.content = current
+                    self.revision &+= 1
+                }
+            }
+            self.schedulePipelineLingerCleanupIfNeeded()
         }
     }
 

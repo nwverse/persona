@@ -13,9 +13,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook"
+	"github.com/nwverse/persona/server/internal/assistant/conversation/cardbook/cardbooktest"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/settings/featurechoice/choicetest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -583,10 +587,8 @@ func TestLogicalInteractionEndEventsAreFencedByPhysicalEpoch(t *testing.T) {
 	if err := d.ReserveConversationInteraction(ctx, active, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[old.ID] = &pending{ix: old, done: make(chan proto.Resolution, 1)}
-	s.ixMapLocked()[active.ID] = &pending{ix: active, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: old})
+	pendCard(s, cardbooktest.Card{Ix: active})
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"retired-card"}`))
 	s.NodeEvent("other-node", "interaction.cancel", json.RawMessage(`{"id":"active-card"}`))
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"active-card","session_id":"side-chat"}`))
@@ -594,9 +596,7 @@ func TestLogicalInteractionEndEventsAreFencedByPhysicalEpoch(t *testing.T) {
 		t.Fatal("stale or wrong-source event settled a card")
 	}
 	s.NodeEvent("server", "interaction.cancel", json.RawMessage(`{"id":"active-card","session_id":"target-chat"}`))
-	s.fleet.mu.Lock()
-	oldPending, activePending := s.fleet.interactions[old.ID] != nil, s.fleet.interactions[active.ID] != nil
-	s.fleet.mu.Unlock()
+	oldPending, activePending := s.fleet.cards.Has(old.ID), s.fleet.cards.Has(active.ID)
 	if !oldPending || activePending {
 		t.Fatal("active physical cancellation was not isolated")
 	}
@@ -715,15 +715,12 @@ func TestLogicalAnswerRetainsOccurrenceFence(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 
 	stale := created.Add(time.Second)
 	err := s.resolveAnswerAt(ctx, ix.ID, proto.Resolution{Dismiss: true}, true, nil, nil, &interactionExpectation{createdAt: &stale})
-	if !errors.Is(err, errNotPending) {
-		t.Fatalf("stale occurrence answer = %v, want errNotPending", err)
+	if !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("stale occurrence answer = %v, want cardanswer.ErrNotPending", err)
 	}
 	if current, ok := s.pendingIx(ix.ID); !ok || !current.CreatedAt.Equal(created) {
 		t.Fatalf("stale occurrence changed the pending card: %+v, pending=%v", current, ok)
@@ -746,14 +743,11 @@ func TestLogicalRetiredAnswerUsesOccurrenceAwareResolver(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "side-chat", 1); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix})
 	activatePair(t, d)
 
 	err := s.resolveAnswerAt(ctx, ix.ID, proto.Resolution{Dismiss: true}, true, nil, nil, &interactionExpectation{occurrence: &ix})
-	if err == nil || errors.Is(err, errNotPending) {
+	if err == nil || errors.Is(err, cardanswer.ErrNotPending) {
 		t.Fatalf("retired logical answer = %v, want epoch refusal", err)
 	}
 	if _, ok := s.pendingIx(ix.ID); !ok {
@@ -773,10 +767,7 @@ func TestLogicalReusedIDDoesNotOverwriteDurableOccurrenceBeforeRejection(t *test
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: original})
 
 	replacement := original
 	replacement.CreatedAt = created.Add(time.Second)
@@ -992,10 +983,9 @@ func TestLogicalNonResumableGraceEndDoesNotReopenCancelledRow(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1), graceEnded: true}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	if left := s.fleet.cards.Leave(pendCard(s, cardbooktest.Card{Ix: original}), false, s.cardGrace()); left.Left() != cardbook.LeftClaimed {
+		t.Fatalf("the card's hook went away, and it did not end: %d", left.Left()) // its end is claimed, and it is not out yet
+	}
 
 	res, err := s.waitInteraction(ctx, original)
 	if err != nil || !res.Dismiss {
@@ -1122,10 +1112,7 @@ func TestLogicalUnreachableClaimedLiveCardDoesNotWriteDismissal(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, ix.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: ix, done: make(chan proto.Resolution, 1), claimed: true}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[ix.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: ix, Claimed: true})
 	fresh, err := s.logicalHistory().LogicalPublishInteraction(ctx, ix)
 	if err != nil || fresh {
 		t.Fatalf("claimed live unreachable publication: fresh=%v err=%v", fresh, err)
@@ -1147,10 +1134,7 @@ func TestLogicalUnreachableZeroTimeLiveReplayUsesLiveResolver(t *testing.T) {
 	if err := d.PutConversationInteraction(ctx, original.ID, "server", "side-chat", "server", "target-chat", 2); err != nil {
 		t.Fatal(err)
 	}
-	p := &pending{ix: original, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Lock()
-	s.ixMapLocked()[original.ID] = p
-	s.fleet.mu.Unlock()
+	pendCard(s, cardbooktest.Card{Ix: original})
 	replay := original
 	replay.CreatedAt = time.Time{}
 	res, err := s.waitInteraction(ctx, replay)
@@ -1523,7 +1507,9 @@ func TestHealthMainChatFollowsActiveLogicalSegment(t *testing.T) {
 	f.setSessions("server",
 		proto.Session{SessionID: "side-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "claude", Rev: 100},
 		proto.Session{SessionID: "target-chat", Assistant: true, Space: SpaceHealth, Cwd: cwd, Agent: "codex", Rev: 100})
-	setSettings(t, s, func(v *Settings) { v.HealthMainChat = assistantwire.LabOn })
+	setSettings(t, s, func(v *Settings) {
+		v.Features = choicetest.Labs(assistantwire.UILabs{HealthMainChat: assistantwire.LabOn})
+	})
 	if err := d.PutSetting(ctx, "health.main_chat", SessionRef{MachineID: "server", SessionID: "side-chat"}); err != nil {
 		t.Fatal(err)
 	}

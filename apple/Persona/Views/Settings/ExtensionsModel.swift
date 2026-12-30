@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import PersonaWire
+import PersonaExtensionWire
 
 // Settings › Extensions (docs/extensions/extensions.md「The hub's API」): the hub's plugins, each one's switch, its configuration as a form drawn
 // from its schema (`form.fields`), its secrets, write-only, and the pages it draws (`ui`, ExtensionUIModel). Installing,
@@ -962,20 +963,8 @@ enum ExtensionScheduleText {
 
     /// Parses the RFC 3339 strings the wire carries (whole seconds, or fractional seconds).
     static func parse(_ iso: String) -> Date? {
-        iso8601.date(from: iso) ?? iso8601Fractional.date(from: iso)
+        JSON.parseDate(iso)
     }
-
-    nonisolated(unsafe) private static let iso8601: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter
-    }()
-
-    nonisolated(unsafe) private static let iso8601Fractional: ISO8601DateFormatter = {
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return formatter
-    }()
 }
 
 /// Settings › Extensions: only the current assistant's installed extensions.

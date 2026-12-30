@@ -12,7 +12,8 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
+	"github.com/nwverse/persona/server/internal/assistant/convpins/pintest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	publishingtest "github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
@@ -261,8 +262,8 @@ func answerCard(t *testing.T, ctx context.Context, s *assistant.Service, cardID 
 func answerCardExpectEnded(t *testing.T, ctx context.Context, s *assistant.Service, cardID string, allow bool) {
 	t.Helper()
 	err := tryAnswerCard(ctx, s, cardID, allow)
-	if !errors.Is(err, approvaldurable.ErrNotPending) {
-		t.Fatalf("answer card %s: err = %v, want approvaldurable.ErrNotPending", cardID, err)
+	if !errors.Is(err, cardanswer.ErrNotPending) {
+		t.Fatalf("answer card %s: err = %v, want cardanswer.ErrNotPending", cardID, err)
 	}
 	got := i18n.Localize(err, i18n.En)
 	wantStale := i18n.T(i18n.En, "assistant-answered.ended_stale")
@@ -310,7 +311,7 @@ func TestPersonaSettingsBatchMultiKeyAndMixedTrustAtomicApply(t *testing.T) {
 	for _, want := range []string{
 		"Apply 5 setting changes:",
 		"1. ", "2. ", "3. ", "4. ", "5. ",
-		"sandbox -> prompt",
+		"sandbox → prompt",
 		guidance,
 		"Work Box", "/srv/dev/projects/demo",
 		"retired-node", "/srv/old/app",
@@ -943,7 +944,7 @@ func TestPersonaSettingsBatchChatRelay(t *testing.T) {
 			ctx := t.Context()
 			st := &menuMCPStore{labsTestStore: &labsTestStore{durableBatchMemStore: newDurableBatchMemStore()}}
 			on := true
-			profile := assistant.Settings{ChatReplyRelay: &on, PinnedDirectionsMigrated: true}
+			profile := assistant.Settings{ChatReplyRelay: &on, Lists: pintest.Migrated()}
 			if err := st.PutSettings(ctx, map[string]any{"assistant": profile, "assistant.relay": json.RawMessage(`{"queue":{"target":[{"tool":"chat_reply"},{"tool":"conversation_send"}]}}`)}); err != nil {
 				t.Fatal(err)
 			}

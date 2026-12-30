@@ -8,6 +8,8 @@ import (
 	"slices"
 
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
+	"github.com/nwverse/persona/server/internal/assistant/settings/describe"
+	"github.com/nwverse/persona/server/internal/assistant/settings/modulevalues"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -55,6 +57,16 @@ func RegisteredMetadata(s modapi.Setting) assistantwire.SettingMetadata {
 	return md
 }
 
+// Described returns the metadata of the settings their own packages describe (package describe).
+func Described() []assistantwire.SettingMetadata {
+	var out []assistantwire.SettingMetadata
+	for _, key := range describe.Keys() {
+		s, _, _ := describe.Lookup(key)
+		out = append(out, RegisteredMetadata(s))
+	}
+	return out
+}
+
 // EntryFor resolves the catalog entry for a bound key: a registered Meta entry when the loaded kernel owns it,
 // otherwise the frozen central catalog entry for the legacy keys.
 func EntryFor(k *kernel.Kernel, key string, actions []string) assistantwire.Setting {
@@ -76,7 +88,7 @@ func RegisteredSettingUnavailable(k *kernel.Kernel, key string) error {
 	}
 	for _, info := range k.Manifests() {
 		if slices.Contains(info.Settings, key) {
-			return UnavailableModuleSetting(key)
+			return modulevalues.Unavailable(key)
 		}
 	}
 	return nil

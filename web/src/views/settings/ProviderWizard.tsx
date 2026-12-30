@@ -87,7 +87,7 @@ import {
 import { forgetProviderNames, providerTitle } from "../../lib/provider-names";
 import { draftForm, editDraft, newPaste, PASTE_FEATURE, pasteChoice, withEditDraft, type EditDraft, type FoundAlias, type PasteState } from "../../lib/provider-paste";
 import { applyTiers, checkedIds, hasTiers, setTier, tierAdvice, tierLines, tiersSplit, withAutoTiers, type TierAdvice, type TierRow, type Tiers, type TierSlot } from "../../lib/provider-tiers";
-import { formScope, newScope, scopeBody, scopeFromView, scopeProblem, scopeShown, scopeSummary, type ScopeForm } from "../../lib/provider-scope";
+import { hasCustomDeviceScope, LAUNCHER_SCOPE_FEATURE, newDefaultScopeBody, newScope, scopeBody, scopeFromView, scopeProblem, type ScopeForm } from "../../lib/provider-scope";
 import { currentReadiness, readinessChanged, readinessSettled, useReadiness, type Readiness } from "../../lib/readiness";
 import { claudeMissing, claudeWorks } from "../../lib/readiness-claude";
 import { effortLabel } from "../../lib/routines";
@@ -96,10 +96,27 @@ import { hubHas, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, Spinner, toast } from "../../ui/atoms";
 import { SearchField } from "../../ui/SearchField";
 import { Icon, type IconName } from "../../ui/icons";
+import { ProviderBrandMark, providerGroupBrand, providerPresetBrand, type ProviderBrandId } from "../../ui/ProviderBrandMark";
 import { Segmented } from "../assistant/parts";
 import { InstallClaudeHelp } from "../assistant/ReadinessHelp";
 import { Pill, Switch } from "./SettingsParts";
+import { SettingsSelect } from "./SettingsSelect";
 import { AUTO_TEST_MS, BusyLine, CheckMark, Disclosure, FIELD, INPUT, KeyField, Labelled, LineAction, SecretField, SMALL, TextField } from "./ProviderFields";
+import {
+  channelConfigFromWizard,
+  channelNameProblem,
+  defaultGatewayEndpoints,
+  DIRECT_API_PROTOCOLS,
+  endpointsFromDraft,
+  endpointsProblem,
+  GATEWAY_PROTOCOLS,
+  gatewayProbeBody,
+  hasAnthropicEndpoint,
+  primaryProbeConfig,
+  type ChannelSaveTarget,
+} from "../../lib/provider-channel";
+import { saveExecutionChannel, type ChannelEndpoint } from "../../lib/execution";
+import { protocolLabel } from "./RuntimesCard";
 import { localBody, localFormFromLauncher, localFormFromView, localProblem, newLocalForm, type LocalForm, type RegisterFrom } from "../../lib/local-launcher";
 import { ProviderLocal } from "./ProviderLocal";
 import { ProviderPaste } from "./ProviderPaste";
@@ -218,7 +235,7 @@ type KeyTest = { running: true } | { running: false; result: TestResult };
  *  (which goes on to test), `seq` the request it answers. */
 type Found = { n: number; error?: string; check: boolean; seq: number };
 
-export function ProviderWizard({ existing, onClose, onSaved, draft = null, link = null, found: aliases = [], register = null, onImportAlias, onEditWith }: {
+export function ProviderWizard({ existing, onClose, onSaved, draft = null, link = null, found: aliases = [], register = null, onImportAlias, onEditWith, channelTarget = null }: {
   existing: ProviderView | "new" | null;
   onClose: () => void;
   onSaved: () => void;
@@ -234,11 +251,21 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   onImportAlias?: (alias: FoundAlias) => void;
   /** A paste goes on with a stored provider: the wizard opens it with `draft`. */
   onEditWith?: (provider: string, draft: EditDraft) => void;
+  /** Present when the hub supports /execution/channels: new custom gateways save as unified multi-protocol channels. */
+  channelTarget?: ChannelSaveTarget | null;
 }) {
   const isNew = existing === "new";
   const old = existing && existing !== "new" ? existing : null;
+  const channelMode = isNew && channelTarget !== null;
   const [step, setStep] = useState<Step>("pick");
   const [f, setForm] = useState<ProviderForm>(() => newForm());
+  const [endpoints, setEndpoints] = useState<ChannelEndpoint[]>(defaultGatewayEndpoints);
+  const [endpointsOptionsOpen, setEndpointsOptionsOpen] = useState(false);
+  const [disableOneMillionSuffix, setDisableOneMillionSuffix] = useState(false);
+  const endpointsKey = useMemo(
+    () => endpoints.map((e) => `${e.protocol}:${(e.base_url ?? "").trim()}:${e.api ? 1 : 0}`).join("|"),
+    [endpoints],
+  );
   // Every change goes through the tiers' fill-in (#4975): a new Claude Code provider's tiers follow the checked models
   // and the default until the user picks one, in the same render; a saved provider's never change by themselves.
   const setF = useCallback<React.Dispatch<React.SetStateAction<ProviderForm>>>((u) => setForm((x) => withAutoTiers(typeof u === "function" ? u(x) : u)), []);
@@ -311,9 +338,12 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const autoName = useStore((s) => hubHas(s.features, AUTO_NAME_FEATURE));
   // a hub that reads pasted settings and imports one alias: ① offers both
   const canPaste = useStore((s) => hubHas(s.features, PASTE_FEATURE));
-  // the device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"): an existing provider's
-  // when its hub returns one, a new one's when the hub says it takes it
-  const scopeOn = useStore((s) => scopeShown(old, s.features));
+  // Device scope (docs/integrations/launchers.md "Device scope and on-demand delivery"): new providers sync to all
+  // confirmed computers automatically without showing a Devices section or step; editing keeps the Devices step only
+  // for existing providers that already have non-default multi-machine isolation or per-machine keys.
+  const hubFeatures = useStore((s) => s.features);
+  const hubScopeOn = hubFeatures.includes(LAUNCHER_SCOPE_FEATURE);
+  const showDevicesStep = hasCustomDeviceScope(old);
   const machines = useStore((s) => s.machines);
   // A provider's key may be a secret provider's reference (docs/extensions/secret-providers.md "Launcher keys").
   const keyRefs = useStore((s) => hubHas(s.features, "launcher_secret_references"));
@@ -325,7 +355,6 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const autoAuth = useStore((s) => hubHas(s.features, AUTH_AUTO_FEATURE));
   const fitAuth = (x: ProviderForm) => (autoAuth ? x : withoutAutoAuth(x));
   const [scope, setScope] = useState<ScopeForm>(() => newScope());
-  const [devicesOpen, setDevicesOpen] = useState(false);
   const [remoteUrlsOpen, setRemoteUrlsOpen] = useState(false);
   const wasLoopback = useRef(false);
   const [local, setLocal] = useState<LocalForm>(newLocalForm);
@@ -344,7 +373,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setForm((x) => (x.auth_found ? { ...x, auth_found: "" } : x));
     lastTest.current = null;
     return () => { ++connectionGeneration.current; };
-  }, [existing, choice, f.kind, f.agent, f.api, f.base_url, f.auth, f.api_key, f.headers, f.headers_touched]);
+  }, [existing, choice, f.kind, f.agent, f.api, f.base_url, f.auth, f.api_key, f.headers, f.headers_touched, channelMode ? endpointsKey : ""]);
 
   // Changing the probe model retires only its test; model edits must still merge with pending discovery.
   useLayoutEffect(() => {
@@ -367,6 +396,9 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setFound(null);
     setProbeModel("");
     setUrlTyping(false);
+    setEndpoints(defaultGatewayEndpoints());
+    setEndpointsOptionsOpen(false);
+    setDisableOneMillionSuffix(false);
     // a stored provider opened from a paste: with the models it lacks, at "Choose models", or the pasted key at "Connect"
     const openedForm = old ? (draft ? withEditDraft(formFromView(old), draft) : formFromView(old)) : fitAuth(newForm());
     setF(openedForm);
@@ -376,7 +408,6 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setScope(scopeFromView(old) ?? newScope());
     const from = isNew ? register : null;
     setLocal(old?.local ? localFormFromView(old) : from ? localFormFromLauncher(from) : newLocalForm());
-    setDevicesOpen(false);
     setMore(false);
     // a link opens Add on the paste view, read at once (ProviderPaste)
     const fromLink = isNew && !!link;
@@ -426,8 +457,31 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
 
   const set = <K extends keyof ProviderForm>(k: K) => (v: ProviderForm[K]) => setF((x) => ({ ...x, [k]: v }));
   const savedMachineUrlIds = useMemo(() => new Set(Object.keys(old?.machine_base_urls ?? {})), [old]);
-  const problems = formProblems(f, isNew, !!old?.has_key, autoName, !!old?.has_headers, savedMachineUrlIds, remoteUrlsOn);
-  const fieldProblems = connectProblems(f, isNew, !!old?.has_key, autoName, savedMachineUrlIds, remoteUrlsOn);
+  // In multi-protocol channel mode, the client always derives a valid name when left blank; remote_base_url fields
+  // belong to legacy launcher edits, and endpoint selection/sub-URL validation joins the Connect step.
+  const effectiveAutoName = channelMode || autoName;
+  const effectiveRemoteUrls = !channelMode && remoteUrlsOn;
+  const endpointErrRaw = channelMode ? endpointsProblem(endpoints) : "";
+  const endpointErr = endpointErrRaw === "empty" ? t("execution.err_endpoints") : endpointErrRaw;
+  const rawProblems = formProblems(f, isNew, !!old?.has_key, effectiveAutoName, !!old?.has_headers, savedMachineUrlIds, effectiveRemoteUrls);
+  const rawFieldProblems = connectProblems(f, isNew, !!old?.has_key, effectiveAutoName, savedMachineUrlIds, effectiveRemoteUrls);
+  const nameErr = channelMode ? channelNameProblem(f.name) : rawFieldProblems.name;
+  const fieldProblems: Record<ConnectField, string> = channelMode ? { ...rawFieldProblems, name: nameErr } : rawFieldProblems;
+  // In channel mode, passthrough policy allows saving with 0 models listed; if models ARE checked, validate their fields.
+  const channelModelsProblem = channelMode && f.models.every((m) => !m.checked) ? "" : rawProblems.models;
+  const problems = channelMode
+    ? {
+        reach: rawProblems.reach || endpointErr,
+        connect: fieldProblems.display_name || fieldProblems.name || rawProblems.reach || endpointErr,
+        models: channelModelsProblem,
+        advanced: rawProblems.advanced,
+      }
+    : rawProblems;
+  const gatewayPrimary = useMemo(() => primaryProbeConfig(endpoints, f.base_url), [endpoints, f.base_url]);
+  const channelAnthropic = channelMode && hasAnthropicEndpoint(endpoints);
+  const formAsksAuth = channelMode ? channelAnthropic : asksAuth(f);
+  const formHasTiers = channelMode ? channelAnthropic : hasTiers(f);
+  const formChatOnly = channelMode ? gatewayPrimary.chatOnly : f.kind === "api" && f.api === "chat";
   // what a field says under it once Next was pressed (the display name's and a typed startup ID's say it as typed)
   const shownProblem = (k: ConnectField) => (tried ? fieldProblems[k] || undefined : undefined);
   // models were found for this connection: choosing them is what comes next
@@ -438,7 +492,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   const presetFlow = isNew && choice !== CUSTOM && choice !== LOCAL && !pasting;
   const localFlow = !!old?.local || (isNew && choice === LOCAL);
   const presetReady = !!preset && (hubNames || !!pf.name.trim()) && !launcherNameProblem(pf.name) && !displayNameProblem(pf.display_name) && !!pf.api_key.trim() && !keyTest?.running;
-  const devicesProblem = scopeOn ? scopeProblem(scope) : "";
+  const devicesProblem = showDevicesStep ? scopeProblem(scope) : "";
   const canSave = step === "local" ? !localProblem(local, old) : !devicesProblem && (step === "key" ? presetReady : !problems.connect && !problems.models && !problems.advanced && (!hasLegacyChat || clearLegacyChat));
 
   const pick = (id: string) => {
@@ -453,6 +507,9 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     if (id === CUSTOM && pasteFilled.current) {
       pasteFilled.current = false;
       setF(fitAuth(newForm()));
+      setEndpoints(defaultGatewayEndpoints());
+      setEndpointsOptionsOpen(false);
+      setDisableOneMillionSuffix(false);
       setMore(false);
     }
     setChoice(id);
@@ -467,14 +524,20 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     const { draft: d, action } = pasted;
     if (action.type !== "new") return onEditWith?.(action.provider, editDraft(d, action.type));
     setError("");
-    setF(fitAuth(draftForm(d)));
+    const nextForm = fitAuth(draftForm(d));
+    setF(nextForm);
+    if (channelMode) {
+      const nextEndpoints = endpointsFromDraft(nextForm);
+      setEndpoints(nextEndpoints);
+      setEndpointsOptionsOpen(nextEndpoints.some((e) => e.api || e.base_url));
+    }
     pasteFilled.current = true;
     setChoice(CUSTOM);
     setStep("connect");
   };
 
   const runTest = async () => {
-    if (hasLegacyChat || !f.base_url.trim()) return;
+    if (hasLegacyChat || !f.base_url.trim() || (channelMode && endpoints.length === 0)) return;
     setChecked(true);
     const model = modelToTest;
     lastTest.current = { model, state: "running" };
@@ -503,7 +566,8 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setTesting(true);
     setTest(null);
     try {
-      const result = await api<TestResult>("/launchers/test", { method: "POST", json: probeBody(f, old?.name ?? null, model) });
+      const payload = channelMode ? gatewayProbeBody(f, endpoints, model) : probeBody(f, old?.name ?? null, model);
+      const result = await api<TestResult>("/launchers/test", { method: "POST", json: payload });
       if (current()) answered(result);
     } catch (e) {
       if (current()) answered({ ok: false, ms: 0, error: errorText(e) });
@@ -517,7 +581,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   };
   /** `check`: part of the step's check, so its end tests the connection (by hand it only fetches). */
   const runDiscover = async (check = false) => {
-    if (hasLegacyChat || !f.base_url.trim()) return;
+    if (hasLegacyChat || !f.base_url.trim() || (channelMode && endpoints.length === 0)) return;
     setChecked(true);
     const generation = connectionGeneration.current;
     const seq = ++discoverySeq.current;
@@ -526,7 +590,8 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     setDiscovering(true);
     setFound(null);
     try {
-      const r = await api<{ models?: ProviderModel[]; error?: string }>("/launchers/discover", { method: "POST", json: probeBody(f, old?.name ?? null) });
+      const payload = channelMode ? gatewayProbeBody(f, endpoints) : probeBody(f, old?.name ?? null);
+      const r = await api<{ models?: ProviderModel[]; error?: string }>("/launchers/discover", { method: "POST", json: payload });
       if (!current()) return;
       const list = r.models ?? [];
       setF((x) => {
@@ -534,7 +599,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         // Bound model slots survive a re-discovery that no longer reports their id (#22753).
         // A discover response carrying an error is a partial catalog: merge it additively without pruning.
         const keepIds = [x.model, x.small_model, x.subagent_model, x.opus_model, x.sonnet_model, x.haiku_model, x.fable_model].filter(Boolean);
-        const models = mergeDiscovered(x.models, list, x.kind === "api" && x.api === "chat", { keepIds, prune: !r.error });
+        const models = mergeDiscovered(x.models, list, formChatOnly, { keepIds, prune: !r.error });
         return { ...x, models, model: x.model || models.find((m) => m.checked)?.id || "" };
       });
       setFound({ n: list.length, error: r.error, check, seq });
@@ -546,13 +611,13 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   };
   // A gateway's address and key are checked by themselves once they stop changing, once per connection (#4881):
   // the models are fetched, then the connection is tested.
-  const autoReady = existing !== null && step === "connect" && !checked && !hasLegacyChat && autoCheckable(f, old);
+  const autoReady = existing !== null && step === "connect" && !checked && !hasLegacyChat && !endpointErr && autoCheckable(f, old);
   const autoCheck = autoReady && !urlTyping && apiRisk.ready;
   useEffect(() => {
     if (!autoCheck) return;
     const timer = setTimeout(() => void runDiscover(true), AUTO_TEST_MS);
     return () => clearTimeout(timer);
-  }, [autoCheck, existing, f.kind, f.agent, f.api, f.base_url, f.auth, f.api_key, f.headers, f.headers_touched]);
+  }, [autoCheck, existing, f.kind, f.agent, f.api, f.base_url, f.auth, f.api_key, f.headers, f.headers_touched, channelMode ? endpointsKey : ""]);
 
   // The check's test, after the render that put the fetched models in the form (and retired any test of the model
   // before them): the default model, else the first found, else the one typed to test with, whatever the list said (a
@@ -628,14 +693,24 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
           give = hubNames && (assignSet ?? assignByDefault(claudeWorks(before), keyTest && !keyTest.running ? keyTest.result : null));
           noClaude = claudeMissing(before);
         }
-        const result = await api<AddResult>("/launchers", { method: "POST", json: { ...presetBody(preset, pf, give), ...(scopeOn ? scopeBody(scope, null, machines, give) : {}) } });
+        const result = await api<AddResult>("/launchers", { method: "POST", json: { ...presetBody(preset, pf, give), ...newDefaultScopeBody(hubFeatures, preset.kind) } });
         forgetProviderNames();
         onSaved();
         setAdded({ result, asked: give, fallback: pf.display_name.trim() || pf.name.trim() || presetTitle(preset), noClaude, direct });
         setStep("done");
         void readinessChanged();
+      } else if (channelMode && step !== "local" && channelTarget) {
+        const config = channelConfigFromWizard(f, endpoints, channelTarget.existingNames, disableOneMillionSuffix);
+        const r = await saveExecutionChannel(config, channelTarget.revision);
+        const name = providerTitle(r?.channel ?? { name: config.name, display_name: config.display_name });
+        forgetProviderNames();
+        toast(t("settings-providerwizard.added", { name }), "ok");
+        onSaved();
+        void readinessChanged();
+        onClose();
       } else {
-        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...(scopeOn ? scopeBody(scope, old, machines) : {}) };
+        const scopeFields = isNew ? newDefaultScopeBody(hubFeatures, f.kind) : showDevicesStep ? scopeBody(scope, old, machines) : {};
+        const body: Record<string, unknown> = step === "local" ? localBody(local, old) : { ...providerBody(f, old, clearLegacyChat, remoteUrlsOn), ...scopeFields };
         // both answer {launcher}: a new one's startup ID and display name may be the hub's (#5029)
         const r = await api<AddResult>(isNew ? "/launchers" : `/launchers/${enc(String(body.name))}`, { method: isNew ? "POST" : "PUT", json: body });
         const name = providerTitle(r?.launcher ?? { name: String(body.name), display_name: String(body.display_name) });
@@ -664,8 +739,8 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     }
   };
 
-  const devices: Step[] = scopeOn ? ["devices"] : [];
-  const steps: Step[] = localFlow ? (isNew && !register ? ["pick", "local"] : ["local"]) : !isNew ? ["connect", "models", ...devices] : presetFlow ? ["pick", "key", "done"] : ["pick", "connect", "models", ...devices];
+  const devices: Step[] = showDevicesStep ? ["devices"] : [];
+  const steps: Step[] = localFlow ? (isNew && !register ? ["pick", "local"] : ["local"]) : !isNew ? ["connect", "models", ...devices] : presetFlow ? ["pick", "key", "done"] : ["pick", "connect", "models"];
   const at = steps.indexOf(step);
   const stepProblem = step === "connect" ? problems.connect : step === "models" ? problems.models || problems.advanced : step === "devices" ? devicesProblem : "";
   const next = () => {
@@ -677,6 +752,11 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
       setError("");
       setTried(true);
       return setFlagged({ field });
+    }
+    if (step === "connect" && channelMode && endpointErr) {
+      if (endpoints.length > 0) setEndpointsOptionsOpen(true);
+      setTried(true);
+      return setError(endpointErr);
     }
     if (stepProblem) return setError(stepProblem);
     setError("");
@@ -691,13 +771,13 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
     return i <= at || !isNew || (s === "models" && !problems.connect) || (s === "devices" && !problems.connect && !problems.models && !problems.advanced);
   };
   const done = step === "done";
-  // A gateway's startup ID: typed for a new one (where the hub makes one up, only if wanted, under "More options"), and
+  // A gateway's startup ID: typed for a new one (where the hub or channel wizard makes one up, only if wanted, under "More options"), and
   // read-only on a saved one, whose launches and settings refer to it (#5029).
-  const idInMore = autoName || !isNew;
+  const idInMore = effectiveAutoName || !isNew;
   // How the gateway is signed in to: under "More options" with Automatic where the hub finds it (#5329), except where it
   // chooses nothing (asksAuth: Responses and Chat Completions always use Bearer, Codex and Antigravity launch with their
   // own key variables); an older hub keeps its two-way choice on the step as it was.
-  const authInMore = autoAuth && asksAuth(f);
+  const authInMore = autoAuth && formAsksAuth;
   const authField = (
     <Labelled label={t("settings-providerwizard.auth")}
       hint={f.auth === "auto" ? t("settings-providerwizard.auth_auto_hint") : f.auth === "bearer" ? t("settings-providerwizard.auth_bearer_hint") : t("settings-providerwizard.auth_key_hint")}>
@@ -707,9 +787,16 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   );
   const idField = (
     <TextField field="name" label={t("settings-providerwizard.startup_id")} value={f.name} onChange={set("name")} disabled={!isNew} mono
-      placeholder={!isNew ? undefined : autoName ? t("settings-providerwizard.startup_id_auto") : t("settings-providerwizard.name_placeholder", { example: "my_gateway" })}
-      error={shownProblem("name") ?? (isNew ? launcherNameProblem(f.name) : undefined)} hint={isNew ? t("settings-providerwizard.startup_id_hint") : t("settings-providerwizard.startup_id_fixed")} />
+      placeholder={!isNew ? undefined : effectiveAutoName ? t("settings-providerwizard.startup_id_auto") : t("settings-providerwizard.name_placeholder", { example: "my_gateway" })}
+      error={shownProblem("name") ?? (isNew ? (channelMode ? channelNameProblem(f.name) : launcherNameProblem(f.name)) : undefined)} hint={isNew ? t("settings-providerwizard.startup_id_hint") : t("settings-providerwizard.startup_id_fixed")} />
   );
+  const endpointOf = (p: string) => endpoints.find((e) => e.protocol === p);
+  const toggleEndpoint = (p: string, on: boolean) =>
+    setEndpoints((list) => (on ? (list.some((e) => e.protocol === p) ? list : [...list, { protocol: p }]) : list.filter((e) => e.protocol !== p)));
+  const patchEndpoint = (p: string, patch: Partial<ChannelEndpoint>) =>
+    setEndpoints((list) => list.map((e) => (e.protocol === p ? { ...e, ...patch } : e)));
+  const hasEndpointOverrides = endpoints.some((e) => Boolean((e.base_url ?? "").trim()) || Boolean(e.api));
+  const connectUrlHint = channelMode ? t("settings-providerwizard.url_channel_hint") : urlHint(f);
 
   // A busy save owns the dialog: closing it cannot strand an unanswered create/update or reopen over its result.
   return (
@@ -752,7 +839,7 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
                 {t("settings-providerwizard.next")}
               </Button>
             )}
-            {step === "models" && scopeOn && (
+            {step === "models" && showDevicesStep && (
               <Button tone="secondary" onClick={next}>
                 {t("settings-providerwizard.next")}
               </Button>
@@ -803,18 +890,12 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
         </label>}
 
         {step === "pick" && (pasting ? <ProviderPaste paste={paste} setPaste={setPaste} /> : (
-          <PickStep presets={presets} error={presetsError} choice={choice} onPick={pick} local={scopeOn}
+          <PickStep presets={presets} error={presetsError} choice={choice} onPick={pick} local={hubScopeOn}
             onPaste={canPaste ? () => (setError(""), setPasting(true)) : undefined} found={canPaste ? aliases : []} onFound={(a) => onImportAlias?.(a)} />
         ))}
 
         {step === "key" && preset && (
-          <KeyStep keyRefs={keyRefs} preset={preset} pf={pf} setPf={setPf} keyTest={keyTest} onRetest={() => void runKeyTest()} onOther={() => (setError(""), setChoice(""), setStep("pick"))} assign={hubNames ? assign : null} setAssign={setAssign} checking={pending && assignSet === null} works={works ? readiness?.machine?.name ?? "" : null} more={more} setMore={setMore}
-            devices={scopeOn && (
-              <Disclosure title={t("settings-providerwizard.step_devices")} open={devicesOpen} onToggle={() => setDevicesOpen((o) => !o)}
-                badge={devicesOpen ? undefined : scopeSummary(formScope(scope, hubNames && assign), (id) => machines.find((m) => m.id === id)?.name || id)}>
-                <ProviderScope scope={scope} setScope={setScope} old={null} kind={preset.kind} assign={hubNames && assign} />
-              </Disclosure>
-            )} />
+          <KeyStep keyRefs={keyRefs} preset={preset} pf={pf} setPf={setPf} keyTest={keyTest} onRetest={() => void runKeyTest()} onOther={() => (setError(""), setChoice(""), setStep("pick"))} assign={hubNames ? assign : null} setAssign={setAssign} checking={pending && assignSet === null} works={works ? readiness?.machine?.name ?? "" : null} more={more} setMore={setMore} />
         )}
 
         {step === "done" && added && <DoneStep added={added} readiness={readiness} />}
@@ -825,22 +906,97 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
           <div className="flex flex-col gap-3">
             {/* left empty, the provider shows what the placeholder says (the hub names a new one after its host) */}
             <TextField field="display_name" label={t("settings-providerwizard.display_name")} value={f.display_name} onChange={set("display_name")}
-              placeholder={fallbackTitle(f, autoName) || t("settings-providerwizard.display_name_placeholder")} error={displayNameProblem(f.display_name)} hint={t("settings-providerwizard.display_name_hint")} />
+              placeholder={fallbackTitle(f, effectiveAutoName) || t("settings-providerwizard.display_name_placeholder")} error={displayNameProblem(f.display_name)} hint={t("settings-providerwizard.display_name_hint")} />
             {!idInMore && idField}
-            {isNew && (
-              <Labelled label={t("settings-providerwizard.kind")} hint={f.kind === "api" ? t("settings-providerwizard.kind_api_hint") : t("settings-providerwizard.kind_launcher_hint", { agent: f.agent === "codex" ? "Codex" : f.agent === "agy" ? "Antigravity" : f.agent === "omp" ? "omp" : "Claude Code" })}>
-                <Segmented<ProviderKindChoice>
-                  label={t("settings-providerwizard.kind")}
-                  value={providerKindChoice(f)}
-                  onChange={(v) => setF((x) => switchProviderKind(x, v))}
-                  options={[{ v: "launcher", label: "Claude Code" }, { v: "codex", label: "Codex" }, { v: "agy", label: "Antigravity" }, { v: "omp", label: "omp" }, { v: "api", label: t("settings-providerwizard.direct_api") }]}
-                />
-              </Labelled>
-            )}
-            {isNew && f.kind === "api" && (
-              <Labelled label={t("settings-providerwizard.api_protocol")}>
-                <Segmented<ProviderForm["api"]> wrap label={t("settings-providerwizard.api_protocol")} value={f.api} onChange={set("api")} options={[{ v: "messages", label: "Anthropic Messages" }, { v: "responses", label: "OpenAI Responses" }, { v: "chat", label: t("settings-providerwizard.protocol_chat") }]} />
-              </Labelled>
+            {channelMode ? (
+              <div className="flex flex-col gap-2" data-testid="wizard-channel-protocols">
+                <fieldset className="flex flex-col gap-2">
+                  <legend className="mb-1 text-label font-medium text-ink-2">{t("execution.channel_endpoints")}</legend>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {GATEWAY_PROTOCOLS.map((p) => {
+                      const on = Boolean(endpointOf(p));
+                      return (
+                        <label
+                          key={p}
+                          className={cx(
+                            "flex cursor-pointer items-center gap-2 rounded-control px-3 py-2 text-meta transition-colors",
+                            on ? "bg-accent-tint/60 text-ink shadow-[inset_0_0_0_1px_var(--accent)]" : "bg-inset text-ink-2 shadow-hairline hover:text-ink",
+                          )}
+                        >
+                          <input
+                            type="checkbox"
+                            className="accent-[var(--accent)]"
+                            data-testid={`wizard-endpoint-${p}`}
+                            checked={on}
+                            onChange={(ev) => toggleEndpoint(p, ev.target.checked)}
+                          />
+                          <span className="truncate">{protocolLabel(p)}</span>
+                        </label>
+                      );
+                    })}
+                  </div>
+                  <p className="text-submeta leading-relaxed text-ink-3">{t("execution.channel_endpoints_note")}</p>
+                </fieldset>
+                {endpoints.length > 0 && (
+                  <Disclosure
+                    title={t("settings-providerwizard.endpoint_options")}
+                    open={endpointsOptionsOpen}
+                    onToggle={() => setEndpointsOptionsOpen((o) => !o)}
+                    badge={endpointsOptionsOpen ? undefined : hasEndpointOverrides ? t("settings-providerwizard.remote_urls_configured") : t("settings-providerwizard.remote_urls_optional")}
+                  >
+                    <div className="flex flex-col gap-3">
+                      {endpoints.map((ep) => (
+                        <div key={ep.protocol} data-wizard-endpoint-options={ep.protocol} className="flex flex-col gap-1.5">
+                          <span className="text-label font-medium text-ink-2">{protocolLabel(ep.protocol)}</span>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto]">
+                            <input
+                              aria-label={`${protocolLabel(ep.protocol)} ${t("execution.endpoint_base_url")}`}
+                              data-testid={`wizard-endpoint-url-${ep.protocol}`}
+                              placeholder={t("execution.endpoint_base_url")}
+                              value={ep.base_url ?? ""}
+                              onChange={(ev) => patchEndpoint(ep.protocol, { base_url: ev.target.value })}
+                              spellCheck={false}
+                              inputMode="url"
+                              className={cx(INPUT, "font-mono")}
+                            />
+                            {DIRECT_API_PROTOCOLS.has(ep.protocol) && (
+                              <label className="flex items-center gap-1.5 whitespace-nowrap text-meta text-ink">
+                                <input
+                                  type="checkbox"
+                                  className="accent-[var(--accent)]"
+                                  data-testid={`wizard-endpoint-api-${ep.protocol}`}
+                                  checked={Boolean(ep.api)}
+                                  onChange={(ev) => patchEndpoint(ep.protocol, { api: ev.target.checked })}
+                                />
+                                {t("execution.endpoint_api")}
+                              </label>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </Disclosure>
+                )}
+                {tried && endpointErr && <p role="alert" className="text-submeta text-red">{endpointErr}</p>}
+              </div>
+            ) : (
+              <>
+                {isNew && (
+                  <Labelled label={t("settings-providerwizard.kind")} hint={f.kind === "api" ? t("settings-providerwizard.kind_api_hint") : t("settings-providerwizard.kind_launcher_hint", { agent: f.agent === "codex" ? "Codex" : f.agent === "agy" ? "Antigravity" : f.agent === "omp" ? "omp" : "Claude Code" })}>
+                    <Segmented<ProviderKindChoice>
+                      label={t("settings-providerwizard.kind")}
+                      value={providerKindChoice(f)}
+                      onChange={(v) => setF((x) => switchProviderKind(x, v))}
+                      options={[{ v: "launcher", label: "Claude Code" }, { v: "codex", label: "Codex" }, { v: "agy", label: "Antigravity" }, { v: "omp", label: "omp" }, { v: "api", label: t("settings-providerwizard.direct_api") }]}
+                    />
+                  </Labelled>
+                )}
+                {isNew && f.kind === "api" && (
+                  <Labelled label={t("settings-providerwizard.api_protocol")}>
+                    <Segmented<ProviderForm["api"]> wrap label={t("settings-providerwizard.api_protocol")} value={f.api} onChange={set("api")} options={[{ v: "messages", label: "Anthropic Messages" }, { v: "responses", label: "OpenAI Responses" }, { v: "chat", label: t("settings-providerwizard.protocol_chat") }]} />
+                  </Labelled>
+                )}
+              </>
             )}
             <TextField field="base_url" label={t("settings-providerwizard.base_url")} value={f.base_url} mono inputMode="url" placeholder="https://…" error={shownProblem("base_url")}
               onChange={(v) => {
@@ -859,8 +1015,8 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
               }}
               // left for another field or the page; the window losing focus keeps the field focused, and the URL unfinished
               onBlur={(e) => !flagging.current && document.activeElement !== e.currentTarget && setUrlTyping(false)}
-              hint={urlHint(f)} />
-            {remoteUrlsOn && supportsRemoteBaseUrls(f) && (
+              hint={connectUrlHint} />
+            {effectiveRemoteUrls && supportsRemoteBaseUrls(f) && (
               <ProviderRemoteUrls
                 f={f}
                 setF={setF}
@@ -871,21 +1027,30 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
                 tried={tried}
               />
             )}
-            {asksAuth(f) && !autoAuth && authField}
+            {formAsksAuth && !autoAuth && authField}
             <KeyField field="api_key" error={shownProblem("api_key")} label={isNew || !old?.has_key ? "API Key" : t("settings-providerwizard.key_keep")} value={f.api_key} onChange={set("api_key")} placeholder={old?.has_key ? t("settings-providerwizard.key_set") : "sk-…"} hint={f.key_by_reference ? undefined : t("settings-providerwizard.key_hint")}
               byReference={f.key_by_reference} stored={old?.key_reference}
               onByReference={keyRefs ? (on) => setF((x) => ({ ...x, key_by_reference: on, api_key: "" })) : undefined} />
-            {f.kind === "api" && (
+            {!channelMode && f.kind === "api" && (
               <Labelled label={t("settings-providerwizard.via")} hint={t("settings-providerwizard.via_hint")}>
-                <select value={f.via_machine} onChange={(e) => set("via_machine")(e.target.value)} aria-label={t("settings-providerwizard.via")} className={INPUT}>
-                  <option value="">{t("settings-providerwizard.via_hub")}</option>
-                  {[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => (
-                    <option key={id} value={id}>{name}</option>
-                  ))}
-                </select>
+                <SettingsSelect
+                  value={f.via_machine}
+                  onChange={set("via_machine")}
+                  ariaLabel={t("settings-providerwizard.via")}
+                  fullWidth
+                  align="left"
+                  className="h-9 px-3"
+                  options={[
+                    { value: "", label: t("settings-providerwizard.via_hub") },
+                    ...[...machines.map((m) => [m.id, m.name || m.id]), ...(f.via_machine && !machines.some((m) => m.id === f.via_machine) ? [[f.via_machine, f.via_machine]] : [])].map(([id, name]) => ({
+                      value: id,
+                      label: name,
+                    })),
+                  ]}
+                />
               </Labelled>
             )}
-            <RequestHeaders f={f} setF={setF} hadHeaders={!!old?.has_headers} savedNames={old?.header_names} error={f.headers_touched ? headersProblem(f.headers) : ""} />
+            <RequestHeaders f={f} setF={setF} hadHeaders={!!old?.has_headers} savedNames={old?.header_names} error={f.headers_touched ? headersProblem(f.headers) : ""} channelMode={channelMode} />
             <div className="flex flex-col gap-2 rounded-card bg-inset p-3 shadow-hairline">
                 <div className="flex flex-wrap items-center gap-2">
                   <input value={probeModel} onChange={(e) => setProbeModel(e.target.value)} placeholder={testModel(f) || t("settings-providerwizard.test_model")} aria-label={t("settings-providerwizard.test_model")} autoComplete="off" spellCheck={false}
@@ -929,11 +1094,20 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
 
         {step === "models" && (
           <div className="flex flex-col gap-3">
-            <ModelList f={f} setF={setF} opening={opening} />
-            {hasTiers(f) && <ClaudeTiers f={f} setF={setF} saved={!!old} open={tiersOpen} onToggle={() => setTiersOpen((o) => !o)} />}
+            <ModelList f={f} setF={setF} opening={opening} chatOnly={formChatOnly} />
+            {formHasTiers && <ClaudeTiers f={f} setF={setF} saved={!!old} open={tiersOpen} onToggle={() => setTiersOpen((o) => !o)} />}
             <Disclosure title={t("settings-providerwizard.advanced")} open={advanced} onToggle={() => setAdvanced((o) => !o)}
-              badge={advanced ? undefined : hasTiers(f) ? t("settings-providerwizard.advanced_badge_claude") : t("settings-providerwizard.advanced_badge")}>
-              <Advanced f={f} setF={setF} set={set} hadEnv={!!old?.has_env} />
+              badge={advanced ? undefined : formHasTiers ? t("settings-providerwizard.advanced_badge_claude") : t("settings-providerwizard.advanced_badge")}>
+              <Advanced
+                f={f}
+                setF={setF}
+                set={set}
+                hadEnv={!!old?.has_env}
+                channelMode={channelMode}
+                channelAnthropic={channelAnthropic}
+                disableOneMillionSuffix={disableOneMillionSuffix}
+                onDisableOneMillionSuffix={setDisableOneMillionSuffix}
+              />
             </Disclosure>
           </div>
         )}
@@ -945,11 +1119,11 @@ export function ProviderWizard({ existing, onClose, onSaved, draft = null, link 
   );
 }
 
-/** A provider's tile in the list: the built-in ones a spark, an extension's its piece, the gateway a link. */
-function Tile({ icon }: { icon: IconName }) {
+/** A provider's tile in the list: known built-in providers draw their brand mark, unknown built-in ones a spark, an extension's its piece, the gateway a link. */
+function Tile({ icon, brand }: { icon: IconName; brand?: ProviderBrandId }) {
   return (
     <span aria-hidden className="flex size-8 shrink-0 items-center justify-center rounded-control bg-inset text-ink-2 shadow-hairline">
-      <Icon name={icon} size={15} />
+      {brand ? <ProviderBrandMark brand={brand} size={18} fallbackIcon={icon} fallbackSize={15} /> : <Icon name={icon} size={15} />}
     </span>
   );
 }
@@ -957,27 +1131,29 @@ function Tile({ icon }: { icon: IconName }) {
 const presetIcon = (p: LauncherPreset): IconName => (p.plugin === BUILTIN_PLUGIN ? "spark" : "extension");
 
 /** A row of ①: its tile, title (an alias's in monospace), a line on what it is and a quieter one under it. */
-function PickRow({ icon, title, mono, detail, meta, badge, current, onClick }: {
+function PickRow({ icon, brand, title, mono, detail, meta, badge, current, testId, onClick }: {
   icon: IconName;
+  brand?: ProviderBrandId;
   title: string;
   mono?: boolean;
   detail?: string;
   meta?: string;
   badge?: string;
   current?: boolean;
+  testId?: string;
   onClick: () => void;
 }) {
   return (
     <li className="border-b border-line last:border-b-0">
-      <button type="button" onClick={onClick} aria-current={current ? "true" : undefined}
+      <button type="button" data-testid={testId} onClick={onClick} aria-current={current ? "true" : undefined}
         className={cx("flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14", current ? "bg-accent-tint" : "hover:bg-hover")}>
-        <Tile icon={icon} />
+        <Tile icon={icon} brand={brand} />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-center gap-2">
             <span className={cx("truncate text-meta font-medium text-ink", mono && "font-mono")}>{title}</span>
             {badge && <Pill>{badge}</Pill>}
           </span>
-          {detail && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{detail}</span>}
+          {detail && <span className="mt-0.5 block truncate text-submeta text-ink-2">{detail}</span>}
           {meta && <span className="mt-0.5 block truncate text-submeta text-ink-3">{meta}</span>}
         </span>
         <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
@@ -1011,11 +1187,10 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
           <li key={e.key} className="border-b border-line last:border-b-0">
             <button type="button" aria-expanded={openGroup === e.key} onClick={() => setOpenGroup(openGroup === e.key ? "" : e.key)}
               className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition-colors pointer-coarse:min-h-14 hover:bg-hover">
-              <Tile icon="spark" />
+              <Tile icon="spark" brand={providerGroupBrand(e.key, e.presets)} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate text-meta font-medium text-ink">{e.title}</span>
-                {e.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{e.description}</span>}
-                <span className="mt-0.5 block truncate text-submeta text-ink-3">{e.presets.map(presetVariantTitle).join(" · ")}</span>
+                {e.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{e.description}</span>}
               </span>
               <Icon name={openGroup === e.key ? "chevronDown" : "chevronRight"} size={12} stroke={2} className="shrink-0 text-ink-3" />
             </button>
@@ -1027,7 +1202,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
                       className={cx("flex w-full items-center gap-3 py-2.5 pl-14 pr-3 text-left transition-colors pointer-coarse:min-h-14", choice === p.id ? "bg-accent-tint" : "hover:bg-hover")}>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-meta font-medium text-ink">{presetVariantTitle(p)}</span>
-                        {p.description && <span className="mt-0.5 line-clamp-2 block text-submeta leading-relaxed text-ink-2">{p.description}</span>}
+                        {p.description && <span className="mt-0.5 block truncate text-submeta text-ink-2">{p.description}</span>}
                       </span>
                       <Icon name="chevronRight" size={12} stroke={2} className="shrink-0 text-ink-3" />
                     </button>
@@ -1037,10 +1212,10 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
             )}
           </li>
         ) : (
-          <PickRow key={e.key} icon={presetIcon(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
+          <PickRow key={e.key} icon={presetIcon(e.preset)} brand={providerPresetBrand(e.preset)} title={presetTitle(e.preset)} detail={e.preset.description} meta={e.preset.plugin === BUILTIN_PLUGIN ? "" : presetSubtitle(e.preset)}
             badge={e.preset.plugin === BUILTIN_PLUGIN ? undefined : t("settings-providerwizard.extension_badge")} current={choice === e.preset.id} onClick={() => onPick(e.preset.id)} />
         ))}
-        <PickRow icon="link" title={t("settings-providerwizard.custom")} detail={t("settings-providerwizard.custom_detail")} current={choice === CUSTOM} onClick={() => onPick(CUSTOM)} />
+        <PickRow icon="link" testId="provider-pick-custom" title={t("settings-providerwizard.custom")} detail={t("settings-providerwizard.custom_detail")} current={choice === CUSTOM} onClick={() => onPick(CUSTOM)} />
         {local && <PickRow icon="terminal" title={t("settings-providerlocal.title")} detail={t("settings-providerlocal.pick_detail")} current={choice === LOCAL} onClick={() => onPick(LOCAL)} />}
       </ul>
       {error && <p className="text-meta text-orange">{t("settings-providerwizard.presets_failed", { error })}</p>}
@@ -1068,7 +1243,7 @@ function PickStep({ presets, error, choice, onPick, local, onPaste, found, onFou
 }
 
 /** (2) for a preset: only the key; it is tested by itself. The names and another model wait under "More options". */
-function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAssign, checking, works, more, setMore, devices, keyRefs }: {
+function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAssign, checking, works, more, setMore, keyRefs }: {
   preset: LauncherPreset;
   pf: PresetForm;
   setPf: React.Dispatch<React.SetStateAction<PresetForm>>;
@@ -1085,8 +1260,6 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
   works: string | null;
   more: boolean;
   setMore: (fn: (o: boolean) => boolean) => void;
-  /** The "Devices" disclosure, when the hub takes a scope. */
-  devices?: React.ReactNode;
   /** The hub takes a secret provider's reference for the key (`launcher_secret_references`). */
   keyRefs?: boolean;
 }) {
@@ -1102,7 +1275,7 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
   return (
     <div className="flex flex-col gap-3">
       <div className="flex items-center gap-3 rounded-card bg-inset p-3 shadow-hairline">
-        <Tile icon={presetIcon(preset)} />
+        <Tile icon={presetIcon(preset)} brand={providerPresetBrand(preset)} />
         <span className="min-w-0 flex-1">
           <span className="block truncate text-meta font-medium text-ink">{presetTitle(preset)}</span>
           <span className="block truncate text-submeta text-ink-3">{builtin ? presetHost(preset) : t("settings-providerwizard.extension_note", { plugin: preset.plugin })}</span>
@@ -1151,13 +1324,16 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
         {assign !== null && nameField}
         <Labelled label={t("settings-providerwizard.default_model")} hint={preset.models_error ? t("settings-providerwizard.preset_models_error", { error: preset.models_error }) : t("settings-providerwizard.default_model_hint")}>
           {choices.length ? (
-            <select value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} aria-label={t("settings-providerwizard.default_model")} className={cx(INPUT, "font-mono")}>
-              {choices.map((m) => (
-                <option key={m.id} value={m.id}>
-                  {presetModelLabel(m)}
-                </option>
-              ))}
-            </select>
+            <SettingsSelect
+              value={pf.model}
+              onChange={(v) => setPf((x) => ({ ...x, model: v }))}
+              ariaLabel={t("settings-providerwizard.default_model")}
+              fullWidth
+              mono
+              align="left"
+              className="h-9 px-3"
+              options={choices.map((m) => ({ value: m.id, label: presetModelLabel(m) }))}
+            />
           ) : (
             <input value={pf.model} onChange={(e) => setPf((x) => ({ ...x, model: e.target.value }))} placeholder={t("settings-providerwizard.main_model")} aria-label={t("settings-providerwizard.default_model")} autoComplete="off" spellCheck={false} className={cx(INPUT, "font-mono")} />
           )}
@@ -1165,7 +1341,6 @@ function KeyStep({ preset, pf, setPf, keyTest, onRetest, onOther, assign, setAss
       </Disclosure>
       {/* folded with a mistake in it: Save is off, so say why here (#5029) */}
       {!more && hiddenProblem && <p role="alert" className="text-meta text-red">{hiddenProblem}</p>}
-      {devices}
     </div>
   );
 }
@@ -1318,7 +1493,7 @@ function DoneStep({ added, readiness }: { added: Added; readiness: Readiness | n
       )}
       {noClaude && help && (
         <div className="w-full max-w-[460px] text-left">
-          <InstallClaudeHelp machine={machine} />
+          <InstallClaudeHelp machine={machine} singleCliOnly />
         </div>
       )}
     </div>
@@ -1326,7 +1501,7 @@ function DoneStep({ added, readiness }: { added: Added; readiness: Readiness | n
 }
 
 /** ③: the models this provider offers. Checked ones are saved; the default is one of them. */
-function ModelList({ f, setF, opening }: { f: ProviderForm; setF: React.Dispatch<React.SetStateAction<ProviderForm>>; opening: React.RefObject<number> }) {
+function ModelList({ f, setF, opening, chatOnly }: { f: ProviderForm; setF: React.Dispatch<React.SetStateAction<ProviderForm>>; opening: React.RefObject<number>; chatOnly: boolean }) {
   const [adding, setAdding] = useState("");
   const update = (i: number, patch: Partial<FormModel>) =>
     setF((x) => {
@@ -1349,13 +1524,13 @@ function ModelList({ f, setF, opening }: { f: ProviderForm; setF: React.Dispatch
     try {
       const r = await api<{ models?: ProviderModel[] }>("/launchers/catalog", { method: "POST", json: { ids: [id] } });
       const found = r.models ?? [];
-      if (found.length && at === opening.current) setF((x) => ({ ...x, models: fillFromCatalog(x.models, found, x.kind === "api" && x.api === "chat") }));
+      if (found.length && at === opening.current) setF((x) => ({ ...x, models: fillFromCatalog(x.models, found, chatOnly) }));
     } catch {
       // an older hub has no catalog: the row keeps what was typed
     }
   };
   const checked = f.models.filter((m) => m.checked).length;
-  const chat = f.kind === "api" && f.api === "chat";
+  const chat = chatOnly;
   // A gateway that lists more than the wizard checks by itself gets a filter over ID and name: its rows are hard to scan.
   const [query, setQuery] = useState("");
   const long = f.models.length > AUTO_CHECK;
@@ -1438,17 +1613,20 @@ function ModelRow({ m, showEffort, isDefault, onChange, onDefault }: { m: FormMo
               </button>
             ))}
           </div>
-          <label className="flex items-center gap-1.5 text-submeta text-ink-3">
+          <div className="flex items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.default_effort_short")}</span>
-            <select value={m.default_effort} onChange={(e) => onChange({ default_effort: e.target.value })} aria-label={t("settings-providerwizard.model_default_effort", { id: m.id })} className={SMALL}>
-              <option value="">{t("settings-providerwizard.unspecified")}</option>
-              {levels.map((e) => (
-                <option key={e} value={e}>
-                  {effortLabel(e)}
-                </option>
-              ))}
-            </select>
-          </label></>}
+            <SettingsSelect
+              value={m.default_effort}
+              onChange={(v) => onChange({ default_effort: v })}
+              ariaLabel={t("settings-providerwizard.model_default_effort", { id: m.id })}
+              align="left"
+              className="h-7 w-auto min-w-24 px-2 text-submeta"
+              options={[
+                { value: "", label: t("settings-providerwizard.unspecified") },
+                ...levels.map((e) => ({ value: e, label: effortLabel(e) })),
+              ]}
+            />
+          </div></>}
           <label className="flex min-w-0 max-w-full items-center gap-1.5 text-submeta text-ink-3">
             <span className="whitespace-nowrap">{t("settings-providerwizard.reported_model")}</span>
             <input
@@ -1477,12 +1655,13 @@ function ModelRow({ m, showEffort, isDefault, onChange, onDefault }: { m: FormMo
   );
 }
 
-function RequestHeaders({ f, setF, hadHeaders, savedNames, error }: {
+function RequestHeaders({ f, setF, hadHeaders, savedNames, error, channelMode = false }: {
   f: ProviderForm;
   setF: React.Dispatch<React.SetStateAction<ProviderForm>>;
   hadHeaders: boolean;
   savedNames?: string[];
   error?: string;
+  channelMode?: boolean;
 }) {
   const names = hadHeaders && !f.headers_touched && savedNames?.length ? t("settings-providerwizard.headers_names", { names: savedNames.join(", ") }) : "";
   return (
@@ -1496,7 +1675,7 @@ function RequestHeaders({ f, setF, hadHeaders, savedNames, error }: {
       error={error || undefined}
       hint={
         <span className="flex flex-col gap-1">
-          <span>{t(`settings-providerwizard.${headerRuntimeHint(f)}`)}</span>
+          {!channelMode && <span>{t(`settings-providerwizard.${headerRuntimeHint(f)}`)}</span>}
           <span>{t("settings-providerwizard.headers_hint")}</span>
           {names && <span>{names}</span>}
           {hadHeaders && !f.headers_touched ? (
@@ -1512,19 +1691,24 @@ function RequestHeaders({ f, setF, hadHeaders, savedNames, error }: {
   );
 }
 
-function Advanced({ f, setF, set, hadEnv }: {
+function Advanced({ f, setF, set, hadEnv, channelMode = false, channelAnthropic = false, disableOneMillionSuffix = false, onDisableOneMillionSuffix }: {
   f: ProviderForm;
   setF: React.Dispatch<React.SetStateAction<ProviderForm>>;
   set: <K extends keyof ProviderForm>(k: K) => (v: ProviderForm[K]) => void;
   hadEnv: boolean;
+  channelMode?: boolean;
+  channelAnthropic?: boolean;
+  disableOneMillionSuffix?: boolean;
+  onDisableOneMillionSuffix?: (on: boolean) => void;
 }) {
   const ids = useMemo(() => checkedIds(f), [f.models]);
-  const launcher = f.kind !== "api";
-  const chat = !launcher && f.api === "chat";
+  const launcher = !channelMode && f.kind !== "api";
+  const chat = !channelMode && !launcher && f.api === "chat";
+  const showClaudeAdvanced = channelMode ? channelAnthropic : launcher && hasTiers(f);
   if (chat) return <p className="text-submeta leading-relaxed text-ink-3">{t("settings-providerwizard.chat_advanced_hint")}</p>;
   return (
     <>
-      {launcher && hasTiers(f) && (
+      {showClaudeAdvanced && (
         // the tiers people change most are in "Claude Code tiers" above (#4975); Fable and forcing stay here
         <div className="grid items-start gap-3 sm:grid-cols-2">
           <TierSelect label={t("settings-providerwizard.tier_model", { tier: "Fable" })} value={f.fable_model} ids={ids} def={f.model.trim()} auto={f.tier_source.fable === "auto"} onChange={(v) => setF((x) => setTier(x, "fable", v))} />
@@ -1537,41 +1721,63 @@ function Advanced({ f, setF, set, hadEnv }: {
           </div>
         </div>
       )}
-      <SecretField
-        label={t("settings-providerwizard.env")}
-        multiline
-        value={f.env}
-        onChange={(v) => setF((x) => ({ ...x, env: v, env_touched: true }))}
-        placeholder={hadEnv && !f.env_touched ? t("settings-providerwizard.env_set") : t("settings-providerwizard.env_placeholder")}
-        hint={
-          hadEnv && !f.env_touched ? (
-            <button type="button" onClick={() => setF((x) => ({ ...x, env: "", env_touched: true }))} className="touch-hit text-red hover:underline">
-              {t("settings-providerwizard.env_clear")}
-            </button>
-          ) : f.env_touched && hadEnv && !f.env.trim() ? (
-            t("settings-providerwizard.env_cleared")
-          ) : (
-            t("settings-providerwizard.env_hint")
-          )
-        }
-      />
+      {!channelMode && (
+        <SecretField
+          label={t("settings-providerwizard.env")}
+          multiline
+          value={f.env}
+          onChange={(v) => setF((x) => ({ ...x, env: v, env_touched: true }))}
+          placeholder={hadEnv && !f.env_touched ? t("settings-providerwizard.env_set") : t("settings-providerwizard.env_placeholder")}
+          hint={
+            hadEnv && !f.env_touched ? (
+              <button type="button" onClick={() => setF((x) => ({ ...x, env: "", env_touched: true }))} className="touch-hit text-red hover:underline">
+                {t("settings-providerwizard.env_clear")}
+              </button>
+            ) : f.env_touched && hadEnv && !f.env.trim() ? (
+              t("settings-providerwizard.env_cleared")
+            ) : (
+              t("settings-providerwizard.env_hint")
+            )
+          }
+        />
+      )}
       <div className="grid gap-3 sm:grid-cols-2">
         <TextField label={t("settings-providerwizard.proxy")} value={f.proxy} onChange={set("proxy")} mono placeholder="http://127.0.0.1:7890" hint="HTTP_PROXY / HTTPS_PROXY" />
         <TextField label="NO_PROXY" value={f.no_proxy} onChange={set("no_proxy")} mono placeholder="localhost,127.0.0.1" />
-        <TextField label={t("settings-providerwizard.timeout")} value={f.timeout_ms} onChange={set("timeout_ms")} mono inputMode="numeric" placeholder="3000000" />
-        <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
-        <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
-        <Labelled label={t("settings-providerwizard.default_effort")}>
-          <select value={f.effort} onChange={(e) => set("effort")(e.target.value)} aria-label={t("settings-providerwizard.default_effort")} className={INPUT}>
-            <option value="">{t("settings-providerwizard.follow_model")}</option>
-            {EFFORT_LEVELS.map((e) => (
-              <option key={e} value={e}>
-                {effortLabel(e)}
-              </option>
-            ))}
-          </select>
-        </Labelled>
+        {!channelMode && <TextField label={t("settings-providerwizard.timeout")} value={f.timeout_ms} onChange={set("timeout_ms")} mono inputMode="numeric" placeholder="3000000" />}
+        {(!channelMode || channelAnthropic) && (
+          <>
+            <TextField label={t("settings-providerwizard.compact_window")} value={f.compact_window} onChange={set("compact_window")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} hint={t("settings-providerwizard.compact_window_hint")} />
+            <TextField label={t("settings-providerwizard.max_context")} value={f.max_context} onChange={set("max_context")} mono inputMode="numeric" placeholder={t("settings-providerwizard.same_as_model_context")} />
+            <Labelled label={t("settings-providerwizard.default_effort")}>
+              <SettingsSelect
+                value={f.effort}
+                onChange={set("effort")}
+                ariaLabel={t("settings-providerwizard.default_effort")}
+                fullWidth
+                align="left"
+                className="h-9 px-3"
+                options={[
+                  { value: "", label: t("settings-providerwizard.follow_model") },
+                  ...EFFORT_LEVELS.map((e) => ({ value: e, label: effortLabel(e) })),
+                ]}
+              />
+            </Labelled>
+          </>
+        )}
       </div>
+      {channelMode && channelAnthropic && onDisableOneMillionSuffix && (
+        <div className="flex items-center gap-3">
+          <span className="min-w-0 flex-1">
+            <span className="block text-meta font-medium text-ink-2">{t("execution.channel_claude_no_1m")}</span>
+            <span className="mt-0.5 block text-submeta leading-relaxed text-ink-3">{t("execution.channel_claude_no_1m_hint")}</span>
+          </span>
+          <Switch on={disableOneMillionSuffix} onChange={onDisableOneMillionSuffix} label={t("execution.channel_claude_no_1m")} />
+        </div>
+      )}
+      {channelMode && channelAnthropic && (
+        <TextField label={t("settings-providerwizard.args")} value={f.args} onChange={set("args")} mono placeholder="--dangerously-skip-permissions" hint={t("settings-providerwizard.args_hint")} />
+      )}
       {launcher && (
         <>
           <div className="grid gap-3 sm:grid-cols-2">
@@ -1601,14 +1807,20 @@ function TierSelect({ label, hint, value, ids, def, auto, empty, onChange }: { l
         {auto && <Pill>{t("settings-providerwizard.tier_auto")}</Pill>}
       </span>
     }>
-      <select id={id} value={value} onChange={(e) => onChange(e.target.value)} aria-label={label} className={cx(INPUT, "font-mono")}>
-        <option value="">{empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default"))}</option>
-        {options.map((m) => (
-          <option key={m} value={m}>
-            {m}
-          </option>
-        ))}
-      </select>
+      <SettingsSelect
+        id={id}
+        value={value}
+        onChange={onChange}
+        ariaLabel={label}
+        fullWidth
+        mono
+        align="left"
+        className="h-9 px-3"
+        options={[
+          { value: "", label: empty ?? (def ? t("settings-providerwizard.same_as_default_named", { model: def }) : t("settings-providerwizard.same_as_default")) },
+          ...options.map((m) => ({ value: m, label: m })),
+        ]}
+      />
     </Labelled>
   );
 }

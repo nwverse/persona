@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
+	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -15,7 +16,7 @@ func (s *Service) taskPlanApproval() {
 	s.tasks.planApprovalMu.Lock()
 	defer s.tasks.planApprovalMu.Unlock()
 	plans := map[SessionRef]bool{}
-	for _, ix := range fleetstate.UnclaimedRawCards(s.fleet.activeCardViews()) {
+	for _, ix := range fleetstate.UnclaimedRawCards(s.fleet.cards.Views()) {
 		if ix.Kind == proto.IxPlan {
 			plans[SessionRef{MachineID: ix.MachineID, SessionID: ix.SessionID}] = true
 		}
@@ -86,7 +87,7 @@ func (s *Service) taskStageSessions(ctx context.Context, d DeviceSessions) {
 		s.tasks.stageReplies[ref] = key
 		s.tasks.mu.Unlock()
 		if t.StageKind == "" {
-			s.restage(ctx, t.ID, nil)
+			s.restage(ctx, t.ID, stages.Mark{})
 		}
 		if strings.TrimSpace(c.LastText) == "" {
 			continue

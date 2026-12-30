@@ -5,6 +5,7 @@ package assistant
 import (
 	"context"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/settings/standing"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -179,7 +180,7 @@ func TestToneAdaptedSendNamesTheAdaptationsCard(t *testing.T) {
 	h, st, _, _ := outboundTestHub(t)
 	draft, adapted := "Persona can review the release plan for next week and share what it thinks about the rollout order before the Friday meeting.",
 		"I can review the release plan for next week and share what I think about the rollout order before the Friday meeting."
-	if err := st.PutSetting(context.Background(), outboundIdentityKey, "user"); err != nil {
+	if err := st.PutSetting(context.Background(), standing.IdentityKey, "user"); err != nil {
 		t.Fatal(err)
 	}
 	h.Service.tonecards().Spoke("s1", proto.ToneCardRef{ID: "tc_00000000000000e1", Version: 2})
@@ -193,7 +194,7 @@ func TestToneAdaptedSendNamesTheAdaptationsCard(t *testing.T) {
 		t.Fatalf("adapt: %d %v", rec.Code, out)
 	}
 	yes := true
-	if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: adapted})}); err != nil {
+	if _, err := h.Service.Action(context.Background(), Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: adapted, ApprovedTextSHA256: proto.DraftSHA256(adapted)})}); err != nil {
 		t.Fatal(err)
 	}
 	if res := <-done; res.err != nil || len(st.audit) != 1 || st.audit[0].ToneCard != "tc_00000000000000e3" || st.audit[0].ToneCardVersion != 4 {

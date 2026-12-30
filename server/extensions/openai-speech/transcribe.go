@@ -65,12 +65,16 @@ func (pl *Plugin) serveTranscriptionWS(w http.ResponseWriter, r *http.Request) {
 	if !pl.transcriptionCaller(w, r) {
 		return
 	}
-	c, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+	c, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		return
 	}
 	c.SetReadLimit(1 << 20)
 	ctx, cancel := context.WithCancel(context.WithoutCancel(r.Context()))
+	if lifeCtx := pl.snapshot().lifeCtx; lifeCtx != nil {
+		stop := context.AfterFunc(lifeCtx, cancel)
+		defer stop()
+	}
 	j := &transcriptionJob{
 		pl:     pl,
 		id:     pl.jobs.Add(1),
@@ -125,6 +129,7 @@ type transcriptionJob struct {
 	endpoint string
 	key      string
 	print    string
+	gen      uint64
 	client   *http.Client
 	model    string
 	langHint string
@@ -274,7 +279,7 @@ func (j *transcriptionJob) onFrame(raw []byte) {
 		if !j.started || j.ended {
 			return
 		}
-		if f.At == nil || *f.At < 0 {
+		if f.At == nil || *f.At < 0 || !validRecordingTime(*f.At) {
 			j.sendFatal(wire.TEBadFrame, "a seek without at")
 			return
 		}
@@ -319,6 +324,7 @@ func (j *transcriptionJob) onStart(f wire.TranscriptionFrame) {
 	j.endpoint = endpoint
 	j.key = cfg.key
 	j.print = fingerprint(cfg.key, cfg.form)
+	j.gen = cfg.gen
 	j.client = cfg.client
 	j.model = cfg.form.sttModel()
 	j.langHint = cfg.form.languageHint()
@@ -328,8 +334,14 @@ func (j *transcriptionJob) onStart(f wire.TranscriptionFrame) {
 	j.preRollBytes = int(durationToSamples(preRollDuration)) * 2
 
 	at := 0.0
-	if f.At != nil && *f.At > 0 {
-		at = *f.At
+	if f.At != nil {
+		if !validRecordingTime(*f.At) {
+			j.sendFatal(wire.TEBadFrame, "an invalid start time")
+			return
+		}
+		if *f.At > 0 {
+			at = *f.At
+		}
 	}
 	j.inPos = secToSamples(at)
 	j.bufStart = j.inPos
@@ -563,7 +575,7 @@ func (j *transcriptionJob) worker() {
 				if j.ctx.Err() != nil {
 					return
 				}
-				j.pl.board.recordIfCurrent(j.print, serviceASR, err, 0, sourceUse)
+				j.pl.recordIfCurrent(j.gen, j.print, serviceASR, err, 0, sourceUse)
 				consecFails++
 				code := transcriptionCode(err)
 				if !isTransient(err) || consecFails >= maxConsecFails {
@@ -601,7 +613,7 @@ func (j *transcriptionJob) worker() {
 			sessions++
 			totalSeconds += res.duration
 			if sessions == 1 || wasFailing {
-				j.pl.board.recordIfCurrent(j.print, serviceASR, nil, lat, sourceUse)
+				j.pl.recordIfCurrent(j.gen, j.print, serviceASR, nil, lat, sourceUse)
 			}
 			for _, seg := range res.sentences {
 				_ = j.send(wire.TranscriptionFrame{

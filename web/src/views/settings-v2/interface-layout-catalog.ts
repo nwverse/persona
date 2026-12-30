@@ -104,6 +104,8 @@ export interface WorkbenchItemDef {
   menuOnly?: boolean;
   /** Drawn in its own place whenever it is shown, never in the overflow menu. */
   neverInMenu?: boolean;
+  /** Drawn at one place whatever the region's order: shown or hidden only, and no edit here moves it (`orderedEntries`). */
+  unordered?: boolean;
   formFactors?: readonly UIPlacementFormFactor[];
   management?: WorkbenchManagementLink;
   /**
@@ -1533,6 +1535,21 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
     ],
   },
   {
+    id: "core/conversation.queue-wait",
+    domain: "chat",
+    scene: "chat",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_queue_wait",
+    descKey: "settings-ui-layout.slot_queue_wait_desc",
+    icon: "clock",
+    clients: ["web"],
+    variants: [],
+    items: [
+      { id: "core/conversation.queue-view-output", titleKey: "settings-ui-layout.item_queue_view_output", descKey: "settings-ui-layout.item_queue_view_output_desc", icon: "external", defaultVisibility: "hidden", releasedVisibility: "pinned" },
+    ],
+  },
+  {
     id: "core/conversation.task-tray",
     domain: "chat",
     scene: "chat",
@@ -2539,6 +2556,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         releasedVisibility: "pinned",
         management: registryLink("module/task-workspace/board-mode"),
       },
+      {
+        id: "module/task-workspace/panorama",
+        titleKey: "settings-ui-layout.item_tasks_panorama",
+        descKey: "settings-ui-layout.item_tasks_panorama_desc",
+        icon: "workflow",
+        defaultVisibility: "hidden",
+      },
     ],
   },
   {
@@ -2631,6 +2655,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
       { id: "core/tasks.story-journey-body", titleKey: "settings-ui-layout.item_tasks_story_journey_body", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
       { id: "core/tasks.story-scene-journey", titleKey: "settings-ui-layout.item_tasks_story_scene_journey", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
       { id: "core/tasks.story-shared-journey", titleKey: "settings-ui-layout.item_tasks_story_shared_journey", descKey: "settings-ui-layout.item_tasks_story_desc", icon: "workflow", defaultVisibility: "hidden" },
+      { id: "core/tasks.agent-steps", titleKey: "settings-ui-layout.item_tasks_agent_steps", descKey: "settings-ui-layout.item_tasks_agent_steps_desc", icon: "checklist", defaultVisibility: "hidden", neverInMenu: true, unordered: true },
       {
         id: "protected/tasks.toggle-done",
         hostProtected: true,
@@ -2756,6 +2781,32 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         management: {
           labelKey: "settings-ui-layout.link_integrations",
           route: { category: "integrations", integrationSub: "builtin_module:lark" },
+          assistantScoped: true,
+        },
+      },
+    ],
+  },
+  {
+    id: "core/settings.assistant-migration",
+    domain: "workspace",
+    scene: "overview",
+    containerKind: "ordered_pinned",
+    owner: "ui_placements",
+    titleKey: "settings-ui-layout.slot_assistant_migration",
+    descKey: "settings-ui-layout.slot_assistant_migration_desc",
+    icon: "retry",
+    clients: ["web"],
+    variants: [],
+    items: [
+      {
+        id: "core/assistant-migration",
+        titleKey: "settings-ui-layout.item_assistant_migration",
+        descKey: "settings-ui-layout.item_assistant_migration_desc",
+        icon: "retry",
+        defaultVisibility: "hidden",
+        management: {
+          labelKey: "settings-ui-layout.link_assistants",
+          route: { category: "assistant" },
           assistantScoped: true,
         },
       },
@@ -3164,6 +3215,15 @@ export function getWorkbenchRegion(id: string): WorkbenchRegionDef | undefined {
 
 export function getWorkbenchItem(id: string): { region: WorkbenchRegionDef; item: WorkbenchItemDef } | undefined {
   return ITEM_LOOKUP.get(id);
+}
+
+const UNORDERED_ITEMS: ReadonlySet<string> = new Set(
+  WORKBENCH_REGIONS.flatMap((region) => region.items.filter((item) => item.unordered).map((item) => item.id)),
+);
+
+/** The entries of an order that a move may name, as what it moves or what it goes before: all but the `unordered` ones. */
+export function orderedEntries<ID extends string>(order: readonly ID[]): ID[] {
+  return order.filter((id) => !UNORDERED_ITEMS.has(id));
 }
 
 /** Not marked common. Host-locked entries cannot be adjusted, so they are neither: they come and go with their region. */

@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -174,13 +175,18 @@ func (s *Service) tellAsker(ctx context.Context, a askTodo, title, text string) 
 	return s.relayToAskerMsg(ctx, a, askTodoMsg(a, title, text), s.queueRelaySaved)
 }
 
+// Keep the time of the delivery attempt out of the ID, including after a restart.
+func (msg relayMsg) askDeliveryID(to string) string {
+	return relayMsgIDText(to, relayMsg{From: msg.From, Tool: msg.Tool}, msg.Text)
+}
+
 // relayToAskerMsg keeps one ID across retries after ErrNotSaved so a lost save receipt cannot duplicate an answer.
 func (s *Service) relayToAskerMsg(ctx context.Context, a askTodo, msg relayMsg, queue func(to string, msg relayMsg) bool) error {
 	machine, to, err := s.askTarget(ctx, a)
 	if err != nil {
 		return err
 	}
-	msg.OnceID = relayMsgIDText(to, relayMsg{From: msg.From, Tool: msg.Tool}, msg.Text) // without the time of the try
+	msg.OnceID = msg.askDeliveryID(to)
 	c, ok := s.session(ctx, machine, to)
 	idle := ok && c.Status != proto.StatusWorking && !c.Starting
 	if idle && !s.relayWaits(to, msg) {
@@ -309,9 +315,8 @@ func (s *Service) userWroteSince(ctx context.Context, machine, session string, a
 		return false
 	}
 	s.loadEngagement(ctx)
-	s.fleet.mu.Lock()
-	defer s.fleet.mu.Unlock()
-	return s.fleet.engagement[[2]string{machine, session}].LastUserMsgAt.After(at)
+	last, _ := s.engagementPoint(machine, session)
+	return last.After(at)
 }
 
 // snapshotAskedLines returns up to max snapshot lines (0: every eligible open question) and the total.
@@ -366,9 +371,9 @@ func (h askerCloseHost) Decisions(ctx context.Context, id string) ([]db.TodoDeci
 
 func (s *Service) routineChecks(ctx context.Context) askround.RoutineChecks {
 	return askround.NewRoutineChecks(s.schedule(), func(machine, session, task string) time.Time {
-		o, _ := s.originOf(ctx, session)
-		if o != nil && o.By == originByStart && o.Origin == OriginTask && o.Ref == task && o.MachineID == machine && !o.Visitor && o.DM == "" && o.Ext == "" {
-			return o.At
+		o, _ := s.origins().Of(ctx, session)
+		if o.ByStart() && o.Is(conversationhistory.OriginTask) && o.Ref() == task && o.Machine() == machine && !o.Visitor() && o.VisitorTree() == "" && o.Extension() == "" {
+			return o.Since()
 		}
 		return time.Time{}
 	}, s.notedRefSpaces)

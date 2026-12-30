@@ -117,10 +117,8 @@ func (n *Node) a2aSessionReadyFor(ctx context.Context, id string, wake, refresh 
 }
 
 func (n *Node) isLiveHeadlessClaudeAssistant(id string) bool {
-	n.mu.Lock()
-	p := n.processes.Session(id)
-	n.mu.Unlock()
-	return p != nil && p.alive() && p.agent == "claude"
+	status := n.Assistants().Status(id)
+	return status.Alive && status.Agent == "claude"
 }
 
 // a2aInterruptBusy interrupts an active non-urgent turn without recording StopUser so the
@@ -278,7 +276,7 @@ func (n *Node) sendLocked(ctx context.Context, id, text string, images []proto.I
 			}
 		}
 	}
-	n.dropSuggestion(id)
+	n.suggests.Drop(id)
 	if exitCommand(text) && len(images) == 0 && !n.isAssistantSession(id) && !n.runtimeAssistant(id) {
 		return n.exitAgent(ctx, id)
 	}
@@ -498,16 +496,14 @@ func (n *Node) refreshFinishedHerdrPane(pane string) { n.refreshPaneAfterExit(pa
 func (n *Node) refreshExitedPane(pane string) { n.refreshPaneAfterExit(pane, false) }
 
 func (n *Node) refreshPaneAfterExit(pane string, herdrOnly bool) {
-	h, ref := n.hosts.Pane(pane)
+	h, _ := n.hosts.Pane(pane)
 	if h, ok := h.(*herdrHost); ok {
-		n.codexWaitEnded(n.evictHerdrPane(h, pane))
+		h.NamedSessions().EvictPane(pane)
+		n.codexWaitEnded(n.panes.EvictPane(n.paneGrants(), pane))
 	} else if herdrOnly {
 		return
 	} else {
-		n.mu.Lock()
-		ended, _ := n.forgetPaneAgentsLocked(pane, ref.Kind)
-		n.mu.Unlock()
-		n.codexWaitEnded(ended)
+		n.codexWaitEnded(n.panes.EvictAgent(n.paneGrants(), pane))
 	}
 	n.panesChanged()
 	n.notifySessionsSoon()
@@ -613,7 +609,7 @@ func (n *Node) keys(ctx context.Context, id string, keys []string, text string) 
 	if err := n.switchingRefusal(id); err != nil { // a launcher switch, maybe on the last connection's Node
 		return err
 	}
-	n.dropSuggestion(id) // whatever goes in replaces or sends it
+	n.suggests.Drop(id) // whatever goes in replaces or sends it
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		return err

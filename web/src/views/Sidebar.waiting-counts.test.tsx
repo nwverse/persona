@@ -12,6 +12,8 @@ vi.hoisted(() => {
 import { initI18n, t } from "../i18n";
 import { assistantEntries, decisionLaterKey } from "../lib/assistant-entries";
 import { asBackgroundSupervisorCard } from "../lib/background-supervisor";
+import { mainChatCards } from "../lib/main-chat-cards";
+import { stateCount } from "../lib/state-labels";
 import { directUserWaiting, directWaitingCount } from "../lib/direct-waiting";
 import { resetDirectionNames } from "../lib/direction-names";
 import { directionStateName, readDirectionTreeOnce, refreshDirectionTree, resetDirectionTree } from "../lib/direction-tree";
@@ -22,7 +24,6 @@ import { defaultManager, resetManagerChoice } from "../lib/manager-choice";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
 import { resetLocalEnabledNavPages, restoreLocalEnabledNavPages } from "../lib/sidebar-display";
 import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
-import { setDirectionsMaxVisible } from "../lib/sidebar-directions";
 import { setRecentCount } from "../lib/sidebar-recent";
 import { cardWithdrawn, connect, dropSession, endInteraction, flushPushes, getState, refresh, refreshAssistant, refreshTodos, reset, subscribe, upsertSession, useStore } from "../lib/store";
 import { taskID, taskManagerID } from "../lib/task-core-wire";
@@ -1715,6 +1716,43 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     expect(badge()).toBeNull();
   }, 60_000); // the first test loads the sidebar's on-demand chunks cold (3–5 s here under load)
 
+  it.each([
+    { listed: true, badge: undefined },
+    { listed: false, badge: "1" },
+  ])("counts a direction's passed-up question once in the sidebar and lists it in Main's tray (direction listed: $listed)", async ({ listed, badge }) => {
+    const lead: Session = { ...conv("garden", "Garden"), state: "needs_you", status: "blocked", pending_interactions: 1 };
+    const question: Interaction = {
+      id: "budget", kind: "question", machine_id: "hub", session_id: "garden", session_title: "Garden", created_at: AT,
+      questions: [{ question: "Which budget?", options: [{ label: "Small" }] }], delegate: { reason: "Only you know." },
+    };
+    vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+      const path = new URL(url, "http://hub.example.com").pathname;
+      if (path === "/api/v1/assistant") return Response.json({
+        machine_id: "hub", main: "main", sidebar_derived_nav: false, leaders: ["garden"], conversations: [conv("main", "Persona"), lead],
+      });
+      if (path === "/api/v1/assistant/directions/tree") return Response.json({
+        directions: [{ id: "main", name: "", secretary: true, tasks: [] }, ...(listed ? [{ id: "garden", name: "Garden", tasks: [] }] : [])], conversations: [],
+      });
+      if (path === "/api/v1/interactions") return Response.json({ interactions: [question] });
+      if (path === "/api/v1/machines") return Response.json({ machines: [{ id: "hub", online: true }] });
+      if (path === "/api/v1/todos") return Response.json({ todos: [] });
+      return Response.json({});
+    }));
+    function MainActionBar() {
+      const ownAsks = useStore((s) => mainChatCards(s.assistant, s.interactions, "main", "hub"));
+      return <AssistantActionBar conversation="main" ownAsks={ownAsks} />;
+    }
+    await act(async () => { await refresh(); await refreshTodos(); });
+    act(() => root.render(<><Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} /><MainActionBar /></>));
+    await flush();
+    expect(host.querySelector('[data-tray-entry="needs"] [data-tray-entry-count]')?.textContent).toBe("1");
+    expect(host.querySelector("[data-main-waiting]")?.getAttribute("data-main-waiting")).toBe(badge);
+    if (listed) expect(host.querySelector('a[href="/persona/garden"]')?.textContent).toContain(stateCount("needs_you", 1));
+    act(() => host.querySelector<HTMLButtonElement>('[data-assistant-actionbar] [data-tray-entry="needs"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-own-ask="budget"]')?.textContent).toContain("Which budget?");
+  });
+
   it("sums only visible rows in the Persona chats header, excluding hidden directions, main plans, and folded recent rows", async () => {
     setRecentCount(5);
     const conversations: Session[] = [
@@ -1800,51 +1838,6 @@ describe("sidebar waiting counts and cross-surface agreement", () => {
     expect(railMain?.querySelector('[data-state="working"][data-shape="arc"]')).toBeNull();
     expect(railMain?.getAttribute("aria-label")).toBe(t("sidebar.main_waiting_badge_title", { count: 3 }));
     expect(railMain?.getAttribute("aria-label")).not.toBe(t("sidebar.main_waiting_badge_title", { count: 7 }));
-  });
-
-  it("keeps an overflow-folded direction's request out of Main and the section header", async () => {
-    setDirectionsMaxVisible(1);
-    onTestFinished(() => setDirectionsMaxVisible(0));
-    const todo: Todo = {
-      id: "booking", title: "Book tickets", origin: "dir-beta", created_at: AT, updated_at: AT,
-      ask: { outcome: "decide", verdict: "Choose a date", asked_at: AT },
-      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: 0 },
-    };
-    const tree = {
-      directions: [
-        { id: "dir-alpha", name: "Alpha", counts: { working: 0, needs_you: 1, stuck: 0, review: 0, planned: 0 }, tasks: [{ id: "alpha-task", title: "Alpha task", state: "needs_you" }] },
-        { id: "dir-beta", name: "Beta", counts: { working: 0, needs_you: 1, stuck: 0, review: 0, planned: 0 }, tasks: [{ id: todo.id, title: todo.title, state: "needs_you" }] },
-      ],
-    };
-    vi.stubGlobal("fetch", vi.fn((url: string) => {
-      const path = new URL(url, "http://hub.example.com").pathname;
-      if (path === "/api/v1/assistant") {
-        return Promise.resolve(Response.json({
-          machine_id: "hub",
-          main: "main",
-          sidebar_derived_nav: false,
-          leaders: ["dir-alpha", "dir-beta"],
-          conversations: [conv("main", "Persona"), conv("dir-alpha", "Alpha"), conv("dir-beta", "Beta")],
-        }));
-      }
-      if (path === "/api/v1/assistant/directions/tree") return Promise.resolve(Response.json(tree));
-      if (path === "/api/v1/assistant/conversations/main/feed") return Promise.resolve(Response.json({ items: [], plans: {}, task_cards: [] }));
-      if (path === "/api/v1/machines") return Promise.resolve(Response.json({ machines: [{ id: "hub", name: "Hub", online: true }] }));
-      if (path === "/api/v1/todos") return Promise.resolve(Response.json({ todos: [todo] }));
-      if (path === "/api/v1/sessions") return Promise.resolve(Response.json({ sessions: [] }));
-      if (path === "/api/v1/interactions") return Promise.resolve(Response.json({ interactions: [] }));
-      return Promise.resolve(Response.json({}));
-    }));
-    await act(async () => { await refresh(); await refreshTodos(); });
-    act(() => root.render(<Sidebar route={{ name: "home" }} onSearch={() => {}} onNewAgent={() => {}} />));
-    await flush();
-
-    expect(host.querySelector('a[href="/persona/dir-alpha"]')).not.toBeNull();
-    expect(host.querySelector('a[href="/persona/dir-beta"]')).toBeNull();
-    expect(host.querySelector("[data-directions-overflow-toggle]")?.textContent).toContain(t("sidebar.show_more", { count: 1 }));
-    const headerTally = host.querySelector<HTMLElement>("[data-sidebar-rows] [data-direction-counts]");
-    expect(headerTally?.textContent).toBe(t("sidebar.leader_needs_you", { count: 1 }));
-    expect(host.querySelector("[data-main-waiting]")).toBeNull();
   });
 
   it("keeps Overview, Main Chat, To-dos, visible directions, and section header aligned at 1 when 4 internal read-only permission cards are supervisor-held", async () => {

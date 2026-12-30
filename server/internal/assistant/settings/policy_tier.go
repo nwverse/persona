@@ -25,9 +25,9 @@ const (
 const standingAuthorizationsKey = "assistant.standing_authorizations"
 
 // AlwaysOwnersSettings are the red-line settings the owner confirms every change of, in autonomous mode too and whatever
-// the turn holds: how much may be spent, and what Agents may do for good without asking.
+// the turn holds: how much may be spent, what Agents may do for good without asking, and which names are the owner's.
 func AlwaysOwnersSettings() []string {
-	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey}
+	return []string{SpendingCapSettingToolKey, WorkflowBudgetSettingToolKey, standingAuthorizationsKey, OwnerAliasesKey}
 }
 
 // AlwaysOwners reports whether a change of setting key is one the owner always confirms. Of the standing authorizations a
@@ -157,7 +157,7 @@ func displaySetting(key string) bool {
 		"labs.todo_detail_layout", "labs.verify_drawer", "labs.review_report", "labs.sidebar_keep_place",
 		"labs.code_projects", "labs.focused_directions", "labs.task_detail_tabs", "labs.rpg_role_icons",
 		"labs.kb_topic_tree", "labs.side_workspace", "labs.session_insights", "labs.selection_menu",
-		"labs.main_context_menu", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
+		"labs.main_context_menu", "labs.main_tray_exclude_directions", "labs.hide_leader_view_bar", "labs.sidebar_derived_click_popover", "labs.timeline_highlights",
 		"labs.agents_highlights", "labs.visual_answers_density", "labs.intelligent_ui_v1",
 		"labs.readable_work_rows", "labs.covered_by_task", "labs.health_strength_atlas":
 		return true
@@ -207,18 +207,18 @@ func fleetSetting(key string) bool {
 		"assistant.fold_routine_relay_replies",
 		"assistant.main_background_to_notifications",
 		"assistant.prompt_runtime_slim",
-		PromptWorkerSlimKey,
+		"assistant.prompt_worker_slim",
 		"assistant.prompt_context_dedup",
-		PromptDirectKey,
+		"assistant.prompt_direct",
 		"assistant.interject_background",
 		"assistant.task_workspace_preference",
 		"assistant.close_ended_terminals",
 		"assistant.load_all_tools",
 		"assistant.tool_folding",
-		ToolStartupBudgetBytesKey,
-		ToolDiscoveryBudgetBytesKey,
-		PinnedSkillSummaryBytesKey,
-		PinnedSkillSummaryItemBytesKey,
+		"assistant.tool_startup_budget_bytes",
+		"assistant.tool_discovery_budget_bytes",
+		"assistant.pinned_skill_summary_bytes",
+		"assistant.pinned_skill_summary_item_bytes",
 		"assistant.main_handoff_skips_background",
 		"assistant.background_supervisor_keeps_context",
 		"assistant.auto_review_focus_prompt",
@@ -227,7 +227,6 @@ func fleetSetting(key string) bool {
 		"assistant.agent_tasks",
 		"assistant.task_lessons",
 		"assistant.sidebar_derived_nav",
-		"assistant.kb_topics",
 		"assistant.memory_dreaming",
 		"assistant.memory_dreaming_leaders",
 		MemoryTurnDisplayKey,

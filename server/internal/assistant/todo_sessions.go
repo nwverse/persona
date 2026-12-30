@@ -228,24 +228,20 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 	if err != nil || !inserted {
 		return false, err
 	}
+	recoveredFailed := false
 	s.todos.mu.Lock()
-	defer s.todos.unlockMutated(append(released, todoID)...)
 	for _, oid := range released {
-		other := s.todos.todos[oid]
-		if other == nil {
-			continue
-		}
-		for i := range other.Agents {
-			a := &other.Agents[i]
-			if a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
-				a.ReleasedAt = &linkedAt
-				other.UpdatedAt = linkedAt
+		if other := s.todos.todos[oid]; other != nil {
+			for i := range other.Agents {
+				if a := &other.Agents[i]; a.MachineID == machine && a.SessionID == c.SessionID && a.ReleasedAt == nil {
+					a.ReleasedAt, other.UpdatedAt = &linkedAt, linkedAt
+				}
 			}
 		}
 	}
-	target := s.todos.todos[todoID]
-	if target != nil {
+	if target := s.todos.todos[todoID]; target != nil {
 		if startError == "" && target.failedStart() {
+			recoveredFailed = true
 			s.todos.applyStartFailureLocked(target, nil, "", linkedAt, target.StateRevision+1)
 			s.todos.activeBySession[[2]string{machine, c.SessionID}] = todoID
 		}
@@ -259,6 +255,10 @@ func (s *Service) writeDelayedDoneCreation(ctx context.Context, todoID, machine 
 				Cwd: c.Cwd, Agent: c.Agent, StartError: startError, Source: "assistant_start", Via: todoID})
 			target.UpdatedAt = linkedAt
 		}
+	}
+	s.todos.unlockMutated(append(released, todoID)...)
+	if recoveredFailed {
+		s.resolveCard(taskFailedCardID(todoID))
 	}
 	return true, nil
 }
@@ -286,7 +286,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 		}
 		if creationID := c.CreationID(); creationID != "" {
 			key := [2]string{machine, c.SessionID}
-			run, loaded := s.creationLinkRun(creationID)
+			run, loaded := s.stages().CreationRun(creationID)
 			if !loaded {
 				doneCreations[key] = true // retry this identity once its saved proof can be read
 				continue
@@ -461,7 +461,7 @@ func (s *Service) autoLinkTodos(machine string, sessions []proto.Session, contex
 	if doneLinked || len(pending) > 0 {
 		// The automatic SpawnFrom/membership link changes card ownership exactly like the manual link: advance the
 		// generation so an in-flight gone-reviewer migration re-resolves instead of committing a stale route.
-		s.bumpCardOwnershipGen()
+		s.fleet.cards.ChangeOwnership()
 	}
 	return doneLinked || len(pending) > 0
 }
@@ -518,20 +518,6 @@ func hasLeadSessionMarker(value string) bool {
 
 func isLeadWordByte(b byte) bool {
 	return b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '_'
-}
-
-func (s *Service) creationLinkRun(id string) (*db.TodoRun, bool) {
-	b := &s.reports
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !b.loaded {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if !s.loadStagesLocked(ctx) {
-			return nil, false
-		}
-	}
-	return b.stages[id].CreationRun, true
 }
 
 // updateTodoAgentSnapshots keeps the title and start error of the agents that work for todos as their sessions now
