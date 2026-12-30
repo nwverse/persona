@@ -103,9 +103,7 @@ func TestPRStatusPublishesObservedFactsAfterExplicitBlockerWrites(t *testing.T) 
 		{stages.TodoPRStatus{URL: pr, State: "closed", CheckedAt: now.Add(time.Second)}, observed{waiting: 1}},
 		{stages.TodoPRStatus{URL: pr, State: "merged", CheckedAt: now.Add(2 * time.Second)}, observed{}},
 	} {
-		if err := s.applyPRStatus(ctx, upstream, step.status); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, s.applyPRStatus(ctx, upstream, step.status))
 		mu.Lock()
 		got := append([]observed(nil), pushes...)
 		pushes = nil
@@ -139,9 +137,7 @@ func TestApplyPRStatusRefreshesOnlyMatchingLinkTitle(t *testing.T) {
 	} {
 		status.Title = tc.observed
 		status.CheckedAt = status.CheckedAt.Add(time.Second)
-		if err := s.applyPRStatus(ctx, todo, status); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, s.applyPRStatus(ctx, todo, status))
 		got, err := st.TodoRepositories(ctx, todo.ID)
 		if err != nil {
 			t.Fatal(err)
@@ -264,9 +260,7 @@ func TestPRStatusIgnoresAReplacedPR(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.setTaskStage(ctx, task.ID, "review", newURL)
-	if err := s.applyPRStatus(ctx, old, stages.TodoPRStatus{URL: oldURL, State: "merged", CheckedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, old, stages.TodoPRStatus{URL: oldURL, State: "merged", CheckedAt: time.Now()}))
 	if got := todoNow(s, task.ID); got.PRStatus != nil || got.Supervision.State != reviewParked || got.PRURL != newURL {
 		t.Fatalf("a stale response changed the replacement PR's task: %+v", got)
 	}
@@ -360,9 +354,7 @@ func TestPRStatusReplacedInFlightDoesNotWakeTheSupervisor(t *testing.T) {
 	st := s.taskStage(ctx, task.ID)
 	st.PR = newURL // the replacement landed in the stages; the to-do is published next
 	setStage(s, task.ID, st)
-	if err := s.applyPRStatus(ctx, old, stages.TodoPRStatus{URL: oldURL, State: "merged", CheckedAt: time.Now()}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, old, stages.TodoPRStatus{URL: oldURL, State: "merged", CheckedAt: time.Now()}))
 	if got := todoNow(s, task.ID); got.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
 		t.Fatalf("a replaced PR's observation woke the supervisor: %+v", got.Supervision)
 	}
@@ -464,9 +456,7 @@ func TestPRStatusConflictQueuedSignalRechecksCurrentFacts(t *testing.T) {
 			s, f, task := newPRConflictTask(t, nil)
 			ctx := context.Background()
 			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-a", Conflicts: true, CheckedAt: time.Now()}
-			if err := s.applyPRStatus(ctx, task, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, task, status))
 			g, ok := pendingPRConflict(s, task.ID)
 			if !ok {
 				t.Fatal("no conflict queued before the facts changed")
@@ -481,9 +471,7 @@ func TestPRStatusConflictQueuedSignalRechecksCurrentFacts(t *testing.T) {
 				case "new head":
 					status.HeadOID = "head-b"
 				}
-				if err := s.applyPRStatus(ctx, task, status); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, s.applyPRStatus(ctx, task, status))
 			case "new task PR":
 				s.setTaskStage(ctx, task.ID, "review", "https://github.com/example/app/pull/13")
 				// The old PR remains followed; remove its facts to model a replaced observation.
@@ -533,9 +521,7 @@ func TestPRStatusConflictIgnoresStalePRAndFailedPersistence(t *testing.T) {
 			s, _, task := newPRConflictTask(t, st)
 			switch changed {
 			case "task PR":
-				if err := s.forgetTaskPR(context.Background(), task.ID, task.PRURL, "https://github.com/example/app/pull/13"); err != nil {
-					t.Fatal(err)
-				}
+				mustDo(t, s.forgetTaskPR(context.Background(), task.ID, task.PRURL, "https://github.com/example/app/pull/13"))
 			case "stage PR":
 				stage := s.taskStage(t.Context(), task.ID)
 				stage.PR, stage.PRs = "https://github.com/example/app/pull/13", nil
@@ -597,9 +583,7 @@ func TestPRStatusConflictResolvedWhileSupervisorBusyIsNotDelivered(t *testing.T)
 				want = 1
 			}
 			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "head-a", Conflicts: true, CheckedAt: time.Now()}
-			if err := s.applyPRStatus(ctx, task, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, task, status))
 			sendPendingPRConflicts(t, s)
 			if _, pending := pendingPRConflict(s, task.ID); !pending || s.queuedFor("conv1") != want || len(f.notices()) != 0 {
 				t.Fatal("the conflict was not left pending outside the rendered relay queue")
@@ -610,9 +594,7 @@ func TestPRStatusConflictResolvedWhileSupervisorBusyIsNotDelivered(t *testing.T)
 				}
 			}
 			status.Conflicts = false
-			if err := s.applyPRStatus(ctx, task, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, task, status))
 			supervisor.Status = "idle"
 			f.setSessions("server", supervisor)
 			sessions, err := s.sessions(ctx, "server")
@@ -859,9 +841,7 @@ func TestPRStatusConflictWakesDuringMergeParkAndDeduplicates(t *testing.T) {
 			now := time.Now()
 			task, _ = s.todoNow(task.ID)
 			status := stages.TodoPRStatus{URL: task.PRURL, State: "open", HeadOID: "conflicting-head", Conflicts: true, CheckedAt: now}
-			if err := s.applyPRStatus(ctx, task, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, task, status))
 			if !parkFirst {
 				if _, ok := pendingPRConflictFor(s, task.ID, task.PRURL); !ok {
 					t.Fatal("ordinary conflict was not queued before the park")
@@ -880,9 +860,7 @@ func TestPRStatusConflictWakesDuringMergeParkAndDeduplicates(t *testing.T) {
 			}
 			// Repeated observation at the same conflicting head must not spam.
 			status.CheckedAt = now.Add(deployRecheck)
-			if err := s.applyPRStatus(ctx, task, status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, task, status))
 			sendPendingPRConflicts(t, s)
 			if len(f.notices()) != 1 {
 				t.Fatalf("repeated parked conflict head spammed supervisor: %q", f.notices())
@@ -890,9 +868,7 @@ func TestPRStatusConflictWakesDuringMergeParkAndDeduplicates(t *testing.T) {
 			// A new conflicting head notifies once more.
 			status.HeadOID = "conflicting-head-2"
 			status.CheckedAt = now.Add(2 * deployRecheck)
-			if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-				t.Fatal(err)
-			}
+			mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 			sendPendingPRConflicts(t, s)
 			if notices := f.notices(); len(notices) != 2 || !strings.Contains(notices[1], "conflicting-head-2") {
 				t.Fatalf("new conflicting head while parked did not wake once: %q", notices)

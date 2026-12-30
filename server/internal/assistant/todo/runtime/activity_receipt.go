@@ -16,11 +16,12 @@ type activityReceipt struct {
 	Filed     bool
 	HandedOff bool
 	Resolved  bool
+	Again     bool `json:",omitempty"` // First follows a recovery
 }
 
 func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
 	if r.First.IsZero() || recovered.After(r.Latest) || r.Resolved && at.After(r.Latest) {
-		return activityReceipt{First: at, Latest: at}
+		return activityReceipt{First: at, Latest: at, Again: !r.First.IsZero()}
 	}
 	if at.After(r.Latest) {
 		r.Latest = at
@@ -31,7 +32,10 @@ func (r activityReceipt) Observe(at, recovered time.Time) activityReceipt {
 // RouteActivity pins the Inbox row before saving it and the recipient before
 // delivery. All callbacks must be idempotent. They run outside transactions.
 // The observation claim or the outbox can resume after either callback fails.
-func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, confirm func() (bool, error), file func(time.Time) (bool, error), deliver func() error) error {
+// deliver gets when the failure came back after a recovery, zero for the first
+// one. The recipient may not have seen that recovery, so its own clock can still
+// name the failure it was already sent.
+func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered time.Time, owner string, filter bool, confirm func() (bool, error), file func(time.Time) (bool, error), deliver func(again time.Time) error) error {
 	var r activityReceipt
 	if _, err := o.settings.Setting(ctx, key, &r); err != nil {
 		return err
@@ -81,7 +85,11 @@ func (o Outbox) RouteActivity(ctx context.Context, key string, at, recovered tim
 	if r.HandedOff || !r.First.Equal(first) || owner == "" || r.Owner != owner {
 		return nil
 	}
-	if err := deliver(); err != nil {
+	var again time.Time
+	if r.Again {
+		again = first
+	}
+	if err := deliver(again); err != nil {
 		return err
 	}
 	return update(func(v *activityReceipt) {

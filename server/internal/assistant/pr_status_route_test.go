@@ -639,9 +639,7 @@ func TestPRStatusForgeCapturesActionableReviewAndFailingChecks(t *testing.T) {
 	reviews := fmt.Sprintf(`[{"id":401,"user":{"login":"rev-a"},"state":"CHANGES_REQUESTED","commit_id":%q,"submitted_at":%q,"body":"Fix error wrapping","html_url":"https://github.com/example/app/pull/12#pullrequestreview-401"}]`, head, t1)
 	runs := `{"total_count":2,"check_runs":[{"id":901,"name":"server-tests","status":"completed","conclusion":"failure","html_url":"https://github.com/example/app/runs/901","output":{"title":"1 test failed"}},{"id":902,"name":"lint","status":"completed","conclusion":"success"}]}`
 	got, err := githubCheckRunsForge(t, head, reviews, func(int) string { return runs }).PRStatus(context.Background(), "example/app", 12)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	if got.ActionableReview.ID != 401 || got.ActionableReview.Body != "Fix error wrapping" {
 		t.Fatalf("actionableReview = %+v, want id=401 body=%q", got.ActionableReview, "Fix error wrapping")
 	}
@@ -757,14 +755,10 @@ func TestPRStatusFailingCheckDigestStableAcrossPaginationAndReruns(t *testing.T)
 		phase := 0
 		forge := githubCheckRunsForge(t, head, `[]`, platformtest.PaginatedChecks(&phase))
 		st1, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		phase = 1
 		st2, err := forge.PRStatus(context.Background(), "example/app", 12)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		if st1.FailingCheck.Digest != "go test,lint" || st2.FailingCheck.Digest != "go test,lint" {
 			t.Fatalf("multi-page digests = %q / %q, want go test,lint", st1.FailingCheck.Digest, st2.FailingCheck.Digest)
 		}
@@ -2168,12 +2162,13 @@ func (st *ciHandoffStore) UpdateSetting(ctx context.Context, key string, edit fu
 }
 
 func TestInboxOwnedCIFailureDelivery(t *testing.T) {
-	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge"} {
+	for _, mode := range []string{"direct", "forward", "mute", "retry", "new-head", "recovered", "parked", "stopped", "shared", "external", "upgrade", "wait", "switch", "notifyFirst", "notifyLater", "notifyOverlap", "greenOnVerify", "addedCheck", "otherForge",
+		"missedRecovery", "missedRecoveryStopped", "unsupervised", "unsupervisedStopped"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx := t.Context()
 			st := &ciHandoffStore{inboxMemStore: newInboxMemStore(), cut: mode == "switch"}
 			agent := prWorker("worker-ci")
-			if mode == "stopped" {
+			if strings.HasSuffix(strings.ToLower(mode), "stopped") {
 				agent = prWorker("worker-ci", proto.StopUser)
 			}
 			s, f, task := newBoundPRTask(t, st, agent)
@@ -2201,6 +2196,12 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			forge := &statusForge{status: p}
 			s.deploy.forge = forge
 			want := 1
+			if strings.HasPrefix(mode, "unsupervised") { // Inbox forwarding alone reaches its Agent, or the conversation it came from
+				s.todos.mu.Lock()
+				s.todos.todos[task.ID].Supervision = nil
+				s.todos.mu.Unlock()
+				task = todoNow(s, task.ID)
+			}
 			if mode == "otherForge" { // Inbox cannot file this link: the direct route keeps it
 				p.URL = "https://code.example.com/team/app/reviews/12"
 				s.setTaskStage(ctx, task.ID, "review", p.URL)
@@ -2222,7 +2223,7 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 			case "recovered", "greenOnVerify":
 				forge.status.Checks = "success"
 				want = 0
-			case "stopped":
+			case "stopped", "missedRecoveryStopped", "unsupervisedStopped":
 				want = 0
 			case "retry", "switch":
 				inboxWriteFails(st.inboxMemStore, mode == "retry")
@@ -2303,10 +2304,30 @@ func TestInboxOwnedCIFailureDelivery(t *testing.T) {
 				}
 			}
 			check(1, want)
-			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped") {
+			if _, ok := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure); ok != (mode == "stopped" || mode == "missedRecoveryStopped") {
 				t.Fatalf("fallback=%v", ok)
 			}
 			switch mode {
+			case "missedRecovery", "missedRecoveryStopped":
+				other := supervisedTodo(t, s, "second task")
+				s.setTaskStage(ctx, other.ID, "review", task.PRURL)
+				for _, p.Checks = range []string{"failure", "success"} {
+					observe(other)
+				}
+				p.Checks = "failure" // the first task only ever sees it failing
+				observe(task)
+				observe(other)
+				observe(task)
+				check(2, 2*want)
+				g, _ := pendingPREventSignal(s, task.ID, p.URL, prEventKindCIFailure)
+				if mode == "missedRecoveryStopped" && (!strings.Contains(g.Key, "#") || !s.prEventSignalStillHolds(ctx, todoNow(s, task.ID), g)) {
+					t.Fatalf("the supervisor is not told of the second failure: %s", g.Key)
+				}
+			case "unsupervisedStopped":
+				observe(task)
+				if got := f.sentTexts("conv1"); len(got) != 1 || !strings.Contains(got[0], p.URL) {
+					t.Fatalf("the conversation got %q, want the failure once", got)
+				}
 			case "greenOnVerify":
 				forge.status.Checks = "failure"
 				observe(task)
