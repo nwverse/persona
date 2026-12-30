@@ -173,3 +173,38 @@ func TestConversationSelectionAndRemoval(t *testing.T) {
 		t.Fatal("revocation was not forwarded")
 	}
 }
+
+type activeConversation struct{ conversationFixture }
+
+func (h *activeConversation) AssistantMessages(ctx context.Context, p wire.AssistantMessagesParams) (wire.AssistantMessagesResult, error) {
+	page, err := h.conversationFixture.AssistantMessages(ctx, p)
+	if len(h.messages) == 1 {
+		h.rows[0].Updated = h.rows[0].Updated.Add(time.Minute)
+		h.messages = append(h.messages, wire.AssistantMessage{Role: "assistant", SenderKind: "agent", Text: "second"})
+	}
+	return page, err
+}
+
+func TestConversationUpdatedDuringRead(t *testing.T) {
+	start := time.Unix(100, 0)
+	h := &activeConversation{conversationFixture{
+		rows:     []wire.AssistantConversation{{ID: "root", Origin: "user", Project: "atlas", Updated: start}},
+		messages: []wire.AssistantMessage{{Role: "user", SenderKind: "human", Text: "first"}},
+	}}
+	var sent []conversationRow
+	c := conversations{input: conversationInput{Projects: []string{"atlas"}}, run: func(_ context.Context, in conversationInput) ([]labeledEntry, error) {
+		sent = in.Rows
+		return nil, nil
+	}}
+	seen, err := c.sync(t.Context(), h, nil)
+	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages[:1]) || !seen["root"].Updated.Equal(start) {
+		t.Fatalf("first snapshot dropped or advanced: rows=%d err=%v", len(sent), err)
+	}
+	seen, err = c.sync(t.Context(), h, seen)
+	if err != nil || len(sent) != 1 || !reflect.DeepEqual(sent[0].Messages, h.messages) || !seen["root"].Updated.Equal(h.rows[0].Updated) {
+		t.Fatalf("next snapshot missed the new message: rows=%d err=%v", len(sent), err)
+	}
+	if _, err = c.sync(t.Context(), h, seen); err != nil || len(sent) != 0 {
+		t.Fatal("unchanged snapshot resent")
+	}
+}

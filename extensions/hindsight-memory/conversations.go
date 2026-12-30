@@ -176,7 +176,7 @@ func (c *conversations) sync(ctx context.Context, h conversationHub, seen map[st
 		}
 		in.Rows = slices.DeleteFunc(in.Rows, func(row conversationRow) bool {
 			next, ok := latest[row.ID]
-			if !ok || next.Project != row.Project || !next.Updated.Equal(current[row.ID].Updated) {
+			if !ok || next.Project != row.Project {
 				delete(current, row.ID)
 				return true
 			}
