@@ -108,7 +108,7 @@ import { conversationCanWaitTodos } from "../../lib/conversation-subtask-status"
 
 /** A card chunk that cannot load gets its own Retry instead of reaching the route's PageBoundary. The stateful card
  *  wrappers stay outside this boundary, so retrying keeps their local choices. */
-export class AssistantCardBoundary extends Component<{ kind: "plan" | "today"; id?: string; children: ReactNode }, { error: unknown }> {
+export class AssistantCardBoundary extends Component<{ kind: "plan" | "today" | "handoff"; id?: string; children: ReactNode }, { error: unknown }> {
   state = { error: null as unknown };
   failures = 0;
   static getDerivedStateFromError(error: unknown) { return { error }; }
@@ -492,7 +492,9 @@ function SummaryLine({ conversation, card }: { conversation: string; card: Assis
 /** Under a message to a task whose Agents had all stopped: the hand-off card of the new Agent it started (#4754, #5096).
  *  Without its computer (an older hub, a to-do not refreshed yet) the card opens the task, which leads to the same Agent. */
 function NewAgentHandoff({ sid, mid, title, todo }: { sid: string; mid?: string; title: string; todo?: string }) {
-  return <Suspense fallback={rowLoading}><AgentHandoff handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} /></Suspense>;
+  return <AssistantCardBoundary kind="handoff" id={sid}><Suspense fallback={rowLoading}>
+    <AgentHandoff handoff={{ key: sid, title, wake: "created", mid, sid: mid ? sid : undefined, todo }} />
+  </Suspense></AssistantCardBoundary>;
 }
 
 /** A card of a task's agent the user dealt with (`answered`), or a hub-relayed decision/conclusion/acceptance answer
