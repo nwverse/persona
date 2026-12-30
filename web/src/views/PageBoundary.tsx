@@ -50,6 +50,7 @@ export class PageBoundary extends Component<{
   }
 
   render() {
+    // The null first child becomes the recovery row without remounting the stable page layer.
     if (!this.state.error) return <>{null}<div className="relative h-full min-h-0">{this.props.children}</div></>;
     const recovery = this.state.error;
     const stalled = recovery instanceof FirstScreenStallRecovery;

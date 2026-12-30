@@ -116,6 +116,15 @@ export class DiagnosticReportQueue {
     return this.pending.length;
   }
 
+  private newID(): string {
+    try {
+      if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();
+    } catch {
+      // Fall through to the time/random form.
+    }
+    return `${this.now().toString(36)}-${this.nextID++}-${Math.random().toString(36).slice(2, 10)}`;
+  }
+
   /** Adds one report unless the same dedupe key is already pending, then attempts delivery. */
   enqueue(payload: DiagnosticPayload, dedupeKey?: string): boolean {
     if (this.disposed) return false;
@@ -126,7 +135,7 @@ export class DiagnosticReportQueue {
     if (this.pending.some((entry) => entry.dedupeKey === key)) return false;
 
     this.pending.push({
-      id: `${this.now().toString(36)}-${this.nextID++}`,
+      id: this.newID(),
       dedupeKey: key,
       queuedAt: this.now(),
       payload,
