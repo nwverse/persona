@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"pgregory.net/rapid"
+
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -209,6 +211,279 @@ func TestOutboundPreviewCheckClampsBatchAndAutoConfirm(t *testing.T) {
 				t.Fatalf("preview %+v must not join batch: prep=%v imm=%+v desc=%d do=%d", bad, prep != nil, imm, c.describeCalls, c.doCalls)
 			}
 			prep.Discard()
+		}
+	})
+}
+
+func TestOutboundPreviewGateDecisionSpaceProperty(t *testing.T) {
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	prevUserNow := userRuleNow
+	userRuleNow = func() time.Time { return now }
+	t.Cleanup(func() { userRuleNow = prevUserNow })
+	pinAutoConfirmClock(t, now)
+	pinBatchClock(t, now)
+
+	const (
+		ruleNone = iota
+		ruleAllow
+		ruleLimitedAllow
+		ruleConfirm
+		ruleDeny
+	)
+	const (
+		checkNone = iota
+		checkClear
+		checkFlagged
+	)
+	const (
+		previewNil = iota
+		previewTextOnly
+		previewWithAttachment
+	)
+	const (
+		acNone = iota
+		acValidGrant
+		acInvalidGrant
+	)
+
+	rapid.Check(t, func(rt *rapid.T) {
+		useBatchAction := rapid.Bool().Draw(rt, "useBatchAction")
+		ruleKind := rapid.IntRange(ruleNone, ruleDeny).Draw(rt, "ruleKind")
+		if useBatchAction && ruleKind == ruleLimitedAllow {
+			// Batchable write-policy actions cannot also be github_comment per-chat limited rules.
+			ruleKind = ruleAllow
+		}
+		confirmsEach := rapid.Bool().Draw(rt, "confirmsEach")
+		rawPrivacy := rapid.IntRange(checkNone, checkFlagged).Draw(rt, "rawPrivacy")
+		previewCheck := rapid.IntRange(checkNone, checkFlagged).Draw(rt, "previewCheck")
+		previewKind := rapid.IntRange(previewNil, previewWithAttachment).Draw(rt, "previewKind")
+		liveBatch := useBatchAction && rapid.Bool().Draw(rt, "liveBatch")
+		autoConfirm := rapid.IntRange(acNone, acInvalidGrant).Draw(rt, "autoConfirm")
+
+		connID, action, args := "github", "github_comment", json.RawMessage(`{"repo":"example-org/example-repo","number":12}`)
+		if useBatchAction {
+			connID, action, args = "example", exNote, json.RawMessage(`{"list":"a"}`)
+		}
+
+		var targetPreview *proto.ApprovalMessagePreview
+		switch previewKind {
+		case previewTextOnly:
+			targetPreview = &proto.ApprovalMessagePreview{Channel: action, Operation: "forward", Subject: "Ref", Body: "body-text"}
+		case previewWithAttachment:
+			targetPreview = &proto.ApprovalMessagePreview{Channel: action, Operation: "send", Body: "body-text", Attachments: []string{"report.pdf"}}
+		}
+
+		// When pre-seeding a live batch, use a clean first write before switching to the generated preview/grant.
+		seeding := false
+		baseFake := &approvalFake{
+			id:       connID,
+			actions:  []string{action},
+			ident:    ExtensionIdentity{Extension: "example-ext", Version: "1.0.0", Source: "installed"},
+			hasIdent: true,
+			describeHook: func(_ context.Context, name string, _ json.RawMessage, protoName string) (Action, string, *AutoConfirmGrant, error) {
+				if seeding {
+					return Action{Name: name, Preview: &proto.ApprovalMessagePreview{Body: "seed"}}, "Seed batch", nil, nil
+				}
+				var grant *AutoConfirmGrant
+				if autoConfirm == acValidGrant && protoName == ApprovalProtocolGuardedAutoConfirmV1 {
+					grant = &AutoConfirmGrant{Token: "tok", ExpiresAt: now.Add(time.Minute)}
+				} else if autoConfirm == acInvalidGrant && protoName == ApprovalProtocolGuardedAutoConfirmV1 {
+					grant = &AutoConfirmGrant{Token: "tok", ExpiresAt: now.Add(-time.Second)}
+				}
+				return Action{Name: name, Preview: targetPreview}, "Execute " + name, grant, nil
+			},
+		}
+
+		var conn Connector = baseFake
+		if useBatchAction {
+			conn = &previewGateFake{
+				approvalFake: baseFake,
+				policies:     []WritePolicy{{Action: exNote, Reversible: true, ResourceArg: "list"}},
+			}
+		}
+
+		var handRules []Rule
+		switch ruleKind {
+		case ruleAllow:
+			handRules = []Rule{{Connector: connID, Action: action, Decision: Allow}}
+		case ruleConfirm:
+			handRules = []Rule{{Connector: connID, Action: action, Decision: Confirm}}
+		case ruleDeny:
+			handRules = []Rule{{Connector: connID, Action: action, Decision: Deny}}
+		}
+
+		r := NewRegistry(nil)
+		if err := r.Add(conn); err != nil {
+			rt.Fatal(err)
+		}
+
+		ownerCtx := WithOwnerCaller(WithCallContext(context.Background(), CallContext{ConversationID: "conv-1"}))
+		if liveBatch {
+			seeding = true
+			seedPrep, seedImm := r.PrepareCall(ownerCtx, action, args)
+			if seedPrep == nil || seedImm != nil {
+				rt.Fatalf("seed batch failed: prep=%v imm=%+v", seedPrep != nil, seedImm)
+			}
+			if res, err := seedPrep.Apply(ownerCtx, "ix_seed"); err != nil || res.IsError {
+				rt.Fatalf("seed batch apply failed: res=%+v err=%v", res, err)
+			}
+			seeding = false
+			baseFake.describeCalls = 0
+			baseFake.doCalls = 0
+		}
+
+		r.mu.Lock()
+		r.rules = handRules
+		r.mu.Unlock()
+		var limitedID string
+		if ruleKind == ruleLimitedAllow {
+			limited := UserRule{
+				Rule: Rule{
+					Connector: "github",
+					Action:    "github_comment",
+					Match:     map[string]any{"repo": "example-org/example-repo", "number": float64(12)},
+					Decision:  Allow,
+				},
+				At:        now,
+				ExpiresAt: now.Add(time.Hour),
+				MaxUses:   1,
+			}
+			if err := r.SetUserRules([]UserRule{limited}); err != nil {
+				rt.Fatal(err)
+			}
+			limitedID = limited.ID()
+		}
+		if autoConfirm != acNone {
+			r.SetAutoConfirmPolicies([]AutoConfirmPolicy{{
+				Name: "small", Extension: "example-ext", Connector: connID, Actions: []string{action}, MaxTTLSeconds: 90,
+			}})
+		}
+
+		// Model host-side single-screening memoization by text:
+		// - sameText=true exercises reuse when args text and preview text match (<= 1 underlying RPC);
+		// - sameText=false exercises preview-only/expanded text that differs from raw args text.
+		sameText := rapid.Bool().Draw(rt, "sameText")
+		rawText, previewText := "raw-text", "preview-text"
+		if sameText {
+			previewText = rawText
+		}
+		screened := map[string]bool{}
+		underlyingRPCs := 0
+		screenOnce := func(text string, flag bool) bool {
+			if prev, ok := screened[text]; ok {
+				return prev
+			}
+			screened[text] = flag
+			underlyingRPCs++
+			return flag
+		}
+
+		ctx := ownerCtx
+		if confirmsEach {
+			ctx = ConfirmEach(ctx)
+		}
+		if rawPrivacy != checkNone {
+			flag := rawPrivacy == checkFlagged
+			ctx = WithOutboundPrivacy(ctx, func(context.Context) bool {
+				return screenOnce(rawText, flag)
+			})
+		}
+		previewCheckCalls := 0
+		if previewCheck != checkNone {
+			flag := previewCheck == checkFlagged
+			ctx = WithOutboundPreviewCheck(ctx, func(_ context.Context, _ *proto.ApprovalMessagePreview) bool {
+				previewCheckCalls++
+				return screenOnce(previewText, flag)
+			})
+		}
+
+		prep, imm := r.PrepareCall(ctx, action, args)
+		if prep != nil {
+			defer prep.Discard()
+		}
+
+		used := 0
+		if limitedID != "" {
+			used = r.UserRuleUsedCount(limitedID)
+		}
+
+		// Invariant 0: Deny always wins before Describe, screening, or execution.
+		if ruleKind == ruleDeny {
+			if prep != nil || imm == nil || !imm.IsError || imm.ErrorKind != proto.ToolErrorDeclined ||
+				baseFake.doCalls != 0 || baseFake.describeCalls != 0 || used != 0 || underlyingRPCs != 0 {
+				rt.Fatalf("deny violated: prep=%v imm=%+v do=%d desc=%d used=%d rpcs=%d",
+					prep != nil, imm, baseFake.doCalls, baseFake.describeCalls, used, underlyingRPCs)
+			}
+			return
+		}
+
+		// Invariant 1: Memoized privacy screening never runs more than once per distinct text.
+		if (sameText || rawPrivacy == checkNone || previewCheck == checkNone) && underlyingRPCs > 1 {
+			rt.Fatalf("duplicate screening for identical text: underlyingRPCs=%d", underlyingRPCs)
+		}
+
+		hasAttachment := previewKind == previewWithAttachment
+		rawFlagged := rawPrivacy == checkFlagged
+		previewFlagged := previewCheck == checkFlagged
+		if sameText && rawPrivacy == checkClear {
+			// Identical memoized text reuses the earlier clear result from rawPrivacy.
+			previewFlagged = false
+		}
+
+		// Compute independent expected decision from gate invariants.
+		wantImmediate := false
+		switch ruleKind {
+		case ruleAllow, ruleLimitedAllow:
+			blockedByPreview := previewCheck != checkNone && (hasAttachment || previewFlagged)
+			wantImmediate = !confirmsEach && !rawFlagged && !blockedByPreview
+		case ruleConfirm:
+			wantImmediate = false
+		case ruleNone:
+			batchBlocked := confirmsEach || rawFlagged || (previewCheck != checkNone && (hasAttachment || previewFlagged))
+			if liveBatch && !batchBlocked {
+				wantImmediate = true
+			} else if !confirmsEach && autoConfirm == acValidGrant && !hasAttachment && !rawFlagged && !previewFlagged {
+				// AutoConfirm always sees act.Preview from DescribeWithApproval, so attachments always clamp it.
+				wantImmediate = true
+			}
+		}
+
+		// Invariant 2: Any active clamp boundary (confirmsEach, flagged privacy, preview attachment under previewCheck or AutoConfirm)
+		// must return a confirmation card, never execute immediately, and never consume a turn-limited Allow rule.
+		if !wantImmediate {
+			if prep == nil || imm != nil || baseFake.doCalls != 0 || used != 0 {
+				rt.Fatalf("expected card without execution: prep=%v imm=%+v do=%d used=%d (rule=%d each=%v raw=%d prev=%d att=%v batch=%v ac=%d)",
+					prep != nil, imm, baseFake.doCalls, used, ruleKind, confirmsEach, rawPrivacy, previewCheck, hasAttachment, liveBatch, autoConfirm)
+			}
+			// Single-policy fallback must never call Describe more than once.
+			if !(useBatchAction && !liveBatch && autoConfirm != acNone && previewCheck != checkNone && !confirmsEach && !rawFlagged && !hasAttachment && !previewFlagged) {
+				if baseFake.describeCalls != 1 {
+					rt.Fatalf("single-policy card fallback called Describe %d times (want 1)", baseFake.describeCalls)
+				}
+			}
+			// Preview attachment short-circuits previewCheck callback when previewCheck is active on Allow/Batch/AutoConfirm.
+			if hasAttachment && previewCheck != checkNone && !confirmsEach && !rawFlagged &&
+				(ruleKind == ruleAllow || ruleKind == ruleLimitedAllow || (ruleKind == ruleNone && (liveBatch || autoConfirm == acValidGrant))) &&
+				previewCheckCalls != 0 {
+				rt.Fatalf("preview attachment did not short-circuit previewCheck: calls=%d", previewCheckCalls)
+			}
+			return
+		}
+
+		// Invariant 3: Unblocked Allow / liveBatch / AutoConfirm executes immediately without a card and consumes limited Allow once.
+		if prep != nil || imm == nil || imm.IsError || baseFake.doCalls != 1 {
+			rt.Fatalf("expected immediate execution: prep=%v imm=%+v do=%d (rule=%d each=%v raw=%d prev=%d att=%v batch=%v ac=%d)",
+				prep != nil, imm, baseFake.doCalls, ruleKind, confirmsEach, rawPrivacy, previewCheck, hasAttachment, liveBatch, autoConfirm)
+		}
+		wantUsed := 0
+		if ruleKind == ruleLimitedAllow {
+			wantUsed = 1
+		}
+		if used != wantUsed {
+			rt.Fatalf("limited Allow usage = %d, want %d", used, wantUsed)
+		}
+		if previewCheck != checkNone && baseFake.describeCalls == 0 {
+			rt.Fatalf("immediate execution with previewCheck skipped Describe")
 		}
 	})
 }
