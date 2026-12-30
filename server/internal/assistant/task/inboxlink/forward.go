@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/source"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 )
 
 // Forward is an item on its way to a task, as it was when it was picked.
@@ -25,7 +26,7 @@ func (l *Linker) Forwards(owner string, attempts map[[2]string]bool, pick func(S
 		var own []string
 		mentions := map[string]*record.InboxItem{}
 		b.Kept(func(it *record.InboxItem) {
-			if it.Kind == record.KindMention && (it.Source == "larkcli" || it.Source == "larkx") {
+			if it.Kind == record.KindMention && inboxview.LarkMentionSource(it.Source) {
 				mentions[it.ID] = it
 			}
 			if it.Mail != nil && strings.Contains(it.AccountName, "@") && !slices.Contains(own, it.AccountName) {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
+	"github.com/nwverse/persona/server/internal/assistant/inboxview"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -82,7 +83,7 @@ func (s Subject) TaskURLs(githubOnly bool) (prs, issues, numbers []string) {
 		thread = s.thread
 	}
 	texts := s.texts()
-	if s.source == "larkcli" || s.source == "larkx" || s.hasLark {
+	if s.hasLark || inboxview.LarkMentionSource(s.source) {
 		texts = s.NewestTexts()
 	}
 	return taskapp.ExtractInboxTaskURLs(direct, s.message, texts, thread, githubOnly)

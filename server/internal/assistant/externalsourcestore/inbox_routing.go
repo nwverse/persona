@@ -151,7 +151,7 @@ func (s *Store) ClaimLegacyExternalInbox(ctx context.Context, events []assistant
 			// A GitHub cursor can grow within one second. Leave earlier
 			// deliveries (including uncertain ones) with their original
 			// owner. A scoped receipt still vetoes the entire transaction.
-			if existingClaim != "" && event.Ref.Provider == "github" && event.Ref == ordered[0].Ref {
+			if existingClaim != "" && event.Ref.Provider == assistantwire.ExternalProviderGitHub && event.Ref == ordered[0].Ref {
 				skipped++
 				continue
 			}
