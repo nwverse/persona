@@ -146,6 +146,10 @@ private val PRE_HANDLER_WRITE_CODES = setOf("tasks_contracts_unavailable")
 
 /** The feature a feed read declares: the app clips the feed itself, so a read without since gets all of it (#23048). */
 internal const val FeedFullFeature = "feed_full"
+/** The timeline cards a tail read asks for: a few screens of a busy conversation (the hub allows 500). */
+private const val FeedTailItems = 200
+/** A page holds 100 open plans, drafts or tasks; more than this many pages is a cursor that does not end. */
+private const val FeedTailPendingPages = 64
 
 private val JsonMediaType = "application/json".toMediaType()
 
@@ -2523,6 +2527,43 @@ class HttpTasksApi internal constructor(
                 if (cursor == null) snapshotLoaded = true
             }
         }
+    }
+
+    override suspend fun feedTail(conversation: String): persona.core.contracts.api.FeedTail? {
+        val owner = feedOwner(conversation)
+        val manager = AssistantManagerChoice.roster()?.managers?.firstOrNull { it.id == owner }
+        if (manager != null && manager.feedTail != true) return null
+        val first = readFeedTail(conversation, owner, "tail" to FeedTailItems.toString())
+        // A manager from before tail reads ignores the parameter and answers with its ordinary window.
+        if (first.watermark == null) return null
+        val pending = first.pendingItems.toMutableList()
+        val plans = first.plans.toMutableMap()
+        val taskCards = first.taskCards?.toMutableList()
+        val seen = HashSet<String>()
+        var cursor = first.pendingCursor
+        while (!cursor.isNullOrEmpty()) {
+            check(seen.size < FeedTailPendingPages && seen.add(cursor)) { "Pending feed page limit exceeded" }
+            val page = readFeedTail(conversation, owner, "pending_cursor" to cursor)
+            pending += page.pendingItems
+            plans += page.plans
+            page.taskCards?.let { taskCards?.addAll(it) }
+            cursor = page.pendingCursor
+        }
+        return persona.core.contracts.api.FeedTail(
+            first.copy(pendingItems = pending, plans = plans, taskCards = taskCards),
+            oldest = first.items.firstOrNull()?.at.takeUnless { first.olderCursor.isNullOrEmpty() },
+        )
+    }
+
+    @OptIn(ExperimentalSerializationApi::class)
+    private suspend fun readFeedTail(conversation: String, owner: String, selector: Pair<String, String>): FeedResponse {
+        val (response, _) = streamGet(
+            path("assistant", "conversations", conversation, "feed", query = mapOf(ManagerQuery to owner, selector)),
+            FeedResponse.streamingSerializer(),
+        ) { FeedResponse() }
+        (response.items + response.pendingItems).forEach { feedOwners.putIfAbsent(it.id, owner) }
+        conversationOwners.putIfAbsent(conversation, owner)
+        return response
     }
 
     @OptIn(ExperimentalSerializationApi::class)

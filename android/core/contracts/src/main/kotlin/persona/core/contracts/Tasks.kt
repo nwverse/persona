@@ -870,6 +870,14 @@ data class FeedResponse(
     @SerialName("next_cursor") val nextCursor: String? = null,
     /** The conversation's server-sorted tray (#25810); null from an older hub or manager without it. */
     val tray: persona.core.contracts.generated.ConversationTray? = null,
+    /** On a tail read: where the timeline goes on before [items]; empty at its start. */
+    @SerialName("older_cursor") val olderCursor: String? = null,
+    /** The hub's upper bound of this read's range; null from a manager that does not know tail reads. */
+    val watermark: String? = null,
+    /** On a tail read: the open plans, unanswered drafts and active tasks with their evidence, whatever their age. */
+    @SerialName("pending_items") val pendingItems: List<FeedItem> = emptyList(),
+    /** Where [pendingItems] goes on; empty at its end. */
+    @SerialName("pending_cursor") val pendingCursor: String? = null,
 ) {
     companion object {
         /**

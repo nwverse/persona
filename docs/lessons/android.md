@@ -467,6 +467,12 @@ reads, many hints, a few watched rows): that is what regressed, not any single r
 When adding a defaulted method to a transport interface, look for `object : X by delegate` fakes that override the old method: the
 new default runs on the delegate and bypasses the override.
 
+A bound on what is kept does not bound the read that fills it. The feed of a closed conversation was capped, but its first read
+added up every page before the cap applied, once for each part of the app that asked during a start, and an open conversation had
+no cap: 58 pages of about 700 KB, read three or four times over, ended a 256 MiB heap on every start. Share one read per key,
+drop what the budget does not keep while the pages go by, and ask for the newest range where the hub has one. Measure a
+value without building it: `body.toString().length` wrote each card's JSON out only to count it.
+
 A projection change also changes what the cursor names (#25102). A failed transition must keep the former list and its cursor.
 An item absent from a smaller projection can still exist, so preserve its draft until a read can establish whether it changed.
 Budget nested JSON per row and the whole response separately. A long list of ordinary rows can exceed the structural limit

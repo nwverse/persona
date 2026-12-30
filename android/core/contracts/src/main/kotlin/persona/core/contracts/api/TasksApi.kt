@@ -30,6 +30,12 @@ fun interface FeedPageReader {
     suspend fun read(since: String?, cursor: String?): FeedResponse
 }
 
+/**
+ * The newest cards of a conversation, as [TasksApi.feedTail] read them. [page] is the hub's answer with every page of its
+ * pending set; [oldest] is the time of the timeline's oldest card in it, null when the timeline has none before those.
+ */
+data class FeedTail(val page: FeedResponse, val oldest: String?)
+
 /** The default To-dos window and the Hub's projections for the complete list. */
 data class TodoListSnapshot(
     val todos: List<Todo>,
@@ -213,6 +219,8 @@ interface TasksApi {
     suspend fun feed(conversation: String, since: String?): FeedResponse
     /** Paginated reads retain the original since and owner; transports without cursors keep their existing read. */
     fun feedPages(conversation: String): FeedPageReader = FeedPageReader { since, _ -> feed(conversation, since) }
+    /** The newest cards of [conversation] and all its open ones, in a bounded read; null: its manager has no such read. */
+    suspend fun feedTail(conversation: String): FeedTail? = null
     suspend fun startPlan(id: String, remember: Boolean): TaskPlan
     /** "Start" after "Edit": [tasks] replaces the plan's tasks by index with what the user changed (null: as planned). */
     suspend fun startPlan(id: String, remember: Boolean, tasks: List<persona.core.contracts.PlanTask>?): TaskPlan = startPlan(id, remember)
