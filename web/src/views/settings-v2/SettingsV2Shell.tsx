@@ -148,6 +148,7 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
   const picked = useChosenManager();
   const targetManager = useShownManager();
   const assistantStore = useStore((s) => s.assistant);
+  const hubFeatures = useStore((s) => s.features);
   const [verifiedProfile, setVerifiedProfile] = useState<{
     manager: string;
     owner: string;
@@ -559,8 +560,8 @@ export function SettingsV2Shell({ onToggleSidebar }: { onToggleSidebar: () => vo
       : null;
   const hasDirectionDecisionsWait = typeof shownAssistant?.direction_decisions_wait === "boolean";
   const searchResults = useMemo(
-    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait),
-    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait],
+    () => searchV2Settings(query, hasInboxSources, hasWebShells, taskWorkspace, assistantStore?.features, hasDirectionDecisionsWait, { hubFeatures }),
+    [query, hasInboxSources, hasWebShells, taskWorkspace, moduleStates, assistantStore?.features, hasDirectionDecisionsWait, hubFeatures],
   );
 
   // When "Modified only" is active on an explicit ?manager= that differs from the global assistant store
@@ -1080,8 +1081,13 @@ function SettingsSearchBox({
             onQuery("");
           } else if (e.key === "Enter" && query.trim() && !composing(e.nativeEvent)) {
             e.preventDefault();
-            if (results.categories.length) onPick(results.categories[0].id);
-            else if (results.items.length) onSearchItem(results.items[0]);
+            const topItem = results.items[0];
+            const topCat = results.categories[0];
+            if (topItem && (!topCat || (topItem.score ?? 0) > (results.topCategoryScore ?? 0))) {
+              onSearchItem(topItem);
+            } else if (topCat) {
+              onPick(topCat.id);
+            }
           }
         }}
         placeholder={t("settings.search_placeholder_settings")}

@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec/claude/desktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/node/agysubagent"
 	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -322,7 +323,7 @@ func (n *Node) sessionListIn(ctx context.Context, refreshAgents bool, pass *list
 	// ran in before are left out (engine_switch.go).
 	var earlier map[string]bool
 	if chains := n.state.engineHistories(); chains != nil {
-		earlier = joinStretches(out, chains)
+		earlier = modelswitch.JoinStretches(out, chains)
 	}
 	// The rows kept move down over the dropped ones, in order.
 	own := func() ownPersona { return pass.ownPersona(n) } // asked only for a row in an assistant's directory (#22961)
@@ -624,7 +625,9 @@ func (n *Node) decorateIn(s *proto.Session, pass *listRound) {
 	}
 	n.setTerminalQuotaScope(s)
 	n.normalizeSessionRowModel(s) // keep the echoed model for display, clearing stand-in markers ("<synthetic>")
-	n.applyLauncherContextWindow(s, pass.agyFacts())
+	if s.ContextTokens > 0 && s.Launcher != "" && s.ModelFallback == nil {
+		n.cli(s.Agent).fillWindow(s, pass.agyFacts())
+	}
 	n.addContextInventory(s, pass)
 	if s.Title == "" && s.HerdrTabName() == "" {
 		s.Title = filepath.Base(s.Cwd)
@@ -973,7 +976,7 @@ func (n *Node) listBlockedIn(sid, cwd string, pass *listRound) bool {
 	if n.herdrSessionIDBlocked(sid) {
 		return true
 	}
-	return cwd != "" && n.cwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.keptSessions()[sid]
+	return cwd != "" && n.claudeDirsOwner().CwdBlocked(cwd) && !n.isAssistantSessionIn(sid, pass) && !n.keptSessions()[sid]
 }
 
 // Keep the start response and later inventory snapshots in step with the owning daemon.
@@ -994,7 +997,7 @@ func (n *Node) codexPaneControls(s *proto.Session, rollout quickMeta) {
 		s.Capabilities.QueueSendNow = proto.Bool(true)
 		// Project the app-server persistent queue (warmed by queue/add and thread/queue/changed)
 		// so Web renders queued rows and Send now on the default terminal route too (#21867).
-		if q := n.codexQueuedTexts(ownerThread.id); len(q) > 0 {
+		if q := n.codexQueuedTexts(id); len(q) > 0 {
 			s.Queued = q
 		}
 	}

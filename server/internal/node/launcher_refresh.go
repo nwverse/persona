@@ -127,7 +127,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	name, fingerprints, stamped := strings.Cut(env[managedLaunchConfigEnv], ":")
 	if !stamped {
 		// A record's launcher alone does not name the process: a bare Claude can resume that conversation too.
-		if run, ok := n.sessionRun(id); !ok || run.PID != pid || run.Start != start || !mcpConfigsHold(run.MCPConfig, n.agentMCPConfig()) {
+		if run, ok := n.claudeDirsOwner().SessionRun(id); !ok || run.RunPID() != pid || run.RunStart() != start || !mcpConfigsHold(run.RunMCPConfig(), n.agentMCPConfig()) {
 			return false, nil
 		}
 		name = st.Launcher
@@ -175,7 +175,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 	}
 	execution := n.ranExecution(id, launchRestoreOf(st))
 	if _, _, err := n.checkSwitchLauncher(pctx, id, name, execution.Model); err != nil {
-		return false, asSwitchError(err, switchUnsupported)
+		return false, modelswitch.AsSwitchError(err, modelswitch.SwitchUnsupported)
 	}
 	if err := n.refreshHosts(pctx, h); err != nil {
 		return false, refusal(notDelivered, "Cannot verify that the terminal is idle to apply updated provider settings.", nil)
@@ -206,7 +206,7 @@ func (n *Node) refreshManagedLauncher(ctx context.Context, id, pane string) (boo
 		Starting: true, StartedByPersona: had, UpdatedAt: time.Now().UTC(), WorkspaceID: a.WorkspaceID}
 	row.SetPendingChanges(n.pendingSwitch(id), nil)
 	if !n.switches().begin(id, row) {
-		return false, switchUnderWay()
+		return false, modelswitch.SwitchUnderWay()
 	}
 	defer func() {
 		if serving := n.switches().end(id); serving != nil && serving != n {

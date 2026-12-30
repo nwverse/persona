@@ -15,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	nodeassistant "github.com/nwverse/persona/server/internal/node/assistant"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
@@ -120,7 +121,7 @@ func (n *Node) assistantGuestDelete(params json.RawMessage) (any, error) {
 	return n.assistantGuestDeleteCtx(context.Background(), params)
 }
 func (n *Node) assistantGuestDeleteCtx(ctx context.Context, params json.RawMessage) (any, error) {
-	if err := nodeassistant.W122GuestDeleteRoom(w122GuestDeps{n: n}, ctx, params); err != nil {
+	if err := nodeassistant.W122GuestDeleteRoom(w122GuestDeps{n: n}, n.state, ctx, params); err != nil {
 		return nil, err
 	}
 	return map[string]any{"deleted": true}, nil
@@ -438,7 +439,7 @@ func (n *Node) noteUnisolatedVisitorStart(before map[string]bool, visitor bool, 
 	n.logVisitorWithoutIsolation(s.SessionID, cmp.Or(runtime, s.Agent, s.Launcher, "unknown"))
 	return nil
 }
-func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, kind string, tools []string, launcher, cwd, roomID, expectedID string, forceDefaultMode bool) *pendingGuestStart {
+func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, kind string, tools []string, launcher, cwd, roomID, expectedID string, forceDefaultMode bool) *runtimereg.PendingToken[*runtimeConn] {
 	pending, guest := n.beginGuestIsolation(h, kind, tools, launcher, cwd, roomID, expectedID)
 	var env map[string]string
 	if forceDefaultMode {
@@ -449,22 +450,13 @@ func (n *Node) beginRuntimeGuestPolicy(h *runtimeConn, params map[string]any, ki
 }
 
 // beginGuestIsolation waits for h to prove, with the token it is given, that it keeps the session apart by the policy.
-func (n *Node) beginGuestIsolation(h *runtimeConn, kind string, tools []string, launcher, cwd, roomID, expectedID string) (*pendingGuestStart, *agentexec.GuestIsolation) {
+func (n *Node) beginGuestIsolation(h *runtimeConn, kind string, tools []string, launcher, cwd, roomID, expectedID string) (*runtimereg.PendingToken[*runtimeConn], *agentexec.GuestIsolation) {
 	token := randHex(16)
 	pending := n.runtimes.beginGuestStart(h, token, kind, tools, launcher, cwd, roomID, expectedID)
 	if expectedID == "" {
 		pending.SetKnownBefore(n.sessionsBefore(true))
 	}
 	return pending, &agentexec.GuestIsolation{Token: token, Policy: guestRuntimePolicy{Kind: kind, Tools: slices.Clone(tools), Cwd: cwd, StripBuiltinTools: true, IsolateOwnerSetup: true}}
-}
-func (n *Node) abortUnattestedGuest(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, revokeKind string) {
-	if pending == nil {
-		return
-	}
-	nodeassistant.W122GuestAbortUnattestedGuest(w122GuestDeps{n: n}, ctx, h, pending, revokeKind)
-}
-func (n *Node) verifyAttestedGuestStart(ctx context.Context, h *runtimeConn, pending *pendingGuestStart, s proto.Session, revokeKind string) error {
-	return nodeassistant.W122GuestVerifyAttestedGuestStart(w122GuestDeps{n: n}, ctx, h, pending, s, revokeKind)
 }
 func (n *Node) assistantDirOf(rel string) string {
 	return nodeassistant.W122GuestAssistantDirOf(n.dir, n.home, rel)
@@ -522,11 +514,6 @@ func (d w122GuestDeps) RuntimeListedInfo(id string) (cwd string, hasRow, hasBelo
 	return "", false, h != nil
 }
 func (d w122GuestDeps) CancelAssistantRecovery(id string) { d.n.cancelAssistantRecovery(id) }
-func (d w122GuestDeps) RevokeGuestWithCwd(id, kind, cwd string) {
-	if d.n.state != nil {
-		d.n.state.revokeGuestWithCwd(id, kind, cwd)
-	}
-}
 func (d w122GuestDeps) RevokeRuntimeGuestStart(ctx context.Context, id string) {
 	if d.n.runtimes == nil {
 		return
@@ -798,21 +785,16 @@ func (d w122GuestDeps) RuntimeSessionIDs() []string {
 	return ids
 }
 func (d w122GuestDeps) PendingKnownBefore(pending any, sid string) bool {
-	return pending.(*pendingGuestStart).KnownBefore(sid)
+	return pending.(*runtimereg.PendingToken[*runtimeConn]).KnownBefore(sid)
 }
 func (d w122GuestDeps) DiscoverMCP(ctx context.Context, query assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
 	return d.n.discoverMCP(ctx, query)
 }
 func (d w122GuestDeps) AbortGuestStartIfUnattested(pending any) (string, bool) {
-	return d.n.runtimes.abortGuestStartIfUnattested(pending.(*pendingGuestStart))
+	return d.n.runtimes.abortGuestStartIfUnattested(pending.(*runtimereg.PendingToken[*runtimeConn]))
 }
 func (d w122GuestDeps) AttestedGuestSessionOf(pending any) (string, bool) {
-	return d.n.runtimes.attestedGuestSessionOf(pending.(*pendingGuestStart))
-}
-func (d w122GuestDeps) RevokeGuestState(id, kind string) {
-	if d.n.state != nil {
-		d.n.state.revokeGuest(id, kind)
-	}
+	return d.n.runtimes.attestedGuestSessionOf(pending.(*runtimereg.PendingToken[*runtimeConn]))
 }
 func (d w122GuestDeps) CloseRuntimeSession(ctx context.Context, h any, id string) {
 	d.n.closeUnattestedRuntimeSession(ctx, h.(*runtimeConn), id)

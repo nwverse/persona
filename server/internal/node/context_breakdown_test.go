@@ -1,6 +1,8 @@
 package node
 
 import (
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+
 	"path/filepath"
 	"strings"
 	"testing"
@@ -21,8 +23,8 @@ func TestNodeContextBreakdownFromTranscriptAndLauncher(t *testing.T) {
 	}
 	writeFile(t, path, strings.Join(lines, "\n")+"\n")
 	m := readQuickMeta(path, statOf(t, path))
-	n := &Node{home: t.TempDir(), cdirs: newClaudeDirs()}
-	n.cdirs.bySession["s1"] = procEnv{ConfigDir: dir}
+	n := &Node{home: t.TempDir()}
+	testSeedBySession(n, map[string]claude.ProcEnv{"s1": {ConfigDir: dir}})
 	writeFile(t, filepath.Join(dir, ".claude.json"), `{"mcpServers":{"scoped":{"command":"example"}}}`)
 	n.setCatalog([]proto.ManagedLauncher{{
 		Name:          "gw",
@@ -92,7 +94,7 @@ func TestRuntimeNormalizeAndMergePiPreservesExactBreakdown(t *testing.T) {
 	}
 	invalid.SetContextBreakdown(&proto.ContextBreakdown{Source: "fabricated", Conversation: proto.Int(100)})
 
-	h := &runtimeConn{hello: runtimeHello{Runtime: "pi", Agent: "pi", Name: "pi"}}
+	h := saidHello(&runtimeConn{hello: runtimeHello{Runtime: "pi", Agent: "pi", Name: "pi"}})
 	normalized := normalizeRuntimeSessions(h, []proto.Session{row, invalid})
 	if len(normalized) != 2 {
 		t.Fatalf("expected 2 normalized rows, got %d", len(normalized))
@@ -111,7 +113,7 @@ func TestRuntimeNormalizeAndMergePiPreservesExactBreakdown(t *testing.T) {
 	// mergePiRow carries ContextTokens, ContextWindow, and ContextBreakdown onto the herdr row.
 	reg := newRuntimeRegistry()
 	rh := reg.add(nil)
-	rh.hello = h.hello
+	rh.acceptHello(h.hello)
 	rh.ready = true
 	reg.setSessions(rh, normalized)
 	n := &Node{runtimes: reg}
