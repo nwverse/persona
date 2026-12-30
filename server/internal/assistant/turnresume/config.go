@@ -24,7 +24,6 @@ func turnConfigFromParams(params map[string]any) db.TurnExecutionConfig {
 		config.Effort = &effort
 	}
 	config.PermissionMode, _ = params["permission_mode"].(string)
-	config.DefaultPermissionMode, _ = params[assistantwire.DefaultPermissionModeParam].(string)
 	if explicit, _ := params[assistantwire.PermissionModeExplicitParam].(bool); explicit {
 		config.PermissionModeExplicit = true
 	}
@@ -51,22 +50,26 @@ func turnConfigFromParams(params map[string]any) db.TurnExecutionConfig {
 // the turn itself carried no execution binding. A turn that already named a
 // launcher/model/effort keeps its missing fields as missing; filling them one
 // by one from the segment would combine a temporary fallback launcher with the
-// old segment model. Permission modes are inherited from the segment only when
-// the turn carried neither an explicit nor a default mode. It reads no current
+// old segment model. Segment effort is filled only when the segment also has a
+// model, matching the node's resume behavior (a model-less segment's effort was
+// not sent by the legacy resume). Permission mode is inherited from the segment
+// whenever the turn carried none, preserving plan mode. It reads no current
 // default model and never writes the segment.
 func completeTurnConfig(config db.TurnExecutionConfig, active logwire.Segment) db.TurnExecutionConfig {
 	if config.Launcher == "" && config.Model == nil && config.Effort == nil {
 		config.Launcher = active.Launcher
-		if config.Model == nil && active.Model != "" {
-			model := active.Model
-			config.Model = &model
-		}
-		if config.Effort == nil && active.Effort != "" {
-			effort := active.Effort
-			config.Effort = &effort
+		if active.Model != "" {
+			if config.Model == nil {
+				model := active.Model
+				config.Model = &model
+			}
+			if config.Effort == nil && active.Effort != "" {
+				effort := active.Effort
+				config.Effort = &effort
+			}
 		}
 	}
-	if config.PermissionMode == "" && config.DefaultPermissionMode == "" && active.PermissionMode != "" {
+	if config.PermissionMode == "" && active.PermissionMode != "" {
 		config.PermissionMode = active.PermissionMode
 	}
 	return config
@@ -90,9 +93,6 @@ func putTurnConfig(params map[string]any, config db.TurnExecutionConfig) {
 	}
 	if config.PermissionMode != "" {
 		params["permission_mode"] = config.PermissionMode
-	}
-	if config.DefaultPermissionMode != "" {
-		params[assistantwire.DefaultPermissionModeParam] = config.DefaultPermissionMode
 	}
 	if config.PermissionModeExplicit {
 		params[assistantwire.PermissionModeExplicitParam] = true

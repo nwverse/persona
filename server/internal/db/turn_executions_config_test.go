@@ -76,8 +76,6 @@ func testExecutionConfig() *TurnExecutionConfig {
 		Launcher:               "claude",
 		Model:                  &model,
 		Effort:                 &effort,
-		PermissionMode:         "plan",
-		DefaultPermissionMode:  "default",
 		PermissionModeExplicit: true,
 		ModelFingerprint:       "model-fp",
 		ProcFingerprint:        "proc-fp",
@@ -92,7 +90,6 @@ func requireConfigRoundTrip(t *testing.T, got *TurnExecutionConfig, want *TurnEx
 		t.Fatal("execution config missing")
 	}
 	if got.Launcher != want.Launcher || got.PermissionMode != want.PermissionMode ||
-		got.DefaultPermissionMode != want.DefaultPermissionMode ||
 		!got.PermissionModeExplicit || got.ModelFingerprint != want.ModelFingerprint ||
 		got.ProcFingerprint != want.ProcFingerprint {
 		t.Fatalf("scalar config mismatch: %+v", got)

@@ -21,7 +21,6 @@ type TurnExecutionConfig struct {
 	Model                  *string                   `json:"model,omitempty"`
 	Effort                 *string                   `json:"effort,omitempty"`
 	PermissionMode         string                    `json:"permission_mode,omitempty"`
-	DefaultPermissionMode  string                    `json:"default_permission_mode,omitempty"`
 	PermissionModeExplicit bool                      `json:"permission_mode_explicit,omitempty"`
 	ModelFingerprint       string                    `json:"model_fingerprint,omitempty"`
 	ProcFingerprint        string                    `json:"proc_fingerprint,omitempty"`

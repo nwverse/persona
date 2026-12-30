@@ -38,9 +38,16 @@ func TestTurnConfigFromParamsWhitelist(t *testing.T) {
 	cfg := turnConfigFromParams(params)
 	if cfg.Launcher != "claude" || cfg.Model == nil || *cfg.Model != model ||
 		cfg.Effort == nil || *cfg.Effort != effort || cfg.PermissionMode != "plan" ||
-		cfg.DefaultPermissionMode != "default" || !cfg.PermissionModeExplicit ||
+		!cfg.PermissionModeExplicit ||
 		cfg.ModelFingerprint != "model-fp" || cfg.ProcFingerprint != "proc-fp" {
 		t.Fatalf("extracted config incomplete: %+v", cfg)
+	}
+	// The manager default-permission provenance param must never enter the
+	// snapshot or the resume params (it is not a conversation choice).
+	resumeParams := map[string]any{}
+	putTurnConfig(resumeParams, cfg)
+	if _, ok := resumeParams[assistantwire.DefaultPermissionModeParam]; ok {
+		t.Fatalf("resume params carried default_permission_mode: %+v", resumeParams)
 	}
 	if cfg.Exec == nil || cfg.Exec.WireModel != "wire-model" || cfg.Exec.Spec.Model != "canonical-model" {
 		t.Fatalf("exec not copied: %+v", cfg.Exec)
@@ -71,9 +78,10 @@ func TestCompleteTurnConfigFromActiveSegment(t *testing.T) {
 		Launcher: "claude", Model: "segment-model", Effort: "segment-effort", PermissionMode: "plan",
 	}
 	for _, tc := range []struct {
-		name   string
-		config db.TurnExecutionConfig
-		want   db.TurnExecutionConfig
+		name    string
+		segment logwire.Segment
+		config  db.TurnExecutionConfig
+		want    db.TurnExecutionConfig
 	}{
 		{
 			name:   "no binding inherits launcher model effort and mode",
@@ -98,17 +106,29 @@ func TestCompleteTurnConfigFromActiveSegment(t *testing.T) {
 			},
 		},
 		{
-			name: "default mode counts as a provided mode",
-			config: db.TurnExecutionConfig{
-				Launcher: "claude", DefaultPermissionMode: "default",
-			},
+			name:   "missing permission mode inherits segment plan mode",
+			config: db.TurnExecutionConfig{Launcher: "claude"},
 			want: db.TurnExecutionConfig{
-				Launcher: "claude", DefaultPermissionMode: "default",
+				Launcher: "claude", PermissionMode: "plan",
+			},
+		},
+		{
+			name: "segment effort without model is not filled",
+			segment: logwire.Segment{
+				Launcher: "claude", Effort: "high", PermissionMode: "plan",
+			},
+			config: db.TurnExecutionConfig{},
+			want: db.TurnExecutionConfig{
+				Launcher: "claude", PermissionMode: "plan",
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := completeTurnConfig(tc.config, active)
+			seg := active
+			if tc.segment.Launcher != "" || tc.segment.Effort != "" {
+				seg = tc.segment
+			}
+			got := completeTurnConfig(tc.config, seg)
 			if !equalConfig(got, tc.want) {
 				t.Fatalf("complete = %+v, want %+v", got, tc.want)
 			}
@@ -122,7 +142,7 @@ func TestPutTurnConfig(t *testing.T) {
 	params := map[string]any{"session_id": "keep"}
 	config := db.TurnExecutionConfig{
 		Launcher: "claude", Model: strPtr(""), Effort: strPtr("high"),
-		PermissionMode: "plan", DefaultPermissionMode: "default", PermissionModeExplicit: true,
+		PermissionMode: "plan", PermissionModeExplicit: true,
 		ModelFingerprint: "mf", ProcFingerprint: "pf", Exec: &exec, Orchestrator: orch,
 	}
 	putTurnConfig(params, config)
@@ -134,10 +154,13 @@ func TestPutTurnConfig(t *testing.T) {
 		t.Fatalf("empty model pointer must emit empty string, got %v", params["model"])
 	}
 	if params["effort"] != "high" || params["launcher"] != "claude" ||
-		params["permission_mode"] != "plan" || params[assistantwire.DefaultPermissionModeParam] != "default" ||
+		params["permission_mode"] != "plan" ||
 		params[assistantwire.PermissionModeExplicitParam] != true ||
 		params["model_fingerprint"] != "mf" || params["proc_fingerprint"] != "pf" {
 		t.Fatalf("put omitted fields: %+v", params)
+	}
+	if _, ok := params[assistantwire.DefaultPermissionModeParam]; ok {
+		t.Fatalf("put emitted default_permission_mode: %+v", params)
 	}
 	if _, ok := params["exec"].(proto.ExecTurn); !ok {
 		t.Fatalf("exec not restored as value: %T", params["exec"])
@@ -157,7 +180,6 @@ func strPtr(s string) *string { return &s }
 
 func equalConfig(a, b db.TurnExecutionConfig) bool {
 	if a.Launcher != b.Launcher || a.PermissionMode != b.PermissionMode ||
-		a.DefaultPermissionMode != b.DefaultPermissionMode ||
 		a.PermissionModeExplicit != b.PermissionModeExplicit ||
 		a.ModelFingerprint != b.ModelFingerprint || a.ProcFingerprint != b.ProcFingerprint {
 		return false

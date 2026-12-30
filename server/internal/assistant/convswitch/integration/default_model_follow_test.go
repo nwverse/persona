@@ -159,6 +159,30 @@ func waitForSystemLedger(t *testing.T, r *relayRig) db.TurnExecution {
 	return row
 }
 
+// waitForNewSystemLedger waits for a system turn row whose id differs from
+// the previously observed one, so a second relay cannot match the first row.
+func waitForNewSystemLedger(t *testing.T, r *relayRig, after string) db.TurnExecution {
+	t.Helper()
+	var row db.TurnExecution
+	ready := pollUntil(t, 20*time.Second, func() bool {
+		rows, err := r.st.RecoverableTurns(t.Context(), "server", "chat", 100)
+		if err != nil {
+			t.Fatalf("list ledger rows: %v", err)
+		}
+		for _, candidate := range rows {
+			if strings.HasPrefix(candidate.ClientMsgID, "sys-turn:") && candidate.ClientMsgID != after {
+				row = candidate
+				return true
+			}
+		}
+		return false
+	})
+	if !ready {
+		t.Fatalf("new system ledger row after %q never appeared", after)
+	}
+	return row
+}
+
 func waitForSent(t *testing.T, r *relayRig, text string) sentRelay {
 	t.Helper()
 	var found sentRelay
@@ -369,6 +393,7 @@ func TestRecordedTurnStillFollowsChangedDefault(t *testing.T) {
 			r.SessionsChanged(t.Context(), assistant.DeviceSessions{MachineID: "server", Sessions: r.status(proto.StatusIdle)})
 			before := loadFollowSegment(t, r)
 
+			lastSysID := ""
 			sendOnce := func(id, text string) (model, effort string) {
 				t.Helper()
 				if tc.via == "owner" {
@@ -388,7 +413,13 @@ func TestRecordedTurnStillFollowsChangedDefault(t *testing.T) {
 					t.Fatalf("relay: %+v", res)
 				}
 				sent := waitForSent(t, r, text)
-				waitForSystemLedger(t, r)
+				var ledgerRow db.TurnExecution
+				if lastSysID == "" {
+					ledgerRow = waitForSystemLedger(t, r)
+				} else {
+					ledgerRow = waitForNewSystemLedger(t, r, lastSysID)
+				}
+				lastSysID = ledgerRow.ClientMsgID
 				return sent.Model, sent.Effort
 			}
 
@@ -474,5 +505,44 @@ func TestQueuedSwitchRejectsRealModelEdit(t *testing.T) {
 	after := loadFollowSegment(t, r)
 	if after.model != "claude-opus-4-8" || after.effort != "medium" {
 		t.Fatalf("user's new model was not preserved: %q/%q", after.model, after.effort)
+	}
+}
+
+// A temporary fallback launcher or a direction-pinned launcher may carry one
+// turn, but turn recording must not persist that execution choice into the
+// segment or bump its pick version.
+func TestRelayTemporaryLauncherAndDirectionPinDoNotChangePick(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		substitutes []string
+		pin         string
+	}{
+		{name: "temporary_launcher_fallback", substitutes: []string{"gw-key"}},
+		{name: "direction_pinned_model", pin: "gw-key"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRelayRig(t, "claude", "codex", tc.substitutes, tc.pin)
+			r.hub.engines["codex"] = "codex"
+			startServiceLoops(t, r)
+			r.SessionsChanged(t.Context(), assistant.DeviceSessions{
+				MachineID: "server", Sessions: r.status(proto.StatusIdle),
+			})
+
+			before := loadFollowSegment(t, r)
+			const text = "temporary routing turn"
+			if res := r.relay(t, text); res.IsError {
+				t.Fatalf("relay: %+v", res)
+			}
+			sent := waitForSent(t, r, text)
+			if sent.Launcher != "gw-key" {
+				t.Fatalf("temporary route launcher = %q, want gw-key", sent.Launcher)
+			}
+			waitForSystemLedger(t, r)
+
+			after := loadFollowSegment(t, r)
+			if after != before {
+				t.Fatalf("temporary/pinned route changed conversation settings:\nbefore=%+v\nafter =%+v", before, after)
+			}
+		})
 	}
 }
