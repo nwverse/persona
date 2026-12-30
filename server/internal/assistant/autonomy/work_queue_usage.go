@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/db"
 )
 
 // Launcher-group usage in the scheduled-round work queue.
@@ -107,6 +109,31 @@ func (u *launcherUsage) line(what string) string {
 		line += clipRunes(name, LauncherUsageModelRunes)
 	}
 	return clipRunes(line, LauncherUsageLineRunes)
+}
+
+// UsageDirSpanStore is the minimal store surface for reading launcher-group usage spans.
+type UsageDirSpanStore interface {
+	UsageDirSpans(context.Context, []time.Time, bool, []string) ([]db.UsageDirSpan, error)
+}
+
+// FetchLauncherGroupUsageFromStore converts configured groups and UsageDirSpanStore rows into
+// work-queue launcher-group usage lines via FetchLauncherGroupUsage.
+func FetchLauncherGroupUsageFromStore(ctx context.Context, now time.Time, store any, groups []LauncherUsageGroup) []string {
+	us, ok := store.(UsageDirSpanStore)
+	if !ok {
+		return nil
+	}
+	return FetchLauncherGroupUsage(ctx, now, groups, func(rctx context.Context, bounds []time.Time, detail bool, dirs []string) ([]LauncherUsageRow, error) {
+		spans, err := us.UsageDirSpans(rctx, bounds, detail, dirs)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]LauncherUsageRow, len(spans))
+		for i, sp := range spans {
+			out[i] = NewLauncherUsageRow(sp.Launcher, sp.Model, sp.Input, sp.CacheWrite, sp.CacheRead, sp.Output)
+		}
+		return out, nil
+	})
 }
 
 // FetchLauncherGroupUsage reads one hour of usage ending at now with a bounded timeout and formats
