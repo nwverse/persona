@@ -168,7 +168,6 @@ def reclaim_worktrees(checkout, state_file, protected=(), older_than=86400, stat
             return 0
         removed = 0
         for path in candidates:
-            raw_keys, records, protected_aliases = _index_leases(state_file, leases)
             is_orphan_companion = path.name.endswith("-base-check")
             companion = None if is_orphan_companion else Path(str(path) + "-base-check")
             if is_orphan_companion:
@@ -184,11 +183,13 @@ def reclaim_worktrees(checkout, state_file, protected=(), older_than=86400, stat
                 if path.exists():
                     remove_worktree(checkout, state_file, path)
                 if not path.exists() and (companion is None or not companion.exists()):
-                    for key in raw_keys.get(path, ()):
+                    for key in raw_keys.pop(path, ()):
                         leases.pop(key, None)
+                    records.pop(path, None)
                     if companion is not None:
-                        for key in raw_keys.get(companion, ()):
+                        for key in raw_keys.pop(companion, ()):
                             leases.pop(key, None)
+                        records.pop(companion, None)
                     if existed:
                         removed += 1
                     try:
@@ -240,10 +241,10 @@ def registration_path(checkout, candidate):
             lines = marker.read_text(encoding="utf-8").splitlines()
         except (OSError, UnicodeDecodeError) as exc:
             raise WatchError("worktree registration does not match the owned checkout") from exc
-        first = lines[0].strip() if lines else ""
-        if not first.startswith("gitdir:"):
+        non_empty = [line.strip() for line in lines if line.strip()]
+        if len(non_empty) != 1 or not non_empty[0].startswith("gitdir:"):
             raise WatchError("worktree registration does not match the owned checkout")
-        raw_ref = first[len("gitdir:"):].strip()
+        raw_ref = non_empty[0][len("gitdir:"):].strip()
         if not raw_ref:
             raise WatchError("worktree registration does not match the owned checkout")
         referenced = Path(raw_ref)

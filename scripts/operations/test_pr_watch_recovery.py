@@ -721,6 +721,45 @@ class RecoveryIntegrationTests(unittest.TestCase):
         with self.assertRaises(pr_watch_common.WatchError):
             pr_watch_recovery.registration_path(self.checkout, markerless)
 
+    def test_registration_path_rejects_extra_nonempty_lines_and_allows_blank_trailing_lines(self):
+        candidate = self.worktrees / "persona-7-multiline"
+        candidate.mkdir()
+        reg_dir = self.checkout / ".git/worktrees/persona-7-multiline"
+        reg_dir.mkdir(parents=True)
+        (reg_dir / "gitdir").write_text(str(candidate / ".git") + "\n")
+
+        for content in (
+            f"gitdir: {reg_dir}\ncorrupt-extra-line\n",
+            f"gitdir:{reg_dir}\ncorrupt-extra-line\n",
+            f"gitdir: {reg_dir}\n\n# trailing junk\n",
+            f"gitdir:{reg_dir}\n\ntrailing\n",
+        ):
+            with self.subTest(content=content):
+                (candidate / ".git").write_text(content, encoding="utf-8")
+                with self.assertRaises(pr_watch_common.WatchError):
+                    pr_watch_recovery.registration_path(self.checkout, candidate)
+
+        for content in (
+            f"gitdir: {reg_dir}\n\n",
+            f"gitdir:{reg_dir}\n   \n",
+        ):
+            with self.subTest(valid_content=content):
+                (candidate / ".git").write_text(content, encoding="utf-8")
+                self.assertEqual(pr_watch_recovery.registration_path(self.checkout, candidate), reg_dir.resolve())
+
+    def test_reclaim_worktrees_indexes_leases_once(self):
+        for idx in range(4):
+            wt = self.worktrees / f"persona-{idx}-old"
+            wt.mkdir()
+        pr_watch_recovery.atomic_leases(self.state, {"worktree_leases": {
+            str(self.worktrees / f"persona-{idx}-old"): {"active": False, "heartbeat": 1}
+            for idx in range(4)
+        }})
+        with patch.object(pr_watch_recovery, "_index_leases", wraps=pr_watch_recovery._index_leases) as index_spy, \
+                patch.object(pr_watch_recovery, "remove_worktree", side_effect=lambda c, s, p: p.rmdir()):
+            self.assertEqual(pr_watch_recovery.reclaim_worktrees(self.checkout, self.state), 4)
+        self.assertEqual(index_spy.call_count, 1)
+
     def test_recover_object_debris_rejects_symlink_and_tolerates_file_not_found(self):
         objects = self.checkout / ".git/objects"
         backup = self.root / "objects-real"
