@@ -39,7 +39,7 @@ import { acknowledgeLaunch } from "../../../lib/new-agent-open";
 import { isCompleteSessionRow } from "../../../lib/complete-session-rows";
 import { useRuntimeSession } from "../../../lib/runtime-session";
 import { isBackgroundSupervisor, isBackgroundSupervisorInteraction } from "../../../lib/background-supervisor";
-import { isPassedUpCard, mainChatCards } from "../../../lib/main-chat-cards";
+import { askerSilenced, isPassedUpCard, mainChatCards } from "../../../lib/main-chat-cards";
 import { channelChoice } from "../../../lib/labs-catalog";
 import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, markRead, refresh, refreshAssistant, refreshTodos, saveMutes, taskSessionLookup, upsertSession, useStore, viewSession } from "../../../lib/store";
 import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
@@ -58,6 +58,7 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
+import type { EphemeralChat } from "../../../lib/ephemeral-chat";
 import { acceptOutgoing, canRecoverEdgeAuthToDraft, checkOutbox, claimedLines, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepInChat, keepOutgoing, mergePlacedFailures, noteWritten, outboxEntry, outboxKey, outboxSent, outboxWentIn, outboxWhileLoading, placeFailed, placeUndelivered, pruneOutboxBefore, registerOutboxRecheck, relayNotice, releaseQueuedOutbox, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, standsInChat, takeFromChat, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
@@ -541,6 +542,14 @@ interface Pending extends QueueCandidate {
   meta?: { editGroupId?: string; reuseImagesFromItemId?: string; afterRewind?: boolean };
 }
 
+function pendingMessage(id: string, out: Pick<Outgoing, "text" | "images">): Pending["msg"] {
+  return {
+    id: `pending:${id}`,
+    ...parseUserText(out.text),
+    images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })),
+  };
+}
+
 const pendingSent = (p: Pending): Sent => ({ id: p.id, text: p.msg.text, images: p.msg.images, at: p.at });
 /** What the outbox keeps of a pending send. */
 const pendingRecord = (p: Pending) => ({
@@ -672,7 +681,7 @@ export function ChatView(props: Parameters<typeof ActiveChatView>[0]) {
   return <ApprovalHostChat.Provider value={props}><ActiveChatView {...props} /></ApprovalHostChat.Provider>;
 }
 
-function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, swarmInHeader, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
+function ActiveChatView({ mid, sid, ephemeral, assistant, assistantManager, starting: launching, onToggleSidebar, topCenter, inPage, embedded, embeddedPanel, swarmInHeader, panel: chrome, terminalAvailable, banner, offline, mainCache, cache, onNewestItemsRequested, onFirstItemsRead, refreshError, onRefresh, headerActions, landAt: requestedAt, findSource, placeholder: askPlaceholder }: {
   mid: string;
   sid: string;
   assistant?: boolean;
@@ -688,6 +697,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   /** A worker's conversation in its lead's Team panel (#5180, views/chat/TeamPanel.tsx): no header of its own (the panel's
    *  strip says whose it is), a phone's dock, and Esc there closes the panel rather than stopping the worker. */
   embedded?: boolean;
+  ephemeral?: EphemeralChat;
   /** A task's or an Agent's side panel (TaskPanel, AgentPanel): the header is the panel's (PanelChrome). */
   panel?: PanelChrome;
   /** The SidePanel that owns an embedded chat with its own header (a task's or an Agent's under the workspace's tabs,
@@ -890,14 +900,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // A worker can still be folded under this conversation after its task moved to another supervisor.
   const handedOff = useMemo(() => new Set(routedDecisions.filter((card) => card.handedOff).map((card) => card.interaction)), [routedDecisions]);
   const allTaskDecisions = useMemo(() => routedDecisions.filter((card) => !card.handedOff), [routedDecisions]);
+  const mutes = useStore((s) => s.mutes);
   // its own requests and those of the child sessions folded under it (#5120, including cross-machine children via
   // folded_under_machine_id): a child's are answered here, in the order they came, each saying which child asks; a
   // side session's chat (#7944) takes the cards of the rows that belong to it; main chat also surfaces user-facing cards
-  // raised by the hidden background supervisor conversation and those passed up to the user from another conversation
+  // raised by the hidden background supervisor conversation and those passed up to the user from another conversation,
+  // unless the user silenced the session that asked
   const ownCard = (ix: Interaction) =>
     (ix.machine_id === mid && (ix.session_id === sid || ix.folded_side === sid)) ||
     ((ix.folded_under_machine_id || ix.machine_id) === mid && ix.folded_under === sid) ||
-    (isMain && !embedded && (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) || isPassedUpCard(assistantInfo, ix, skillManager)));
+    (isMain && !embedded && (isBackgroundSupervisorInteraction(assistantInfo, ix, skillManager) || (isPassedUpCard(assistantInfo, ix, skillManager) && !askerSilenced(ix, mutes))));
   const interactions = useStore((s) => s.interactions.filter(ownCard).filter((ix) => !handedOff.has(ix)));
   const answered = useStore((s) => Object.values(s.answered).filter((a) => ownCard(a.ix)));
   const delegated = useStore((s) => Object.values(s.delegated).filter((d) => ownCard(d.ix)));
@@ -958,7 +970,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       meta: true,
       ...(adoptedPolicy ? { foldClasses: adoptedPolicy.foldClasses, cacheKey: adoptedPolicy.key } : {}),
     } : undefined,
-    skipCacheSave: fullLog,
+    ephemeral, skipCacheSave: fullLog,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
     reading: () => readingItems.current?.(),
@@ -1005,6 +1017,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, sessionClearScope, clearPanelKind, live]);
   const isDirectionLeader = Boolean(assistant && !isMain && assistantInfo?.leaders?.includes(sid));
   const isPersistentAssistant = isMain || isDirectionLeader;
+  const isNonMainAssistant = Boolean(assistant && !isMain);
+  const remembersAssistantPlace = Boolean(assistant && !embedded && !chrome && (isMain || isNonMainAssistant));
   // With its Labs switch on (off by default), a direction's conversation and the main one carry the question outline.
   const directionOutlineOn = useDirectionOutlineLab();
   const freshSession = Boolean(assistant && !embedded && !chrome && !readOnlySession && !isMain && !session?.unlisted &&
@@ -1060,18 +1074,19 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     assistant: false, interject: undefined, backgroundEnded: false, heldBackground: false, cardWaits: false,
   });
   const [pending, setPending] = useState<Pending[]>(() => {
+    if (ephemeral) return [];
     const launch = Object.values(getState().launches).find((l) => l.phase === "ready" && l.machineId === mid && l.session?.session_id === sid);
     const out = launch?.outgoing;
     if (!launch || !out || (!out.text && !out.images.length)) return [];
     const id = launch.messageId;
     const at = launch.handoffAt ?? Date.now();
-    return [{ id, raw: out.text, images: out.images, before: [], at, acceptedAt: at, msg: { id: `pending:${id}`, ...parseUserText(out.text), images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })) } }];
+    return [{ id, raw: out.text, images: out.images, before: [], at, acceptedAt: at, msg: pendingMessage(id, out) }];
   });
   const pendingRef = useRef(pending);
   pendingRef.current = pending;
   const [draftRefusal, setDraftRefusal] = useState<{ id: string; draft: string; clearable?: string } | null>(null);
   // what other pages sent here ("Ask Persona", "Hand to AI"…): shown like this page's own sending bubbles (lib/outbox.ts)
-  const ownOutbox = useStore((s) => s.outbox[outboxKey(mid, sid)] ?? []);
+  const ownOutbox = useStore((s) => ephemeral ? [] : s.outbox[outboxKey(mid, sid)] ?? []);
   // one on its way whose words the chat has shows no bubble (OutboxEntry.inChat)
   const outbox = useMemo(() => ownOutbox.some(standsInChat) ? ownOutbox.filter((e) => !standsInChat(e)) : ownOutbox, [ownOutbox]);
   const online = useStore((s) => s.conn === "online");
@@ -1138,11 +1153,13 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     detailLegacy: detail.legacy,
     completeRow: isCompleteSessionRow(session),
   });
-  const { optimisticQueue: sendingQueue, shownPending, inQueueIds: inQueue, expiringPending } = useMemo(
+  const [visitPending, setVisitPending] = useState<Pending[]>([]);
+  const { optimisticQueue: sendingQueue, shownPending: normalPending, inQueueIds: inQueue, expiringPending } = useMemo(
     () => partitionPendingForRender(pending, ownQueued, state, withdrawnQueuedIds, summarySessionRow),
     [pending, ownQueued, state, withdrawnQueuedIds, summarySessionRow],
   );
-  const draftKey = `${mid}/${sid}`;
+  const shownPending = ephemeral ? visitPending : normalPending;
+  const draftKey = ephemeral?.draftKey ?? `${mid}/${sid}`;
   const short = useMedia(SHORT);
   // Forward to's Select messages… (#3838) hands the chat its picks (lib/message-pick.ts): while it holds them, each
   // message with a Forward has a checkbox and the bar takes the composer's place (Picking.tsx, which comes with Forward
@@ -1709,6 +1726,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   };
   const composerSent = () => pending.map(sentOf);
   useEffect(() => {
+    if (ephemeral) {
+      const echoed = new Set(deliveryEchoes().map((user) => user.client_msg_id));
+      setVisitPending((rows) => rows.some((p) => echoed.has(p.id)) ? rows.filter((p) => !echoed.has(p.id)) : rows);
+      return;
+    }
     // what a reload interrupted, once the hub's first page can tell what went in (a cached page cannot),
     // and not before this chat is known: a restored bubble's Retry posts without passing through deliver
     if (live.firstRead && !refusedNoRow) restoreOutbox(mid, sid, pending.map((p) => p.id));
@@ -1814,7 +1836,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // this composer, once, while it is still the newest message here. Only the tab that sent it does this
   // (lib/own-sends.ts); not before the hub's first page, as a cached one may not have the messages after it.
   useEffect(() => {
-    if (!live.firstRead || !session || !canCompose) return;
+    if (ephemeral || !live.firstRead || !session || !canCompose) return;
     const chat = `${mid}/${sid}`;
     const newest = (items: Item[]) => {
       const back = withdrawnOwnSend(chat, items);
@@ -1944,7 +1966,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, []);
   // Keep a return position once per conversation opening. A direct message or source link takes priority.
   const sessionKey = `${mid}/${sid}`;
-  const directionKey = isDirectionLeader && !embedded && !chrome
+  const directionKey = isNonMainAssistant && !embedded && !chrome
     ? JSON.stringify([cache?.scope, cache?.manager ?? skillManager, sessionKey]) : undefined;
   const targetOnOpen = useMemo(() => landAt || peekJump(mid, sid), [mid, sid, landAt]);
   const opensAtMessage = Boolean(targetOnOpen || findSource);
@@ -1953,7 +1975,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const saved = assistant && !embedded && !opensAtMessage ? chatPlaceIn() : undefined;
     const remembered = directionKey && !opensAtMessage ? directionPlaces.get(directionKey) : undefined;
     const place = saved?.end ? undefined : saved?.line ? { line: saved.line, offset: saved.offset } : remembered;
-    const offer = isPersistentAssistant && mainChatReturnPosition() === "latest";
+    const offer = (isPersistentAssistant || Boolean(remembered)) && mainChatReturnPosition() === "latest";
     const back = Boolean(place && !offer);
     kept.current = {
       key: sessionKey, place: offer ? undefined : place, offer: offer ? place : undefined, back,
@@ -2477,7 +2499,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (!place) return;
       kept.current.place = undefined;
       const el = scroller.current;
-      if (isPersistentAssistant && chatLineRow(el, place.line)) return;
+      if (remembersAssistantPlace && chatLineRow(el, place.line)) return;
       follow(true);
       if (el) setScrollTop(el, el.scrollHeight);
     }, GIVE_UP_MS * 2);
@@ -2485,15 +2507,15 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       clearTimeout(keptLateTimer.current);
       keptLateTimer.current = 0;
     };
-  }, [mid, sid, follow, isPersistentAssistant, setScrollTop]);
+  }, [mid, sid, follow, remembersAssistantPlace, setScrollTop]);
 
   useEffect(() => {
     const place = kept.current.place;
-    if (!isPersistentAssistant || opensAtMessage || !place || !live.firstRead || live.replacing) return;
+    if (!remembersAssistantPlace || opensAtMessage || !place || !live.firstRead || live.replacing) return;
     let disposed = false;
     void pageToReadingLine(place.line, () => disposed || kept.current.place !== place);
     return () => { disposed = true; };
-  }, [mid, sid, isPersistentAssistant, opensAtMessage, live.firstRead, live.replacing, pageToReadingLine]);
+  }, [mid, sid, remembersAssistantPlace, opensAtMessage, live.firstRead, live.replacing, pageToReadingLine]);
 
   const lastId = live.items.at(-1)?.id;
   useEffect(() => {
@@ -2896,7 +2918,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const loadEarlierNearTop = (scrollingUp = false) => {
     const el = scroller.current;
     // A pending return starts at scrollTop 0. Let pageToReadingLine own paging until it lands or is cancelled.
-    if (!el || collapsed || (isPersistentAssistant && kept.current.place)) return;
+    if (!el || collapsed || (remembersAssistantPlace && kept.current.place)) return;
     const saved = matchEarlierRead(el, scopeNow.current);
     if (
       !canAutoLoadEarlier({
@@ -3075,6 +3097,22 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         toast(sourceSubtitle(session) || t("chat-chatview.session_unavailable"), "error");
         return false;
       }
+      if (ephemeral) {
+        if (ephemeral.signal.aborted || !sessionCan(row, "send")) return false;
+        const plan = followUpSendPlan(row, {
+          ...followUpOptionsRef.current, override: out.followUpOverride, sendNow: out.sendNow,
+          controlOrEdit: Boolean(out.edit || meta?.afterRewind),
+        });
+        const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, msg: pendingMessage(id, out) };
+        setVisitPending((rows) => [...rows, p]);
+        const ok = await ephemeral.send(mid, sid, id, {
+          text: out.text, images: out.images.length ? out.images : undefined, steer: plan.steer,
+          clear_draft: clearDraft, edit_group_id: meta?.editGroupId, reuse_images_from_item_id: meta?.reuseImagesFromItemId,
+        });
+        if (ephemeral.signal.aborted) return false;
+        setVisitPending((rows) => ok ? rows.map((r) => r.id === id ? { ...r, posting: false } : r) : rows.filter((r) => r.id !== id));
+        return ok;
+      }
       if (!internalCompactIds.current.has(id)) {
         const recent = deliveredPayloads.current;
         if (recent.size >= 20) recent.delete(recent.keys().next().value!);
@@ -3099,8 +3137,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       const model = assistant && !hubKeepsPick ? pickedModel(conversationKey(mid, sid)) : undefined;
       const recovery: EchoInput = {};
       const p: Pending = { id, raw: out.text, images: out.images, at: Date.now(), posting: true, queueing, recovery,
-        launcher, model, meta,
-        msg: { id: `pending:${id}`, ...parseUserText(out.text), images: out.images.map((image, i) => ({ id: `pending:${id}#${i}`, seq: 0, role: "user", kind: "image", image })) } };
+        launcher, model, meta, msg: pendingMessage(id, out) };
       // a new try: an earlier failure's card no longer applies (its bubble stays, with Retry)
       setSendFailure(null);
       noteWritten(id, p.at);
@@ -3298,7 +3335,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- `failed` reads only stable setters and these
-    [mid, sid, session, assistant, offlineLine, readOnlySession, archivedHere, embeddedSub, closeWindow, cancelNavigation, follow, inPage, recoveryScope],
+    [mid, sid, ephemeral, session, assistant, offlineLine, readOnlySession, archivedHere, embeddedSub, closeWindow, cancelNavigation, follow, inPage, recoveryScope],
   );
 
   /** Keeps a message that did not go as a failed bubble where it was sent, with why, "Retry" and "Delete", the box empty
@@ -3352,6 +3389,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, cancelCompactResend]);
 
   const sendMessage = async (out: Outgoing): Promise<boolean> => {
+    if (ephemeral) return deliver(out, uuid(), out.edit?.clearDraft);
     const sideQuestion = !out.edit ? btwQuestion(out.text) : undefined;
     if (!embedded && session && sideQuestion !== undefined && canSideQuestion) {
       if (!sideQuestion && !out.images.length) { await openSideQuestion(session); return true; }
@@ -4582,7 +4620,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       earlierRead.current = null;
       // A conversation can land on its cached row before the newest read. That read can replace a disjoint tail.
       // Keep the target until then so the older page can still be found if the cached row disappears.
-      if (!isPersistentAssistant || live.firstRead) clearKeptPlace();
+      if (!remembersAssistantPlace || live.firstRead) clearKeptPlace();
       alignRow(row, place.offset);
       first.current = false;
       follow(false);
@@ -4630,7 +4668,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     } else if (!readingAnchor.current || readingAnchor.current.session !== sessionKey) {
       captureReadingAnchor(el);
     }
-  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, renderedOutbox.length, placedUndelivered, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, landCarried, holdLanding, captureReadingAnchor, keepReadingRow, moveView, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, isPersistentAssistant, live.firstRead]);
+  }, [scrollEl, tr.items, assistant, assistantLines, collapsed, earlier.stretches, earlier.projectedLivePage, earlier.projectedOtherPage, earlier.hasMore, pending, shownPending.length, outbox, renderedOutbox.length, placedUndelivered, outgoing, replyPreview, streaming, streamEnded, lastLive, busySegment, lines, interactions.length, historyScope, historyNow, firstLiveSeq, hasStretches, sessionKey, tr.replaceEpoch, tr.reconcileEpoch, tr.anchored, follow, land, landCarried, holdLanding, captureReadingAnchor, keepReadingRow, moveView, setScrollTop, stopGlide, clearKeptPlace, opensAtMessage, remembersAssistantPlace, live.firstRead]);
 
   const handoffGroupState = useMemo(() => new Map<string, boolean>(), [mid, sid]);
   const linesNow = useRef(lines);
@@ -5208,7 +5246,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // it); not reached, the chat stays where it opened and says the message is further up.
   useEffect(() => {
     const target = pendingTarget.current;
-    if (!target || tr.loading || (isDirectionLeader || live.clearFloorSeq !== undefined || target.startsWith("star:")) && !tr.firstRead) return;
+    if (!target || tr.loading || (isNonMainAssistant || live.clearFloorSeq !== undefined || target.startsWith("star:")) && !tr.firstRead) return;
     pendingTarget.current = undefined;
     const expectedAt = requestedAt;
     const current = beginNavigation();
@@ -5216,7 +5254,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       if (expectedAt && current()) clearAtQuery(undefined, expectedAt, syncRouteAfterReplace);
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- a new landing is a new item asked for, not the items changing
-  }, [mid, sid, tr.loading, tr.firstRead, landAt, beginNavigation, landTarget, isDirectionLeader, live.clearFloorSeq]);
+  }, [mid, sid, tr.loading, tr.firstRead, landAt, beginNavigation, landTarget, isNonMainAssistant, live.clearFloorSeq]);
   const rounds = useMemo(() => segs.filter((x) => x.user).length, [segs]);
 
   // the newest plan of the chat (its header's chip, PlanCard.tsx PlanChip): while that chip is out of view, a pill above
@@ -6151,9 +6189,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
 
   // Runtime status portals into Header's title row via a stable ref callback so Header's memo stays intact on transcript updates.
   const [runtimeSlot, setRuntimeSlot] = useState<HTMLSpanElement | null>(null);
-  const persistentStatus = isPersistentAssistant && !embedded && !notFound && (
+  const persistentStatus = (isMain || isNonMainAssistant) && !embedded && !notFound && (
     <PersistentAssistantStatus sid={sid} manager={session?.manager ?? assistantManager}
-      direction={isDirectionLeader ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
+      direction={isNonMainAssistant ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
       showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
@@ -6211,7 +6249,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onContinueTakeover={hasTakeoverController && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
         foldLogToggle={foldLogToggle}
-        runtimeSlot={isPersistentAssistant && !notFound ? setRuntimeSlot : undefined}
+        runtimeSlot={(isMain || isNonMainAssistant) && !notFound ? setRuntimeSlot : undefined}
         swarmMid={!notFound ? mid : undefined}
         swarmSid={!notFound ? sid : undefined}
         swarmManager={session?.manager ?? assistantManager}
@@ -6741,7 +6779,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {session && (assistant || session.compaction) && <CompactionStrip session={session} showAssistantNotices={Boolean(assistant)} />}
         {session?.context_restart_recommended && !archivedHere && (
           <Suspense fallback={null}>
-            <ContextRestartNotice key={JSON.stringify([session.manager, mid, sid])} session={session} assistant={assistant} isMain={isMain} isDirectionLeader={isDirectionLeader} />
+            <ContextRestartNotice key={JSON.stringify([session.manager, mid, sid])} session={session} assistant={assistant} isMain={isMain} isDirectionLeader={isDirectionLeader} embedded={embedded} />
           </Suspense>
         )}
         {/* the failed bubble above has the one Retry; the card says what to set up first */}

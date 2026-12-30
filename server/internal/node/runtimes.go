@@ -115,6 +115,8 @@ type runtimeHello struct {
 		RemoteAgent bool `json:"remote_agent"`
 		// StandingMemory: local runtime reads MEMORY.md into its per-session system layer.
 		StandingMemory bool `json:"standing_memory,omitempty"`
+		// TaskInstructions: session.start accepts task_instructions on a dedicated system-rule channel.
+		TaskInstructions bool `json:"task_instructions,omitempty"`
 		// SupervisionPolicy: manager-owned supervision_instructions on its own policy channel (separate from user
 		// messages) on start/send; a nonempty policy it cannot apply fails closed (#11173).
 		SupervisionPolicy bool `json:"supervision_policy"`
@@ -475,7 +477,7 @@ func (h *runtimeConn) remoteAgent() bool {
 }
 
 // isRemoteRuntimeSession reports whether session carries the remote-assistant confirm-writes posture, using durable
-// session state, gateProxy marks, and registry records (including ambiguous ownership and startup state load) so
+// session state, gate proxy marks, and registry records (including ambiguous ownership and startup state load) so
 // disconnects or ownership changes never clear the boundary.
 func (n *Node) isRemoteRuntimeSession(session string) bool {
 	if n == nil || session == "" {
@@ -485,7 +487,7 @@ func (n *Node) isRemoteRuntimeSession(session string) bool {
 	if parent, _, ok := splitRuntimeChild(session); ok {
 		id = parent
 	}
-	if n.gates().remoteSession(id) || (id != session && n.gates().remoteSession(session)) {
+	if gp := n.gateOwner().Existing(); gp.RemoteSession(id) || (id != session && gp.RemoteSession(session)) {
 		return true
 	}
 	if n.state != nil {
@@ -518,6 +520,15 @@ func (h *runtimeConn) standingMemory() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.hello.Caps.Assistant && h.hello.Caps.StandingMemory && !h.hello.Caps.RemoteAgent
+}
+
+func (h *runtimeConn) supportsTaskInstructions() bool {
+	if h == nil {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hello.Caps.Start && h.hello.Caps.TaskInstructions
 }
 
 // supervisionPolicy: the runtime runs assistant conversations and accepts supervision_instructions on its own policy

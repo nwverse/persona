@@ -7,8 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
-	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"maps"
 	"net/http"
 	"slices"
@@ -23,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/a2ahop"
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
+	"github.com/nwverse/persona/server/internal/assistant/agentswitch"
 	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
@@ -63,6 +62,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/seam"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/limitwait"
 	"github.com/nwverse/persona/server/internal/assistant/livecalls"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/machinehandoff"
@@ -115,9 +115,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/acceptance"
 	"github.com/nwverse/persona/server/internal/assistant/task/background"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
+	"github.com/nwverse/persona/server/internal/assistant/task/decisionbridge"
 	"github.com/nwverse/persona/server/internal/assistant/task/orphans"
 	"github.com/nwverse/persona/server/internal/assistant/task/revision"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
+	"github.com/nwverse/persona/server/internal/assistant/task/wakemarks"
 	"github.com/nwverse/persona/server/internal/assistant/todo/categories"
 	"github.com/nwverse/persona/server/internal/assistant/todo/statestore"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -633,7 +636,7 @@ type Service struct {
 	// acceptSweepHook, when set, runs in the acceptance sweeps' unlocked window, after a todo is read (tests).
 	acceptSweepHook func(id string)
 
-	dbridge decisionBridgeState // decision_bridge.go: optional external decision callback client
+	dbridge *decisionbridge.Bridge // task/decisionbridge: optional external decision callback client
 	// deadlineDefaultHook, when set, runs in the deadline sweep after it found no owner choice on its way for decision
 	// id and before it takes the default or marks the reminder (tests: the choice arrives in between).
 	deadlineDefaultHook func(id string)
@@ -715,15 +718,15 @@ func newTopicsPorts(s *Service) assembly.TopicsPorts {
 		PhysicalSameMachine: s.physicalSameMachine,
 		RecoverySpace:       s.conversationTopicsRecoverySpace,
 		RequestMachine:      s.conversationTopicRequestMachine,
-		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) string {
+		SourceExecutionIdentity: func(ctx context.Context, machine string, row proto.Session, listed bool) (string, string) {
 			if agent := sessionEngineAgent(row); listed && models.AssistantKind(agent) != "" {
 				if id := proto.AssistantExecutionIdentity(agent, row.SourceKind, row.SourceInstanceID, row.Launcher); id != "" {
-					return id
+					return id, row.Launcher
 				}
 			}
 			launcher := s.settings(ctx).Launcher
 			agent := s.models().LauncherAgent(ctx, machine, launcher)
-			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher)
+			return proto.AssistantExecutionIdentity(cmp.Or(models.AssistantKind(agent), "claude"), "", "", launcher), ""
 		},
 		SpaceConversationOnMachine: s.spaceConversationOnMachine,
 		TodoJourney:                s.conversationTopicTodoJourney,
@@ -796,6 +799,21 @@ func New(o Options) *Service {
 	if s.logf == nil {
 		s.logf = func(string, ...any) {}
 	}
+	s.tasks.trust = settings.NewTrustWriter(func() settings.TrustStore { return s.store() }, s.logf)
+	s.todos.markers = wakemarks.New(func() wakemarks.Store { return s.store() }, s.logf)
+	s.wireTokenSync(func(run func()) { go run() })
+	s.dbridge = decisionbridge.New(
+		s.todosConfig,
+		s.todos.activeTodoForSession,
+		func(id string) string {
+			if t, ok := s.todoNow(id); ok {
+				return t.Title
+			}
+			return ""
+		},
+		s.logf,
+		nil,
+	)
 	s.titles.Bind(titlesHost{s})
 	s.backgroundComponents.prepareOutbound = o.PrepareOutbound
 	// The A2A engine owns its wake channel and shares the canonical wake/in-turn
@@ -825,8 +843,12 @@ func New(o Options) *Service {
 	s.dismissals = newDismissals(s)
 	s.accept = newAcceptance(s)
 	s.writerLease.SetFence(o.WriterLeaseFence)
-	s.tasks.turns.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
-	s.tasks.turns.judging.Bind(s.writerLease.Bind)        // task supervision's model, node and card calls end with the writer lease
+	// The turn ledger owns its lock, maps and recovery state. The judging and recovery gates and the round bases stay
+	// on tasksState; the ledger shares their addresses and the quiet book. The store and device reads are deferred so
+	// the ledger never keeps a temporary tasksState literal.
+	s.tasks.turns = s.newTurnLedger(func() roundbind.RoundStore { return s.store() })
+	s.tasks.judging.Observe(s.observeStoreWriteErr) // a supervision write the writer lease refused stops the manager
+	s.tasks.judging.Bind(s.writerLease.Bind)        // task supervision's model, node and card calls end with the writer lease
 	s.remoteImages = remoteimage.New(remoteimage.Options{CacheDir: o.RemoteImageCache, Logf: o.Logf, DoH: func() string { return remoteimagehttp.DoH(s.repositoryConfig) }})
 	if _, ok := s.store().(logicalhistory.LogicalConversationStore); ok && s.devs != nil {
 		s.devs = logicalhistory.NewLogicalDevices(s.devs, s.logicalHistory())
@@ -1744,6 +1766,14 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 func (s *Service) publish(ctx context.Context)                 { s.publishSnapshot(ctx, true) }
 func (s *Service) publishSnapshot(ctx context.Context, d bool) { s.publishSnapshotMode(ctx, d, false) }
 func (s *Service) publishSnapshotMode(ctx context.Context, directions, force bool) {
+	finishFleet := s.commitSnapshotMode(ctx, directions, force)
+	s.fleet.followUp(finishFleet)
+	if directions {
+		s.directionsSoon()
+	}
+}
+
+func (s *Service) commitSnapshotMode(ctx context.Context, directions, force bool) func() {
 	s.seedFleetSessionViews(fleetinventory.WithDeferredSeedTagRefresh(ctx))
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("assistant: snapshot: to-dos: %v", err)
@@ -1774,11 +1804,9 @@ func (s *Service) publishSnapshotMode(ctx context.Context, directions, force boo
 	}); err != nil && !errors.Is(err, ErrStaleSnapshot) {
 		s.logf("assistant: snapshot: %v", err)
 	}
-	s.fleet.followUp(finishFleet)
-	if directions {
-		s.directionsSoon()
-	}
+	return finishFleet
 }
+
 func (s *Service) Resync(ctx context.Context) {
 	s.publishSnapshotMode(ctx, true, true)
 	s.fleet.sidebar.PublishObserved(s.managerIdentity(), func(event assistantwire.SidebarEvent) {
@@ -1981,13 +2009,13 @@ func (s *Service) TurnStarted(ctx context.Context, r SessionRef) {
 		return // a meeting's batch started it: a side exchange (meeting_turns.go)
 	}
 	s.fleet.cards.TurnStarted(r.MachineID, r.SessionID)
-	s.turnStartedObserved(ctx, r, true, startRow{})
+	s.turnStartedObserved(ctx, r, true, turns.StartRow{})
 }
 
 // turnStartedObserved: session r started a turn; row is the list's row that showed it (zero: the hub's own word).
-func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn bool, row startRow) {
+func (s *Service) turnStartedObserved(ctx context.Context, r SessionRef, newTurn bool, row turns.StartRow) {
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
-	s.quietTurnOver(r.MachineID, r.SessionID) // a turn with no output before this one is over (silent_turns.go)
+	s.tasks.quiet.Started(r.MachineID, r.SessionID) // a turn with no output before this one is over (task/quiet)
 	s.taskWorking(ctx, r.MachineID, r.SessionID, row)
 	s.workStartedObserved(ctx, r.MachineID, r.SessionID, time.Now(), newTurn)
 	s.availability().AvailTurnStarted(r.MachineID, r.SessionID, newTurn, time.Now())
@@ -2022,7 +2050,7 @@ func (s *Service) TurnEnded(ctx context.Context, r SessionRef) {
 // turnEnded is TurnEnded; meeting: the turn was a meeting's batch's (meeting_turns.go), a side exchange that is
 // neither a task's progress nor triaged, mirrored or a reason to name the conversation.
 func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
-	s.stopTurnEnded(r.MachineID, r.SessionID, time.Now()) // the turn a Stop interrupted, if one did (silent_turns.go)
+	s.tasks.quiet.Ended(r.MachineID, r.SessionID, time.Now()) // the turn a Stop interrupted, if one did (task/quiet)
 	s.clearToolLoop([2]string{r.MachineID, r.SessionID}, loopTurnChanged)
 	go s.viewsComp().RegisterInlineTurn(context.WithoutCancel(ctx), r)
 	s.afterSettle(context.WithoutCancel(ctx), s.viewsComp().RegisterInlineTurnSettled, r.MachineID, r.SessionID)
@@ -2036,7 +2064,7 @@ func (s *Service) turnEnded(ctx context.Context, r SessionRef, meeting bool) {
 		s.scheduleTaskTurnSettle(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		// A review's reviewer answered (supervise_autoreview.go, agents_session_review.go): task supervision's, ended by
 		// the stop as the rest of it (stopTasks).
-		s.tasks.turns.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.autoReviewTurnEnded(ctx, r.MachineID, r.SessionID) })
+		s.tasks.judging.Go(context.WithoutCancel(ctx), "", func(ctx context.Context) { s.autoReviewTurnEnded(ctx, r.MachineID, r.SessionID) })
 		go s.sessionReviewTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)
 		go s.workTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID)    // its triage (agents_work_turns.go)
 		go s.channelTurnEnded(context.WithoutCancel(ctx), r.MachineID, r.SessionID) // a channel's answer, the sync mirror
@@ -2090,7 +2118,7 @@ func (s *Service) InteractionResolved(ctx context.Context, r InteractionResolved
 	s.taskAnswered(ctx, r.Interaction, r.Resolution, r.Status)
 	s.cardDecisions(ctx, r.Interaction, r.Resolution, r.Status)
 	if r.Status != "failed" {
-		s.bridgeApproval(ctx, r)
+		s.dbridge.Approval(ctx, r)
 	}
 	s.escalatedResolved(ctx, r.Interaction, r.Resolution, r.Status) // an approval the user gave on an escalation (ask_route.go)
 	// A quiet task's waiting notice may still be in its delay window or queued behind a turn: drop it now unless the

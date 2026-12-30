@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inbox/record"
 	"github.com/nwverse/persona/server/internal/assistant/task/inboxlink"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -46,7 +47,7 @@ func (m inboxModule) taskReceivesReminder(t Todo, in *prompts.SuperviseInbox) bo
 }
 
 func (m inboxModule) eventUnhandled(ctx context.Context, key string) bool {
-	return m.s.taskInboxUnhandled(ctx, key)
+	return m.s.tasks.turns.InboxUnhandled(ctx, key)
 }
 
 // superviseInbox raises the inbox signal for those of items (the twin's pass just took new content into them) that are
@@ -104,7 +105,7 @@ func (s *Service) superviseInbox(ctx context.Context, items []*record.InboxItem,
 	foreign, unread, hidden := make([]bool, len(items)), make([]bool, len(items)), make([]bool, len(items))
 	for i, g := range news { // the PR roles and visibility of the task that can hear an item's new content, read once
 		r, in := tasks[todos[i]], g.Inbox()
-		if in != nil && r.needsUser && s.inboxLinks().ClaimedCI(items[i], func(url string) bool { return s.claimsCI(ctx, r.task, url) }) {
+		if in != nil && r.needsUser && s.inboxLinks().ClaimedCI(items[i], s.claimedCIPRs(ctx, r.task)) {
 			unread[i] = true // the PR status claim tells the supervisor; uncounted, it is news again once the task goes on
 		} else if in != nil && (r.active || r.accepted || r.needsUser) {
 			f, err := s.inboxForeignPRChecked(ctx, r.task, in.Item, in.PRs)
@@ -193,18 +194,13 @@ func (s *Service) inboxToAgent(ctx context.Context, g superviseSignal) {
 		}
 		v := t.Supervision
 		active := v != nil && (v.state(t) == "" || v.state(t) == reviewRework) && v.Waits == nil
-		e := taskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
+		e := turns.TaskInboxEvent{ID: namedClientID("task inbox\n" + t.ID + "\n" + g.Key), Key: g.Key, Todo: t.ID, Inbox: in}
 		e.Prompt = prompts.RenderInboxToAgent(prompts.InboxToAgent{Sender: in.Sender,
 			Preview: in.Preview, URL: in.URL, Count: in.Count, Event: e.ID})
 		_, err = s.sendTaskInput(ctx, t, e.Prompt, true, &e, false, nil)
 		if err != nil {
-			_ = s.updateTaskInboxEvents(ctx, func(events map[string]taskInboxEvent) bool {
-				if cur, ok := events[e.ID]; ok && !cur.Retried {
-					delete(events, e.ID) // the unchanged supervisor fallback owns failed initial delivery
-					return true
-				}
-				return false
-			})
+			// Only an unretried event is abandoned: if a late no-output end already retried it, the resend owns it.
+			_, _ = s.tasks.turns.AbandonInboxEvent(ctx, e.ID)
 			s.logf("task %s: inbox %s not sent to its agent: %v", t.ID, in.Item, err)
 		} else {
 			in.ToAgent = "sent"

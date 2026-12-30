@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -167,12 +168,8 @@ func TestPRStatusRecordedWaitRejectsOlderFacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "open", HeadOID: "new-head", CheckedAt: now}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "merged", HeadOID: "old-head", CheckedAt: now.Add(-time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "open", HeadOID: "new-head", CheckedAt: now}))
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "merged", HeadOID: "old-head", CheckedAt: now.Add(-time.Minute)}))
 	got := todoNow(s, task.ID)
 	if got.PRStatus.State != "open" || got.PRStatus.HeadOID != "new-head" || got.Supervision.State != reviewParked || pendingReviewSignal(s, task.ID) {
 		t.Fatalf("older facts replaced the newer open observation or woke its wait: %+v", got)
@@ -220,9 +217,7 @@ func TestPRStatusRecordedWaitRechecksAPreParkTerminalSource(t *testing.T) {
 		{URL: first, State: "merged", CheckedAt: old},
 		{URL: last, State: "open", CheckedAt: old},
 	} {
-		if err := s.applyPRStatus(ctx, todoNow(s, task.ID), status); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), status))
 	}
 	a := mergePark(first)
 	a["reason"] = "Waiting for the recorded review"
@@ -276,9 +271,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "open", CheckedAt: now}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "open", CheckedAt: now}))
 	database.down.Store(true)
 	if err := s.applyPRStatus(ctx, todoNow(s, task.ID), stages.TodoPRStatus{URL: source, State: "merged", CheckedAt: now.Add(time.Minute)}); err == nil {
 		t.Fatal("expected the supervision write to fail")
@@ -290,20 +283,18 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	database.down.Store(false)
 	again, _ := restartedOn(t, overrideDB(database.DB, database))
 	quietDigest(again) // the recovered review hands work back and goes at once (#22427): keep it pending to read it
-	if err := again.ensureTodosLoaded(ctx); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, again.ensureTodosLoaded(ctx))
 	again.deploy.forge = &statusForge{status: stages.TodoPRStatus{State: "merged"}}
 	again.sweepPRStatuses(ctx, now.Add(2*deployRecheck))
 	got := todoNow(again, task.ID)
-	if got.Supervision.State != reviewPending || got.DoneAt != nil || !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
+	if got.Supervision.State != reviewPending || got.DoneAt != nil || !slices.Equal(pendingKinds(again, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatalf("saved terminal facts were not reconciled after restart: %+v, signals %v", got.Supervision, pendingKinds(again, task.ID))
 	}
 	if len(got.Supervision.Reviews) != 1 || !got.Supervision.Reviews[0].At.Equal(before.Supervision.parking().At) || got.Supervision.Reviews[0].Evidence.URL != source {
 		t.Fatal("recovery replaced the recorded wait or its evidence")
 	}
 	again.sweepPRStatuses(ctx, now.Add(3*deployRecheck))
-	if !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
+	if !slices.Equal(pendingKinds(again, task.ID), []string{supervisequeue.SigReview}) {
 		t.Fatalf("a repeated terminal observation queued another logical wake: %v", pendingKinds(again, task.ID))
 	}
 	rows, err := database.DB.ListTodoSupervision(ctx)
@@ -338,13 +329,9 @@ func TestAutomaticExactMergeWakeWithOtherDeliveryOutstanding(t *testing.T) {
 			Automatic: &automaticPark{}, Evidence: &ParkEvidence{Kind: parkExternalEvent, URL: source}})
 		return true
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	held := todoNow(s, task.ID)
-	if err := s.applyPRStatus(ctx, held, stages.TodoPRStatus{URL: source, State: "merged", CheckedAt: at.Add(time.Minute)}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.applyPRStatus(ctx, held, stages.TodoPRStatus{URL: source, State: "merged", CheckedAt: at.Add(time.Minute)}))
 	got := todoNow(s, task.ID)
 	if got.PRStatus == nil || got.PRStatus.State != "merged" {
 		t.Fatalf("merge was not saved: %+v", got.PRStatus)

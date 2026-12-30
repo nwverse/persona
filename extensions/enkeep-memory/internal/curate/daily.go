@@ -1139,6 +1139,7 @@ func (c *Curator) runDaily(ctx context.Context, day string, dry bool, priorRefus
 	// The units' Done records wait for the commit: they are taken out of the overlay here, so releasing the sidecar
 	// discards them instead of writing done-index.jsonl ahead of state.json, and put back right before Stage 5.
 	pendingDone := c.St.DirtyDoneRecords()
+	c.ageItemCommitments(maxDay(day, latestActiveDayOf(c.St.S)), run)
 	dropItems()
 	dropDone()
 	cp.setRecordingByKind(run.RecordingByKind)
@@ -3302,6 +3303,9 @@ func (c *Curator) ingestGraph(b *graph.Builder, w *verify.Window, u *Unit, out s
 			if name == u.Ref {
 				disp = u.Meta.Name
 			}
+			if typ == "person" && strings.TrimSpace(disp) == "" {
+				return "", []string{name}
+			}
 			if disp == "" {
 				disp = id
 			}
@@ -3313,12 +3317,25 @@ func (c *Curator) ingestGraph(b *graph.Builder, w *verify.Window, u *Unit, out s
 			typ = allowed[0]
 		}
 		// A name the knowledge base has: seed from it, so nodes point at entities.
-		if refs := k.byName[norm.Q(name)]; len(refs) == 1 {
-			kind, _, _ := strings.Cut(refs[0], "/")
-			if (kind == "people" && typ == "person") || (kind == "projects" && typ == "project") {
-				nid := b.Seed(typ, refs[0], name, nil)
-				return nid, b.Names(nid)
+		refs := k.byName[norm.Q(name)]
+		if typ == "person" {
+			var personRef string
+			for _, ref := range refs {
+				if strings.HasPrefix(ref, "people/") {
+					if personRef != "" && personRef != ref {
+						return "", []string{name}
+					}
+					personRef = ref
+				}
 			}
+			if personRef != "" {
+				_, pid, _ := strings.Cut(personRef, "/")
+				nid := b.Seed(typ, personRef, k.people[pid], nil)
+				return nid, append([]string{name}, b.Names(nid)...)
+			}
+		} else if len(refs) == 1 && typ == "project" && strings.HasPrefix(refs[0], "projects/") {
+			nid := b.Seed(typ, refs[0], name, nil)
+			return nid, b.Names(nid)
 		}
 		nid, ok := b.Resolve(name, typ, "", ev)
 		if !ok {

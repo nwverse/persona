@@ -13,6 +13,7 @@ import (
 	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistant/agentnaming"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist/machinetools"
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
@@ -498,11 +499,10 @@ func (s *Service) models() *models.Component {
 		SpaceDispatchDefaults: func(ctx context.Context, space string) assistantwire.LaunchDefaultsInput {
 			return trackdispatch.LaunchDefaults(s.spaceConversationDispatch(ctx, space))
 		},
-		Standalone:                 s.standalone,
-		StartEventWrite:            s.startEventWrite,
-		StartResolvedFrom:          s.startResolvedFrom,
-		StoreInstalled:             s.storeInstalled,
-		SupervisionPickerLaunchers: s.supervisionPickerLaunchers,
+		Standalone:        s.standalone,
+		StartEventWrite:   s.startEventWrite,
+		StartResolvedFrom: s.startResolvedFrom,
+		StoreInstalled:    s.storeInstalled,
 		TaskModelOn: func(ctx context.Context, machine string, inherited ModelBinding) (ModelBinding, error) {
 			return s.schedule().TaskModelOn(ctx, machine, inherited)
 		},
@@ -658,9 +658,10 @@ func (s *Service) logicalHistory() *logicalhistory.Component {
 		TrackStrictness: func(ctx context.Context, space string) int {
 			return s.trackPolicy(ctx, space).Strictness()
 		},
-		DirectionClearFacts: func(ctx context.Context, id string) (outside, ended, loaded bool) {
-			d, _, loaded := s.directions().Snapshot(ctx, id)
-			return d.Outside != nil, d.EndedAt != nil, loaded
+		DirectionClearFacts: func(ctx context.Context, id string) (bool, bool, bool) {
+			seat, active := s.activeSupervisor(ctx, id)
+			d, hasDir, loaded := s.directions().Snapshot(ctx, id)
+			return convpins.DirectionClearFacts(active, seat.IsSpace(), !active && s.ordinarySideEligible(ctx, id), hasDir, loaded, d.Outside != nil, d.EndedAt != nil)
 		},
 		LogicalTargetCheck: func(ctx context.Context, machine, launcher string) (supervisionPolicy bool, engine string, err error) {
 			target, err := s.logicalTarget(ctx, machine, launcher)

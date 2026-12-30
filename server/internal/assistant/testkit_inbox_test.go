@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -919,7 +920,7 @@ func newInboxHubWith(t *testing.T, kbo *knowledge.Options) *inboxHub {
 	in := newFakeInbox()
 	f.inbox = in
 	st := newInboxMemStore()
-	s := New(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo})
+	s := installTokenSyncWaiter(t, New(Options{Hub: f, PrepareOutbound: f.prepareOutbound, Store: func() Store { return st }, Logf: testLogf(t), KB: kbo}))
 	if kbo != nil {
 		t.Cleanup(s.knowledge.End)
 	}
@@ -2460,7 +2461,7 @@ func agentTurn(s *Service, f *fakeHub, status, text string, pending int) {
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: st,
 		LastText: text, PendingInteractions: pending, UpdatedAt: time.Now()})
 	if status == proto.StatusWorking {
-		s.taskWorking(ctx, "box", "s1", startRow{})
+		s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	} else {
 		s.taskTurnEnded(ctx, "box", "s1")
 	}

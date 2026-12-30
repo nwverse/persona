@@ -2,8 +2,11 @@ package source
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
+
+	"pgregory.net/rapid"
 
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger"
 	"github.com/nwverse/persona/server/internal/assistant/inbox/ledger/ledgertest"
@@ -376,4 +379,86 @@ func TestConnectorPositionOptIn(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectorLowerTierPosition(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	for _, tc := range []struct {
+		name    string
+		at      time.Time
+		last    string
+		tier    connector.Tier
+		advance bool
+	}{
+		{"equal time", now, "104", connector.TierFYI, true},
+		{"missing time", time.Time{}, "104", connector.TierNoise, true},
+		{"unknown order", now, "opaque", connector.TierFYI, false},
+		{"older position", now, "102", connector.TierAction, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := orderDesk()
+			request := orderMove("103", now)
+			request.Kind, request.Preview, request.LastIsPosition = "dm", "Request", true
+			row := b.Things("example", "", []connector.InboxThing{request}, nil, now, false)[0]
+			move := request
+			move.At, move.Last, move.Tier = tc.at, tc.last, tc.tier
+			move.Preview, move.Read = "Update", true
+			b.Things("example", "", []connector.InboxThing{move}, nil, now, false)
+			want, count := request, 1
+			if tc.advance {
+				want, count = move, 2
+			}
+			if row.Last != want.Last || row.Tier != string(want.Tier) || row.Preview != want.Preview || row.Count != count || row.Read != want.Read {
+				t.Fatalf("last=%s tier=%s preview=%q count=%d read=%t", row.Last, row.Tier, row.Preview, row.Count, row.Read)
+			}
+		})
+	}
+}
+
+func TestMoveAppliesProperty(t *testing.T) {
+	rapid.Check(t, func(t *rapid.T) {
+		// Keep the source ranks alongside their wire representation. A zero
+		// timestamp or an opaque ID supplies no ordering evidence.
+		type move struct {
+			rank, tick int
+			opaque     bool
+			thing      connector.InboxThing
+		}
+		draw := func() move {
+			m := move{rank: rapid.IntRange(0, 120).Draw(t, "rank"), tick: rapid.IntRange(0, 3).Draw(t, "tick"), opaque: rapid.Bool().Draw(t, "opaque")}
+			m.thing.Last = strconv.Itoa(m.rank)
+			if m.opaque {
+				m.thing.Last = rapid.SampledFrom([]string{"", "cursor", "id-42"}).Draw(t, "opaque ID")
+			}
+			if m.tick > 0 {
+				m.thing.At = time.Unix(int64(m.tick), 0)
+			}
+			m.thing.LastIsPosition = rapid.Bool().Draw(t, "position")
+			m.thing.Tier = rapid.SampledFrom([]connector.Tier{"", connector.TierAction, connector.TierFYI, connector.TierNoise}).Draw(t, "tier")
+			return m
+		}
+		current := draw()
+		for range 24 {
+			next := draw()
+			order := 0
+			if current.tick*next.tick != 0 {
+				order = next.tick - current.tick
+			}
+			if order == 0 && next.thing.LastIsPosition && !current.opaque && !next.opaque {
+				order = next.rank - current.rank
+			}
+			downgrade := current.thing.Tier == connector.TierAction && (next.thing.Tier == connector.TierFYI || next.thing.Tier == connector.TierNoise)
+			want := order > 0 || order == 0 && !downgrade
+			open := &record.InboxItem{Last: current.thing.Last, UpdatedAt: current.thing.At, Tier: string(current.thing.Tier)}
+			if got := moveApplies(open, next.thing); got != want {
+				t.Fatalf("move %q -> %q: order=%d downgrade=%t got=%t", open.Last, next.thing.Last, order, downgrade, got)
+			}
+			if want {
+				if next.thing.Tier == "" {
+					next.thing.Tier = current.thing.Tier
+				}
+				current = next
+			}
+		}
+	})
 }

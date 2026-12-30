@@ -22,6 +22,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/larkgate"
 	sessionassistant "github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/record"
 
@@ -740,7 +741,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	}
 	if remote {
 		st.RemoteAgent = true
-		n.gates().markRemote(id)
+		n.gates().MarkRemote(id)
 	}
 	// Defer persisting st.Origin and mode changes across an origin-policy transition until session.send succeeds (or
 	// session.attest_origin atomically persists Origin=inbox), so a failed send neither weakens an existing Inbox
@@ -823,7 +824,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		n.state.put(id, st)
 	}
 	if !deferOriginPersist {
-		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
+		n.writeModes(id, "", mode, pickedEffort, modeExplicit && origin != originInbox, false)
 		if startedNew {
 			if st.AutoDegraded {
 				n.setAutoDegraded(id, true)
@@ -1070,7 +1071,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		sendAutoDegraded = true
 		if !deferOriginPersist {
 			n.noteModes(id, mode, pickedEffort)
-			n.persistModes(id, mode, pickedEffort, modeExplicit)
+			n.writeModes(id, "", mode, pickedEffort, modeExplicit, false)
 			n.setAutoDegraded(id, true)
 		}
 		err = send()
@@ -1100,7 +1101,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			sendAutoDegraded = true
 			if !deferOriginPersist {
 				n.noteModes(id, mode, pickedEffort)
-				n.persistModes(id, mode, pickedEffort, modeExplicit)
+				n.writeModes(id, "", mode, pickedEffort, modeExplicit, false)
 				n.setAutoDegraded(id, true)
 			}
 		}
@@ -1168,7 +1169,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			return true
 		})
 		n.noteModes(id, mode, pickedEffort)
-		n.persistModes(id, mode, pickedEffort, modeExplicit && origin != originInbox)
+		n.writeModes(id, "", mode, pickedEffort, modeExplicit && origin != originInbox, false)
 		if sendAutoDegraded {
 			n.setAutoDegraded(id, true)
 		} else if modeExplicit && mode != "" && mode != "auto" {
@@ -1511,7 +1512,7 @@ func (d w123GateDeps) CheckOutcome(ctx context.Context, session, cwd, command st
 		out.editedText, out.editedFrom, out.card, out.pending, out.dismiss, out.userDenied), nil
 }
 func (d w123GateDeps) ApplyEdit(ctx context.Context, cfg proto.AssistantLark, session string, card proto.LarkLetThrough, call any, edited string) error {
-	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkCall), edited)
+	return d.n.applyLarkProxyEdit(ctx, cfg, session, card, call.(larkgate.LarkCall), edited)
 }
 func (d w123GateDeps) DirectoryPrepared(cwd string) bool { return d.n.assistantDirectoryPrepared(cwd) }
 func (d w123GateDeps) InstructionPrepared(cwd string) bool {

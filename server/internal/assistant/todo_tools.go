@@ -16,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/outboundonce"
 	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/reworkescalation"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -286,6 +287,7 @@ func (s *Service) toolTodoGet(ctx context.Context, machine, self string, args js
 	}
 	if t.Supervision != nil {
 		fmt.Fprintf(&b, "supervision.state: %s\n", t.Supervision.state(t))
+		b.WriteString(s.reworkReceipts(ctx, t, false))
 		if t.Supervision.AutoReview != nil {
 			b.WriteString(codereview.FormatTodoGetSection(t.Supervision.AutoReview.viewInput(t.ID, now.UTC()), loc, codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration))
 		}
@@ -758,7 +760,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return receipt, nil
 		}
 		if _, err := s.toolVisibilityRefusal(ctx, machine, self, "todo_complete", true); err != nil || t.ReopenedAt != nil || t.Supervision != nil ||
-			s.todoCompleteNeedsConfirm(ctx, t, self) || s.taskCloseActivityError(ctx, t, now) != nil || s.todoCloseDeclineError(ctx, t) != nil {
+			s.todoCompleteNeedsConfirm(ctx, t, self) || s.taskCloseActivityError(ctx, t, now) != nil || s.tasks.turns.CloseDeclineError(ctx, t.ID, t.DoneAt != nil) != nil {
 			return askround.SupersededPending, nil
 		}
 		reason := i18n.T(s.lang(ctx), "assistant-todos.ask_superseded")
@@ -767,7 +769,7 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 				if cur.DoneAt != nil || cur.ReopenedAt != nil || !cur.UpdatedAt.Equal(t.UpdatedAt) {
 					return errors.New("question changed before retirement")
 				}
-				return s.todoCloseDeclineError(ectx, cur)
+				return s.tasks.turns.CloseDeclineError(ectx, cur.ID, cur.DoneAt != nil)
 			})
 			return err
 		})
@@ -1039,7 +1041,7 @@ func (s *Service) confirmTodoCard(ctx context.Context, machine, self, tool, summ
 		s.tasks.completionMu.Lock()
 		defer s.tasks.completionMu.Unlock()
 		if cur, ok := s.todoNow(id); ok && cur.DoneAt == nil {
-			if err := s.recordTodoCloseDecline(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
+			if err := s.tasks.turns.RecordCloseDecline(context.WithoutCancel(ctx), id, time.Now().UTC()); err != nil {
 				return "", fmt.Errorf("the user declined and nothing changed, but the decline could not be saved: %w", err)
 			}
 		}
@@ -1194,4 +1196,16 @@ func (s *Service) todoMatchesConversation(ctx context.Context, t Todo, convID st
 		}
 	}
 	return false
+}
+
+func (s *Service) reworkReceipts(ctx context.Context, t Todo, warning bool) string {
+	if t.Supervision == nil {
+		return ""
+	}
+	var b strings.Builder
+	for i, r := range t.Supervision.Reviews {
+		retry := i == len(t.Supervision.Reviews)-1 && t.DoneAt == nil && t.Supervision.State == reviewRework && r.Round == t.Supervision.Round && (t.ReopenedAt == nil || !r.At.Before(*t.ReopenedAt))
+		b.WriteString(reworkescalation.ReworkReceipt(s.lang(ctx), r.Round, r.Delivery, retry, warning))
+	}
+	return b.String()
 }

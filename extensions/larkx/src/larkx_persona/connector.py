@@ -33,6 +33,9 @@ from .real import (
     parse_markdown_rich_text,
 )
 from .render import HookConfigChanged
+from .reply_delivery import (
+    DELIVERY_CHAT, DELIVERY_THREAD, requests_chat_delivery, strip_direct_after_trigger, strip_leading_direct_marker,
+)
 from .routes import DIRECT_KINDS, Route, load_route_config, route_file_signature, routes_path
 from .wire import RpcError
 
@@ -161,6 +164,9 @@ GUEST_BUSY = "guest_busy"
 # answer is final or the supervised work behind a progress update settles. Feishu's own reaction keys.
 REACT_ON_IT = "OnIt"
 REACT_DONE = "DONE"
+# A turn can end without a send callback. Match the hub's ten-minute visitor busy window.
+GUEST_PROGRESS_SECONDS = 600
+GUEST_PROGRESS_LIMIT = 1000
 # The send key a hook delivery claims, once per message id: a message with one is a hook command, not an /agent.
 HOOK_KEY = "hook:"
 HOOK_REPLY_KEY = "hook-reply:"
@@ -711,6 +717,9 @@ class Connector:
         # Non-owner direct-chat requests are off by default. These lists only avoid reporting obviously inadmissible
         # messages; the hub still owns guest policy and must reject a sender or chat that is not currently allowed.
         self.guest_rules = GuestRules({})
+        self.guest_dm_progress = False
+        self._guest_pending = {}  # request -> (account, generation, expiry timer or None while held)
+        self._guest_markers = {}  # recent progress reactions to exclude from owner takeover probes
         self.guest_dm_enabled = False
         self.guest_dm_allowed_senders = frozenset()
         self.guest_dm_allowed_chats = frozenset()
@@ -916,6 +925,7 @@ class Connector:
             self._account_gen += 1
             generation = self._account_gen
             self._reaction_failure = None
+        self._clear_guest_progress()
         if self.messaging and not self.store.get_meta("messaging_owner"):
             self.store.set_meta("messaging_owner", self._account_id)
         self._stop.set()
@@ -1023,6 +1033,7 @@ class Connector:
             self._dirty.set()
             self._catch_stop.set()
             self._catch_queue.put(_CATCH_STOP)
+        self._clear_guest_progress()
         if self._catch_thread is not None:
             self._catch_thread.join(30)
             with self._worker_lock:
@@ -1059,7 +1070,7 @@ class Connector:
                     self.store.mark_chat_read(m["chat"], pos)
                 elif pos > 0:
                     self.store.record_incoming_unread(m["chat"], pos)
-                    if not self._guarded_guest(m):
+                    if not self._guarded_guest(m) and not self._progress_command(m, me):
                         self._maybe_auto_react(m, generation=generation)
             if not self._maybe_hook(m, generation=generation, account=me):
                 if not self._maybe_agent(m, prior_chat=prior_chat, generation=generation, account=me):
@@ -1687,6 +1698,22 @@ class Connector:
     def _dispatch_agent_request(self, m, me, request, trigger, route, *, trusted_scope="", generation=None):
         if not self._generation_active(generation, me):
             return False
+        if not trusted_scope and m.get("sender") == me:
+            request, direct_requested = strip_leading_direct_marker(request)
+            if not direct_requested:
+                request, direct_requested = strip_direct_after_trigger(request, trigger)
+            if not direct_requested:
+                direct_requested = requests_chat_delivery(request)
+        if not trusted_scope and m.get("sender") == me:
+            try:
+                self.store.record_agent_delivery_mode(
+                    m["id"], account=me, chat=m["chat"], sender=m["sender"],
+                    mode=DELIVERY_CHAT if direct_requested else DELIVERY_THREAD,
+                    source_text=m.get("text") or "", created_at=m.get("at") or time.time(),
+                )
+            except sqlite3.Error as error:
+                self._log("recording the owner's reply delivery mode failed: %s" % type(error).__name__)
+                return False
         custom_thread = ack = ""
         command_reply_in_thread = None
         fields = {}
@@ -1896,6 +1923,20 @@ class Connector:
                 return True
         return False
 
+    def _progress_command(self, m, me):
+        """A command using progress must not also get the generic acknowledgement before admission."""
+        if not self.guest_dm_progress or m.get("chat_kind") != "dm":
+            return False
+        found = self._guest_request(m, me)
+        return found is not None and found[0] == "agent"
+
+    def _show_guest_progress(self, m, message):
+        guest = message.get("guest") or {}
+        return (self.guest_dm_progress and m.get("chat_kind") == "dm" and guest.get("trigger") == "agent"
+                and guest.get("version") in (2, 3) and not m.get("chat_kind_unknown")
+                and not m.get("recalled") and not m.get("deleted") and not self._is_excluded(m["chat"], "dm")
+                and self.guest_rules.mode_for(m["sender"], m["chat"], False) in ("auto", "all_confirm"))
+
     def _maybe_guest_dm(self, m, prior_chat=None, generation=None, account=None):
         """Hands one live, fresh, allowlisted visitor trigger to the hub. _on_live is the only caller, so history
         catch-up cannot invoke it. Unlike the owner path this gathers no prior messages, members, quote or images."""
@@ -1932,7 +1973,8 @@ class Connector:
             "guest": {"version": 1, "sender_id": m["sender"], "chat_id": m["chat"],
                       "trigger": trigger, "request_id": m["id"]},
         }
-        if guarded:
+        # v1 can acknowledge a policy refusal. Only v2+ distinguishes it from admission.
+        if guarded or (self.guest_dm_progress and trigger == "agent" and m.get("chat_kind") == "dm"):
             message["guest"]["version"] = 3 if self.guest_rules.active else 2
         if m.get("chat_kind") == "group":
             message["chat_kind"] = "group"
@@ -1985,9 +2027,12 @@ class Connector:
                     if not self._generation_active(generation, me):
                         return False
                     try:
+                        progress = self._show_guest_progress(m, message) and not self.store.guest_request(m["id"])
                         self.store.register_guest_request(
                             m["id"], m["chat"], m["sender"], m.get("at") or time.time(), account=me,
                         )
+                        if progress and generation is not None and not self._closed:
+                            self._start_guest_progress(m["id"], me, generation)
                     except Exception as e:
                         self._log("recording a guest request failed: %s" % type(e).__name__)
                 return True
@@ -2525,16 +2570,32 @@ class Connector:
             if (kept is None or kept["chat"] != guest["chat"] or kept["sender"] != guest["sender"]
                     or kept["sender"] == me or not me or (guest.get("account") or "") != me):
                 raise RpcError("访客请求与原消息不一致", CANNOT_SEND)
-            return self._guest_channel_send(p, ref, raw, guest, signed_in, me)
+            mid = guest["id"]
+            try:
+                result = self._guest_channel_send(p, ref, raw, guest, signed_in, me)
+            except Exception:
+                self._end_guest_progress(mid)
+                raise
+            # Holds are also kind=answer. A suppressed or unconfirmed send is never completion.
+            if ref in (HOLD_NOTICE_REF + mid, "larkxdm:" + mid):
+                done = ref == "larkxdm:" + mid and bool(result.get("message_id"))
+                self._end_guest_progress(mid, done)
+            return result
         request = self.store.message(p.get("reply_to") or "") if p.get("reply_to") else None
         if not signed_in or request is None:
             raise RpcError("没有可以回复的 %s 消息" % self.prefix, CANNOT_SEND)
+        saved_delivery = self.store.agent_delivery_mode(request["id"])
         if request["sender"] == me:
-            command, route, command_route = self._reply_route(request, me)
+            command, route, command_route = self._reply_route(request, me, saved_delivery)
         else:
             command, route, command_route = self._trusted_reply_route(request, me)
         command_reply_in_thread = getattr(command_route, "reply_in_thread", None)
         target_root, reply_in_thread = self._reply_target(request, command_reply_in_thread)
+        # Later channel_reply results keep their historical anchor. The per-turn mode belongs to the single
+        # automatic final answer, not to arbitrary future asynchronous replies.
+        top_level = not p.get("is_async_reply") and self._top_level_delivery_allowed(request, me)
+        if top_level:
+            target_root, reply_in_thread = None, False
         suffix = route.options.get("suffix", self.suffix).strip() if route else self.suffix
         text = _append_reply_suffix(raw, suffix)
 
@@ -2553,6 +2614,10 @@ class Connector:
             "channel:" + ref, request["chat"], text, target_root,
             lambda: self._context_mentions(request, text), reply_in_thread=reply_in_thread, account=me,
             render=render if route else None,
+            top_level=top_level,
+            verify_top_level=(
+                lambda: self._verify_top_level_delivery(request["id"], request["chat"], me) if top_level else None
+            ),
         )
         with self._session_lock:
             if self._signed_in and self._account_id == me:
@@ -2562,6 +2627,52 @@ class Connector:
                     self._react_done(request["id"])
                     self.store.clear_reaction(me, request["id"])
         return out
+
+    def _verify_top_level_delivery(self, request_id, chat, me):
+        """Recheck the durable owner decision immediately before an unanchored group send."""
+        with self._lock:
+            if not self._signed_in or self._account_id != me or not me:
+                raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+        request = self.store.message(request_id)
+        saved = self.store.agent_delivery_mode(request_id)
+        if (request is None or saved is None or request.get("sender") != me or saved.get("sender") != me
+                or request.get("chat") != chat or saved.get("chat") != chat or saved.get("account") != me
+                or saved.get("delivery_mode") != DELIVERY_CHAT):
+            raise RpcError("顶层回复的本人请求校验失败，消息没有发出。", CANNOT_SEND)
+
+    def _top_level_delivery_allowed(self, request, me):
+        """Owner + matching account + durable explicit request + ordinary group only.
+
+        DMs keep their established quote/topic placement. Topic groups have no ordinary
+        main timeline: an unanchored send would open another topic, so they stay put.
+        Unknown chat modes fail closed to the original reply strategy.
+        """
+        if request.get("sender") != me or not me:
+            return False
+        saved = self.store.agent_delivery_mode(request["id"])
+        if saved is None:
+            return False
+        if saved.get("delivery_mode") != DELIVERY_CHAT:
+            return False
+        if (saved.get("account") != me or saved.get("chat") != request.get("chat")
+                or saved.get("sender") != me):
+            raise RpcError("顶层回复的本人请求校验失败，消息没有发出。", CANNOT_SEND)
+        chat_row = self.store.chat(request["chat"]) or {}
+        said_kind = str(request.get("said_kind") or "").strip().lower()
+        stored_kind = str(chat_row.get("kind") or "").strip().lower()
+        if said_kind == "unknown" or stored_kind == "unknown":
+            return False
+        chat_kind = said_kind or stored_kind
+        if chat_kind != "group" or (stored_kind and stored_kind != "group") or chat_row.get("topic"):
+            return False
+        is_thread_chat = getattr(self.backend, "is_thread_chat", None)
+        if not callable(is_thread_chat):
+            return False
+        try:
+            return not bool(is_thread_chat(request["chat"]))
+        except Exception as error:
+            self._log("reading a chat's topic mode failed: %s" % type(error).__name__)
+            return False
 
     def reaction_channel_send(self, p):
         """An answer to a reaction trigger. It never goes to the chat the message is in: it stays in Persona, or also
@@ -2603,7 +2714,11 @@ class Connector:
                 self.store.clear_reaction(me, pending["request"])
         return {}
 
-    def _reply_route(self, request, me):
+    def _reply_route(self, request, me, saved_delivery=None):
+        if (saved_delivery is not None and saved_delivery.get("account") == me
+                and saved_delivery.get("chat") == request.get("chat")
+                and saved_delivery.get("sender") == me and saved_delivery.get("source_text")):
+            request = dict(request, text=saved_delivery["source_text"])
         if self.routes:
             resolved = self._resolve_agent_request(request, me)
             if resolved:
@@ -2798,12 +2913,67 @@ class Connector:
             self._note_own_reaction(msg_id, key)
         try:
             method(msg_id, key)
+            return True
         except Exception as e:
             self._log("reaction %s on a request failed: %s" % (key, type(e).__name__))
+            return False
 
     def _note_own_reaction(self, msg_id, key):
         if self.reaction_triggers is not None:
             self.reaction_triggers.note_own(msg_id, key)
+
+    def _start_guest_progress(self, mid, account, generation):
+        """Called under _session_lock after the hub accepts a new request, before a fast reply can send."""
+        if len(self._guest_pending) >= GUEST_PROGRESS_LIMIT:
+            held = next((k for k, (_, _, t) in self._guest_pending.items() if t is None), None)
+            if held is None:
+                return  # Keep every live timer so its working reaction can be removed.
+            del self._guest_pending[held]
+        timer = threading.Timer(GUEST_PROGRESS_SECONDS, self._end_guest_progress,
+                                args=(mid,), kwargs={"expiry_generation": generation})
+        timer.daemon = True
+        timer.start()
+        self._guest_pending[mid] = (account, generation, timer)
+        self._mark_guest_progress(mid, REACT_ON_IT)
+
+    def _mark_guest_progress(self, mid, key):
+        # A takeover probe may observe the reaction while the gateway call is still in flight.
+        self._guest_markers[mid] = key
+        if len(self._guest_markers) > GUEST_PROGRESS_LIMIT:
+            completed = next((k for k, v in self._guest_markers.items() if v == REACT_DONE), mid)
+            del self._guest_markers[completed]
+        if not self._react(mid, key):
+            self._guest_markers.pop(mid, None)
+
+    def _end_guest_progress(self, mid, done=False, *, expiry_generation=None):
+        if not self.guest_dm_progress:
+            return
+        with self._session_lock:
+            state = self._guest_pending.get(mid)
+            if state is None or (expiry_generation is not None and state[1] != expiry_generation):
+                return
+            del self._guest_pending[mid]
+            account, generation, timer = state
+            if timer is not None:
+                timer.cancel()
+            if self._closed or not self._generation_active(generation, account):
+                return
+            if timer is not None and self._guest_markers.get(mid) == REACT_ON_IT:
+                self._react(mid, REACT_ON_IT, remove=True)
+                self._guest_markers.pop(mid, None)
+            if done:
+                self._mark_guest_progress(mid, REACT_DONE)
+            else:
+                # A subsequent owner approval or a successful retry can still complete the request.
+                self._guest_pending[mid] = (account, generation, None)
+
+    def _clear_guest_progress(self):
+        with self._session_lock:
+            for _, _, timer in self._guest_pending.values():
+                if timer is not None:
+                    timer.cancel()
+            self._guest_pending.clear()
+            self._guest_markers.clear()
 
     def _react_done(self, msg_id):
         with self._lock:
@@ -2817,7 +2987,7 @@ class Connector:
         self._react(msg_id, REACT_DONE)
 
     def _channel_out(self, key, chat, text, root, mentions=None, reply_in_thread=True, *, account, parent=None,
-                     render=None):
+                     render=None, top_level=False, verify_top_level=None):
         """Keep the claim while sending and cache the confirmed message id by ref."""
         owner = secrets.token_hex(16)
         claimed, result = self.store.claim_send(key, account=account, owner=owner)
@@ -2861,6 +3031,15 @@ class Connector:
             self._sending.update(pending)
             try:
                 if "post" in result or "image_path" in result:
+                    if top_level and verify_top_level is not None:
+                        try:
+                            verify_top_level()
+                        except RpcError as error:
+                            # No backend send has happened yet. Only a definite pre-send refusal is safe to release;
+                            # timeout/unknown outcomes from _send_rendered below keep the claim occupied.
+                            if error.code == CANNOT_SEND:
+                                self.store.release_send(key, owner=owner)
+                            raise
                     ident = self._send_rendered(result, chat, root, reply_in_thread)
                     if ident:
                         self.store.finish_send(key, ident, owner=owner)
@@ -2884,7 +3063,8 @@ class Connector:
                         pending.add((chat, text.rstrip()))
                         self._sending.update(pending)
                 return self._send_channel_claim(key, owner, chat, text, root, mentions, reply_in_thread, parent,
-                                                generation, plain=result.get("plain") is True)
+                                                generation, plain=result.get("plain") is True,
+                                                top_level=top_level, verify_top_level=verify_top_level)
             finally:
                 self._sending.difference_update(pending)
 
@@ -2930,18 +3110,27 @@ class Connector:
         except Exception as error:
             self._log("receipt failed: %s" % type(error).__name__)
 
-    def _send_channel_claim(self, key, owner, chat, text, root, mentions, reply_in_thread, parent, generation, plain=False):
+    def _send_channel_claim(self, key, owner, chat, text, root, mentions, reply_in_thread, parent, generation, plain=False,
+                            top_level=False, verify_top_level=None):
         try:
             mentions = mentions() if mentions and not plain else []
             if not self._signed_in or self._account_gen != generation:
                 raise RpcError(SIGNED_OUT_ERROR, CANNOT_SEND)
+            if top_level and verify_top_level is not None:
+                verify_top_level()
         except Exception as error:
             self.store.release_send(key, owner=owner)
             if isinstance(error, RpcError):
                 raise
             raise RpcError("消息准备失败，没有发出。", CANNOT_SEND) from error
         try:
-            if parent is not None:
+            if top_level:
+                # Exactly one unanchored ordinary message on the existing automatic final-reply path.
+                if plain:
+                    msg_id = self.backend.send(chat, text, None, reply_in_thread=False, plain=True)
+                else:
+                    msg_id = self.backend.send(chat, text, None, mentions=mentions, reply_in_thread=False)
+            elif parent is not None:
                 msg_id = self.backend.send(chat, text, root, plain_reply_to=parent)
             elif plain:
                 msg_id = self.backend.send(chat, text, root, reply_in_thread=reply_in_thread, plain=True)
@@ -5846,6 +6035,7 @@ class Connector:
                 self._history_chats_synced_at = 0.0
                 self._account_gen += 1
                 self._reaction_failure = None
+            self._clear_guest_progress()
             if self.guest_pace is not None:
                 self.guest_pace.forget()
         return {}
