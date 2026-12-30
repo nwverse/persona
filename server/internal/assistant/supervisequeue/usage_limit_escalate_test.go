@@ -2,10 +2,12 @@ package supervisequeue
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func TestUsageLimitEscalationTimingAndStarting(t *testing.T) {
@@ -113,12 +115,51 @@ func TestUsageLimitEscalationTimingAndStarting(t *testing.T) {
 		}
 	})
 
-	t.Run("starting session never escalates and clears timer", func(t *testing.T) {
+	t.Run("starting session never escalates and records recovery boundary", func(t *testing.T) {
 		var cb HoldCallbacks
 		queuedAt := base.Add(-60 * time.Minute)
 		row := limitedAt(base.Add(-45*time.Minute), true)
 		if cb.CheckUsageLimitEscalation("lead-1", row, queuedAt, base, escalateAfter) {
 			t.Fatal("starting session escalated")
+		}
+		// Immediately entering usage limit with a stale pre-start UpdatedAt must count from now.
+		staleAfterStart := limitedAt(base.Add(-45*time.Minute), false)
+		if cb.CheckUsageLimitEscalation("lead-1", staleAfterStart, queuedAt, base.Add(time.Minute), escalateAfter) {
+			t.Fatal("reused stale pre-start UpdatedAt after observing Starting")
+		}
+		if !cb.CheckUsageLimitEscalation("lead-1", staleAfterStart, queuedAt, base.Add(31*time.Minute), escalateAfter) {
+			t.Fatal("did not escalate 30m after entering usage limit post-Starting")
+		}
+	})
+
+	t.Run("continuous hold ignores periodic UpdatedAt refreshes", func(t *testing.T) {
+		var cb HoldCallbacks
+		queuedAt := base.Add(-40 * time.Minute)
+		row0 := limitedAt(base, false)
+		if cb.CheckUsageLimitEscalation("lead-1", row0, queuedAt, base, escalateAfter) {
+			t.Fatal("escalated at 0m")
+		}
+		row20 := limitedAt(base.Add(20*time.Minute), false)
+		if cb.CheckUsageLimitEscalation("lead-1", row20, queuedAt, base.Add(20*time.Minute), escalateAfter) {
+			t.Fatal("escalated at 20m")
+		}
+		row30 := limitedAt(base.Add(29*time.Minute), false)
+		if !cb.CheckUsageLimitEscalation("lead-1", row30, queuedAt, base.Add(30*time.Minute), escalateAfter) {
+			t.Fatal("UpdatedAt refresh reset continuous usage-limit hold duration")
+		}
+	})
+
+	t.Run("escalation key hashes raw key when private", func(t *testing.T) {
+		pub := EscalationKey("todo_1", "failed", "secret-err-text", false)
+		if pub != "supervisor-unreachable@todo_1@failed@secret-err-text" {
+			t.Fatalf("public key = %q", pub)
+		}
+		priv := EscalationKey("todo_1", "failed", "secret-err-text", true)
+		if strings.Contains(priv, "secret-err-text") || !strings.HasPrefix(priv, "supervisor-unreachable@todo_1@failed@private-") {
+			t.Fatalf("private key leaked or malformed: %q", priv)
+		}
+		if priv != EscalationKey("todo_1", "failed", "secret-err-text", true) {
+			t.Fatal("private key is not deterministic")
 		}
 	})
 
@@ -193,6 +234,32 @@ func TestSupervisorRowsMatchesAuthoritativeMachine(t *testing.T) {
 		got := rows["lead-x"]
 		if got.MachineID != "node-c" || got.TurnError != "migrated-limit" {
 			t.Fatalf("got %+v, want migrated execution node-c row", got)
+		}
+	})
+
+	t.Run("home logical projection beats unrelated healthy row on execution machine", func(t *testing.T) {
+		projected := proto.Session{SessionID: "lead-x", MachineID: "node-b", Status: proto.StatusIdle, TurnError: "projected-limit", TurnErrorKind: proto.TurnErrorUsageLimit, TurnErrorResetsAt: &reset}
+		projected.SetExecutionMachineID(wireids.MachineID("node-c"))
+		inventories := map[string][]proto.Session{
+			"node-a": {{SessionID: "lead-x", MachineID: "node-a", Status: proto.StatusIdle}},
+			"node-b": {projected},
+			"node-c": {{SessionID: "lead-x", MachineID: "node-c", Status: proto.StatusIdle}}, // unrelated healthy same-ID session
+		}
+		_, missing, rows := SupervisorRows(
+			context.Background(),
+			"node-a",
+			[]string{"node-a", "node-b"},
+			[]string{"lead-x"},
+			func(_ context.Context, m string) ([]proto.Session, error) { return inventories[canonical(m)], nil },
+			canonical,
+			func(string) (string, string) { return "node-b", "node-c" },
+		)
+		if missing["lead-x"] {
+			t.Fatal("projected row reported missing")
+		}
+		got := rows["lead-x"]
+		if got.MachineID != "node-b" || got.TurnError != "projected-limit" || got.ExecutionMachineID() != "node-c" {
+			t.Fatalf("got %+v, want authoritative home projection on node-b", got)
 		}
 	})
 }

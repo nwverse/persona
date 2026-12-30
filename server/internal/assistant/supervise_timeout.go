@@ -27,7 +27,7 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	b, held := &s.relays, relayQueues{s}.Held
 	s.superviseOutbox().Read(ctx, func(queues map[string][]relayMsg, _ map[string]superviseSignal) {
 		for msg, signals := range queuedSupervision(queues) {
-			if to := msg.to; to != here.Main && to != here.BackgroundSupervisor && !held(to) && !msg.Withdrawn && msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero() && msg.Looks == 0 && msg.LookAfter.IsZero() && !msg.Due.After(now) && !b.tries.InDoubt(relayMsgID(to, msg.relayMsg)) && slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() }) && !cmp.Or(msg.QueuedAt, msg.At).IsZero() {
+			if to := msg.to; to != here.Main && to != here.BackgroundSupervisor && !held(to) && !msg.Withdrawn && msg.TriedAt.IsZero() && msg.DoubtedAt.IsZero() && msg.Looks == 0 && msg.LookAfter.IsZero() && !msg.Due.After(now) && !b.tries.InDoubt(relayMsgID(to, msg.relayMsg)) && slices.ContainsFunc(signals, func(g superviseSignal) bool { return g.waitsOnDecision() && g.Todo != "" }) && !msg.decisionSince().IsZero() {
 				stale = append(stale, staleSupervisorRelay{to: to, msg: msg.relayMsg})
 			}
 		}
@@ -46,7 +46,7 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 	changed := false
 	for _, candidate := range stale {
 		to, guardFallback, seenRev := candidate.to, false, uint64(0)
-		queuedAt := cmp.Or(candidate.msg.QueuedAt, candidate.msg.At)
+		queuedAt := candidate.msg.decisionSince()
 		aged := now.Sub(queuedAt) >= supervisorRelayEscalateAfter
 		machine := cmp.Or(rows[to].MachineID, s.conversationMachine(ctx, to, ""), here.MachineID)
 		if row, ok := rows[to]; ok && !missing[to] && !s.refusalCloses(ctx, machine, to) {
@@ -63,15 +63,16 @@ func (s *Service) escalateStaleSupervisorRelays(ctx context.Context, now time.Ti
 			continue
 		}
 		_, _, keep := s.recheckQueuedDigestAt(ctx, to, candidate.msg, true, func(g superviseSignal) (superviseSignal, bool) {
-			if !g.waitsOnDecision() || s.recheckDigestTarget(ctx, here, g) != to || (guardFallback && !s.convswitch().LimitFallbackCommitAllowed(ctx, machine, to, seenRev)) {
+			if !g.waitsOnDecision() || g.Todo == "" || s.recheckDigestTarget(ctx, here, g) != to || (guardFallback && !s.convswitch().LimitFallbackCommitAllowed(ctx, machine, to, seenRev)) {
 				return g, false
 			}
 			why := fmt.Sprintf("Its assigned supervisor conversation %s could not receive this supervision within %s; take over the worker's follow-up (%s: %s).", short(to), supervisorRelayEscalateAfter, g.Kind, clip(oneLine(g.Detail), 300))
 			seat, _ := s.activeSupervisor(ctx, to)
-			if s.noticePrivate(ctx, seat.Space, to) {
+			private := s.noticePrivate(ctx, seat.Space, to)
+			if private {
 				why = sigDecide
 			}
-			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: "supervisor-unreachable@" + g.Todo + "@" + g.Kind + "@" + g.Key, Detail: why, At: g.At}, true
+			return superviseSignal{Todo: g.Todo, SpaceSlug: seat.Space, RaisedBy: to, Kind: sigDecide, To: here.Main, Unreachable: true, Recipient: to, Key: supervisequeue.EscalationKey(g.Todo, g.Kind, g.Key, private), Detail: why, At: g.At}, true
 		})
 		changed = changed || !keep
 	}

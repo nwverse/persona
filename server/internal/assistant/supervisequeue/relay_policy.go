@@ -938,12 +938,13 @@ func SupervisorRows(ctx context.Context, primary string, machines, ids []string,
 	for id, pair := range homes {
 		homeKey, execKey := pair[0], pair[1]
 		missing[id] = !listed[id] && !unknown[homeKey] && !unknown[execKey]
-		if row, ok := findOnline(execKey, id); ok {
+		homeRow, hasHome := findOnline(homeKey, id)
+		if execKey != homeKey && hasHome && canonical(string(homeRow.ExecutionMachineID())) == execKey {
+			authRows[id] = homeRow
+		} else if row, ok := findOnline(execKey, id); ok {
 			authRows[id] = row
-		} else if execKey != homeKey {
-			if row, ok := findOnline(homeKey, id); ok {
-				authRows[id] = row
-			}
+		} else if hasHome {
+			authRows[id] = homeRow
 		}
 	}
 	return list, missing, authRows

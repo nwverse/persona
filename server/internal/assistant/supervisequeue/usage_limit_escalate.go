@@ -1,14 +1,26 @@
 package supervisequeue
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// EscalationKey builds the deduplication key for a supervisor-unreachable escalation.
+// When private is true, rawKey is hashed so private error text never enters persisted main queues.
+func EscalationKey(todo, kind, rawKey string, private bool) string {
+	if !private {
+		return "supervisor-unreachable@" + todo + "@" + kind + "@" + rawKey
+	}
+	sum := sha256.Sum256([]byte(rawKey))
+	return fmt.Sprintf("supervisor-unreachable@%s@%s@private-%x", todo, kind, sum[:6])
+}
+
 // ObserveUsageLimit records when conversation id entered its current continuous
-// TurnErrorUsageLimit hold. When a conversation previously recovered (ClearUsageLimit),
-// a stale UpdatedAt from before recovery is ignored in favor of now.
+// TurnErrorUsageLimit hold. Refreshes to UpdatedAt while already held do not reset
+// the hold start, and stale UpdatedAt values from before a recorded recovery are ignored.
 func (c *HoldCallbacks) ObserveUsageLimit(id string, limitUpdatedAt, now time.Time) time.Time {
 	c.limitMu.Lock()
 	defer c.limitMu.Unlock()
@@ -17,11 +29,6 @@ func (c *HoldCallbacks) ObserveUsageLimit(id string, limitUpdatedAt, now time.Ti
 	}
 	cur, ok := c.limitWaits[id]
 	if ok && !cur.observedAt.IsZero() {
-		if !limitUpdatedAt.IsZero() && !limitUpdatedAt.After(now) && !cur.sourceAt.Equal(limitUpdatedAt) &&
-			(cur.recoveredAt.IsZero() || limitUpdatedAt.After(cur.recoveredAt)) {
-			cur = limitWaitEntry{sourceAt: limitUpdatedAt, observedAt: limitUpdatedAt, recoveredAt: cur.recoveredAt}
-			c.limitWaits[id] = cur
-		}
 		return cur.observedAt
 	}
 	freshSource := !limitUpdatedAt.IsZero() && !limitUpdatedAt.After(now) &&
@@ -35,8 +42,8 @@ func (c *HoldCallbacks) ObserveUsageLimit(id string, limitUpdatedAt, now time.Ti
 	return cur.observedAt
 }
 
-// ClearUsageLimit marks conversation id as recovered at now so a subsequent usage-limit
-// hold ignores any stale UpdatedAt carried over from before recovery.
+// ClearUsageLimit marks conversation id as non-held at now so a subsequent usage-limit
+// hold ignores any stale UpdatedAt carried over from before that healthy/starting observation.
 func (c *HoldCallbacks) ClearUsageLimit(id string, now time.Time) {
 	c.limitMu.Lock()
 	defer c.limitMu.Unlock()
@@ -44,10 +51,7 @@ func (c *HoldCallbacks) ClearUsageLimit(id string, now time.Time) {
 		c.limitWaits = map[string]limitWaitEntry{}
 	}
 	cur, ok := c.limitWaits[id]
-	if !ok {
-		return
-	}
-	if !cur.observedAt.IsZero() || now.After(cur.recoveredAt) {
+	if !ok || !cur.observedAt.IsZero() || now.After(cur.recoveredAt) {
 		c.limitWaits[id] = limitWaitEntry{recoveredAt: now}
 	}
 }

@@ -1546,7 +1546,7 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	}
 	if g.Kind == sigEscalated || g.Kind == sigLeaderStuck || g.Unreachable || g.Kind == sigStuckEscalated {
 		seat, _ := s.activeSupervisor(ctx, v.Supervisor)
-		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) || (g.Kind == sigLeaderStuck || g.Unreachable) && s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) {
+		if s.privateSupervisor(ctx, cmp.Or(g.SpaceSlug, seat.Space)) || (g.Kind == sigLeaderStuck || g.Unreachable && g.Recipient != "") && s.noticePrivate(ctx, g.SpaceSlug, g.RaisedBy) {
 			return prompts.SuperviseEntry{ID: t.ID, Kind: g.Kind, Title: s.privateSpaceName(ctx), Detail: g.Kind, SupervisorGone: g.Unreachable}, true, false
 		}
 	}
