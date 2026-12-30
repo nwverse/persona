@@ -383,6 +383,37 @@ The same read round (above) keeps a list on the side, stored in the manager's me
 - At most 2000 accounts; when the limit is hit, the gateway returns a page cursor already used, or a page after the first fails, `complete` is `false` (a failure on the first page fails the whole round).
 - The sidebar samples (`GET /api/v1/usage/windows`) are as before: disabled accounts and those with no drawable window are still not listed, and length-less kinds like `kiro_bonus` are still not drawn.
 
+### Seats of an account pool
+
+A client that shows one session's quota has to know whose quota it is and what its gateway can still use. The manager
+says both, so no client works them out from launcher names, addresses or percentages (#50088). All of it comes from
+what was last read: no request asks a gateway, and nothing is stored. Every field is optional and absent from an older
+manager.
+
+- **Whose quota**: each launcher of `GET /api/v1/machines/{mid}/launchers`, and an `unavailable` one that is unhealthy, carries
+  `quota_route`, resolved by the binding dispatch reads headroom with (`GatewayPoolFor`). `source` is the opaque ID of
+  the usage source that reads its gateway, `provider` whose accounts serve it (`auto`: the launcher's own), and
+  `model_pools` the models counted under another name there. `local: true` means the accounts the computer is signed in
+  to. `{}` means neither: a provider's paid API, or a gateway that no source reads, or that several could be.
+- **Which seats**: a gateway account in `GET /api/v1/usage/windows` carries `seats` `[{source, state?, recovers_at?, models?}]`, one for
+  each source it was read from (a merged account can have several). `state` projects the gateway's account list above
+  with dispatch's rules: `available`, `cooling` (back on its own, at `recovers_at` when known), `paused` (it does not
+  schedule it, whatever is left), `disabled` (taken out of the pool) or `unknown` (the list or the account's numbers
+  are out of date). `models` `[{names, state, recovers_at?}]` is the answer per model; a model that is not listed is
+  not known to be offered. A source without an account list sends no `state`: its windows are quota readings only.
+- **Seats without a reading**: `unread_seats` `[{provider, source, state, …}]` next to `accounts` lists the Claude, Codex and
+  Antigravity seats that have no row there, so that a pool's total is right. They carry neither a name nor an account
+  ID. Disabled seats and hidden providers are left out.
+- **Which models**: an Antigravity window carries `model_scope`, `gemini` or `claude/gpt`, also where the source names
+  the group only in the window's group or in the account's name.
+
+The web's quota ring in the message box draws from these (`web/src/lib/composer-quota-target.ts`). It picks the windows of
+the session's model first and only then judges age, and needs both the gateway's yes and quota above the protection
+reserve to call a seat available. The total counts every seat but the disabled ones: an out-of-date one is not
+available, and one without a reading is when the gateway says so, but the average leaves it out. A resting seat is back
+at the latest known end of its holds, "at the earliest" when another one gives no time. Without a certain match it draws
+nothing.
+
 ### Generic format (`type: "generic"`)
 
 Any account-pool gateway that wants to feed usage into the sidebar implements one GET: the manager reads this full address with `Authorization: Bearer <key>` (omitted if no key is set) and expects JSON back (the same as the answer of `GET /api/v1/usage/windows`, so one Persona hub can feed another):
