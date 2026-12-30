@@ -5,7 +5,7 @@ import UIKit
 @testable import Persona
 import PersonaWire
 
-/// Body-completeness rule for outward approval cards (the four-client "can't allow what you can't see" fix).
+/// Body-completeness rule for outward approval cards.
 /// Every case is decoded from the real wire shape so the test fails if the hub fields stop being consumed.
 @MainActor
 struct OutboundMessageReviewTests {
@@ -84,6 +84,20 @@ struct OutboundMessageReviewTests {
         #expect(review.attachments.isEmpty)
     }
 
+    @Test func whitespaceOnlySubjectCountsAsMissing() throws {
+        let ix = try interaction(preview("\"subject\":\"   \",\"body\":\"\""))
+        let review = try #require(ix.outboundMessageReview)
+        #expect(review.subject == nil)
+        #expect(review.isBlocked == true)
+    }
+
+    @Test func duplicateAttachmentNamesArePreserved() throws {
+        let ix = try interaction(preview(#""attachments":["report.pdf","report.pdf"]}"#))
+        let review = try #require(ix.outboundMessageReview)
+        #expect(review.attachments == ["report.pdf", "report.pdf"])
+        #expect(review.isBlocked == false)
+    }
+
     @Test func completeEmptyPreviewWithoutSubjectAttachmentsOrDraftBlocksAsMissing() throws {
         let ix = try interaction(preview(#""body":""}"#))
         let review = try #require(ix.outboundMessageReview)
@@ -93,7 +107,7 @@ struct OutboundMessageReviewTests {
     }
 
     @Test func previewLessOutwardCardKeepsExistingBehavior() throws {
-        // Rule 4: files/images, unparseable commands and file-only tools carry no preview; no new gate, no fake hint.
+        // Files/images, unparseable commands and file-only tools carry no preview; no new gate or hint is added.
         let ix = try interaction(#","tool_name":"larkcli","summary":"lark-cli im message create --file report.pdf""#)
         #expect(ix.outboundMessageReview == nil)
         #expect(ix.outboundApprovalAllowed(Resolution(allow: true)))
@@ -174,14 +188,23 @@ struct OutboundMessageCardUITests {
         elements(in: window).first { $0.traits.contains(.button) && $0.label.contains(text) }
     }
 
-    private func allowElement(in window: UIWindow, agent: Bool) -> RuntimeCLI.Element? {
-        let labels = [
-            String(localized: agent ? "Approve [Interaction Views 905819]" : "Allow [Notification Actions ce7ef2]"),
+    /// The actual Allow/Approve action button (not the question title), matched exactly or by its option-label
+    /// prefix when the BeautifulUI choice also exposes its detail in the accessibility label.
+    private func allowButton(in window: UIWindow, agent: Bool) -> RuntimeCLI.Element? {
+        // The plain Agent form hardcodes "Approve"; the BeautifulUI choices follow agentName, which can be nil
+        // without a loaded session, so accept either exact option label (with an optional detail suffix).
+        let options = [
             String(localized: "Approve [Interaction Views 905819]"),
             String(localized: "Allow [Notification Actions ce7ef2]"),
         ]
         return elements(in: window).first { element in
-            labels.contains { element.label.contains($0) }
+            guard element.traits.contains(.button) else { return false }
+            return options.contains { option in
+                element.label == option
+                    || element.label.hasPrefix(option + " ")
+                    || element.label.hasPrefix(option + "\n")
+                    || element.label.hasPrefix(option + "·")
+            }
         }
     }
 
@@ -193,8 +216,7 @@ struct OutboundMessageCardUITests {
     }
 
     private func capture(_ window: UIWindow, _ name: String) {
-        let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"] ?? "/home/simuser/shots"
-        guard !dir.isEmpty else { return }
+        guard let dir = ProcessInfo.processInfo.environment["PERSONA_SHOTS"], !dir.isEmpty else { return }
         let image = UIGraphicsImageRenderer(bounds: window.bounds).image { _ in
             window.drawHierarchy(in: window.bounds, afterScreenUpdates: true)
         }
@@ -223,9 +245,8 @@ struct OutboundMessageCardUITests {
         try? await Task.sleep(for: .milliseconds(900))
         let labels = elements(in: window).map(\.label).joined(separator: "\n")
         #expect(labels.contains("Last paragraph marker ZEBRA."))
-        let allow = allowElement(in: window, agent: agent)
-        #expect(allow != nil)
-        #expect(allow?.traits.contains(.notEnabled) == false)
+        let allow = try #require(allowButton(in: window, agent: agent), "the Allow action button is missing")
+        #expect(!allow.traits.contains(.notEnabled))
         capture(window, "ios-full-\(style)-\(agent)")
         #expect(hub.sent("POST", resolvePath).isEmpty)
     }
@@ -242,10 +263,12 @@ struct OutboundMessageCardUITests {
 
         await waitFor(in: window) { $0.contains { $0.id == "outbound-message-blocked" } }
         try? await Task.sleep(for: .milliseconds(900))
-        let allow = try #require(allowElement(in: window, agent: agent))
-        #expect(allow.traits.contains(.notEnabled) || !allow.traits.contains(.button),
-                "the BUI choice must be disabled or non-actionable for a truncated body")
-        #expect(hub.sent("POST", resolvePath).isEmpty)
+        let allow = try #require(allowButton(in: window, agent: agent), "the Allow action button is missing")
+        #expect(allow.traits.contains(.button))
+        #expect(allow.traits.contains(.notEnabled), "Allow must be disabled for a truncated body")
+        allow.object.accessibilityActivate()
+        try? await Task.sleep(for: .milliseconds(400))
+        #expect(hub.sent("POST", resolvePath).isEmpty, "activating a disabled Allow sent a resolution")
         let deny = button(in: window, containing: String(localized: "Deny"))
         #expect(deny != nil)
         capture(window, "ios-truncated-\(style)-\(agent)")
@@ -257,7 +280,7 @@ struct OutboundMessageCardUITests {
         let previous = AppStyle.current
         AppStyle.current = style
         defer { AppStyle.current = previous }
-        let ix = try decode(#","message_preview":{"subject":"Weekly digest","attachments":["quarterly-report.pdf","budget.xlsx"]}"#)
+        let ix = try decode(#","message_preview":{"subject":"Weekly digest","attachments":["quarterly-report.pdf","budget.xlsx","quarterly-report.pdf"]}"#)
         let (window, _, _) = try host(ix)
         defer { window.isHidden = true }
 
@@ -266,6 +289,7 @@ struct OutboundMessageCardUITests {
         let labels = elements(in: window).map(\.label).joined(separator: "\n")
         #expect(labels.contains("quarterly-report.pdf"))
         #expect(labels.contains("budget.xlsx"))
+        #expect(labels.components(separatedBy: "quarterly-report.pdf").count - 1 == 2, "duplicate attachment names must both render")
         #expect(labels.contains("Weekly digest"))
         capture(window, "ios-textless-\(style)")
     }

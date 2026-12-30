@@ -247,7 +247,7 @@ struct OutboundMessageSubject: View {
                     Text(String(localized: "Attachments"))
                         .font(Theme.Font.captionStrong)
                         .foregroundStyle(.secondary)
-                    ForEach(review.attachments, id: \.self) { name in
+                    ForEach(Array(review.attachments.enumerated()), id: \.offset) { _, name in
                         Text(name)
                             .font(Theme.Font.secondary)
                             .fixedSize(horizontal: false, vertical: true)

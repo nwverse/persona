@@ -192,14 +192,15 @@ nonisolated extension Interaction {
         let rawBody = preview?.body ?? ""
         let trimmedBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
         let body: String? = trimmedBody.isEmpty ? nil : rawBody
-        let subject = preview?.subject?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSubject = preview?.subject?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let subject = trimmedSubject.isEmpty ? nil : trimmedSubject
         let attachments = (preview?.attachments ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
         let truncated = preview?.truncated == true
             || !(preview?.truncationReason?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
 
-        // 1. An upstream-truncated preview without a complete editable draft cannot be approved, attachments included.
+        // An upstream-truncated preview without a complete editable draft cannot be approved, attachments included.
         if truncated && !hasEditable {
             return OutboundMessageReview(
                 body: body, subject: subject, attachments: attachments, truncated: true,
@@ -208,7 +209,7 @@ nonisolated extension Interaction {
             )
         }
 
-        // 3. Complete preview with no body, subject, attachments or editable draft: the body is missing.
+        // A complete preview with no body, subject, attachments or editable draft means the body is missing.
         if !truncated && body == nil && subject == nil && attachments.isEmpty && !hasEditable {
             return OutboundMessageReview(
                 body: nil, subject: nil, attachments: [], truncated: false,
@@ -217,7 +218,7 @@ nonisolated extension Interaction {
             )
         }
 
-        // 2. Complete preview without text but with a subject and/or attachments: those are the content.
+        // A complete preview without text but with a subject and/or attachments carries that content.
         let textless = !truncated && body == nil && !hasEditable && (subject != nil || !attachments.isEmpty)
         return OutboundMessageReview(
             // With an editable draft the edit section already shows the exact text that will be sent.
