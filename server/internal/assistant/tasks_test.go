@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"net/http"
 	"os"
 	"reflect"
@@ -86,7 +87,7 @@ func TestTaskReceipt(t *testing.T) {
 	turn := func(status, text string) {
 		f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, LastText: text, UpdatedAt: time.Now()})
 		if status == proto.StatusWorking {
-			s.taskWorking(ctx, "box", "s1", startRow{})
+			s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 		} else {
 			s.taskTurnEnded(ctx, "box", "s1")
 		}
@@ -127,7 +128,7 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	ctx := context.Background()
 	run := proto.Workflow{TaskID: "w1", RunID: "wf_1", Name: "parity-audit", Status: proto.WorkflowRunning, Running: true}
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
-	s.taskWorking(ctx, "box", "s1", startRow{})
+	s.taskWorking(ctx, "box", "s1", turns.StartRow{})
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateWorking, LastText: "审计在后台跑，等它的结果", UpdatedAt: time.Now(), Workflows: []proto.Workflow{run},
 		Background: []proto.BackgroundTask{{ID: "w1", Kind: "workflow", RunID: "wf_1"}}})
@@ -282,13 +283,13 @@ func TestTaskTrust(t *testing.T) {
 	if !h.planStartsAtOnce(context.Background(), []PlanTask{{Machine: "box", Cwd: "/code/app"}}) {
 		t.Fatal("a trusted kind should start at once")
 	}
-	if ok, err := h.forgetTrust(context.Background(), "box|/code/app|edit"); !ok || err != nil {
+	if ok, err := h.tasks.trust.Forget(context.Background(), "box|/code/app|edit"); !ok || err != nil {
 		t.Fatalf("forget: %v %v", ok, err)
 	}
 	if h.planStartsAtOnce(context.Background(), []PlanTask{{Machine: "box", Cwd: "/code/app"}}) {
 		t.Fatal("a forgotten kind still starts at once")
 	}
-	if ok, _ := h.forgetTrust(context.Background(), "nope"); ok {
+	if ok, _ := h.tasks.trust.Forget(context.Background(), "nope"); ok {
 		t.Fatal("forgot a kind that was never remembered")
 	}
 }
@@ -335,7 +336,7 @@ func TestTrustConcurrentChangesKeepEveryKind(t *testing.T) {
 		}()
 	}
 	go func() {
-		ok, err := s.forgetTrust(ctx, "box|/gone|edit")
+		ok, err := s.tasks.trust.Forget(ctx, "box|/gone|edit")
 		if err == nil && !ok {
 			err = errors.New("not remembered")
 		}
@@ -364,7 +365,7 @@ func TestTrustForgetWithFailedReadKeepsTheList(t *testing.T) {
 	s.trustKinds(ctx, []PlanTask{{Machine: "box", Cwd: "/a"}, {Machine: "box", Cwd: "/b"}})
 
 	st.FailKey(trustSetting, errors.New("db blip"))
-	if ok, err := s.forgetTrust(ctx, "box|/a|edit"); err == nil || ok {
+	if ok, err := s.tasks.trust.Forget(ctx, "box|/a|edit"); err == nil || ok {
 		t.Fatalf("forget on a failed read: %v %v, want an error", ok, err)
 	}
 	st.FailKey(trustSetting, nil)
@@ -373,7 +374,7 @@ func TestTrustForgetWithFailedReadKeepsTheList(t *testing.T) {
 	if got := storedTrust(t, st); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after a failed forget: %q, want %q", got, want)
 	}
-	if ok, err := s.forgetTrust(ctx, "box|/a|edit"); !ok || err != nil {
+	if ok, err := s.tasks.trust.Forget(ctx, "box|/a|edit"); !ok || err != nil {
 		t.Fatalf("forget: %v %v", ok, err)
 	}
 	if got, want := storedTrust(t, st), []string{"box|/b|edit"}; !reflect.DeepEqual(got, want) {
@@ -582,7 +583,7 @@ func TestAcceptedTaskReopensOnlyForItsOwnWork(t *testing.T) {
 		}
 		f.setSessions("box", proto.Session{SessionID: sid, MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: status, State: state, UpdatedAt: time.Now()})
 		if state == proto.StateWorking {
-			s.taskWorking(ctx, "box", sid, startRow{})
+			s.taskWorking(ctx, "box", sid, turns.StartRow{})
 		}
 	}
 	accept := func() {

@@ -12,16 +12,14 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
-	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
-	"github.com/nwverse/persona/server/internal/codexwake"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // resumePrecheck checks stop cause, resume_why, reachability, and compactability without requiring an open to-do yet.
@@ -305,11 +303,11 @@ func resumeFailed(c proto.Session, am Device, err error) error {
 func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c proto.Session, params map[string]any, why, told, handed string,
 	task *handedTask) (string, error) {
 	text, _ := params["text"].(string)
-	wait := 5 * time.Minute // a resume can take minutes
+	wait := codereview.ResumeWait
 	if contextFull(c) {
 		wait += compactSendWait // and then a compaction (#11137)
 	}
-	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
+	sctx, cancel := codereview.ResumeContext(ctx, wait)
 	defer cancel()
 	sendNote, err := s.noteAgentSend(sctx, self, am.ID, c.SessionID, "", text) // more from its task's conversation reopens an accepted task (#6726, #7539)
 	if err != nil {
@@ -319,13 +317,11 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	goalBeforeText := c.Agent == "codex" && c.Goal != nil
 	if c.Agent == "codex" {
 		if t, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok {
-			waiting, _ := taskGoalWait(t)
-			goalPaused := c.Goal != nil && c.Goal.Status == proto.GoalPaused
-			knownPark, knownErr := s.goalSync.wake.Known(sctx, s.wakeStore(), codexwake.Key{Machine: wireids.MachineID(am.ID), Session: wireids.SessionID(c.SessionID)})
-			if knownErr != nil {
-				return "", task.sendFailed(sctx, s, knownErr)
+			wake, wakeErr := s.goalWakeBeforeText(sctx, t, am.ID, c.SessionID, c.Goal != nil && c.Goal.Status == proto.GoalPaused)
+			if wakeErr != nil {
+				return "", task.sendFailed(sctx, s, wakeErr)
 			}
-			goalBeforeText = goalBeforeText || dispatchguard.WakeRequired(waiting, knownPark, goalPaused)
+			goalBeforeText = goalBeforeText || wake
 		}
 	}
 	startParams := taskapp.ResumeParams(c.SessionID, text)
@@ -363,6 +359,9 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
+	if !compact && !durable {
+		codereview.MarkReworkWrite(sctx)
+	}
 	err = agentdelivery.StartDecisionSession(sctx, am.ID, DeviceSessionStart, startParams, compact, s.call, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
 		if full && !durable && sendUnknown(err) {
@@ -396,6 +395,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 			err = owner.guard()
 		}
 		if err == nil {
+			codereview.MarkReworkWrite(sctx)
 			err = agentdelivery.SendTaskMessageWithReceipt(sctx, am.ID, DeviceSessionSend, send, &sent, s.call, afterNodeWrite)
 		}
 		sendNote.sent(sctx, err)

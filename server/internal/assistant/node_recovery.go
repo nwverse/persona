@@ -128,7 +128,7 @@ func (s *Service) NodeConnected(ctx context.Context, machine string) {
 		go s.schedule().ReconcileMachineRuns(ctx, machine)
 		if at := s.models().DeviceConnectedAt(machine); !at.IsZero() && s.todosLoaded() {
 			// Use the initial session event if it arrived; reconnect also wakes the sender when it did not.
-			s.logicalHistory().InOrder(func() { s.syncTodoTokens(machine, at, nil) })
+			s.logicalHistory().InOrder(func() { s.todos.tokens.Reconcile(machine, at, nil) })
 		}
 	}
 	s.nodeConnectedAt(ctx, machine, time.Now())
@@ -556,7 +556,7 @@ func (s *Service) releaseCoveredNodeAgents(ctx context.Context, t Todo, items []
 	if t.DoneAt == nil && t.Supervision != nil {
 		clearSupervisionResumedWhen(ctx, s, t.ID, func(cur Todo) bool {
 			return cur.DoneAt == nil && cur.Supervision != nil && cur.Supervision.ResumedAt != nil &&
-				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.turns.settling(cur.ID)
+				len(activeTodoAgents(cur)) == 0 && !s.taskStartInFlight(cur.ID) && !s.tasks.judging.Has(cur.ID)
 		}, nil)
 	}
 	return len(agents)

@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/parkwatch"
 	"github.com/nwverse/persona/server/internal/assistant/prwait"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 )
@@ -151,7 +152,7 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		hint = s.closedPRSuccessors(ctx, t, status.URL)
 	}
 	if t.Supervision.externalPRWakeFrom(held, status) {
-		wake(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(t.Supervision), Detail: hint})
+		wake(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(t.Supervision), Detail: hint})
 		return true, nil
 	}
 	s.todos.writing.Lock()
@@ -184,7 +185,7 @@ func (s *Service) applyExternalParkPRStatus(ctx context.Context, t Todo, held *T
 		return false, err
 	}
 	if changed && v.State == reviewPending {
-		wake(superviseSignal{Todo: t.ID, Kind: sigReview, Key: reviewKey(&v), Detail: hint})
+		wake(superviseSignal{Todo: t.ID, Kind: supervisequeue.SigReview, Key: reviewKey(&v), Detail: hint})
 		return true, nil
 	}
 	return false, nil
@@ -211,7 +212,7 @@ func (v *Supervision) externalPRConflictWoke(prURL, headOID string) bool {
 	if r == nil || r.ExternalPR == nil || r.ExternalPR.State != "open" || !r.ExternalPR.Conflicts || headOID == "" || !r.ExternalPR.Delivers && r.ExternalPR.reviewWakes(r) {
 		return false // whether the wake told this conflict (detail), also one saved before Delivers; a review wake without Delivers told only the review
 	}
-	return r.ExternalPR.HeadOID == headOID && normalizePRKey(r.ExternalPR.URL) == normalizePRKey(prURL)
+	return r.ExternalPR.HeadOID == headOID && taskapp.NormalizePRURL(r.ExternalPR.URL) == taskapp.NormalizePRURL(prURL)
 }
 
 func (o externalPRObservation) detail(r *TaskReview) string {
@@ -231,5 +232,5 @@ func (o externalPRObservation) detail(r *TaskReview) string {
 }
 
 func (g superviseSignal) externalPRReview() bool {
-	return g.Kind == sigReview && strings.HasPrefix(g.Key, externalPRReviewPrefix)
+	return g.Kind == supervisequeue.SigReview && strings.HasPrefix(g.Key, externalPRReviewPrefix)
 }

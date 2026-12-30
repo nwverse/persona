@@ -21,20 +21,25 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/duphints"
 	"github.com/nwverse/persona/server/internal/assistant/feed"
 	"github.com/nwverse/persona/server/internal/assistant/feedwindow"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/settings/permissions"
 	"github.com/nwverse/persona/server/internal/assistant/task/briefs"
 	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
+	"github.com/nwverse/persona/server/internal/assistant/task/quiet"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/reports"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
+	"github.com/nwverse/persona/server/internal/assistant/task/turns"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -298,6 +303,9 @@ type PlanTask struct {
 	// SkipProjectMemory omits the automatic project/direction handoff for this start only. It is persisted so queued
 	// starts, retries and reloads keep the caller's choice; the assignment and to-do decisions are unaffected (#13538).
 	SkipProjectMemory bool `json:"skip_project_memory,omitempty"`
+	// ProjectMemoryMode optionally selects "index", "full", or "none" for Turn-1 project memory disclosure.
+	// Unset defaults to "index" when prompt_worker_slim is active for workers and "full" otherwise; SkipProjectMemory always wins.
+	ProjectMemoryMode string `json:"project_memory_mode,omitempty"`
 	// Attachments: pictures and files the user gave the assistant for this task, by their paths on AttachFrom, the
 	// assistant's computer (#2437, attachments.go); Mentioned: those of them the prompt names by path without listing
 	// them. Checked when the plan is made; copied to the task's computer when it starts. AttachFrom and Mentioned are
@@ -581,20 +589,25 @@ type tasksState struct {
 	terminalRuns sync.WaitGroup
 	planStarts   cardLocks
 	reviews      cardLocks
-	// trustMu serializes the read-modify-writes of tasks.trust (trustKinds, forgetTrust), so that two plans
-	// remembered at once, or a forget racing a remember, do not drop each other's kinds.
-	trustMu    sync.Mutex
+	// trust owns tasks.trust reads, batch edits and rollback restoration (settings.TrustWriter).
+	trust      settings.TrustWriter
 	workspaces managedworkspace.Occupancy
-	// turns: the turns completion handling took up, kept in the database (task_turns.go).
-	turns turnsState
-	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (silent_turns.go).
-	quiet quietTurns
+	// turns: the turns completion handling took up, kept in the database (task_turns.go); its lock and state are owned
+	// by the turns package.
+	turns *turns.Ledger
+	// judgments counts the done judgments being made and their follow-ups; its leaf lock is not the judging gate.
+	judgments turns.Judgments
+	// judging gates turn handling from a receipt reservation to its judgment; rounds keeps round starts and recover
+	// gates recovery runs. Their own types encapsulate their state and locks.
+	judging roundbind.Judging
+	rounds  roundbind.RoundBases
+	recover roundbind.RecoverGate
+	// quiet: the verdicts on task Agents' turns with no output, and the agents Persona's Stop interrupted (task/quiet).
+	quiet quiet.Book
 	// dirMeta: short-TTL, bounded, singleflight cache for immutable directory/repo identity RPCs during task placement and start.
 	dirMeta taskDirRPCCache
-	// todoVersion increments when to-dos or agent links mutate so per-conversation async overlap refreshes dedupe cleanly.
-	todoVersion    uint64
-	overlapCache   map[string]planOverlapCache
-	overlapRefresh map[string]uint64
+	// overlaps owns the suspected-overlap cache and its todo-version basis (dispatchmatch.OverlapCache).
+	overlaps dispatchmatch.OverlapCache
 	// admissionClaimsRecovered records that startup recovery has swept persisted stale admission-queue claims once.
 	admissionClaimsRecovered taskapp.AdmissionRecovery
 }
@@ -608,10 +621,8 @@ func newTasksState() tasksState {
 		reachAttempts:   agentReachAttempts,
 		reachBackoff:    agentReachBackoff,
 		reachMax:        agentReachMax,
-		overlapCache:    map[string]planOverlapCache{},
-		overlapRefresh:  map[string]uint64{},
-		turns: turnsState{again: map[string]bool{}, unnoted: map[string]bool{}, looked: map[turnRecoveryKey]turnLook{}, recovering: map[string]bool{}, tries: map[string]int{},
-			retry: map[turnRecoveryKey]turnRetry{}}}
+		overlaps:        dispatchmatch.NewOverlapCache(),
+	}
 }
 
 // ---- plans and the feed: storage ----
@@ -1311,7 +1322,7 @@ func (s *Service) resolveTaskRepo(ctx context.Context, t *PlanTask) {
 func repoOfStatus(st proto.WorktreeStatus) string { return planproposal.RepoOfStatus(st) }
 
 func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
-	have, err := s.trustedKindsErr(ctx)
+	have, err := s.tasks.trust.Read(ctx)
 	if err != nil {
 		s.logf("tasks: trust: read: %v", err)
 		return map[string]bool{}
@@ -1319,16 +1330,12 @@ func (s *Service) trustedKinds(ctx context.Context) map[string]bool {
 	return have
 }
 
-func (s *Service) trustedKindsErr(ctx context.Context) (map[string]bool, error) {
-	return planproposal.TrustRead(ctx, s.store(), trustSetting)
-}
-
 func (s *Service) trustKinds(ctx context.Context, tasks []PlanTask) {
 	keys := make([]string, len(tasks))
 	for i, t := range tasks {
 		keys[i] = trustKey(t)
 	}
-	planproposal.TrustRemember(ctx, &s.tasks.trustMu, s.store(), trustSetting, keys, s.logf)
+	s.tasks.trust.Remember(ctx, keys)
 }
 
 // ---- HTTP ----

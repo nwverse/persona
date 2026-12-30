@@ -24,7 +24,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/assistant/task/stages"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	todoruntime "github.com/nwverse/persona/server/internal/assistant/todo/runtime"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -564,7 +566,7 @@ func TestPREventsRouteSupervisorFallback(t *testing.T) {
 				t.Fatalf("CI failure fallback digestEntry = %+v, holds=%v", entry, holds)
 			}
 
-			// 2. Parked changes_requested falls back to existing reviewPending + sigReview.
+			// 2. Parked changes_requested falls back to existing reviewPending + supervisequeue.SigReview.
 			if _, err := reviewErr(s, task.ID, mergePark(task.PRURL)); err != nil {
 				t.Fatal(err)
 			}
@@ -730,7 +732,7 @@ func TestPREventsRouteUncertainDeliveryPreservesSupervisionWakes(t *testing.T) {
 	}
 
 	// Simulate restart before supervision handled the conflict (unparked) & review (parked):
-	// Pass 2 must NOT resend to the Agent, yet must still preserve sigPRConflict and parked sigReview wakes.
+	// Pass 2 must NOT resend to the Agent, yet must still preserve sigPRConflict and parked supervisequeue.SigReview wakes.
 	s.supervise.mu.Lock()
 	clear(s.supervise.pending)
 	s.supervise.pendingLoaded = false
@@ -1172,7 +1174,7 @@ func TestPREventsRouteOnlyToTheDeliveringTask(t *testing.T) {
 				t.Fatalf("a PR the task only waits on gave it delivery work or ended its wait: sent %q, queued %v, %s", o.sent, o.queued, o.state)
 			}
 			for _, m := range []seen{merged[role], again[role]} {
-				if len(m.sent) != 0 || !slices.Equal(m.queued, []string{sigReview}) || m.state != reviewPending {
+				if len(m.sent) != 0 || !slices.Equal(m.queued, []string{supervisequeue.SigReview}) || m.state != reviewPending {
 					t.Fatalf("the merge did not wake the waiting task once: sent %q, queued %v, %s", m.sent, m.queued, m.state)
 				}
 			}
@@ -1279,9 +1281,9 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 		review               int64
 		want                 []string
 	}{
-		{"conflict wake saved before the flag", prEventTerminal, externalPRSource, 0, []string{sigReview}},
-		{"conflict and review wake saved before the flag", prEventTerminalOrReview, externalPRSource, 77, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
-		{"review wake, then the task delivers the PR", prEventTerminalOrReview, "", 88, []string{sigPRConflict + "@" + externalPRSource, sigReview}},
+		{"conflict wake saved before the flag", prEventTerminal, externalPRSource, 0, []string{supervisequeue.SigReview}},
+		{"conflict and review wake saved before the flag", prEventTerminalOrReview, externalPRSource, 77, []string{sigPRConflict + "@" + externalPRSource, supervisequeue.SigReview}},
+		{"review wake, then the task delivers the PR", prEventTerminalOrReview, "", 88, []string{sigPRConflict + "@" + externalPRSource, supervisequeue.SigReview}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, _, _, ids := prRoleTasks(t, prWorker("delivery", proto.StopUser)) // its owner stopped the Agent: the conflict wakes the park
@@ -1301,7 +1303,7 @@ func TestAConflictWakeSavedBeforeTheDeliveryFlagIsNotToldAgain(t *testing.T) {
 			s.setTaskStage(ctx, id, "review", externalPRSource) // the task delivers the PR now (unchanged where it did)
 			s.sweepPRStatuses(ctx, now.Add(deployRecheck))
 			_, told := s.digestEntry(ctx, prConflictSignal(id, externalPRSource, "head-x"), "")
-			wake, ok := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: sigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
+			wake, ok := s.digestEntry(ctx, superviseSignal{Todo: id, Kind: supervisequeue.SigReview, Key: reviewKey(todoNow(s, id).Supervision)}, "")
 			if got := pendingKinds(s, id); !saved || !ok || told != (c.review > 0) || !slices.Equal(got, c.want) || strings.Contains(wake.Detail, "merge conflicts at head head-x") == told {
 				t.Fatalf("the conflict is not told once (%v): saved %v, pending %v, the digest tells it %v, wake %v %q", errors.Join(parkErr, err), saved, got, told, ok, wake.Detail)
 			}
@@ -1543,7 +1545,7 @@ func TestAnInboxItemIsAboutItsOwnPR(t *testing.T) {
 			t.Errorf("the comment %s was not the business of the task delivering %s", item, stage)
 		}
 	}
-	if normalizePRKey("https://review.example.com/c/12/?tab=1#c3") != normalizePRKey("https://review.example.com/c/12") {
+	if taskapp.NormalizePRURL("https://review.example.com/c/12/?tab=1#c3") != taskapp.NormalizePRURL("https://review.example.com/c/12") {
 		t.Errorf("a query or anchor changed which review a link names")
 	}
 	waitOnPR(s, ids["waiter"], pr(63), now.Add(-time.Minute))
