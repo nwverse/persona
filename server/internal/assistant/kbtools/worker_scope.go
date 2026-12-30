@@ -33,13 +33,22 @@ func (c *Component) crossProjectSearch(ctx context.Context) bool {
 
 // visible keeps the facts the worker may see, in order. Sources are resolved
 // from live host state: provider subjects and locations never grant a project.
-func (scope workerScope) visible(e *kb.Engine, entries []memoryapp.Entry, counts *workerRecallCounts) []workerFact {
+func (scope workerScope) visible(ctx context.Context, host Host, e *kb.Engine, entries []memoryapp.Entry, counts *workerRecallCounts) []workerFact {
 	counts.merged = len(entries)
 	withdrawn := map[string]func(string, time.Time) bool{}
 	var out []workerFact
 	for _, entry := range entries {
 		var projects []string
 		if !entry.AllSources(func(ref string) bool {
+			if id, ok := strings.CutPrefix(ref, "conversation:"); ok {
+				if !conversationAllowed(ctx, host, id, scope.project, false) || !workerProject(e, scope.project) || e.ArchiveHidden(kb.KindProject, scope.project) {
+					return false
+				}
+				if !slices.Contains(projects, scope.project) {
+					projects = append(projects, scope.project)
+				}
+				return true
+			}
 			from, ok := scope.source(e, ref)
 			if !ok {
 				return false

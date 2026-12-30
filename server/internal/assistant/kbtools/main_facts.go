@@ -140,7 +140,7 @@ func (c *Component) mainFacts(ctx context.Context, query string, search func(con
 	provider := &injectTrace{start: time.Now()}
 	semanticCtx = context.WithValue(semanticCtx, injectTraceKey{}, provider)
 	trace.branchesStarted()
-	result := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, e, reader, query, personal) })
+	result := readMainBranch(semanticCtx, func() semanticFacts { return semanticMainFacts(semanticCtx, c.host, e, reader, query, personal) })
 	reason := provider.reasonOr("")
 	state := result.state()
 	if !result.completed {
@@ -185,7 +185,14 @@ func readMainBranch[T any](ctx context.Context, read func() T) T {
 	return zero
 }
 
-func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
+type ownerMainKey struct{}
+
+// WithOwnerMain marks an authenticated main conversation for automatic recall.
+func WithOwnerMain(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ownerMainKey{}, true)
+}
+
+func semanticMainFacts(ctx context.Context, host Host, e *kb.Engine, reader memorySearchReader, query string, personal bool) semanticFacts {
 	if reader == nil {
 		return semanticFacts{}
 	}
@@ -196,6 +203,8 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		if project != "" {
 			params.Projects = []string{project}
 		}
+	} else if ctx.Value(ownerMainKey{}) == true {
+		params.CallerScene = wire.MemoryCallerSceneOwnerMain
 	}
 	bounds := extmgr.DefaultMemoryReadBounds()
 	bounds.TotalMost, bounds.AnswerMost, bounds.MaxPages = 256<<10, 128<<10, 0
@@ -229,6 +238,10 @@ func semanticMainFacts(ctx context.Context, e *kb.Engine, reader memorySearchRea
 		}
 		shared := true
 		if entry.AllSources(func(src string) bool {
+			if id, ok := strings.CutPrefix(src, "conversation:"); ok {
+				shared = false
+				return personal && conversationAllowed(ctx, host, id, project, params.CallerScene == wire.MemoryCallerSceneOwnerMain)
+			}
 			kind, id, known := kb.SummarySourceEntity(src)
 			if !known {
 				kind, id, known = retainedSourceEntity(src)

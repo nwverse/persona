@@ -46,7 +46,7 @@ func TestSemanticMainFactsStates(t *testing.T) {
 		{"timeout", factRead{{Err: context.DeadlineExceeded}}, semanticUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := semanticMainFacts(t.Context(), h.e, tc.reader, query, true)
+			got := semanticMainFacts(t.Context(), h, h.e, tc.reader, query, true)
 			if got.state() != tc.want || (len(got.entries) > 0) != (tc.want == semanticHasResults) {
 				t.Fatalf("state=%v entries=%d", got.state(), len(got.entries))
 			}

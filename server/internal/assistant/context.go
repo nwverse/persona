@@ -768,6 +768,7 @@ func (s *Service) mainFactsSection(ctx context.Context, p ContextParams, snapsho
 		project, _ = s.leaderBoundProject(ctx, p.SessionID)
 		personal = kbtools.WithMemoryProject(personal, project)
 	} else if f.MemoryMain {
+		personal = kbtools.WithOwnerMain(personal)
 		personal = kbtools.WithMainWorkingRules(personal, func(read context.Context) string {
 			if !s.settings(read).directPromptOn() {
 				return ""

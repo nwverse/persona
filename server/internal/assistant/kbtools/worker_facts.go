@@ -59,7 +59,7 @@ func (c *Component) WorkerSearch(authorize func(context.Context) (string, string
 		if !allowed || project != "" && !workerProject(e, project) {
 			return nil, "", false
 		}
-		facts := scope.visible(e, entries, &counts)
+		facts := scope.visible(ctx, c.host, e, entries, &counts)
 		if len(facts) == 0 {
 			return nil, "empty", false
 		}
@@ -202,7 +202,7 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 		return nil, nil
 	}
 	trace.outcome = "prepared"
-	facts := memoryEntries(scope.visible(e, entries, &trace.counts))
+	facts := memoryEntries(scope.visible(ctx, c.host, e, entries, &trace.counts))
 	rows := memoryapp.SharedOpening(facts, lang)
 	trace.selected = len(rows)
 	if len(rows) == 0 {
@@ -223,7 +223,7 @@ func (c *Component) prepareHandoff(ctx context.Context, query, project, lang str
 		if send.Err() != nil || c.host.OutwardReader(send) || !authorize(send) || project != "" && !workerProject(e, project) {
 			return false
 		}
-		visible := scope.visible(e, selectedFacts, &workerRecallCounts{})
+		visible := scope.visible(send, c.host, e, selectedFacts, &workerRecallCounts{})
 		return send.Err() == nil && len(visible) == len(selectedFacts) && (!versioned || source.MemorySourcesGeneration() == generation)
 	}
 }
