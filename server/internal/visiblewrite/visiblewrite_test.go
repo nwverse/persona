@@ -195,6 +195,39 @@ func TestExtractFieldValues(t *testing.T) {
 	if !slices.Equal(sheetVals, wantSheet) {
 		t.Fatalf("2D sheet ExtractFieldValues = %#v, want %#v", sheetVals, wantSheet)
 	}
+	testExtractFieldValuesCompleteness(t)
+}
+
+func testExtractFieldValuesCompleteness(t *testing.T) {
+	for _, n := range []int{maxExtractedValues, maxExtractedValues + 1} {
+		items := make([]any, n)
+		for i := range items {
+			items[i] = "value"
+		}
+		raw, err := json.Marshal(map[string]any{"items": items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		values, complete := ExtractFieldValuesWithCompleteness(raw, []string{"items[]"})
+		wantLen := min(n, maxExtractedValues)
+		if len(values) != wantLen || complete != (n <= maxExtractedValues) {
+			t.Fatalf("n=%d len=%d complete=%v, want %d/%v", n, len(values), complete, wantLen, n <= maxExtractedValues)
+		}
+	}
+	for _, depth := range []int{maxLeafArrayDepth, maxLeafArrayDepth + 1} {
+		var node any = "deep"
+		for range depth {
+			node = []any{node}
+		}
+		raw, err := json.Marshal(map[string]any{"items": []any{node}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, complete := ExtractFieldValuesWithCompleteness(raw, []string{"items[]"})
+		if complete != (depth <= maxLeafArrayDepth) {
+			t.Fatalf("array depth %d complete=%v, want %v", depth, complete, depth <= maxLeafArrayDepth)
+		}
+	}
 }
 
 func TestExtractVisibleTextXMLAndHTML(t *testing.T) {

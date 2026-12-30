@@ -107,8 +107,8 @@ func TestWaitInteractionResolved(t *testing.T) {
 	if got := s.pendingInteractions(); len(got) != 1 || got[0].ID != ix.ID {
 		t.Fatalf("pending after announcement = %+v, want %s", got, ix.ID)
 	}
-	if !ft.hubCards()[ix.ID] || len(ft.toldOf(assistantwire.EventFleetResolved)) != 0 {
-		t.Fatalf("expected the Hub to hold %s before answering, told %s", ix.ID, ft.toldText())
+	if !ft.hubCards()[ix.ID] || len(ft.toldOf(assistantwire.EventFleetResolved)) != 0 || strings.Count(ft.toldText(), `"requires_review":true`) != 2 {
+		t.Fatalf("expected the Hub to hold %s with matching top-level/card review, told %s", ix.ID, ft.toldText())
 	}
 	if err := s.resolve("ix_1", proto.Resolution{Allow: proto.Bool(true)}); err != nil {
 		t.Fatalf("resolve: %v", err)

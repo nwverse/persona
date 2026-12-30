@@ -119,7 +119,8 @@ func TestEnforceMessagePreviewReviewFloor(t *testing.T) {
 		"truncated preview":            {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, ""), true},
 		"full preview":                 {outward(&ApprovalMessagePreview{Body: "hi"}, ""), false},
 		"absent preview with edit":     {outward(nil, "draft"), false},
-		"truncated with edit":          {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, "draft"), false},
+		"blank body with edit":         {outward(&ApprovalMessagePreview{Body: "  "}, "draft"), false},
+		"truncated with edit":          {outward(&ApprovalMessagePreview{Body: "hi", Truncated: true}, "draft"), true},
 		"non outward card":             {Interaction{Kind: IxPermission, MessagePreview: nil}, false},
 		"outward channel without flag": {Interaction{Kind: IxPermission, ToolName: "message_send"}, true},
 		"larkx channel without flag":   {Interaction{Kind: IxPermission, ToolName: "larkx_send"}, true},
@@ -130,6 +131,7 @@ func TestEnforceMessagePreviewReviewFloor(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			ix := tc.ix
+			ix.EnforceMessagePreviewReviewFloor()
 			ix.EnforceMessagePreviewReviewFloor()
 			if ix.RequiresReview != tc.want {
 				t.Fatalf("RequiresReview = %v, want %v", ix.RequiresReview, tc.want)

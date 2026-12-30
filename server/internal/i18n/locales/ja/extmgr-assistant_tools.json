@@ -1,4 +1,5 @@
 {
   "grant_switch": "この会話で 24 時間以内に {key} のオン・オフをさらに 8 回まで許可します。",
-  "write_card": "{extension}：{summary}"
+  "write_card": "{extension}：{summary}",
+  "text_fields_too_many": "表示する文字フィールドが多すぎて全文を表示できません。小さく分割してください。"
 }
