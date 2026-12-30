@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/histguard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -47,6 +48,25 @@ func (t Transcript) ReadTurn(ctx context.Context, r *channel.Run) (channel.Readi
 		err = channel.OpenedElsewhere(ctx, t, r, &rd)
 	}
 	return rd, err
+}
+
+// ReadTurnOrLive reads r from the cached transcript first. When an online, non-head run with explicit client message
+// IDs is missing from the saved transcript, it re-reads the live source strictly by original client_msg_id.
+func (t Transcript) ReadTurnOrLive(ctx context.Context, r *channel.Run, offline bool) (channel.Reading, error) {
+	rd, err := t.ReadTurn(ctx, r)
+	if err != nil || rd.Found || offline || r.Head || len(r.MsgIDs) == 0 {
+		return rd, err
+	}
+	live := *r
+	live.Probe = ""
+	liveRd, liveErr := t.ReadTurn(histguard.WithLiveRead(ctx), &live)
+	if liveErr != nil {
+		return channel.Reading{Last: r.Base}, liveErr
+	}
+	if liveRd.Found {
+		return liveRd, nil
+	}
+	return rd, nil
 }
 
 // MessageIn: snap's message is in its conversation now (false when that can't be read).

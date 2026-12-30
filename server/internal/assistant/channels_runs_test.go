@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -395,4 +397,192 @@ func TestChannelReceiptSurvivesRestart(t *testing.T) {
 		len(s.channels().Runs(r.Channel)) != 0 || sendOnceText(f) != "" {
 		t.Fatalf("restored delivery: %v", *posts)
 	}
+}
+
+type liveLookupHub struct {
+	Hub
+	mu                         sync.Mutex
+	cachedHistory, liveHistory string
+	cachedItems, liveItems     []proto.Item
+	liveErr                    error
+	liveCalls                  int
+}
+
+func (h *liveLookupHub) deviceCall(ctx context.Context, p assistantwire.DeviceCall) (json.RawMessage, error) {
+	if p.Method != DeviceSessionItems {
+		return h.Hub.DeviceCall(ctx, p)
+	}
+	var a struct{ After *int `json:"after_seq"` }
+	_ = json.Unmarshal(p.Params, &a)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	items, history := h.cachedItems, h.cachedHistory
+	if histguard.LiveRead(ctx) {
+		h.liveCalls++
+		if h.liveErr != nil {
+			return nil, h.liveErr
+		}
+		items, history = h.liveItems, h.liveHistory
+	}
+	after, toSeq := 0, 0
+	if a.After != nil {
+		after = *a.After
+	}
+	var page []proto.Item
+	for _, it := range items {
+		toSeq = max(toSeq, it.Seq)
+		if it.Seq > after {
+			page = append(page, it)
+		}
+	}
+	return json.Marshal(map[string]any{"items": page, "more_after": false, "to_seq": toSeq, "history": history})
+}
+
+func newLiveLookupService(t *testing.T, lh *liveLookupHub, now *time.Time) (*Service, *fakeHub, *[]map[string]any, *channel.Run) {
+	t.Helper()
+	f := lh.Hub.(*fakeHub)
+	sent := exampleChannelSink(f, 500)
+	st := &memStore{}
+	s := withSettings(t, f, New(Options{Hub: &hubOver{Hub: f, deviceCall: lh.deviceCall}, Store: func() Store { return st }, Logf: testLogf(t)}))
+	driveChannels(s, func() time.Time { return *now })
+	r := &channel.Run{ID: "examplechat_m1", Channel: "examplechat", MachineID: "server", SessionID: "s1", ReplyTo: "m1",
+		Base: 2, MsgIDs: []string{"examplechat-m1"}, Probe: "check status", Started: now.Add(-time.Minute), Seen: true}
+	f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Status: proto.StatusDone})
+	return s, f, sent, r
+}
+
+func TestCheckChannelRunLiveLookupFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, baseHistory, liveHistory string
+		base                           int
+	}{
+		{"same generation", "gen1", "gen1", 2},
+		{"history changed", "gen1", "gen2", 14},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			lh := &liveLookupHub{
+				Hub: newFakeHub().withMachine(), cachedHistory: tc.baseHistory, liveHistory: tc.liveHistory,
+				cachedItems: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "earlier"}},
+				liveItems: []proto.Item{
+					{ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: "examplechat-m1"},
+					{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "live completed answer"},
+				},
+			}
+			s, _, sent, r := newLiveLookupService(t, lh, &now)
+			r.Base, r.BaseHistory = tc.base, tc.baseHistory
+			s.channels().Start(r, nil)
+			s.checkChannelRun(r.ID)
+			s.checkChannelRun(r.ID)
+			if len(*sent) != 1 || (*sent)[0]["text"] != "live completed answer" || lh.liveCalls == 0 || len(s.channels().Runs("examplechat")) != 0 {
+				t.Fatalf("sent=%v liveCalls=%d runs=%+v", *sent, lh.liveCalls, s.channels().Runs("examplechat"))
+			}
+		})
+	}
+}
+
+func TestCheckChannelReceiptLiveLookupFallback(t *testing.T) {
+	needsLarkLayer(t)
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	s, f, r, posts := newCardHub(t)
+	r.MsgIDs, r.Probe, r.Base, r.BaseHistory = []string{channel.ClientMsgID(channel.Feishu, r.ReplyTo)}, "check status", 2, "gen1"
+	r.Started, r.Seen, r.ReceiptPending = now.Add(-channel.RunMost-time.Second), true, true
+	lh := &liveLookupHub{
+		Hub: f, cachedHistory: "gen1", liveHistory: "gen2",
+		cachedItems: []proto.Item{{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "old"}},
+		liveItems: []proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: r.MsgIDs[0]},
+			{ID: "a2", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "live receipt answer"},
+			{ID: "d3", Seq: 3, Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: "u1", DurationMS: 120}},
+		},
+	}
+	s.hub = &hubOver{Hub: f, deviceCall: lh.deviceCall}
+	driveChannels(s, func() time.Time { return now })
+	f.setSessions("server", proto.Session{MachineID: r.MachineID, SessionID: r.SessionID, Status: proto.StatusDone})
+	keepRuns(s, func() time.Time { return now }, r)
+	s.checkChannelRun(r.ID)
+	s.checkChannelRun(r.ID)
+	if len(*posts) != 2 || !strings.Contains((*posts)[0]["card"].(string), "live receipt answer") ||
+		(*posts)[1]["message_id"] != r.Ext["card"] || lh.liveCalls == 0 || len(s.channels().Runs(r.Channel)) != 0 {
+		t.Fatalf("posts=%v liveCalls=%d runs=%+v", *posts, lh.liveCalls, s.channels().Runs(r.Channel))
+	}
+}
+
+func TestCheckChannelRunLiveLookupQueuedAndGuards(t *testing.T) {
+	t.Run("queued then completed", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		lh := &liveLookupHub{Hub: newFakeHub().withMachine(), cachedHistory: "gen1", liveHistory: "gen1"}
+		s, _, sent, r := newLiveLookupService(t, lh, &now)
+		s.channels().Start(r, nil)
+		s.checkChannelRun(r.ID)
+		if len(*sent) != 0 || len(s.channels().Runs("examplechat")) != 1 {
+			t.Fatalf("queued run ended early: %v", *sent)
+		}
+		now = now.Add(15 * time.Second)
+		lh.mu.Lock()
+		lh.liveItems = []proto.Item{
+			{ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: "examplechat-m1"},
+			{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "queued live reply"},
+		}
+		lh.mu.Unlock()
+		s.checkChannelRun(r.ID)
+		if len(*sent) != 1 || (*sent)[0]["text"] != "queued live reply" {
+			t.Fatalf("sent=%v", *sent)
+		}
+	})
+	t.Run("exact msgID only", func(t *testing.T) {
+		for _, cid := range []string{"examplechat-other", ""} {
+			now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			lh := &liveLookupHub{Hub: newFakeHub().withMachine(), liveItems: []proto.Item{
+				{ID: "u3", Seq: 3, TS: now, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: cid},
+				{ID: "a4", Seq: 4, TS: now, Role: "assistant", Kind: proto.KindText, Text: "wrong reply"},
+			}}
+			s, _, sent, r := newLiveLookupService(t, lh, &now)
+			s.channels().Start(r, nil)
+			s.checkChannelRun(r.ID)
+			if len(*sent) != 0 || lh.liveCalls == 0 {
+				t.Fatalf("cid=%q sent=%v liveCalls=%d", cid, *sent, lh.liveCalls)
+			}
+		}
+	})
+	t.Run("offline skips live", func(t *testing.T) {
+		now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		lh := &liveLookupHub{Hub: newFakeHub().withMachine(), liveItems: []proto.Item{
+			{ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: "examplechat-m1"},
+			{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "live reply"},
+		}}
+		s, f, sent, r := newLiveLookupService(t, lh, &now)
+		r.Started = now.Add(-2 * channel.OfflineGrace)
+		f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Status: proto.StatusOffline})
+		s.channels().Start(r, nil)
+		s.checkChannelRun(r.ID)
+		if lh.liveCalls != 0 || len(*sent) != 0 {
+			t.Fatalf("offline liveCalls=%d sent=%v", lh.liveCalls, *sent)
+		}
+	})
+	t.Run("transient live error retries", func(t *testing.T) {
+		for _, receipt := range []bool{false, true} {
+			now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+			lh := &liveLookupHub{Hub: newFakeHub().withMachine(), liveErr: fmt.Errorf("temporary rpc error"), liveItems: []proto.Item{
+				{ID: "u3", Seq: 3, Role: "user", Kind: proto.KindText, Text: "check status", ClientMsgID: "examplechat-m1"},
+				{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "recovered"},
+				{ID: "d5", Seq: 5, Role: "system", Kind: "turn_duration", TurnDuration: &proto.TurnDuration{UserItemID: "u3", DurationMS: 100}},
+			}}
+			s, _, sent, r := newLiveLookupService(t, lh, &now)
+			r.Started, r.ReceiptPending = now.Add(-channel.RunMost-time.Second), receipt
+			s.channels().Start(r, nil)
+			s.checkChannelRun(r.ID)
+			if len(*sent) != 0 || len(s.channels().Runs("examplechat")) != 1 || s.channels().Runs("examplechat")[0].ReceiptPending != receipt {
+				t.Fatalf("receipt=%v premature end: sent=%v runs=%+v", receipt, *sent, s.channels().Runs("examplechat"))
+			}
+			lh.mu.Lock()
+			lh.liveErr = nil
+			lh.mu.Unlock()
+			now = now.Add(15 * time.Second)
+			s.checkChannelRun(r.ID)
+			if len(*sent) != 1 || (*sent)[0]["text"] != "recovered" {
+				t.Fatalf("receipt=%v after recovery sent=%v", receipt, *sent)
+			}
+		}
+	})
 }
