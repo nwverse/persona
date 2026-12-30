@@ -986,7 +986,7 @@ func compileStandingWithOptions(st *store.State, extras []Extra, room int, wantT
 			continue
 		}
 		// Rules with grant_or_relax polarity never enter permanent standing without explicit user/seed confirmation.
-		if !isUserOrSeed && !isConfirmedHard && !nucleus4KIsCatalogCandidate(cand) && effPermPol == entry.PermissionGrantOrRelax {
+		if !isUserOrSeed && !isConfirmedHard && !(effProfile == StandingProfileNucleus4K && nucleus4KIsCatalogCandidate(cand)) && effPermPol == entry.PermissionGrantOrRelax {
 			reason := entry.ExitReasonPendingUserConfirm
 			if isAutoHard {
 				reason = entry.ExitReasonAutoHardSafetyBlocked
