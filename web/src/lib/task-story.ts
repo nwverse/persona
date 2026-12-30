@@ -79,10 +79,19 @@ export interface TaskStoryInput {
   reviewSteps?: boolean;
 }
 
-/** A complete RFC3339 time in a believable range, at the wire's full precision; undefined for a date alone, a zero value
- *  or a time far ahead. Only such a time may outrank another. */
+/** A complete RFC3339 time in a believable range, at the wire's full precision; undefined for a date alone, a day or hour
+ *  that does not exist, a zero value or a time far ahead. Only such a time may outrank another. */
 function realInstant(value: string | null | undefined, now: number): bigint | undefined {
   return isMeaningfulTime(value, now) ? timeNs(value) ?? undefined : undefined;
+}
+
+/** Whether a record is of the current round: made after the task was reopened, or at any time when it never was (or no
+ *  real time says when). Verified changes and recorded steps share this one boundary. */
+function inThisRound(at: string | null | undefined, reopenedAt: string | null | undefined, now: number): boolean {
+  const reopened = realInstant(reopenedAt, now);
+  if (reopened === undefined) return true;
+  const made = realInstant(at, now);
+  return made !== undefined && made > reopened;
 }
 
 function instant(value: string | null | undefined): number {
@@ -182,9 +191,9 @@ function mergedChange(id: string, title: string | undefined, at: string | undefi
   };
 }
 
-function summaryClaim(todo: Todo): StoryClaim | undefined {
+function summaryClaim(todo: Todo, now: number): StoryClaim | undefined {
   const progress = todo.story_progress;
-  if (!progress || !progress.criterion.trim() || instant(progress.at) <= instant(todo.reopened_at)) return;
+  if (!progress || !progress.criterion.trim() || realInstant(progress.at, now) === undefined || !inThisRound(progress.at, todo.reopened_at, now)) return;
   const { criterion, verification, at } = progress;
   if (verification !== "verified" && verification !== "reported") return;
   return {
@@ -199,7 +208,7 @@ function criterionChanges(criteria: StoryCriterion[], now: number, reopenedAt?: 
   for (const [index, criterion] of criteria.entries()) {
     const { entry } = criterion;
     if (entry.mark !== "met") continue;
-    if (reopenedAt && instant(entry.at) <= instant(reopenedAt)) continue;
+    if (!inThisRound(entry.at, reopenedAt, now)) continue;
     const deployArtifacts = supportingDeployArtifacts(entry, now);
     const artifact = deployArtifacts.find((item) => storyEvidenceURL(item.url)) ?? entry.artifacts?.find((item) => storyEvidenceURL(item.url));
     if (criterion.confidence === "verified") candidates.push({
@@ -226,12 +235,14 @@ function criterionChanges(criteria: StoryCriterion[], now: number, reopenedAt?: 
 function newestVerified(candidates: StoryClaim[], now: number): StoryClaim | undefined {
   const real = (claim: StoryClaim) => realInstant(claim.at, now) ?? -1n;
   const later = (a: bigint, b: bigint) => a === b ? 0 : a > b ? -1 : 1;
-  return candidates.sort((a, b) => later(real(a), real(b)) || instant(b.at) - instant(a.at) || Number(b.id.startsWith("deploy:")) - Number(a.id.startsWith("deploy:")))[0];
+  const [newest] = candidates.sort((a, b) => later(real(a), real(b)) || instant(b.at) - instant(a.at) || Number(b.id.startsWith("deploy:")) - Number(a.id.startsWith("deploy:")));
+  // what is verified stands without a real time, but its age is then unknown
+  return newest && realInstant(newest.at, now) === undefined ? { ...newest, at: undefined } : newest;
 }
 
 function latestChange(todo: Todo, criteria: StoryCriterion[], journey: TodoJourney | null | undefined, now: number, reviewSteps?: boolean): StoryClaim | undefined {
   const candidates: StoryClaim[] = [];
-  const progress = summaryClaim(todo);
+  const progress = summaryClaim(todo, now);
   if (progress?.confidence === "verified") candidates.push(progress);
   const prs = [todo.pr_status, ...(todo.other_prs ?? [])].filter((pr): pr is PRFacts => pr !== undefined);
   for (const pr of prs) {
@@ -314,8 +325,8 @@ function claimedResult(todo: Todo): StoryClaim | undefined {
   return undefined;
 }
 
-function latestReported(todo: Todo, claimed: StoryClaim | undefined, journey: TodoJourney | null | undefined): StoryClaim | undefined {
-  const summary = summaryClaim(todo);
+function latestReported(todo: Todo, claimed: StoryClaim | undefined, journey: TodoJourney | null | undefined, now: number): StoryClaim | undefined {
+  const summary = summaryClaim(todo, now);
   if (summary?.confidence === "reported" && instant(summary.at) >= Math.max(instant(claimed?.at), instant(todo.supervision?.progress?.at))) return summary;
   if (claimed?.confidence === "reported") return claimed;
   const progress = todo.supervision?.progress;
@@ -455,11 +466,10 @@ const PARK_WAITS: Partial<Record<NonNullable<TaskReview["waiting_on"]>, Paramete
  *  review verifies, every other verdict is recorded. A verified change at the same instant or later supersedes it. Of two
  *  steps at the same instant the later in the list wins. An agent report never hides it: that is a separate, weaker claim. */
 function latestRecorded(todo: Todo, verified: StoryClaim | undefined, now: number): StoryClaim | undefined {
-  const reopened = realInstant(todo.reopened_at, now);
   let newest: { review: TaskReview; index: number; at: bigint } | undefined;
   for (const [index, review] of (todo.supervision?.reviews ?? []).entries()) {
     const at = realInstant(review.at, now);
-    if (review.verdict === "accepted" || at === undefined || reopened !== undefined && at <= reopened) continue;
+    if (review.verdict === "accepted" || at === undefined || !inThisRound(review.at, todo.reopened_at, now)) continue;
     if (!newest || at >= newest.at) newest = { review, index, at };
   }
   const verifiedAt = realInstant(verified?.at, now);
@@ -580,7 +590,7 @@ export function taskStory({ todo, glance, journey, now, asOf, merges, reviewStep
       (criteria.length > 0 ? t("task-story.check_all", { count: criteria.filter((criterion) => criterion.entry.mark !== "dropped").length }) : undefined),
     latestChange: verified,
     latestRecorded: reviewSteps ? latestRecorded(todo, verified, now) : undefined,
-    latestReported: latestReported(todo, claimed, journey),
+    latestReported: latestReported(todo, claimed, journey, now),
     resume: taskStoryResume(todo, now, merges),
     criteria,
     workers: (todo.agents ?? []).filter((agent) => !agent.released_at && !agent.dismissed_at && !agent.start_error).length,

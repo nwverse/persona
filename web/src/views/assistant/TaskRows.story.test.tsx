@@ -89,6 +89,34 @@ describe("the Story line of an unfinished task row", () => {
     expect(line()?.textContent).toContain("Just now");
   });
 
+  describe("on times in one second or on no calendar", () => {
+    const main = "conv-main";
+    const rework = (at: string) => ({ at, verdict: "rework" as const, note: "Fix" });
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["Date"], now: new Date("2026-12-23T08:00:00Z") }); });
+
+    it.each([
+      ["summary", { supervision: { supervisor: main, reviews: [rework("2026-12-22T08:00:00.123100Z")] },
+        story_progress: { at: "2026-12-22T08:00:00.123900Z", criterion: "New", verification: "verified" } }],
+      ["ledger", { supervision: { supervisor: main, done_when: ["New"], reviews: [rework("2026-12-22T08:00:00.123100Z")],
+        criteria: [{ criterion: "New", state: "met", by: "judge", at: "2026-12-22T08:00:00.123900Z" }] } }],
+      ["summary without any review", { story_progress: { at: "2026-12-22T08:00:00.123900Z", criterion: "New", verification: "verified" } }],
+    ] as [string, Partial<Todo>][])("shows the verification made after the reopening and the rework (%s)", async (_what, more) => {
+      await renderRow({ agents: agents("s1"), reopened_at: "2026-12-22T08:00:00.123000Z", ...more });
+      expect(line()?.textContent).toContain("Criterion verified: New");
+      expect(line()?.textContent).not.toContain("Changes requested");
+    });
+
+    it.each([
+      ["an acceptance on November 31", { supervision: { supervisor: main, reviews: [rework("2026-11-30T12:00:00Z"), { at: "2026-11-31T08:00:00Z", verdict: "accepted" }] } }],
+      ["a park at 24:00", { supervision: { supervisor: main, reviews: [rework("2026-12-22T08:00:00Z"), { at: "2026-12-22T24:00:00Z", verdict: "parked" }] } }],
+      ["a reopening at 24:00", { reopened_at: "2026-12-22T24:00:00Z", supervision: { supervisor: main, reviews: [rework("2026-12-22T08:00:00Z")] } }],
+    ] as [string, Partial<Todo>][])("keeps the rework beside %s", async (_what, more) => {
+      await renderRow({ agents: agents("s1"), ...more });
+      expect(line()?.querySelector("[data-story-verification='recorded']")?.textContent).toBe("Latest recorded change: Changes requested — Fix");
+      expect(line()?.textContent).not.toContain("Work accepted");
+    });
+  });
+
   it("names the rework as recorded", async () => {
     await renderRow({ agents: agents("s1"), supervision: { supervisor: "conv-main", reviews: [{ at: now, verdict: "rework", round: 1, note: "Cover the empty state" }] } });
     expect(line()?.textContent).toContain("Latest recorded change: Changes requested — Cover the empty state");

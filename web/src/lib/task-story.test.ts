@@ -415,6 +415,47 @@ describe("read-only Task Story projection", () => {
       expect(story.latestRecorded).toBeUndefined();
     });
 
+    // One reopening, one rework and one verification inside the same second, in that order.
+    const reopened_at = "2026-12-23T08:00:00.123000Z";
+    const rework: Review = { at: earlier, verdict: "rework", note: "Fix" };
+    const checked = { criterion: "New", state: "met", by: "judge" } as const;
+    const byRecord = {
+      summary: (time: string): Partial<Todo> => ({ story_progress: { at: time, criterion: "New", verification: "verified" } }),
+      ledger: (time: string): Partial<Todo> => ({ supervision: { supervisor: "main", done_when: ["New"], criteria: [{ ...checked, at: time }], reviews: [rework] } }),
+    };
+
+    it.each(["summary", "ledger"] as const)("holds a verified criterion (%s) and a review to one reopening boundary", (record) => {
+      const newer = reviewed([rework], { reopened_at, ...byRecord[record](later) });
+      expect(newer.latestChange).toMatchObject({ text: "Criterion verified: New", at: later });
+      expect(newer.latestRecorded).toBeUndefined();
+      const before = reviewed([rework], { reopened_at: earlier, ...byRecord[record]("2026-12-23T08:00:00.123050Z") });
+      expect(before.latestChange).toBeUndefined();
+      expect(reviewed([], { reopened_at: later, ...byRecord[record](later) }).latestChange).toBeUndefined();
+      expect(reviewed([], { reopened_at, ...byRecord.summary(later) }).latestChange?.text).toBe("Criterion verified: New");
+    });
+
+    it.each(["2026-11-31T08:00:00Z", "2026-12-22T24:00:00Z"])("ignores %s, a time no calendar shows, wherever it stands", (time) => {
+      const open: Review = { at: "2026-11-30T12:00:00Z", verdict: "rework", note: "Fix" };
+      const text = "Changes requested — Fix";
+      for (const verdict of ["accepted", "parked"] as const) {
+        const story = reviewed([open, { at: time, verdict }]);
+        expect([story.latestChange, story.latestRecorded?.text]).toEqual([undefined, text]);
+      }
+      expect(reviewed([open], { reopened_at: time }).latestRecorded?.text).toBe(text);
+      expect(reviewed([open], byRecord.summary(time)).latestChange).toBeUndefined();
+      expect(reviewed([open], { reopened_at: time, ...byRecord.summary(at(5)) }).latestChange?.text).toBe("Criterion verified: New");
+      // the ledger still says the criterion is met; only its age is not known
+      const ledger = reviewed([open], byRecord.ledger(time));
+      expect(ledger.latestChange).toMatchObject({ text: "Criterion verified: New", at: undefined });
+      expect(ledger.latestRecorded?.text).toBe(text);
+    });
+
+    it("reads a leap day", () => {
+      const leap = "2024-02-29T12:00:00Z";
+      expect(reviewed([{ at: leap, verdict: "rework" }], { reopened_at: "2024-02-29T11:59:59Z" }).latestRecorded?.at).toBe(leap);
+      expect(reviewed([{ at: leap, verdict: "rework" }], { reopened_at: leap }).latestRecorded).toBeUndefined();
+    });
+
     it("does not let a step dated without a time of day replace a real one", () => {
       expect(reviewed([{ at: at(60 * 40), verdict: "rework", note: "Real" }, { at: "2026-12-23", verdict: "parked", reason: "Date only" }]).latestRecorded?.text)
         .toBe("Changes requested — Real");
