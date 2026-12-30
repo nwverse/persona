@@ -28,10 +28,16 @@ class TodoReportTooLargeException : IOException("Todo report is too large")
 /** One bounded feed range, with its request owner captured before the first page. */
 fun interface FeedPageReader {
     suspend fun read(since: String?, cursor: String?): FeedResponse
+
+    /** Whose feed this reads; null: the transport does not tell. */
+    val owner: String? get() = null
+
+    /** The newest cards and all open ones, in a bounded read; null: [owner] is not known to have such a read. */
+    suspend fun tail(): FeedTail? = null
 }
 
 /**
- * The newest cards of a conversation, as [TasksApi.feedTail] read them. [page] is the hub's answer with every page of its
+ * The newest cards of a conversation, as [FeedPageReader.tail] read them. [page] is the hub's answer with every page of its
  * pending set; [oldest] is the time of the timeline's oldest card in it, null when the timeline has none before those.
  */
 data class FeedTail(val page: FeedResponse, val oldest: String?)
@@ -219,8 +225,6 @@ interface TasksApi {
     suspend fun feed(conversation: String, since: String?): FeedResponse
     /** Paginated reads retain the original since and owner; transports without cursors keep their existing read. */
     fun feedPages(conversation: String): FeedPageReader = FeedPageReader { since, _ -> feed(conversation, since) }
-    /** The newest cards of [conversation] and all its open ones, in a bounded read; null: its manager has no such read. */
-    suspend fun feedTail(conversation: String): FeedTail? = null
     suspend fun startPlan(id: String, remember: Boolean): TaskPlan
     /** "Start" after "Edit": [tasks] replaces the plan's tasks by index with what the user changed (null: as planned). */
     suspend fun startPlan(id: String, remember: Boolean, tasks: List<persona.core.contracts.PlanTask>?): TaskPlan = startPlan(id, remember)

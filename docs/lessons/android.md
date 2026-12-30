@@ -469,9 +469,16 @@ new default runs on the delegate and bypasses the override.
 
 A bound on what is kept does not bound the read that fills it. The feed of a closed conversation was capped, but its first read
 added up every page before the cap applied, once for each part of the app that asked during a start, and an open conversation had
-no cap: 58 pages of about 700 KB, read three or four times over, ended a 256 MiB heap on every start. Share one read per key,
+no cap: 58 pages of about 700 KB, read three or four times over, ended a 256 MiB heap during a start. Share one read per key,
 drop what the budget does not keep while the pages go by, and ask for the newest range where the hub has one. Measure a
 value without building it: `body.toString().length` wrote each card's JSON out only to count it.
+
+Bounding such a read makes it a small protocol of its own, and each shortcut in it lost something. Exempting the cards already held
+let a reread keep ten times the budget; dropping their newer copies brought old states back, so a dropped copy has to take the
+held one with it. A second lane for older cards put a dismissed plan back to open. The time of the last card held, which an
+event may have brought, hid the cards missed before it. Keep one lane, one place that checks and takes a whole answer in, and the
+hub's own time to go on from. Test it with random sequences against a model of the hub, and give that model what the hub has:
+one without plans, to-dos or a time of change apart from a card's own time passed 200,000 sequences with all of this in place.
 
 A projection change also changes what the cursor names (#25102). A failed transition must keep the former list and its cursor.
 An item absent from a smaller projection can still exist, so preserve its draft until a read can establish whether it changed.
