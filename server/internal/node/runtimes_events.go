@@ -322,8 +322,8 @@ func (n *Node) runtimeAsk(ctx context.Context, h *runtimeConn, params json.RawMe
 	h.mu.Lock()
 	helloAgent, helloName, instance := h.hello.Agent, h.hello.Name, h.hello.Instance
 	h.mu.Unlock()
-	ix.Bot = n.runtimeHost.orca().bots.CardBot(instance, ix.Bot)
-	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, hasRow, s)
+	ofBots := instance != "" && instance == n.runtimeHost.orcaBridgeInstance()
+	runtimeextras.ResolveAskCardIdentity(&ix, helloAgent, helloName, rt, ofBots, hasRow, s)
 	ix = runtimeextras.SanitizeAskInteraction(ix, isAsstSession, sessionCwd, execCwd)
 	// "Always allow for this session" kept by the hub for a runtime's permission card (#3974): what it grants is the node's word, never
 	// the runtime's. Only for a runtime that asked for it in its hello (caps.keep_always), never in a space or on a card with fields.

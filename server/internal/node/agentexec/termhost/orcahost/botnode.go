@@ -16,29 +16,13 @@ import (
 type NodeBots struct {
 	roster BotRoster
 	chats  BotChats
-	bridge atomic.Pointer[runningBridge]
+	bridge atomic.Pointer[Bridge]
 }
 
-// runningBridge is the bridge that runs now, and the instance it said hello as.
-type runningBridge struct {
-	*Bridge
-	instance string
-}
-
-// Runs notes that b runs, as instance; the function answered ends that.
-func (n *NodeBots) Runs(b *Bridge, instance string) (ended func()) {
-	now := &runningBridge{b, instance}
-	n.bridge.Store(now)
-	return func() { n.bridge.CompareAndSwap(now, nil) }
-}
-
-// CardBot is the bot that a card of the runtime instance says it is from: only the bridge is believed, as any other
-// runtime could pass for a bot in the Inbox.
-func (n *NodeBots) CardBot(instance string, said *proto.BotRef) *proto.BotRef {
-	if now := n.bridge.Load(); now == nil || instance == "" || instance != now.instance {
-		return nil
-	}
-	return said.Sanitized()
+// Runs notes that b runs; the function answered ends that, unless another runs by then.
+func (n *NodeBots) Runs(b *Bridge) (ended func()) {
+	n.bridge.Store(b)
+	return func() { n.bridge.CompareAndSwap(b, nil) }
 }
 
 // Handle answers a call. chats are the Orca chats the node lists (Orca session → Persona session) and kept what is kept of
@@ -56,12 +40,8 @@ func (n *NodeBots) Handle(ctx context.Context, method string, raw json.RawMessag
 		roster.Chats = roster.Running && now != nil
 		return roster, nil
 	case "agentbot.chats", "agentbot.chat.open", "agentbot.chat.start":
-		var b *Bridge
-		if now != nil {
-			b = now.Bridge
-		}
 		rows, _ := published()
-		got, err := n.chats.Handle(ctx, method, raw, client(), b, slices.Values(rows))
+		got, err := n.chats.Handle(ctx, method, raw, client(), now, slices.Values(rows))
 		if err != nil {
 			return nil, err
 		}

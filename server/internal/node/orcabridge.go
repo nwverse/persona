@@ -155,7 +155,7 @@ func (rh *RuntimeHost) runOrcaBridge(ctx context.Context, c *orcahost.Runtime) e
 		rh.orca().mu.Unlock()
 	}()
 	bridge := orcahost.NewBridge(c, bridgeEnd, local, rh.logger.Printf)
-	defer rh.orca().bots.Runs(bridge, instance)()
+	defer rh.orca().bots.Runs(bridge)()
 	return bridge.Run(ctx, rh.version, instance, orcaBridgePoll, rh.orca().tabsPollInterval(), orcaBotsPoll)
 }
 
