@@ -2905,116 +2905,57 @@ internal fun AssistantDrawer(
                     style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
             }
             if (arranging) {
+                val controller = requireNotNull(arranger)
+                val drag = requireNotNull(conversationDrag)
+                val activityIds = groups.others.map { it.sessionId }
+                item(key = "arrange-controls") {
+                    Column(Modifier.fillMaxWidth().padding(bottom = Tokens.Space.s)) {
+                        JSectionHeader(stringResource(R.string.assistant_arrange_chats))
+                        Row(
+                            Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m),
+                            horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            JButton(stringResource(R.string.assistant_arrange_reset),
+                                { writesScope.launch { controller.reset(activityIds) } },
+                                // Measure Done at its intrinsic width first; at accessibility text sizes the reset label gets the rest.
+                                modifier = Modifier.weight(1f),
+                                kind = JButtonKind.Quiet, size = JButtonSize.Medium,
+                                enabled = arrangeUi.order.isNotEmpty() && arrangeUi.drag == null)
+                            JButton(stringResource(persona.core.designsystem.R.string.designsystem_done), controller::done,
+                                kind = JButtonKind.Primary, size = JButtonSize.Medium,
+                                modifier = Modifier.testTag("conversation-arrange-done"))
+                        }
+                    }
+                }
                 arrangeDrawerItems(
-                    groups = groups,
-                    controller = requireNotNull(arranger),
-                    drag = requireNotNull(conversationDrag),
-                    arrangeUi = arrangeUi,
-                    writesScope = writesScope,
-                    narrowDrawer = narrowDrawer,
-                    active = active,
-                    shadedPlace = shadedPlace,
-                    merged = merged != null,
-                    shadeConversations = shadeConversations,
-                    resources = resources,
-                    groupedArrange = groupedArrange,
-                    partitionedArrange = partitionedArrange,
-                    arranged = arrangedForDrag,
-                    draggablePinned = draggablePinned,
-                    pinnedHasDisclosure = pinnedHasDisclosure,
-                    onOpen = onOpen,
-                    onOpenAgent = onOpenAgent,
-                    onOpenTodo = onOpenTodo,
-                    onEnd = onEnd,
-                    onCopy = onCopy,
-                    onArchive = onArchive,
-                    onDelete = onDelete,
-                    canDelete = canDelete,
-                    onRename = onRename,
-                    onEditTags = onEditTags,
-                    onDiagnostics = onDiagnostics,
-                    onPin = onPin,
-                    ordinaryRow = ordinaryRow,
+                    groups, controller, drag, writesScope, narrowDrawer, active, shadedPlace, merged != null,
+                    shadeConversations, resources, groupedArrange, partitionedArrange, arrangedForDrag,
+                    draggablePinned, pinnedHasDisclosure, onOpen, onOpenAgent, onOpenTodo, onEnd, onCopy,
+                    onArchive, onDelete, canDelete, onRename, onEditTags, onDiagnostics, onPin, ordinaryRow,
                 )
             } else if (found != null) {
                 foundDrawerItems(
-                    found = found,
-                    groups = groups,
-                    narrowDrawer = narrowDrawer,
-                    active = active,
-                    shadedPlace = shadedPlace,
-                    merged = merged != null,
-                    shadeConversations = shadeConversations,
-                    canEditGroups = canEditGroups,
-                    groupDefinitions = groupDefinitions,
-                    resolvedGroupActions = resolvedGroupActions,
-                    showDirectionBadges = showDirectionBadges,
-                    mainRow = mainRow,
-                    onOpen = onOpen,
-                    onOpenAgent = onOpenAgent,
-                    onEnd = onEnd,
-                    onCopy = onCopy,
-                    onArchive = onArchive,
-                    onDelete = onDelete,
-                    canDelete = canDelete,
-                    onRename = onRename,
-                    onEditTags = onEditTags,
-                    onDiagnostics = onDiagnostics,
-                    onPin = onPin,
-                    onArrange = onArrange,
-                    onNewGroup = { groupEditor = ConversationGroupEditorTarget.New(it) },
-                    onMoveToGroup = { moveToGroupChat = it },
+                    found, groups, narrowDrawer, active, shadedPlace, merged != null, shadeConversations,
+                    canEditGroups, groupDefinitions, resolvedGroupActions, showDirectionBadges, mainRow,
+                    onOpen, onOpenAgent, onEnd, onCopy, onArchive, onDelete, canDelete, onRename,
+                    onEditTags, onDiagnostics, onPin, onArrange,
+                    { groupEditor = ConversationGroupEditorTarget.New(it) }, { moveToGroupChat = it },
                 )
             } else {
                 standardDrawerChatItems(
-                    groups = groups,
-                    allChats = allChats,
-                    query = query,
-                    activeTag = activeTag,
-                    narrowDrawer = narrowDrawer,
-                    active = active,
-                    shadedPlace = shadedPlace,
-                    merged = merged != null,
-                    shadeConversations = shadeConversations,
-                    resources = resources,
-                    sectionFolds = sectionFolds,
-                    directionsMaxVisible = directionsMaxVisible,
-                    directionsOverflowExpanded = directionsOverflowExpanded,
-                    onToggleDirectionsOverflow = { directionsOverflowExpanded = !directionsOverflowExpanded },
-                    tagGroupsFoldState = tagGroupsFoldState,
-                    canEditGroups = canEditGroups,
-                    pinnedKeys = pinnedKeys,
-                    pinnedHasDisclosure = pinnedHasDisclosure,
-                    recentOpen = recentOpen,
-                    recentHasDisclosure = recentHasDisclosure,
-                    othersHaveDisclosure = othersHaveDisclosure,
-                    onToggleRecent = {
+                    groups, allChats, query, activeTag, narrowDrawer, active, shadedPlace, merged != null,
+                    shadeConversations, resources, sectionFolds, directionsMaxVisible, directionsOverflowExpanded,
+                    { directionsOverflowExpanded = !directionsOverflowExpanded }, tagGroupsFoldState,
+                    canEditGroups, pinnedKeys, pinnedHasDisclosure, recentOpen, recentHasDisclosure,
+                    othersHaveDisclosure, {
                         if (narrowDrawer) narrowRecentFold.toggle()
-                        else {
-                            recentFolded = !recentFolded
-                            foldStore.setRecentFolded(recentFolded)
-                        }
+                        else { recentFolded = !recentFolded; foldStore.setRecentFolded(recentFolded) }
                     },
-                    showAllChats = showAllChats,
-                    onToggleAllChats = { showAllChats = !showAllChats },
-                    archivedCount = archivedCount,
-                    onArchived = onArchived,
-                    mainRow = mainRow,
-                    ordinaryRow = ordinaryRow,
-                    onOpen = onOpen,
-                    onOpenAgent = onOpenAgent,
-                    onOpenTodo = onOpenTodo,
-                    onEnd = onEnd,
-                    onCopy = onCopy,
-                    onArchive = onArchive,
-                    onDelete = onDelete,
-                    canDelete = canDelete,
-                    onRename = onRename,
-                    onEditTags = onEditTags,
-                    onDiagnostics = onDiagnostics,
-                    onPin = onPin,
-                    onEditGroup = { group -> groupEditor = ConversationGroupEditorTarget.Edit(group.tag) },
-                    onGroupMenu = { group -> groupMenu = group },
+                    showAllChats, { showAllChats = !showAllChats }, archivedCount, onArchived, mainRow, ordinaryRow,
+                    onOpen, onOpenAgent, onOpenTodo, onEnd, onCopy, onArchive, onDelete, canDelete,
+                    onRename, onEditTags, onDiagnostics, onPin,
+                    { group -> groupEditor = ConversationGroupEditorTarget.Edit(group.tag) }, { group -> groupMenu = group },
                 )
             }
         }
@@ -3364,7 +3305,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     groups: ConversationGroups,
     controller: ConversationArranger,
     drag: ConversationDragState,
-    arrangeUi: ConversationArrangeUi,
     writesScope: CoroutineScope,
     narrowDrawer: Boolean,
     active: SessionKey?,
@@ -3392,26 +3332,6 @@ private fun androidx.compose.foundation.lazy.LazyListScope.arrangeDrawerItems(
     ordinaryRow: @Composable (Session, GroupPosition, Boolean, Boolean, String?) -> Unit,
 ) {
     val activityIds = groups.others.map { it.sessionId }
-    item(key = "arrange-controls") {
-        Column(Modifier.fillMaxWidth().padding(bottom = Tokens.Space.s)) {
-            JSectionHeader(stringResource(R.string.assistant_arrange_chats))
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = Tokens.Space.m),
-                horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                JButton(stringResource(R.string.assistant_arrange_reset),
-                    { writesScope.launch { controller.reset(activityIds) } },
-                    // Measure Done at its intrinsic width first; at accessibility text sizes the reset label gets the rest.
-                    modifier = Modifier.weight(1f),
-                    kind = JButtonKind.Quiet, size = JButtonSize.Medium,
-                    enabled = arrangeUi.order.isNotEmpty() && arrangeUi.drag == null)
-                JButton(stringResource(persona.core.designsystem.R.string.designsystem_done), controller::done,
-                    kind = JButtonKind.Primary, size = JButtonSize.Medium,
-                    modifier = Modifier.testTag("conversation-arrange-done"))
-            }
-        }
-    }
     directionSidebarSection(
         groups = groups, narrowDrawer = narrowDrawer, active = active, shadedPlace = shadedPlace,
         merged = merged, shadeConversations = shadeConversations, resources = resources,
