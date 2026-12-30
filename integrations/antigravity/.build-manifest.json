@@ -34,10 +34,15 @@
       "out": "lib/desktop-errors.js",
       "outSha256": "e68709a89ac9b2feca75936f867c9a7e847fdab96a95c71b1064afd5fdf7d41e"
     },
+    "src/desktop-permissions.ts": {
+      "srcSha256": "01763decc0334f6b5871c62ca748c07d19d04052d3d798f782efbd6f822dc382",
+      "out": "lib/desktop-permissions.js",
+      "outSha256": "f0d20766c09c76498df0301c1ea00cba7c6e2ad1b72f40ca2eba021d96e79119"
+    },
     "src/desktop.js": {
-      "srcSha256": "fd698105f1aa30623bf4aee33b1b36f76432d2d12b21e854f91aa7b7ab2cb302",
+      "srcSha256": "3120ea01573f52c685ae7ecb2446429ebf6ab7bfcc9939b82bf5a7c9f1ea8353",
       "out": "lib/desktop.js",
-      "outSha256": "ad41b02439763c34264e61ee7a99f2a0f26f2ac7e36ed5e3025023bbc6d2f117"
+      "outSha256": "f8b36272ec9ebfdf587786d61f76ecbf3ae98897bc39da6d6e2d24fef0f439f7"
     },
     "src/errors.ts": {
       "srcSha256": "8df4fd4abccab429d625e7f3aed080850605ec0bfa46444347e65d459be3138f",
