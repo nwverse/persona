@@ -950,7 +950,7 @@ func TestInboxForwardRechecksCandidate(t *testing.T) {
 				},
 				"completed": func() { f.afterList = map[string]func(){"box": func() { changed = true; file() }} },
 				"muted": func() {
-					f.afterList = map[string]func(){"box": func() { changed = true; s.inbox.Hold(); it.Done(time.Now(), record.DoneByMuted); s.inbox.Release() }}
+					f.afterList = map[string]func(){"box": func() { changed = true; s.inbox.Hold(); it.Done(time.Now(), DoneByMuted); s.inbox.Release() }}
 				},
 			}[change]
 			store.onPut = func(key string, _ any) {
