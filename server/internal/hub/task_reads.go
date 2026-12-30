@@ -131,7 +131,7 @@ func (h *Hub) mergeTaskList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if readers := h.taskReaders(w, r); len(readers) != 0 {
-		h.taskValidators.List(w, r, page, readers)
+		h.assistant.tasks.List(w, r, page, readers)
 	}
 }
 
