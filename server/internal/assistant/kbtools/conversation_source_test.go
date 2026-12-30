@@ -11,6 +11,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
@@ -194,5 +195,35 @@ func TestConversationSourceBatch(t *testing.T) {
 	rows, _, _ := search(t.Context(), "warehouse delivery")
 	if len(rows) != 10 || len(h.sizes) != 1 || h.sizes[0] != 30 {
 		t.Fatalf("deliveries=%d lookup sizes=%v", len(rows), h.sizes)
+	}
+}
+
+func TestConversationProviderIsolation(t *testing.T) {
+	h := newHost(t)
+	if _, err := h.e.ApplyUser(kb.KindProject, "atlas", kb.UserUpdate{Update: kb.Update{Summary: "Warehouse"}}); err != nil {
+		t.Fatal(err)
+	}
+	// Both providers cite the same conversation. Only one can resolve it.
+	var reads factRead
+	for _, ext := range []string{"allowed", "denied"} {
+		row := wire.MemoryEntry{ID: ext, Text: ext + " delivery", Status: "active", Layer: "fact", SourceRef: "conversation:work"}
+		reads = append(reads, extmgr.MemorySourceRead{Extension: ext, SceneMatched: true, Pages: []wire.MemoryEntriesResult{{Tagged: true, Entries: []wire.MemoryEntry{row}}}})
+	}
+	calls := map[string]int{}
+	lookup := func(ctx context.Context, ext string, worker bool, p assistantwire.AssistantSessionPlacesParams) (assistantwire.AssistantSessionPlacesResult, error) {
+		calls[ext]++
+		if !worker || len(p.IDs) != 1 || p.IDs[0] != "work" {
+			t.Errorf("provider=%q worker=%t ids=%v", ext, worker, p.IDs)
+		}
+		if ext != "allowed" {
+			return assistantwire.AssistantSessionPlacesResult{}, nil
+		}
+		return h.SessionPlaces(ctx, ext, worker, p)
+	}
+	c := NewWithSync(h, reads, WithSessionPlaces(lookup))
+	search := c.WorkerSearch(func(context.Context) (string, string) { return "task", "atlas" }, t.Logf)
+	rows, status, _ := search(t.Context(), "warehouse delivery")
+	if calls["allowed"] != 1 || calls["denied"] != 1 || len(calls) != 2 || status != "ok" || len(rows) != 1 || rows[0].Text != "allowed delivery" {
+		t.Fatalf("calls=%v status=%s rows=%+v", calls, status, rows)
 	}
 }
